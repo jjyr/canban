@@ -21,7 +21,10 @@ canban-sync.workspace = true
 canban-transport.workspace = true
 canban-types.workspace = true
 canban-ui = { path = "../ui", default-features = false }
+canban-ui-kit.workspace = true
 clap.workspace = true
+nsh-base.workspace = true
+nsh-core.workspace = true
 rand = "0.9"
 rusqlite.workspace = true
 serde_json.workspace = true

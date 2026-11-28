@@ -110,46 +110,56 @@ fn maybe_haptic() {
     }
 }
 
+fn accessory_button(
+    label_text: &'static str,
+    a11y: &'static str,
+    read_only: impl Fn() -> bool + Copy + 'static,
+    action: impl Fn() + 'static,
+) -> View {
+    view()
+        .focusable(false)
+        .cursor_pointer()
+        .h(px(36.))
+        .min_w(px(38.))
+        .px(px(11.))
+        .rounded(px(8.))
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(bar_color(0xffffff, 0.16))
+        .bg(bar_color(0x2c2f38, 0.94))
+        .active(|s| s.opacity(0.65))
+        .opacity(move || if read_only() { 0.4_f32 } else { 1.0_f32 })
+        .label(a11y)
+        .child(
+            text(label_text)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(bar_color(0xf0f2f7, 1.0)),
+        )
+        .on_press(move |_: &PressEvent| {
+            if read_only() {
+                return;
+            }
+            maybe_haptic();
+            action();
+        })
+}
+
 /// Renders a docked accessory strip for mobile terminals (`Esc`, `Tab`, sticky `Ctrl`,
-/// arrows, `^C`, `Paste`, and optional `⤢` fullscreen/landscape toggle).
+/// arrows, `^C`, keyboard, `Paste`, and optional `⤢` fullscreen/landscape toggle).
 #[allow(clippy::too_many_arguments)]
 pub fn accessory_bar(
     ctrl_sticky: Signal<bool>,
     read_only: impl Fn() -> bool + Copy + 'static,
     on_key: impl Fn(AccessoryKey) + Clone + 'static,
+    on_keyboard: impl Fn() + 'static,
     on_paste: impl Fn() + 'static,
     on_fullscreen: Option<Rc<dyn Fn()>>,
 ) -> View {
     let key_btn = move |label_text: &'static str, a11y: &'static str, key: AccessoryKey| {
         let on_key = on_key.clone();
-        view()
-            .focusable(false)
-            .cursor_pointer()
-            .h(px(36.))
-            .min_w(px(38.))
-            .px(px(11.))
-            .rounded(px(8.))
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(bar_color(0xffffff, 0.16))
-            .bg(bar_color(0x2c2f38, 0.94))
-            .active(|s| s.opacity(0.65))
-            .opacity(move || if read_only() { 0.4_f32 } else { 1.0_f32 })
-            .label(a11y)
-            .child(
-                text(label_text)
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(bar_color(0xf0f2f7, 1.0)),
-            )
-            .on_press(move |_: &PressEvent| {
-                if read_only() {
-                    return;
-                }
-                maybe_haptic();
-                on_key(key);
-            })
+        accessory_button(label_text, a11y, read_only, move || on_key(key))
     };
 
     let ctrl_btn = view()
@@ -227,6 +237,12 @@ pub fn accessory_bar(
         .gap(px(7.))
         .px(px(10.))
         .h_full()
+        .child(accessory_button(
+            "⌨",
+            "Show Keyboard",
+            read_only,
+            on_keyboard,
+        ))
         .child(key_btn("Esc", "Escape", AccessoryKey::Esc))
         .child(key_btn("Tab", "Tab", AccessoryKey::Tab))
         .child(ctrl_btn)

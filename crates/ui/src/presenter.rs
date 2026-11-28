@@ -216,12 +216,14 @@ pub struct Ui {
     pub merging_cards: Signal<BTreeSet<String>>,
     /// Periodic wall-clock timestamp (ms) updated on a slow timer for non-realtime elapsed badges.
     pub runtime_clock: Signal<u64>,
+    pub(crate) clock: Stored<Box<dyn Fn() -> u64>>,
     /// Shared minute-granularity clock (s) for utility bar usage countdowns.
     pub utility_clock: Signal<u64>,
     pub(crate) dwell: Stored<crate::activity::DwellMachine>,
     pub activity_flush_seq: Signal<u64>,
     pub refreshing: Signal<bool>,
     pub(crate) refresh_pending: Signal<RefreshPending>,
+    pub(crate) pull_refresh_waiters: Stored<Vec<Signal<bool>>>,
     pub snapshot_epoch: Signal<u64>,
     pub env_sync_epoch: Signal<u64>,
     pub card_timelines: Signal<BTreeMap<String, CardTimelineState>>,
@@ -551,6 +553,16 @@ impl Ui {
         }
     }
     pub fn new() -> Self {
+        Self::with_clock(now)
+    }
+
+    pub(crate) fn now_ms(self) -> u64 {
+        self.clock.with(|now| now())
+    }
+
+    pub fn with_clock(now_ms: impl Fn() -> u64 + 'static) -> Self {
+        let initial_now = now_ms();
+        let clock = stored(Box::new(now_ms) as Box<dyn Fn() -> u64>);
         let snapshot = signal(Snapshot::default());
         let local_tags = signal(BTreeSet::new());
         let project = signal(String::new());
@@ -597,11 +609,14 @@ impl Ui {
         let github_account = computed(move || snapshot.with(|s| s.github.clone()));
         let inbox = crate::inbox::State::new();
         let utility = signal(json!({"preferences":{"theme":"canban"},"awake":false}));
-        let utility_clock = signal(now() / 1000);
+        let utility_clock = signal(initial_now / 1000);
         let daily_inbox = computed(move || {
             let cutoff = utility.with(crate::inbox::cutoff_minutes_from_utility);
-            let now_ms = utility_clock.get().saturating_mul(1000).max(now());
-            let tz = crate::inbox::local_tz_offset_secs();
+            let now_ms = utility_clock
+                .get()
+                .saturating_mul(1000)
+                .max(clock.with(|now| now()));
+            let tz = crate::inbox::state::local_tz_offset_secs_at(now_ms);
             snapshot.with(|s| {
                 inbox.github_notifications.with(|gh| {
                     Rc::new(canban_notifications::build_daily_inbox(
@@ -737,10 +752,12 @@ impl Ui {
             pending: signal(false),
             pending_methods: signal(BTreeSet::new()),
             merging_cards: signal(BTreeSet::new()),
-            runtime_clock: signal(now()),
+            runtime_clock: signal(initial_now),
+            clock,
             utility_clock,
             refreshing: signal(false),
             refresh_pending: signal(RefreshPending::None),
+            pull_refresh_waiters: stored(Vec::new()),
             snapshot_epoch: signal(0),
             env_sync_epoch: signal(0),
             card_timelines: signal(BTreeMap::new()),
@@ -1554,14 +1571,34 @@ fn finish_refresh(ui: Ui) {
     }
 }
 
+pub(crate) fn refresh_from_pull(ui: Ui, feedback: Signal<bool>) {
+    if feedback.get_untracked() {
+        return;
+    }
+    feedback.set(true);
+    ui.pull_refresh_waiters
+        .with(|waiters| waiters.push(feedback));
+    refresh(ui);
+}
+
+fn finish_pull_refresh(waiters: Vec<Signal<bool>>) {
+    batch(move || {
+        for feedback in waiters {
+            feedback.try_set(false);
+        }
+    });
+}
+
 pub fn refresh(ui: Ui) {
     if ui.refreshing.get_untracked() {
         ui.refresh_pending.set(RefreshPending::Full);
         return;
     }
+    let waiters = ui.pull_refresh_waiters.replace(Vec::new());
     let Some(backend) = crate::backend::get() else {
         ui.status
             .set("Gallery preview: no AppServer connected".into());
+        finish_pull_refresh(waiters);
         return;
     };
     ui.refreshing.set(true);
@@ -1594,6 +1631,8 @@ pub fn refresh(ui: Ui) {
         })
         .await;
         if ui.snapshot_epoch.get_untracked() != epoch {
+            ui.pull_refresh_waiters
+                .with(|pending| pending.extend(waiters));
             ui.refreshing.set(false);
             refresh(ui);
             return;
@@ -1682,6 +1721,7 @@ pub fn refresh(ui: Ui) {
             Ok(Err(e)) => ui.operation_error.set(format!("Could not refresh: {e:#}")),
             Err(e) => ui.operation_error.set(format!("Refresh worker: {e}")),
         }
+        finish_pull_refresh(waiters);
         finish_refresh(ui);
     });
 }

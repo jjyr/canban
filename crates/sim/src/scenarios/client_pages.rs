@@ -3717,7 +3717,7 @@ steps:
         let pid_a = pa["id"].as_str().unwrap().to_owned();
         let pid_b = pb["id"].as_str().unwrap().to_owned();
 
-        let _ = world.client_call(
+        let mobile_card = world.client_call(
             "card.create",
             json!({ "project_id": pid_a, "title": "Mobile Card A" }),
             Some(&pid_a),
@@ -3739,6 +3739,11 @@ steps:
         ensure!(world.client_merged_snapshot()?.cards.len() == 2);
         world.hit("client_pages.mobile_mode");
 
+        super::mobile_ui::verify(
+            world,
+            mobile_card["id"].as_str().context("mobile Card ID")?,
+            &pid_a,
+        )?;
         Ok(finalize_digest(world))
     })?;
 

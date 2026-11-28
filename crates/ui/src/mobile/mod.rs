@@ -86,7 +86,7 @@ impl CardSegment {
 pub enum MobileRoute {
     Card {
         card_id: String,
-        segment: Signal<CardSegment>,
+        initial_segment: CardSegment,
     },
     Terminal {
         terminal_id: String,
@@ -206,7 +206,7 @@ impl MobileState {
             self.stack.update(|routes| {
                 routes.push(MobileRoute::Card {
                     card_id,
-                    segment: signal(segment),
+                    initial_segment: segment,
                 });
             });
         });
@@ -790,9 +790,10 @@ fn gallery_root_header(
 
 fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyElement {
     match route {
-        MobileRoute::Card { card_id, segment } => {
-            card::pushed_page(ui, state, card_id, segment).into_element()
-        }
+        MobileRoute::Card {
+            card_id,
+            initial_segment,
+        } => card::pushed_page(ui, state, card_id, initial_segment).into_element(),
         MobileRoute::Terminal { terminal_id } => {
             terminals::pushed_page(ui, state, terminal_id).into_element()
         }

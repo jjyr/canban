@@ -17,7 +17,7 @@ use crate::{
         labels::{StatusMarkKind, render_status_mark, sidebar_status_spec, status_mark_kind},
     },
 };
-use canban_terminal::TerminalView;
+use canban_terminal::{FocusRequest, LiveBinding, TerminalView};
 use canban_types::ManagedTerminalKind;
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::{MenuButtonItem, context_menu, menu_button, nav_page};
@@ -290,6 +290,7 @@ fn render_group(
 
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let scroll_ref = element_ref();
+    let refreshing = signal(false);
     let model = computed(move || build_terminals_model(ui));
 
     let body = pull_refresh_scroll(
@@ -336,8 +337,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 })),
         ),
         scroll_ref,
-        move || ui.refreshing.get(),
-        move || refresh(ui),
+        move || refreshing.get(),
+        move || refresh_from_pull(ui, refreshing),
     );
 
     view()
@@ -346,6 +347,51 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .min_h(px(0.))
         .bg(BACKGROUND)
         .child(body)
+}
+
+pub(super) fn live_terminal(
+    ui: Ui,
+    entry: Memo<Option<Entry>>,
+    host_offline: Memo<bool>,
+    focus: impl Fn() -> FocusRequest + 'static,
+) -> TerminalView {
+    let target = computed(move || {
+        entry.with(|entry| {
+            let entry = entry.as_ref()?;
+            let binding = entry.binding()?;
+            let core_id = binding["core_id"].as_str().filter(|id| !id.is_empty())?;
+            let terminal = binding["terminal"].as_str().filter(|id| !id.is_empty())?;
+            Some((
+                entry.host_id.clone(),
+                core_id.to_owned(),
+                terminal.to_owned(),
+            ))
+        })
+    });
+    let read_only = computed(move || {
+        entry.with(|entry| {
+            entry.as_ref().is_none_or(|entry| {
+                entry.ended() || entry.binding().is_none_or(|b| b["read_only"] == true)
+            })
+        })
+    });
+    TerminalView::live(
+        move || {
+            let (host_id, core_id, terminal) = target.get()?;
+            Some(LiveBinding {
+                session_epoch: crate::terminals::host_connect_epoch(ui, &host_id),
+                config: crate::config_for_host(&host_id),
+                transport: crate::backend::terminal_transport(&host_id),
+                host_id,
+                core_id,
+                terminal,
+            })
+        },
+        crate::utilities::terminal_theme,
+        move || crate::utilities::terminal_font(ui),
+        focus,
+    )
+    .read_only(move || read_only.get() || host_offline.get())
 }
 
 pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> impl IntoElement {
@@ -360,8 +406,6 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
         };
         ui.snapshot.with(|s| s.is_host_offline(&entry.host_id))
     });
-    let focus_ticket = signal(1_u64);
-
     let title_fn = move || {
         entry_memo
             .get()
@@ -577,9 +621,10 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
             .size_full()
             .flex_col()
             .min_h(px(0.))
-            .child(dynamic(move || {
-                let Some(entry) = entry_memo.get() else {
-                    return view()
+            .child(when(
+                move || entry_memo.with(Option::is_none),
+                move || {
+                    view()
                         .flex_1()
                         .justify_center()
                         .child(empty_state(
@@ -589,10 +634,11 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                             "",
                             None,
                         ))
-                        .into_element();
-                };
+                },
+            ))
+            .child(when(move || entry_memo.with(Option::is_some), move || {
                 let focus_req = move || canban_terminal::FocusRequest {
-                    ticket: focus_ticket.get(),
+                    ticket: 0,
                     enabled: state.sheet.with(Option::is_none),
                 };
                 let offline_msg = move || {
@@ -637,7 +683,9 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                     } else {
                         format!(
                             "\x1b[1;36m{}\x1b[0m · Portable Ghostty VT\r\n$ ls -la\r\ntotal 48\r\ndrwxr-xr-x  crates/\r\n-rw-r--r--  Cargo.toml\r\n> ",
-                            entry.title()
+                            entry_memo.with_untracked(|entry| {
+                                entry.as_ref().map(Entry::title).unwrap_or_default()
+                            })
                         )
                     };
                     let tv = TerminalView::preview(
@@ -652,42 +700,7 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                         tv
                     }
                 } else {
-                    let bind = entry.binding();
-                    let core_id = bind
-                        .as_ref()
-                        .and_then(|v| v["core_id"].as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    let tty = bind
-                        .as_ref()
-                        .and_then(|v| v["terminal"].as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    let host_id = entry.host_id.clone();
-                    let ro = entry.ended()
-                        || bind
-                            .as_ref()
-                            .is_some_and(|v| v["read_only"] == true);
-                    TerminalView::live(
-                        move || {
-                            (!core_id.is_empty() && !tty.is_empty()).then(|| {
-                                canban_terminal::LiveBinding {
-                                    session_epoch: crate::terminals::host_connect_epoch(
-                                        ui, &host_id,
-                                    ),
-                                    host_id: host_id.clone(),
-                                    config: crate::config_for_host(&host_id),
-                                    core_id: core_id.clone(),
-                                    terminal: tty.clone(),
-                                    transport: crate::backend::terminal_transport(&host_id),
-                                }
-                            })
-                        },
-                        crate::utilities::terminal_theme,
-                        move || crate::utilities::terminal_font(ui),
-                        focus_req,
-                    )
-                    .read_only(move || ro || host_offline.get())
+                    live_terminal(ui, entry_memo, host_offline, focus_req)
                 };
 
                 term_view

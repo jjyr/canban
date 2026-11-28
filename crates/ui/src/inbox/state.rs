@@ -128,7 +128,17 @@ impl State {
 }
 
 pub fn local_tz_offset_secs() -> i64 {
-    i64::from(chrono::Local::now().offset().local_minus_utc())
+    local_tz_offset_secs_at(canban_types::now())
+}
+
+pub(crate) fn local_tz_offset_secs_at(now_ms: u64) -> i64 {
+    chrono::DateTime::from_timestamp_millis(now_ms as i64).map_or(0, |time| {
+        i64::from(
+            time.with_timezone(&chrono::Local)
+                .offset()
+                .local_minus_utc(),
+        )
+    })
 }
 
 pub fn cutoff_minutes_from_utility(v: &Value) -> u16 {

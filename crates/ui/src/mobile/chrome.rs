@@ -852,6 +852,7 @@ pub(crate) fn mobile_segmented_control(
             press_target()
                 .flex_1()
                 .h_full()
+                .accessibility_label(format!("Show {title}"))
                 .rounded(px(8.))
                 .items_center()
                 .justify_center()

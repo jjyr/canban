@@ -776,7 +776,8 @@ fn mount_terminal_surface(
                 slot_focus.borrow().apply_focus(req.enabled);
                 let should_focus =
                     req.enabled && prev.is_none_or(|p| !p.enabled || p.ticket != req.ticket);
-                if should_focus {
+                // Mobile keyboard focus follows an explicit user press.
+                if should_focus && !mobile_controls {
                     if let Some(api) = term_ref_focus.api::<TerminalApi>() {
                         api.focus();
                     } else {
@@ -1068,6 +1069,11 @@ fn mount_terminal_surface(
                 };
                 if can_send {
                     guard.send_bytes(bytes);
+                }
+            },
+            move || {
+                if let Some(api) = term_ref.api::<TerminalApi>() {
+                    api.focus();
                 }
             },
             move || {

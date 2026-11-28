@@ -4,6 +4,7 @@ pub mod client_pages;
 pub mod env_sync;
 pub mod github_sync;
 pub mod herdr_lifecycle;
+mod mobile_ui;
 pub mod multi_client_sync;
 pub mod notifications;
 pub mod project_import_export;

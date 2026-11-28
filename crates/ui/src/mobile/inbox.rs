@@ -1015,6 +1015,7 @@ fn render_active_terminal_row(ui: Ui, state: MobileState, term: InboxTerminalWor
     press_target()
         .w_full()
         .min_h(px(54.))
+        .accessibility_label(format!("Open {display_title}"))
         .px_4()
         .py_2p5()
         .flex_row()
@@ -1651,6 +1652,7 @@ fn render_done_drawer(ui: Ui, items: Vec<DoneInboxItem>, now_ms: u64) -> AnyElem
 
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let scroll_ref = element_ref();
+    let refreshing = signal(false);
     let schedules_open = signal(false);
     let shipped_open = signal(false);
     let watching_open = signal(false);
@@ -1672,7 +1674,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     let drawer = ui.inbox.drawer.get();
                     let focus = ui.inbox.focus_filter.get();
                     let gh_details = ui.inbox.github_item_details.get();
-                    let now_ms = ui.runtime_clock.get_untracked().max(canban_types::now());
+                    let now_ms = ui.runtime_clock.get_untracked().max(ui.now_ms());
 
                     if drawer == "deferred" {
                         return render_deferred_drawer(ui, inbox.deferred_items.clone());
@@ -1925,10 +1927,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 })),
         ),
         scroll_ref,
-        move || ui.refreshing.get(),
+        move || refreshing.get(),
         move || {
             crate::hosts::reconnect_host(ui, None);
-            refresh(ui);
+            refresh_from_pull(ui, refreshing);
             refresh_github_notifications(ui, true);
         },
     );

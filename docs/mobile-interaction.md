@@ -41,7 +41,7 @@ Canban Mobile uses a **Linear Mobile × Desktop Editorial** hybrid native style 
 | Side-by-side Card + Live Terminal | `SegmentedControl` + `carousel` inside pushed Card `nav_page` | Switches `Conversation \| Terminal \| Diff` |
 | Multi-column Board | Scrollable stage pills + hairline Card rows in `carousel` | Horizontal swipe switches stage column |
 | Right-click context menu | `on_long_press` + `haptic` + `context_menu` | No hover states on touch |
-| Manual/auto list reload | `pull_refresh_scroll` (`UIRefreshControl` on iOS) | Pull-to-refresh on Inbox, Board, Terminals |
+| Manual list reload | `pull_refresh_scroll` (`UIRefreshControl` on iOS) | Only the list pulled by the user shows refresh feedback. Background sync updates the lists in place. |
 | Drag Card across columns | Long-press `context_menu` -> `Move to…` | Reliable on narrow viewports |
 | `@agent` mention in Card composer | `@` button toggling quick `@profile` pill bar above composer | Zero-typing agent mentions |
 | Live Terminal | `canban-terminal` portable renderer (`nsh_base::term` + `GhosttyEmulator`) | 1-RTT fast-attach + `zstd-s2c` stream compression; accessory bar + pinch zoom |

@@ -9,7 +9,7 @@ use super::{
         mobile_segmented_control, mobile_subhead, mobile_title, offline_sync_banner,
         section_header, surface_block, trigger_haptic,
     },
-    diff,
+    diff, terminals,
 };
 use crate::{
     card::timeline::entries as timeline_entries, components::timeline_item::timeline_item,
@@ -729,7 +729,6 @@ fn card_terminal_view(
         move || crate::terminals::card_live_entries_for_ui(ui, &cid)
     });
     let host_offline = computed(move || model.get().is_some_and(|m| m.host_offline));
-    let focus_ticket = signal(1_u64);
     let selected_tid = signal(String::new());
 
     let active_entry = computed(move || {
@@ -741,6 +740,9 @@ fn card_terminal_view(
             return Some(found.clone());
         }
         rows.first().cloned()
+    });
+    let active_id = computed(move || {
+        active_entry.with(|entry| entry.as_ref().map(|entry| entry.saved.id.clone()))
     });
 
     let cid_bar = card_id.clone();
@@ -772,15 +774,10 @@ fn card_terminal_view(
                             .min_w(px(0.))
                             .child(dynamic(move || {
                                 let rows = entries_memo.get();
-                                let active_id = active_entry
-                                    .get()
-                                    .map(|e| e.saved.id)
-                                    .unwrap_or_default();
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .children(rows.into_iter().map(|entry| {
+                                let active_id =
+                                    active_entry.get().map(|e| e.saved.id).unwrap_or_default();
+                                view().flex_row().items_center().gap_1p5().children(
+                                    rows.into_iter().map(|entry| {
                                         let eid = entry.saved.id.clone();
                                         let eid_press = eid.clone();
                                         let is_sel = eid == active_id;
@@ -795,14 +792,18 @@ fn card_terminal_view(
                                                 text(entry.title())
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if is_sel { ON_ACCENT } else { TEXT }),
+                                                    .text_color(if is_sel {
+                                                        ON_ACCENT
+                                                    } else {
+                                                        TEXT
+                                                    }),
                                             )
                                             .on_press(move |_: &()| {
                                                 trigger_haptic(Haptic::Selection);
                                                 selected_tid.set(eid_press.clone());
-                                                focus_ticket.update(|t| *t += 1);
                                             })
-                                    }))
+                                    }),
+                                )
                             })),
                     )
                     .child(
@@ -836,112 +837,102 @@ fn card_terminal_view(
                     )
             },
         ))
-        .child(dynamic(move || {
-            if !is_visible() {
-                return view().flex_1().bg(BACKGROUND).into_element();
-            }
-            let Some(entry) = active_entry.get() else {
+        .child(when(
+            move || is_visible() && active_id.with(Option::is_none),
+            move || {
                 let cid_new = card_id.clone();
-                return view()
-                    .flex_1()
-                    .justify_center()
-                    .child(empty_state(
-                        Icon::Terminal,
-                        Tone::Neutral,
-                        "No active terminal",
-                        "",
-                        Some(
-                            mobile_button("Start Shell", Variant::Primary, move |_| {
-                                if let Some(m) = model.get_untracked() {
-                                    crate::terminals::create_in_card(
-                                        ui,
-                                        m.project_id,
-                                        cid_new.clone(),
-                                        false,
-                                    );
-                                }
-                            })
-                            .into_element(),
-                        ),
-                    ))
-                    .into_element();
-            };
-
-            let focus_req = move || canban_terminal::FocusRequest {
-                ticket: focus_ticket.get(),
-                enabled: state.sheet.with(Option::is_none) && is_visible(),
-            };
-            let offline_msg = move || {
-                if host_offline.get() {
-                    "Terminal needs a connection".to_owned()
-                } else {
-                    String::new()
-                }
-            };
-
-            let term_view = if !crate::backend::is_connected() {
-                TerminalView::preview(
-                    format!(
-                        "\x1b[1;36m{}\x1b[0m · Mobile Terminal\r\n$ cargo nextest run --workspace\r\nrunning 931 tests... ok\r\n> ",
-                        entry.title()
-                    ),
-                    crate::utilities::terminal_theme,
-                    move || crate::utilities::terminal_font(ui),
-                    focus_req,
-                )
-            } else {
-                let bind = entry.binding();
-                let core_id = bind
-                    .as_ref()
-                    .and_then(|v| v["core_id"].as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let tty = bind
-                    .as_ref()
-                    .and_then(|v| v["terminal"].as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let host_id = entry.host_id.clone();
-                let ro = entry.ended()
-                    || bind
-                        .as_ref()
-                        .is_some_and(|v| v["read_only"] == true);
-                TerminalView::live(
-                    move || {
-                        (!core_id.is_empty() && !tty.is_empty()).then(|| {
-                            canban_terminal::LiveBinding {
-                                session_epoch: crate::terminals::host_connect_epoch(ui, &host_id),
-                                host_id: host_id.clone(),
-                                config: crate::config_for_host(&host_id),
-                                core_id: core_id.clone(),
-                                terminal: tty.clone(),
-                                transport: crate::backend::terminal_transport(&host_id),
+                view().flex_1().justify_center().child(empty_state(
+                    Icon::Terminal,
+                    Tone::Neutral,
+                    "No active terminal",
+                    "",
+                    Some(
+                        mobile_button("Start Shell", Variant::Primary, move |_| {
+                            if let Some(m) = model.get_untracked() {
+                                crate::terminals::create_in_card(
+                                    ui,
+                                    m.project_id,
+                                    cid_new.clone(),
+                                    false,
+                                );
                             }
                         })
-                    },
-                    crate::utilities::terminal_theme,
-                    move || crate::utilities::terminal_font(ui),
-                    focus_req,
-                )
-                .read_only(move || ro || host_offline.get())
-            };
+                        .into_element(),
+                    ),
+                ))
+            },
+        ))
+        .child(each(
+            move || {
+                if is_visible() {
+                    active_id.get().into_iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
+            },
+            String::clone,
+            move |entry_id, _| {
+                let focus_req = move || canban_terminal::FocusRequest {
+                    ticket: 0,
+                    enabled: state.sheet.with(Option::is_none) && is_visible(),
+                };
+                let offline_msg = move || {
+                    if host_offline.get() {
+                        "Terminal needs a connection".to_owned()
+                    } else {
+                        String::new()
+                    }
+                };
 
-            term_view
-                .mobile_controls(true)
-                .offline_notice(offline_msg)
-                .on_fullscreen_toggle(move || {
-                    state.terminal_fullscreen.update(|f| *f = !*f);
-                })
-                .into_element()
-        }))
+                let mounted_id = entry_id.get_untracked();
+                let entry = computed(move || {
+                    active_entry
+                        .get()
+                        .filter(|entry| entry.saved.id == mounted_id)
+                });
+                let term_view = if crate::backend::is_connected() {
+                    terminals::live_terminal(ui, entry, host_offline, focus_req)
+                } else {
+                    let title = entry.with_untracked(|entry| {
+                        entry
+                            .as_ref()
+                            .map(crate::terminals::Entry::title)
+                            .unwrap_or_default()
+                    });
+                    TerminalView::preview(
+                        format!(
+                            concat!(
+                                "\x1b[1;36m{}\x1b[0m · Mobile Terminal\r\n",
+                                "$ cargo nextest run --workspace\r\n",
+                                "running 931 tests... ok\r\n> ",
+                            ),
+                            title,
+                        ),
+                        crate::utilities::terminal_theme,
+                        move || crate::utilities::terminal_font(ui),
+                        focus_req,
+                    )
+                };
+
+                term_view
+                    .mobile_controls(true)
+                    .offline_notice(offline_msg)
+                    .on_fullscreen_toggle(move || {
+                        state.terminal_fullscreen.update(|f| *f = !*f);
+                    })
+                    .into_element()
+            },
+        ))
 }
 
 pub(crate) fn pushed_page(
     ui: Ui,
     state: MobileState,
     card_id: String,
-    segment_sig: Signal<CardSegment>,
+    initial_segment: CardSegment,
 ) -> impl IntoElement {
+    // This signal belongs to the pushed route, which can outlive the row that opened it.
+    let segment_sig = signal(initial_segment);
     ui.ensure_card_timeline(card_id.clone());
 
     let cid_model = card_id.clone();

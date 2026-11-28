@@ -586,6 +586,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .into_iter()
                 .map(|(stage_id, stage_name)| {
                     let scroll_ref = element_ref();
+                    let refreshing = signal(false);
                     let pid_create = structure.project_id.clone();
                     let sid_lookup = stage_id.clone();
                     let all_stages = structure.stages.clone();
@@ -627,8 +628,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 })),
                         ),
                         scroll_ref,
-                        move || ui.refreshing.get(),
-                        move || refresh(ui),
+                        move || refreshing.get(),
+                        move || refresh_from_pull(ui, refreshing),
                     );
 
                     carousel_item()
