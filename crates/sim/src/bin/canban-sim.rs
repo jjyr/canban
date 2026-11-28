@@ -786,6 +786,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "schedules_budget.herdr_offline_queued_no_livelock",
     "workflow_faults.condition_external_pr_gated",
     "multi_client.two_client_three_way_auto_merge",
+    "multi_client.device_local_preferences_isolated",
     "auth.invite_single_use",
     "auth.client_pair_persisted",
     "auth.duplicate_server_rejected",

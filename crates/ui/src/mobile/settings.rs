@@ -1,5 +1,5 @@
 //! Mobile `Settings` tab (flat hairline Hosts / Preferences / Sync),
-//! Theme & Daily Cutoff pickers synced with remote `utilities.configure`,
+//! device-local Theme & Daily Cutoff pickers persisted via local `utilities.configure`,
 //! pushed `HostDetail` page, Offline Sync Queue sheet, and Host Diagnostics sheet.
 use super::{
     MobileSheet, MobileState,
@@ -493,7 +493,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     )
 }
 
-/// Bottom sheet for choosing a built-in Canban theme (synced via `utilities.configure`).
+/// Bottom sheet for choosing a built-in Canban theme (persisted locally on this device).
 pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
     let active_id = computed(move || {
         ui.utility.with(|v| {
@@ -575,7 +575,7 @@ pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoEl
     })
 }
 
-/// Bottom sheet for choosing Inbox Daily Cutoff time (synced via `utilities.configure`).
+/// Bottom sheet for choosing Inbox Daily Cutoff time (persisted locally on this device).
 pub(crate) fn cutoff_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
     let current = computed(move || ui.utility.with(cutoff_minutes_from_utility));
 

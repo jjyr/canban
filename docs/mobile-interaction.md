@@ -10,7 +10,7 @@ Full mobile client connected to remote `canband` daemons over Noise_XX end-to-en
 - **Board** with pinned stage pills, horizontally swipeable stage pager (`Carousel`), flat hairline Card rows aligned with desktop `CardTile` hierarchy, Card creation with Agent Assignee selection, and searchable Project switching.
 - **Card workspace** with horizontally swipeable `Conversation | Terminal | Diff` (`Carousel` synced with top `SegmentedControl`), Edit Card sheet, Workflow Retry controls, `@agent` quick-mention composer, live Terminal, and unified Git Diff with `Return for rework` / `Deliver…`.
 - **Terminals** tab with hairline `Card Agents` / `Worktrees` / `Shells` rows, Agent brand icons, plain-shell command status (`●` / `✓` / `exit N`), `Interrupt (^C)` & confirmed `Close Terminal` controls, and lightweight Shell creation.
-- **Settings** with flat hairline `Hosts`, `Preferences` (remote-synced `Theme` and `Daily Cutoff`), and `Sync` queue/conflict resolution + Diagnostics.
+- **Settings** with flat hairline `Hosts`, `Preferences` (device-local `Theme` and `Daily Cutoff`), and `Sync` queue/conflict resolution + Diagnostics.
 - **Offline Board and Card viewing/editing** across all stages; see [Offline editing and synchronization](offline-sync.md).
 - **Single-address pairing** with Noise_XX E2EE, pinned host public keys (`?pk=<base64url>`), Tailscale WhoIs auto-auth, and on-demand Tailnet discovery.
 

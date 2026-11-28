@@ -17,6 +17,7 @@ canban-notifications.workspace = true
 canban-scheduler.workspace = true
 canban-sync.workspace = true
 canban-terminal = { workspace = true, default-features = false }
+canban-themes.workspace = true
 canban-transport.workspace = true
 canban-types.workspace = true
 serde.workspace = true

@@ -1256,6 +1256,14 @@ pub fn CanbanMobile() -> impl IntoElement {
             .set(state.tab.get() == MobileTab::Inbox);
     });
 
+    // Seed device-local preferences (theme, daily cutoff) synchronously on pure-remote startup
+    // so the very first rendered frame uses the saved theme without flashing the default palette.
+    if let Some(backend) = crate::backend::get().filter(|b| b.remote_client().is_some())
+        && let Ok(state_val) = backend.call_local("utilities.state", serde_json::json!({}))
+    {
+        ui.utility.set(state_val);
+    }
+
     crate::utilities::init(ui);
     crate::github::init(ui);
     crate::inbox::init(ui);

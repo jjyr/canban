@@ -587,6 +587,7 @@ dependencies = [
  "canban-storage",
  "canban-sync",
  "canban-terminal",
+ "canban-themes",
  "canban-transport",
  "canban-types",
  "serde",

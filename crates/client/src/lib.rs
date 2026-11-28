@@ -7,6 +7,7 @@ pub mod capabilities;
 pub mod connector;
 pub mod multi_host;
 pub mod pairing;
+pub mod preferences;
 pub mod push;
 pub mod session;
 pub mod store;

@@ -395,6 +395,120 @@ pub fn run(seed: u64) -> Result<u64> {
         }
         world.hit("assignee.offline_sync_converged");
 
+        // 7. Device-local pure-remote preferences isolation (theme & daily cutoff):
+        //    Changing theme or daily cutoff on a pure-remote (mobile) client must persist locally
+        //    on that client (even offline and across client restarts) and NEVER mutate the
+        //    connected remote host or other clients.
+        let _ = world.server_call(
+            "remote-a",
+            "utilities.configure",
+            json!({ "theme": "nord" }),
+        )?;
+        let c1_handle = world.client_named("ui-client").unwrap();
+        ensure!(
+            c1_handle.resolve_target_host(
+                "utilities.configure",
+                &json!({ "theme": "dracula" }),
+                None
+            ) == "local"
+                && c1_handle.resolve_target_host("utilities.state", &json!({}), None) == "local",
+            "Pure-remote client must route utilities.state/configure locally"
+        );
+        let c1_cfg = world.client_call_on(
+            "ui-client",
+            "utilities.configure",
+            json!({ "theme": "dracula", "inbox_cutoff_minutes": 360 }),
+            Some(&pid),
+        )?;
+        ensure!(
+            c1_cfg["preferences"]["theme"].as_str() == Some("dracula")
+                && c1_cfg["preferences"]["inbox_cutoff_minutes"].as_u64() == Some(360),
+            "ui-client local utilities.configure mismatch: {c1_cfg}"
+        );
+        ensure!(
+            world
+                .client_call_on(
+                    "ui-client",
+                    "utilities.configure",
+                    json!({ "theme": "not-a-real-theme" }),
+                    Some(&pid),
+                )
+                .is_err(),
+            "Pure-remote utilities.configure must reject unknown theme"
+        );
+
+        // Partition `ui-client-2` from `remote-a`: device-local theme change must still succeed offline.
+        world.partition("ui-client-2", "remote-a");
+        world.advance(Duration::from_millis(120))?;
+        let c2_cfg = world.client_call_on(
+            "ui-client-2",
+            "utilities.configure",
+            json!({ "theme": "tokyo-night" }),
+            Some(&pid),
+        )?;
+        ensure!(
+            c2_cfg["preferences"]["theme"].as_str() == Some("tokyo-night"),
+            "Offline pure-remote client theme change failed: {c2_cfg}"
+        );
+        world.repair("ui-client-2", "remote-a");
+        world.quiesce_natural(20_000)?;
+
+        // Connected host must remain untouched ("nord", no cutoff override).
+        let remote_prefs_after_mobile =
+            world.server_call("remote-a", "utilities.state", json!({}))?;
+        ensure!(
+            remote_prefs_after_mobile["preferences"]["theme"].as_str() == Some("nord")
+                && remote_prefs_after_mobile["preferences"]["inbox_cutoff_minutes"].is_null(),
+            "Mobile utilities.configure leaked onto remote-a: {remote_prefs_after_mobile}"
+        );
+
+        // Remote host theme change must NOT overwrite either mobile client's theme.
+        let _ = world.server_call(
+            "remote-a",
+            "utilities.configure",
+            json!({ "theme": "gruvbox" }),
+        )?;
+        world.advance(Duration::from_millis(250))?;
+        let c1_local_state = world
+            .client_named("ui-client")
+            .unwrap()
+            .call_local("utilities.state", json!({}))?;
+        let c2_local_state = world
+            .client_named("ui-client-2")
+            .unwrap()
+            .call_local("utilities.state", json!({}))?;
+        ensure!(
+            c1_local_state["preferences"]["theme"].as_str() == Some("dracula")
+                && c1_local_state["preferences"]["inbox_cutoff_minutes"].as_u64() == Some(360),
+            "remote-a theme change overwrote ui-client preferences: {c1_local_state}"
+        );
+        ensure!(
+            c2_local_state["preferences"]["theme"].as_str() == Some("tokyo-night")
+                && c2_local_state["preferences"]["inbox_cutoff_minutes"].is_null(),
+            "remote-a or ui-client overwrote ui-client-2 preferences: {c2_local_state}"
+        );
+
+        // Restart `ui-client` and confirm device-local preferences survive restart from `preferences.json`.
+        world.crash_client_named("ui-client")?;
+        world.advance(Duration::from_millis(120))?;
+        world.bounce_client_named("ui-client")?;
+        world.quiesce_natural(20_000)?;
+        let c1_after_restart = world
+            .client_named("ui-client")
+            .unwrap()
+            .call_local("utilities.state", json!({}))?;
+        ensure!(
+            c1_after_restart["preferences"]["theme"].as_str() == Some("dracula")
+                && c1_after_restart["preferences"]["inbox_cutoff_minutes"].as_u64() == Some(360),
+            "ui-client device-local preferences lost across restart: {c1_after_restart}"
+        );
+        let remote_prefs_final = world.server_call("remote-a", "utilities.state", json!({}))?;
+        ensure!(
+            remote_prefs_final["preferences"]["theme"].as_str() == Some("gruvbox"),
+            "remote-a theme unexpectedly changed after ui-client restart: {remote_prefs_final}"
+        );
+        world.hit("multi_client.device_local_preferences_isolated");
+
         world.heal_and_quiesce(20_000)?;
         oracle.check_quiescent_invariants(world)?;
 

@@ -5,6 +5,7 @@ use crate::{
     capabilities::{ClientCapabilities, GlobalEnvSyncProvider, LocalHostDriver},
     connector::{ConnectionLease, HostConnector, TcpConnector},
     pairing::PairingInvite,
+    preferences::ClientPreferencesStore,
     push::{PushFrame, change_topic, open_async_subscribe, state_marker},
     session::{ApiMismatchError, SingleHostSession},
     store::{
@@ -287,6 +288,7 @@ pub struct MultiHostClient {
     connector: Arc<dyn HostConnector>,
     capabilities: ClientCapabilities,
     local_host: Option<Arc<dyn LocalHostDriver>>,
+    local_preferences: Option<ClientPreferencesStore>,
     local_summary_counts: Mutex<Option<(usize, usize, u64)>>,
     global_env_provider: Option<Arc<dyn GlobalEnvSyncProvider>>,
     min_api_version: Option<u32>,
@@ -1026,12 +1028,16 @@ impl MultiHostClient {
 
         let (events, _) = broadcast::channel(512);
         let (shutdown_tx, _) = watch::channel(false);
+        let local_preferences = local_host
+            .is_none()
+            .then(|| ClientPreferencesStore::open(&config.data_dir, fs_durability));
         let client = Arc::new(Self {
             config,
             host_store,
             connector,
             capabilities,
             local_host,
+            local_preferences,
             local_summary_counts: Mutex::new(None),
             global_env_provider,
             min_api_version,
@@ -1097,11 +1103,50 @@ impl MultiHostClient {
         self.local_host.is_some()
     }
 
-    /// Sends an RPC directly to the built-in `"local"` primary host (or falls back to
-    /// [`Self::call_routed`] when running pure-remote without a local daemon).
+    fn handles_utility_locally(&self, method: &str, params: &Value) -> bool {
+        self.local_preferences.is_some()
+            && matches!(method, "utilities.state" | "utilities.configure")
+            && params["host_id"]
+                .as_str()
+                .map(str::trim)
+                .is_none_or(|h| h.is_empty() || h == "local")
+    }
+
+    fn call_local_preferences(&self, method: &str, params: Value) -> Result<Value> {
+        let store = self
+            .local_preferences
+            .as_ref()
+            .context("Local client preferences unavailable")?;
+        match method {
+            "utilities.state" => {
+                ensure!(
+                    params["execution"].is_null(),
+                    "Desktop utilities require a user action"
+                );
+                Ok(store.state())
+            }
+            "utilities.configure" => {
+                let (state, changed) = store.configure(params)?;
+                if changed {
+                    self.emit(ClientEvent::UtilitiesChanged {
+                        host_id: "local".into(),
+                        state: state.clone(),
+                    });
+                }
+                Ok(state)
+            }
+            _ => bail!("Unknown local preference operation: {method}"),
+        }
+    }
+
+    /// Sends an RPC directly to the built-in `"local"` primary host (or device-local preferences
+    /// store for `utilities.state`/`utilities.configure`, falling back to [`Self::call_routed`]
+    /// when running pure-remote without a local daemon).
     pub fn call_local(&self, method: &str, params: Value) -> Result<Value> {
         if let Some(local) = &self.local_host {
             local.call(method, params)
+        } else if self.handles_utility_locally(method, &params) {
+            self.call_local_preferences(method, params)
         } else {
             self.call_routed(method, params, None)
         }
@@ -2407,6 +2452,9 @@ impl MultiHostClient {
         {
             return explicit.to_owned();
         }
+        if self.handles_utility_locally(method, params) {
+            return "local".into();
+        }
         if self.local_host.is_some() {
             if method == "env.save" {
                 return match params["scope"].as_str().unwrap_or("") {
@@ -2536,6 +2584,9 @@ impl MultiHostClient {
         mut params: Value,
         active_project_id: Option<&str>,
     ) -> Result<Value> {
+        if self.handles_utility_locally(method, &params) {
+            return self.call_local_preferences(method, params);
+        }
         if let Some(local) = &self.local_host {
             if method == "env.save" && params["scope"].as_str() == Some("global") {
                 if let Some(obj) = params.as_object_mut() {
