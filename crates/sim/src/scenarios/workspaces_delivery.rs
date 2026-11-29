@@ -2498,6 +2498,9 @@ fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
     for (root, text) in [(&local, "local\n"), (&remote, "remote\n")] {
         std::fs::create_dir_all(root.join("src"))?;
         std::fs::write(root.join("src/main.rs"), text)?;
+        std::fs::create_dir_all(root.join("crates/app"))?;
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n")?;
+        std::fs::write(root.join("crates/app/Cargo.toml"), "[package]\n")?;
     }
     let found = world.client_call(
         "workspace.file.search",
@@ -2508,6 +2511,17 @@ fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
         found.as_array().is_some_and(|files| files.len() == 1)
             && found[0]["label"] == "src/main.rs",
         "The remote file search must return the selected worktree's matching source"
+    );
+    let manifests = world.client_call(
+        "workspace.file.search",
+        json!({"host_id":"remote-a","directory":remote,"query":"Cargo.toml"}),
+        None,
+    )?;
+    ensure!(
+        manifests.as_array().is_some_and(|files| files.len() == 2)
+            && manifests[0]["label"] == "Cargo.toml"
+            && manifests[1]["label"] == "crates/app/Cargo.toml",
+        "Exact root filename match must not hide nested files with the same name"
     );
     let file = world.client_call(
         "workspace.file.read",
@@ -2578,6 +2592,21 @@ fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
             && changed["file"]["text"] == "agent changed this\n"
             && std::fs::read_to_string(local.join("src/main.rs"))? == "local\n",
         "A stale editor revision must return the remote disk version and preserve both hosts"
+    );
+    let overwritten = world.client_call(
+        "workspace.file.save",
+        json!({
+            "host_id": "remote-a",
+            "path": file["path"],
+            "revision": changed["file"]["revision"],
+            "text": "new draft",
+        }),
+        None,
+    )?;
+    ensure!(
+        overwritten["state"] == "saved"
+            && std::fs::read_to_string(remote.join("src/main.rs"))? == "new draft",
+        "Saving with the returned disk revision must allow explicit conflict overwrite"
     );
     world.hit("workspaces.files_conflict_keeps_disk");
     Ok(())

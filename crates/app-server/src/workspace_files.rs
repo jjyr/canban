@@ -4,7 +4,7 @@ use canban_context::{FsDurability, digest};
 use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -66,18 +66,22 @@ fn candidate(path: &Path, root: &Path) -> Option<WorkspaceFileMatch> {
 fn search(directory: &str, query: &str) -> Result<Vec<WorkspaceFileMatch>> {
     let exact = absolute_target(directory, query)?;
     let root = Path::new(directory);
-    if !query.is_empty() && exact.is_file() {
-        return Ok(candidate(&exact, root).into_iter().collect());
-    }
     if Path::new(query).is_absolute() {
-        return Ok(Vec::new());
+        return Ok(if exact.is_file() {
+            candidate(&exact, root).into_iter().collect()
+        } else {
+            Vec::new()
+        });
     }
     ensure!(root.is_dir(), "Workspace directory is unavailable");
+    let exact_match = (!query.is_empty() && exact.is_file())
+        .then(|| candidate(&exact, root))
+        .flatten();
     let query = query.to_lowercase();
-    let mut pending = vec![root.to_path_buf()];
+    let mut pending = VecDeque::from([root.to_path_buf()]);
     let mut results = Vec::new();
     let mut remaining = MAX_SEARCH_ENTRIES;
-    while let Some(dir) = pending.pop() {
+    while let Some(dir) = pending.pop_front() {
         let reader = match fs::read_dir(&dir) {
             Ok(reader) => reader,
             Err(error) if dir == root => return Err(error.into()),
@@ -98,7 +102,8 @@ fn search(directory: &str, query: &str) -> Result<Vec<WorkspaceFileMatch>> {
             if matches!(
                 name,
                 ".git" | ".canban" | ".local" | "target" | "node_modules"
-            ) {
+            ) || name.starts_with(".canban-save-")
+            {
                 continue;
             }
             let path = entry.path();
@@ -106,18 +111,20 @@ fn search(directory: &str, query: &str) -> Result<Vec<WorkspaceFileMatch>> {
                 continue;
             };
             if kind.is_dir() {
-                pending.push(path);
+                pending.push_back(path);
             } else if (kind.is_file() || kind.is_symlink() && path.is_file())
                 && let Some(item) = candidate(&path, root)
             {
                 let name = name.to_lowercase();
                 let label = item.label.to_lowercase();
-                let score = if name == query {
+                let score = if label == query {
                     0
-                } else if name.starts_with(&query) {
+                } else if name == query {
                     1
-                } else if label.contains(&query) {
+                } else if name.starts_with(&query) {
                     2
+                } else if label.contains(&query) {
+                    3
                 } else {
                     continue;
                 };
@@ -127,6 +134,11 @@ fn search(directory: &str, query: &str) -> Result<Vec<WorkspaceFileMatch>> {
         if remaining == 0 {
             break;
         }
+    }
+    if let Some(item) = exact_match
+        && !results.iter().any(|(_, found)| found.path == item.path)
+    {
+        results.push((0, item));
     }
     results.sort_unstable_by(|a, b| (a.0, &a.1.label).cmp(&(b.0, &b.1.label)));
     Ok(results

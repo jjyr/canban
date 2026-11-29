@@ -86,7 +86,7 @@ fn context(ui: Ui) -> impl IntoElement {
 }
 pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
     let in_terminals = computed(move || matches!(ui.page.get().as_str(), "terminals" | "terminal"));
-    let target = computed(move || {
+    let active_entry = computed(move || {
         // Keep the retained Terminals shell free of an active native PTY viewer when off-page
         // so the Card split can own the sole active viewer without double-attaching.
         if !in_terminals.get() || !ui.is_pane_visible() {
@@ -98,20 +98,22 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
         }
         ui.terminal_entries
             .with(|rows| rows.iter().find(|e| e.saved.id == id).cloned())
-            .and_then(|e| {
-                if ui.terminal_in_other_pane(&e.saved.id) {
-                    return None;
-                }
-                let b = e.binding()?;
-                Some((
-                    b["id"].as_str().unwrap_or("").to_owned(),
-                    b["core_id"].as_str().unwrap_or("").to_owned(),
-                    b["terminal"].as_str().unwrap_or("").to_owned(),
-                    b["read_only"] == true,
-                    b["input_status"].as_str().unwrap_or("").to_owned(),
-                    e.canvas_notice_status().to_owned(),
-                ))
-            })
+    });
+    let target = computed(move || {
+        active_entry.get().and_then(|e| {
+            if ui.terminal_in_other_pane(&e.saved.id) {
+                return None;
+            }
+            let b = e.binding()?;
+            Some((
+                b["id"].as_str().unwrap_or("").to_owned(),
+                b["core_id"].as_str().unwrap_or("").to_owned(),
+                b["terminal"].as_str().unwrap_or("").to_owned(),
+                b["read_only"] == true,
+                b["input_status"].as_str().unwrap_or("").to_owned(),
+                e.canvas_notice_status().to_owned(),
+            ))
+        })
     });
     let binding_key = computed(move || {
         target.with(|t| {
@@ -305,8 +307,12 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
             .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
             .on_focus(move || ui.focus_pane())
             .on_file_link(move |link| {
-                if let Some((id, _, _)) = binding_key.get_untracked() {
-                    crate::files::open_terminal_link(ui, &id, link);
+                if let Some(entry) = active_entry.get_untracked() {
+                    crate::files::open_terminal_link(
+                        ui,
+                        crate::files::entry_scope(&entry, true),
+                        link,
+                    );
                 }
             })
             .read_only(move || target.with(|t| t.as_ref().is_none_or(|(_, _, _, ro, _, _)| *ro)))

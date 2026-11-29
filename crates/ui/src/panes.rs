@@ -88,6 +88,13 @@ impl Ui {
             .filter(|pane| pane.is_pane_visible())
     }
 
+    pub(crate) fn other_open_pane(self) -> Option<Ui> {
+        if !self.panes.open.get_untracked() {
+            return None;
+        }
+        self.panes.pane(self.pane_side.other())
+    }
+
     pub(crate) fn open_other_pane(self) -> Option<Ui> {
         let other = self.panes.pane(self.pane_side.other())?;
         if !self.panes.open.get_untracked() {

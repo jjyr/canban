@@ -136,10 +136,7 @@ fn scope_label(ui: Ui, scope: &Scope) -> String {
     }
 }
 
-fn terminal_scope(ui: Ui, id: &str, use_cwd: bool) -> Option<Scope> {
-    let entry = ui
-        .terminal_entries
-        .with_untracked(|entries| entries.iter().find(|entry| entry.saved.id == id).cloned())?;
+pub(crate) fn entry_scope(entry: &crate::terminals::Entry, use_cwd: bool) -> Scope {
     let context = entry.location.as_ref();
     let root = (!use_cwd)
         .then(|| context.and_then(|loc| loc.directory_root.clone()))
@@ -151,7 +148,14 @@ fn terminal_scope(ui: Ui, id: &str, use_cwd: bool) -> Option<Scope> {
     let label = context
         .and_then(|loc| loc.branch.clone())
         .unwrap_or_else(|| directory.clone());
-    Some(make_scope(entry.host_id, directory, label))
+    make_scope(entry.host_id.clone(), directory, label)
+}
+
+fn terminal_scope(ui: Ui, id: &str, use_cwd: bool) -> Option<Scope> {
+    let entry = ui
+        .terminal_entries
+        .with_untracked(|entries| entries.iter().find(|entry| entry.saved.id == id).cloned())?;
+    Some(entry_scope(&entry, use_cwd))
 }
 
 fn default_scope(ui: Ui) -> Scope {
@@ -279,7 +283,6 @@ pub(crate) fn watch_picker(ui: Ui) {
         let query = parse_location(&raw).0.to_owned();
         let epoch = ui.files.search_epoch.get_untracked().wrapping_add(1);
         ui.files.search_epoch.set(epoch);
-        ui.files.results.set(Vec::new());
         ui.files.error.set(String::new());
         ui.files.pending.set(true);
         set_timeout(Duration::from_millis(100), move || {
@@ -314,7 +317,10 @@ pub(crate) fn watch_picker(ui: Ui) {
                 ui.files.pending.set(false);
                 match result {
                     Ok(rows) => ui.files.results.set(rows),
-                    Err(error) => ui.files.error.set(error.to_string()),
+                    Err(error) => {
+                        ui.files.results.set(Vec::new());
+                        ui.files.error.set(error.to_string());
+                    }
                 }
             });
         });
@@ -377,6 +383,7 @@ pub(crate) fn picker_footer(ui: Ui) -> impl IntoElement {
                     if let Ok(index) = id.parse::<usize>()
                         && let Some(scope) = options.with(|items| items.get(index).cloned())
                     {
+                        ui.files.results.set(Vec::new());
                         ui.files.scope.set(Some(scope));
                     }
                 },
@@ -413,22 +420,51 @@ pub(crate) fn choose(ui: Ui, path: String) {
     open(ui, scope, path, jump);
 }
 
-pub(crate) fn open_terminal_link(ui: Ui, terminal_id: &str, link: canban_terminal::FileLink) {
-    let Some(scope) = terminal_scope(ui, terminal_id, true) else {
-        return;
-    };
+fn local_hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        unsafe extern "C" {
+            fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(name) = std::str::from_utf8(&buf[..end]) {
+                let name = name.trim();
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn same_hostname(a: &str, b: &str) -> bool {
+    fn normalize(s: &str) -> &str {
+        let s = s.trim().trim_end_matches('.');
+        s.strip_suffix(".local").unwrap_or(s)
+    }
+    a.eq_ignore_ascii_case(b) || normalize(a).eq_ignore_ascii_case(normalize(b))
+}
+
+pub(crate) fn open_terminal_link(ui: Ui, scope: Scope, link: canban_terminal::FileLink) {
     if let Some(hostname) = link.authority.as_deref() {
         let authority = ui.hosts.with_untracked(|hosts| {
             hosts
                 .iter()
                 .find(|host| {
-                    host.name.eq_ignore_ascii_case(hostname)
-                        || host.endpoint_label.eq_ignore_ascii_case(hostname)
+                    same_hostname(&host.name, hostname)
+                        || same_hostname(&host.endpoint_label, hostname)
                         || host.ssh_target.as_deref().is_some_and(|target| {
                             target
                                 .rsplit('@')
                                 .next()
-                                .is_some_and(|target| target.eq_ignore_ascii_case(hostname))
+                                .is_some_and(|target| same_hostname(target, hostname))
                         })
                 })
                 .map(|host| host.id.clone())
@@ -436,9 +472,7 @@ pub(crate) fn open_terminal_link(ui: Ui, terminal_id: &str, link: canban_termina
         if authority.as_ref().is_some_and(|host| *host != scope.host)
             || authority.is_none()
                 && scope.host == "local"
-                && std::env::var("HOSTNAME")
-                    .ok()
-                    .is_none_or(|host| !host.eq_ignore_ascii_case(hostname))
+                && local_hostname().is_none_or(|host| !same_hostname(&host, hostname))
         {
             ui.notify("File link points to another machine");
             return;
@@ -477,11 +511,20 @@ fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
         };
         let existing = ui.files.docs.with_untracked(|docs| docs.get(&key).cloned());
         if let Some(document) = existing {
-            if !document.editing.get_untracked() {
+            if !dirty(&document) {
                 document.text.set(file.text.clone());
                 document.baseline.set(file);
+                document.changed.set(None);
+                document.disk_view.set(false);
+            } else if document
+                .baseline
+                .with_untracked(|baseline| baseline.revision != file.revision)
+            {
+                document.changed.set(Some(file));
             }
-            document.jump.set(jump);
+            if jump.is_some() {
+                document.jump.set(jump);
+            }
         } else {
             let document = ui.owner.run(|| Document {
                 scope,
@@ -503,7 +546,7 @@ fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
 }
 
 fn select_tab(ui: Ui, key: Key) {
-    if let Some(other) = ui.other_visible_pane()
+    if let Some(other) = ui.other_open_pane()
         && other.files.tabs.with_untracked(|tabs| tabs.contains(&key))
         && !ui.files.tabs.with_untracked(|tabs| tabs.contains(&key))
     {
@@ -566,7 +609,7 @@ fn close_tab(ui: Ui, key: &Key) {
     }
     remove_tab(ui, key);
     if ui
-        .other_visible_pane()
+        .other_open_pane()
         .is_none_or(|other| !other.files.tabs.with_untracked(|tabs| tabs.contains(key)))
     {
         ui.files.docs.update(|docs| {
@@ -666,11 +709,18 @@ pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
 }
 
 fn save(ui: Ui, key: Key, doc: Document) {
-    if doc.saving.get_untracked() || !dirty(&doc) || doc.disk_view.get_untracked() {
+    if doc.disk_view.get_untracked() {
+        return;
+    }
+    let revision = doc.baseline.with_untracked(|file| file.revision.clone());
+    save_with_revision(ui, key, doc, revision);
+}
+
+fn save_with_revision(ui: Ui, key: Key, doc: Document, revision: String) {
+    if doc.saving.get_untracked() || !dirty(&doc) {
         return;
     }
     let text = doc.text.get_untracked();
-    let revision = doc.baseline.with_untracked(|file| file.revision.clone());
     doc.saving.set(true);
     ui.spawn(async move {
         let result = ui
@@ -691,6 +741,7 @@ fn save(ui: Ui, key: Key, doc: Document) {
                     revision,
                 });
                 doc.changed.set(None);
+                doc.disk_view.set(false);
                 ui.notify("File saved");
             }
             Ok(WorkspaceFileSave::Changed { file }) => doc.changed.set(Some(file)),
@@ -724,23 +775,37 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let jump = doc.jump;
     let selection = doc.selection;
     let text = doc.text;
+    if jump.get_untracked().is_none() && !selection.with_untracked(Vec::is_empty) {
+        ui.spawn(async move {
+            next_frame().await;
+            if jump.get_untracked().is_some() {
+                return;
+            }
+            if let Some(api) = editor.api::<EditorApi>() {
+                let saved = selection.get_untracked();
+                if !saved.is_empty() {
+                    api.set_selections(saved);
+                }
+            }
+        });
+    }
     effect(move || {
-        let request = jump.get();
+        let Some((line, column)) = jump.get() else {
+            return;
+        };
         ui.spawn(async move {
             next_frame().await;
             let Some(api) = editor.api::<EditorApi>() else {
                 return;
             };
-            if let Some((line, column)) = request {
-                let max =
-                    text.with_untracked(|value| value.split('\n').count().saturating_sub(1) as u32);
-                let at = EditorPosition::new(line.min(max), column);
-                api.set_selections(vec![EditorSelection::caret(at)]);
-                api.reveal_position(at, true);
-                jump.set(None);
-            } else if !selection.with_untracked(Vec::is_empty) {
-                api.set_selections(selection.get_untracked());
-            }
+            let max =
+                text.with_untracked(|value| value.split('\n').count().saturating_sub(1) as u32);
+            let at = EditorPosition::new(line.min(max), column);
+            let caret = vec![EditorSelection::caret(at)];
+            selection.set(caret.clone());
+            api.set_selections(caret);
+            api.reveal_position(at, true);
+            jump.set(None);
         });
     });
     let save_doc = doc.clone();
@@ -763,6 +828,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let bar_doc = doc.clone();
     let buttons_doc = doc.clone();
     let reload_doc = doc.clone();
+    let overwrite_key = key.clone();
     let save_button_doc = doc.clone();
     let save_button_key = key.clone();
     view()
@@ -789,16 +855,41 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                     let edit_doc = buttons_doc.clone();
                     let key = save_button_key.clone();
                     if save_doc.editing.get() {
-                        action(
-                            if save_doc.saving.get() {
-                                "Saving…"
-                            } else {
-                                "Save"
-                            },
-                            Variant::Quiet,
-                            move |_| save(ui, key.clone(), save_doc.clone()),
-                        )
-                        .into_element()
+                        let revert_doc = save_doc.clone();
+                        let save_disabled_doc = save_doc.clone();
+                        let is_dirty = dirty(&save_doc);
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .children(is_dirty.then(|| {
+                                action("Revert", Variant::Quiet, move |_| {
+                                    let base =
+                                        revert_doc.baseline.with_untracked(|f| f.text.clone());
+                                    revert_doc.text.set(base);
+                                    revert_doc.changed.set(None);
+                                    revert_doc.disk_view.set(false);
+                                })
+                                .disabled(move || save_doc.saving.get())
+                            }))
+                            .child({
+                                let click_doc = save_disabled_doc.clone();
+                                action(
+                                    if save_disabled_doc.saving.get() {
+                                        "Saving…"
+                                    } else {
+                                        "Save"
+                                    },
+                                    Variant::Quiet,
+                                    move |_| save(ui, key.clone(), click_doc.clone()),
+                                )
+                                .disabled(move || {
+                                    save_disabled_doc.saving.get()
+                                        || !dirty(&save_disabled_doc)
+                                        || save_disabled_doc.disk_view.get()
+                                })
+                            })
+                            .into_element()
                     } else {
                         action("Edit", Variant::Quiet, move |_| {
                             edit_doc.editing.set(true);
@@ -814,6 +905,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             move || bar_doc.changed.get().is_some(),
             move || {
                 let doc = reload_doc.clone();
+                let overwrite_doc = reload_doc.clone();
+                let overwrite_key = overwrite_key.clone();
                 let disk = doc.disk_view;
                 view()
                     .flex_row()
@@ -831,6 +924,16 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                             Variant::Quiet,
                             move |_| disk.update(|show| *show = !*show),
                         )
+                    }))
+                    .child(action("Overwrite Disk", Variant::Quiet, move |_| {
+                        if let Some(file) = overwrite_doc.changed.get_untracked() {
+                            save_with_revision(
+                                ui,
+                                overwrite_key.clone(),
+                                overwrite_doc.clone(),
+                                file.revision,
+                            );
+                        }
                     }))
                     .child(action("Reload from Disk", Variant::Quiet, move |_| {
                         if let Some(file) = doc.changed.get_untracked() {

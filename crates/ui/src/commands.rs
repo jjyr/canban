@@ -1775,6 +1775,7 @@ pub fn bindings(ui: Ui) {
             ..Default::default()
         },
         move |_| {
+            let ui = ui.focused_pane();
             if !ui.quick_open.get_untracked()
                 && ui.utility_popup.get_untracked().is_empty()
                 && !ui.native_modal.get_untracked()

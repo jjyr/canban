@@ -550,8 +550,12 @@ pub fn pane(ui: Ui) -> impl IntoElement {
                 .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
                 .on_focus(move || ui.focus_pane())
                 .on_file_link(move |link| {
-                    if let Some((id, _, _)) = binding_key.get_untracked() {
-                        crate::files::open_terminal_link(ui, &id, link);
+                    if let Some(entry) = active_entry.get_untracked() {
+                        crate::files::open_terminal_link(
+                            ui,
+                            crate::files::entry_scope(&entry, true),
+                            link,
+                        );
                     }
                 })
                 .read_only(move || target.with(|t| t.as_ref().is_none_or(|(_, _, _, ro, _, _)| *ro)))
