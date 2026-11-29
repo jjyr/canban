@@ -686,22 +686,27 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             (true, matches)
         })
     });
-    on_key_with(
-        crate::commands::shortcuts::SAVE_WORKFLOW_KEY,
-        KeyOptions {
-            when: nsh_core::keymap::When::Always,
-            ..Default::default()
-        },
-        move |_| {
-            if !state.agent.get_untracked()
-                && !state.history_open.get_untracked()
-                && state.schedule_artifact.with_untracked(Option::is_none)
-                && !ui.quick_open.get_untracked()
-            {
-                save(ui);
-            }
-        },
-    );
+    effect(move || {
+        if !ui.pane_is_active() {
+            return;
+        }
+        on_key_with(
+            crate::commands::shortcuts::SAVE_WORKFLOW_KEY,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..Default::default()
+            },
+            move |_| {
+                if !state.agent.get_untracked()
+                    && !state.history_open.get_untracked()
+                    && state.schedule_artifact.with_untracked(Option::is_none)
+                    && !ui.quick_open.get_untracked()
+                {
+                    save(ui);
+                }
+            },
+        );
+    });
     let save_bar = move || {
         view()
             .flex_row()

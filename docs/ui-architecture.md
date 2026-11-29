@@ -86,6 +86,9 @@ such as `>Open File src/main.rs:42:3` passes the path and position directly.
 File links use the emitting Terminal's machine. The Editor loads UTF-8 source
 files on demand, and explicit saves include the last-read revision. If the disk
 version changed, the draft remains open and the disk version can be inspected.
+With the Editor focused, Command+S saves the active draft and Command+F opens
+Find in File. Linux uses Ctrl+S and Ctrl+F. Find works in both reading and
+editing mode. Enter selects the next match and Escape returns focus to the file.
 
 ## NSH reuse boundary
 

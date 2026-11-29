@@ -77,6 +77,7 @@ fn MobileProbe(props: MobileProbeProps) -> impl IntoElement {
 
 #[derive(Default)]
 pub(super) struct Mounted {
+    pub(super) keymap: std::sync::Arc<nsh_core::keymap::Keymap>,
     labels: HashMap<NodeId, String>,
     kinds: HashMap<NodeId, ViewKind>,
     input_configs: HashMap<NodeId, InputConfig>,
@@ -99,6 +100,7 @@ impl Mounted {
             };
             for item in batch.items {
                 match item {
+                    MountItem::Keymap(keys) => self.keymap = keys,
                     MountItem::Create { id, kind } => {
                         self.kinds.insert(id, kind);
                     }

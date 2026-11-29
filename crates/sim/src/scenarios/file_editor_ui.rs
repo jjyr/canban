@@ -37,6 +37,7 @@ struct Reading {
 struct Input {
     snapshot: Option<Snapshot>,
     reading: Option<Reading>,
+    saved: Option<String>,
     line: u32,
     hold: bool,
     release: Option<oneshot::Sender<()>>,
@@ -95,12 +96,22 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
                 result.text = "Second file".into();
             }
             let mut input = rpc.0.lock().unwrap();
+            let saved = method == "workspace.file.save"
+                && params["host_id"] == "remote-a"
+                && params["path"] == result.path
+                && params["revision"] == result.revision;
+            if saved {
+                input.saved = params["text"].as_str().map(str::to_owned);
+            }
             let delayed = std::mem::take(&mut input.hold).then(|| {
                 let (send, recv) = oneshot::channel();
                 input.release = Some(send);
                 recv
             });
             async move {
+                if saved {
+                    return Ok(serde_json::json!({"state":"saved","revision":"rev-saved"}));
+                }
                 ensure!(
                     method == "workspace.file.read"
                         && params["host_id"] == "remote-a"
@@ -193,11 +204,19 @@ pub(super) struct EditorSession {
 
 impl EditorSession {
     pub(super) fn new(now: u64, seed: u64, file: Value) -> Result<Self> {
+        Self::on_platform(now, seed, file, nsh_core::platform::Os::MacOs)
+    }
+
+    fn on_platform(now: u64, seed: u64, file: Value, os: nsh_core::platform::Os) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now));
         let _time = clock.enter();
         let _rt = runtime.enter();
         let mut core = Core::new(ApproxTextEngine, size(px(700.), px(500.)));
+        core.set_environment(nsh_core::element::Environment {
+            os,
+            ..Default::default()
+        });
         core.set_components(nsh_base::registry());
         let driver = Driver::default();
         let capture = driver.clone();
@@ -298,6 +317,66 @@ impl EditorSession {
             .context("delayed read did not start")
     }
 
+    fn key(&mut self, chord: &str) -> Result<()> {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyMatch, Keystroke},
+        };
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        let stroke = Keystroke::parse_with(chord, false).expect("valid key");
+        let KeyMatch::Fire(id) = self.mounted.keymap.find(stroke, true, false) else {
+            anyhow::bail!("missing editor shortcut {chord}")
+        };
+        ensure!(self.core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(id as f64))
+        ));
+        self.mounted.pump(&mut self.core, &self.clock);
+        Ok(())
+    }
+
+    fn verify_shortcuts(&mut self, apple: bool) -> Result<()> {
+        self.edit(50)?;
+        let draft = self.read()?.text;
+        self.key(if apple { "meta+f" } else { "ctrl+f" })?;
+        {
+            let _time = self.clock.enter();
+            let _rt = self.runtime.enter();
+            let input = self
+                .mounted
+                .node("Find in file")
+                .context("missing search input")?;
+            ensure!(self.core.component_event(
+                input,
+                nsh_core::EventKind::ChangeText,
+                &nsh_core::EventPayload::Text {
+                    text: "Reading line 079".into(),
+                    count: 1
+                }
+            ));
+            self.mounted.pump(&mut self.core, &self.clock);
+        }
+        self.press("Next Match")?;
+        let found = self.read()?;
+        ensure!(
+            found.selection
+                == [EditorSelection::new(
+                    EditorPosition::new(79, 0),
+                    EditorPosition::new(79, 16)
+                )]
+        );
+        self.key("escape")?;
+        ensure!(self.mounted.node("Close Find").is_none());
+        self.key(if apple { "meta+s" } else { "ctrl+s" })?;
+        ensure!(
+            self.driver.0.lock().unwrap().saved.as_ref() == Some(&draft),
+            "shortcut did not save the draft"
+        );
+        Ok(())
+    }
+
     fn jump_and_close(&mut self) -> Result<()> {
         self.press(JUMP)?;
         let target = [EditorSelection::caret(EditorPosition::new(41, 0))];
@@ -356,7 +435,7 @@ pub(super) fn fixture() -> String {
 }
 
 pub(super) fn verify(now: u64, seed: u64, snapshot: &Snapshot, file: Value) -> Result<()> {
-    let mut editor = EditorSession::new(now, seed, file)?;
+    let mut editor = EditorSession::new(now, seed, file.clone())?;
     editor.edit(48)?;
     for i in 0..3 {
         let mut update = snapshot.clone();
@@ -368,5 +447,10 @@ pub(super) fn verify(now: u64, seed: u64, snapshot: &Snapshot, file: Value) -> R
         editor.refresh(update)?;
     }
     editor.late_read(snapshot.clone())?;
-    editor.jump_and_close()
+    editor.jump_and_close()?;
+    editor.press("Find in File")?;
+    editor.key("escape")?;
+    editor.verify_shortcuts(true)?;
+    EditorSession::on_platform(now, seed, file, nsh_core::platform::Os::Linux)?
+        .verify_shortcuts(false)
 }
