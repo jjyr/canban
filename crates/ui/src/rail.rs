@@ -82,13 +82,6 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
             move || ui.focused_pane().page.get() == "review",
             move || crate::review::rail_pending_comment_count(ui),
             move |_| crate::review::open_compare(ui.focused_pane()),
-        ))
-        .child(icon_action(
-            Icon::Edit,
-            "Editor".into(),
-            move || ui.focused_pane().page.get() == "editor",
-            || 0,
-            move |_| ui.focused_pane().navigate("editor"),
         ));
     rail.child(icon_action(
         Icon::Clock,

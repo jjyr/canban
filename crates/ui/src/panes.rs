@@ -20,12 +20,6 @@ impl Side {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum Tab {
-    Terminal(String),
-    File(crate::files::Key),
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Panes {
     left: Stored<Option<Ui>>,
@@ -66,33 +60,27 @@ impl Ui {
     }
 
     pub(crate) fn focus_pane(self) {
+        self.files.sidebar_focused.set(false);
         if self.pane_side == Side::Left || self.panes.open.get_untracked() {
             self.panes.active.set(self.pane_side);
         }
     }
 
     pub(crate) fn pane_is_active(self) -> bool {
-        self.panes.active.get() == self.pane_side
+        self.panes.active.get() == self.pane_side && !self.files.sidebar_focused.get()
     }
 
     pub(crate) fn is_pane_visible(self) -> bool {
         if !self.panes.open.get() {
             return self.pane_side == Side::Left;
         }
-        self.panes.size.get().0 >= 660. || self.pane_is_active()
+        self.panes.size.get().0 >= 660. || self.panes.active.get() == self.pane_side
     }
 
     pub(crate) fn other_visible_pane(self) -> Option<Ui> {
         self.panes
             .pane(self.pane_side.other())
             .filter(|pane| pane.is_pane_visible())
-    }
-
-    pub(crate) fn other_open_pane(self) -> Option<Ui> {
-        if !self.panes.open.get_untracked() {
-            return None;
-        }
-        self.panes.pane(self.pane_side.other())
     }
 
     pub(crate) fn open_other_pane(self) -> Option<Ui> {
@@ -162,7 +150,6 @@ pub(crate) fn close(ui: Ui) {
         return;
     }
     if let Some(right) = panes.pane(Side::Right) {
-        crate::files::merge_tab_lists(right, ui);
         right.terminal_selection.set(String::new());
         right.terminal_tabs.set(Vec::new());
         right.card_terminal_open.set(false);
@@ -216,21 +203,18 @@ fn drop_side(ui: Ui, point: Point<Points>) -> Option<Side> {
     (side != ui.pane_side).then_some(side)
 }
 
-fn transfer(from: Ui, tab: &Tab) {
+fn transfer_terminal(from: Ui, id: &str) {
     let Some(to) = from.open_other_pane() else {
         return;
     };
-    batch(|| match tab {
-        Tab::Terminal(id) => {
-            to.claim_terminal(id);
-            crate::terminals::detach_tab_for_move(from, id);
-            to.open_terminal(id.clone());
-        }
-        Tab::File(key) => crate::files::transfer_tab(from, to, key),
+    batch(|| {
+        to.claim_terminal(id);
+        crate::terminals::detach_tab_for_move(from, id);
+        to.open_terminal(id.to_owned());
     });
 }
 
-pub(crate) fn draggable(ui: Ui, element: View, tab: Tab) -> View {
+pub(crate) fn draggable_terminal(ui: Ui, element: View, id: String) -> View {
     let target = ui.panes.target;
     element
         .claim_touches(TouchClaim::on_move().ask(|request: &ClaimRequest| {
@@ -246,7 +230,7 @@ pub(crate) fn draggable(ui: Ui, element: View, tab: Tab) -> View {
         .on_responder_release(move |event: &ResponderEvent| {
             target.set(None);
             if drop_side(ui, event.page).is_some() {
-                transfer(ui, &tab);
+                transfer_terminal(ui, &id);
             }
         })
         .on_responder_terminate(move |_: &ResponderEvent| target.set(None))

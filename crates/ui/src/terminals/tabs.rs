@@ -276,10 +276,10 @@ fn tab(ui: Ui, e: Entry, max_tab_w: Memo<f32>, show_card_number: bool) -> impl I
             .border_r_1()
             .border_color(BORDER)
             .tooltip(hint_tooltip(hint.clone()).placement(Placement::Bottom))
-            .child(crate::panes::draggable(
+            .child(crate::panes::draggable_terminal(
                 ui,
                 tab_button,
-                crate::panes::Tab::Terminal(e.saved.id.clone()),
+                e.saved.id.clone(),
             ))
             .child(chrome_button(
                 Icon::Close,
@@ -786,6 +786,7 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .window_drag(false)
+                .children(primary.then(|| crate::files::sidebar::button(ui)))
                 .children(primary.then(|| crate::hosts::trigger_pill(ui)))
                 .children(primary.then(|| crate::overview::trigger_pill(ui)))
                 .children((!primary).then(|| crate::panes::close_button(ui))),

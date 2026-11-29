@@ -98,8 +98,6 @@ pub struct Location {
     pub card_tab: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<crate::review::RepositoryLocation>,
-    #[serde(default)]
-    pub(crate) file: Option<crate::files::Key>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -978,9 +976,6 @@ impl Ui {
                 String::new()
             },
             page: self.page.get_untracked(),
-            file: (self.page.get_untracked() == "editor")
-                .then(|| self.files.selected.get_untracked())
-                .flatten(),
             project: self.project.get_untracked(),
             card: self.card.get_untracked(),
             request: self.request.get_untracked(),

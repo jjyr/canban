@@ -1,4 +1,5 @@
 //! Host-scoped file picker and source documents shared by both panes.
+pub(crate) mod sidebar;
 use crate::presenter::Ui;
 use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave};
 use canban_ui_kit::{tokens::*, *};
@@ -35,6 +36,8 @@ struct Document {
 
 #[derive(Clone, Copy)]
 pub(crate) struct State {
+    pub sidebar_open: Signal<bool>,
+    pub sidebar_focused: Signal<bool>,
     docs: Signal<BTreeMap<Key, Document>>,
     tabs: Signal<Vec<Key>>,
     pub(crate) selected: Signal<Option<Key>>,
@@ -49,16 +52,10 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn new() -> Self {
-        Self::with_docs(signal(BTreeMap::new()))
-    }
-
-    pub(crate) fn for_pane(self) -> Self {
-        Self::with_docs(self.docs)
-    }
-
-    fn with_docs(docs: Signal<BTreeMap<Key, Document>>) -> Self {
         Self {
-            docs,
+            sidebar_open: signal(false),
+            sidebar_focused: signal(false),
+            docs: signal(BTreeMap::new()),
             tabs: signal(Vec::new()),
             selected: signal(None),
             picker: signal(false),
@@ -71,11 +68,15 @@ impl State {
         }
     }
 
-    pub(crate) fn restore_selection(self, key: Option<Key>) {
-        if let Some(key) = key
-            && self.tabs.with_untracked(|tabs| tabs.contains(&key))
-        {
-            self.selected.set(Some(key));
+    pub(crate) fn for_pane(self) -> Self {
+        Self {
+            picker: signal(false),
+            scope: signal(None),
+            results: signal(Vec::new()),
+            error: signal(String::new()),
+            pending: signal(false),
+            search_epoch: signal(0),
+            ..self
         }
     }
 
@@ -162,17 +163,6 @@ fn default_scope(ui: Ui) -> Scope {
     match ui.page.get_untracked().as_str() {
         "terminals" | "terminal" => {
             if let Some(scope) = terminal_scope(ui, &ui.terminal_selection.get_untracked(), false) {
-                return scope;
-            }
-        }
-        "editor" => {
-            if let Some(scope) = ui.files.selected.with(|key| {
-                ui.files.docs.with(|docs| {
-                    key.as_ref()
-                        .and_then(|key| docs.get(key))
-                        .map(|doc| doc.scope.clone())
-                })
-            }) {
                 return scope;
             }
         }
@@ -546,23 +536,13 @@ fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
 }
 
 fn select_tab(ui: Ui, key: Key) {
-    if let Some(other) = ui.other_open_pane()
-        && other.files.tabs.with_untracked(|tabs| tabs.contains(&key))
-        && !ui.files.tabs.with_untracked(|tabs| tabs.contains(&key))
-    {
-        other.focus_pane();
-        select_tab(other, key);
-        return;
-    }
     ui.files.tabs.update(|tabs| {
         if !tabs.contains(&key) {
             tabs.push(key.clone());
         }
     });
     ui.files.selected.set(Some(key));
-    if ui.page.get_untracked() != "editor" {
-        ui.navigate("editor");
-    }
+    ui.files.sidebar_open.set(true);
 }
 
 fn remove_tab(ui: Ui, key: &Key) {
@@ -578,26 +558,6 @@ fn remove_tab(ui: Ui, key: &Key) {
     });
 }
 
-pub(crate) fn transfer_tab(from: Ui, to: Ui, key: &Key) {
-    remove_tab(from, key);
-    select_tab(to, key.clone());
-}
-
-pub(crate) fn merge_tab_lists(from: Ui, to: Ui) {
-    to.files.tabs.update(|tabs| {
-        for key in from.files.tabs.get_untracked() {
-            if !tabs.contains(&key) {
-                tabs.push(key);
-            }
-        }
-    });
-    if to.files.selected.get_untracked().is_none() {
-        to.files.selected.set(from.files.selected.get_untracked());
-    }
-    from.files.tabs.set(Vec::new());
-    from.files.selected.set(None);
-}
-
 fn close_tab(ui: Ui, key: &Key) {
     if ui
         .files
@@ -608,14 +568,9 @@ fn close_tab(ui: Ui, key: &Key) {
         return;
     }
     remove_tab(ui, key);
-    if ui
-        .other_open_pane()
-        .is_none_or(|other| !other.files.tabs.with_untracked(|tabs| tabs.contains(key)))
-    {
-        ui.files.docs.update(|docs| {
-            docs.remove(key);
-        });
-    }
+    ui.files.docs.update(|docs| {
+        docs.remove(key);
+    });
 }
 
 fn dirty(doc: &Document) -> bool {
@@ -667,8 +622,7 @@ pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
                             .items_center()
                             .h_full()
                             .bg(if active { SELECTED } else { CLEAR })
-                            .child(crate::panes::draggable(
-                                ui,
+                            .child(
                                 view()
                                     .focusable(true)
                                     .cursor_pointer()
@@ -693,8 +647,7 @@ pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
                                         }
                                     }))
                                     .on_press(move || select_tab(ui, key_select.clone())),
-                                crate::panes::Tab::File(key.clone()),
-                            ))
+                            )
                             .child(chrome_button(
                                 Icon::Close,
                                 format!("Close {name}"),
@@ -704,7 +657,7 @@ pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
                 }))),
         )
         .child(chrome_button(Icon::Plus, "Open File", move |_| {
-            show_picker(ui)
+            sidebar::picker(ui)
         }))
 }
 
@@ -811,7 +764,10 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let save_doc = doc.clone();
     let save_key = key.clone();
     effect(move || {
-        if ui.pane_is_active() && save_doc.editing.get() && !ui.quick_open.get() {
+        if ui.files.sidebar_focused.get()
+            && save_doc.editing.get()
+            && !ui.focused_pane().quick_open.get()
+        {
             let doc = save_doc.clone();
             let key = save_key.clone();
             on_key_with(
@@ -991,7 +947,7 @@ pub(crate) fn screen(ui: Ui) -> impl IntoElement {
                 .items_center()
                 .justify_center()
                 .child(action("Open File…", Variant::Quiet, move |_| {
-                    show_picker(ui)
+                    sidebar::picker(ui)
                 }))
                 .into_element();
         };

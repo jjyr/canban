@@ -144,7 +144,6 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                 .child(view().flex_1().h_full().window_drag(true))
                 .into_element(),
             ChromeMode::Subpage(p) => match p.as_str() {
-                "editor" => crate::files::chrome(ui).into_element(),
                 "insights" => crate::insights::chrome_bar(ui).into_element(),
                 "inbox" => crate::inbox::chrome_bar(ui).into_element(),
                 "schedules" => crate::schedules::chrome_bar(ui).into_element(),
@@ -287,7 +286,6 @@ fn is_workspace_page(page: &str) -> bool {
                 | "schedules"
                 | "github-account"
                 | "github-repository"
-                | "editor"
         )
 }
 
@@ -398,6 +396,7 @@ fn pane_screen(ui: Ui) -> View {
                             .child(crate::panes::compact_switch(ui))
                             .on_press_down(move || ui.focus_pane())
                             .child(route_chrome(ui))
+                            .children(left.then(|| crate::files::sidebar::button(ui)))
                             .children(left.then(|| crate::hosts::trigger_pill(ui)))
                             .children(left.then(|| crate::overview::trigger_pill(ui)))
                             .children((!left).then(|| crate::panes::close_button(ui))),
@@ -488,9 +487,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         .relative()
         .flex_1()
         .min_h(px(0.))
-        .child(crate::panes::layout(ui, |pane| {
-            pane_screen(pane).into_element()
-        }))
+        .child(crate::files::sidebar::workspace(
+            ui,
+            crate::panes::layout(ui, |pane| pane_screen(pane).into_element()),
+        ))
         .child({
             let toast_open =
                 computed(move || ui.operation_error.get().is_empty() && !ui.toast.get().is_empty());

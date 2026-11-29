@@ -147,7 +147,7 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         id: "open-editor",
-        title: "Show Editor",
+        title: "Toggle Editor Sidebar",
         key: "",
         display: "",
         context: "Global",
@@ -760,7 +760,7 @@ pub fn execute(ui: Ui, id: &str) {
         }
         "open-editor" => {
             ui.quick_open.set(false);
-            ui.navigate("editor");
+            crate::files::sidebar::toggle(ui);
             return;
         }
         "open-other-pane" => {

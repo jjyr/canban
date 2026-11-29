@@ -92,7 +92,6 @@ pub fn watch(ui: Ui) {
         let _ = (
             ui.page.get(),
             ui.new_draft.get(),
-            ui.files.selected.get(),
             ui.project.get(),
             ui.card.get(),
             ui.request.get(),
@@ -232,9 +231,6 @@ pub fn go(ui: Ui, forward: bool) {
             crate::terminals::reveal(ui, &id);
         }
         ui.terminal_selection.set(target.terminal);
-        if target.page == "editor" {
-            ui.files.restore_selection(target.file);
-        }
         ui.page.set(target.page);
         ui.terminal_focus.update(|n| *n += 1);
     });
@@ -265,7 +261,6 @@ mod tests {
     fn route(page: &str) -> Location {
         Location {
             new_draft: String::new(),
-            file: None,
             page: page.into(),
             project: String::new(),
             card: String::new(),

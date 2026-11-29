@@ -71,9 +71,17 @@ its navigation history, Project selection, and displayed tabs. The navigation
 rail and Quick Open use the focused pane. **Open in Other Pane…** opens the same
 Quick Open picker for the other pane. The workspace divider is resizable.
 
-Drag a Terminal or Editor tab onto the other pane to transfer it. Drag to the
-right edge in a single pane to create a split. Transfers preserve the PTY or file
-document. A compact window shows the focused pane and exposes a pane switch.
+Drag a Terminal tab onto the other workspace pane to transfer its PTY. Drag to
+the right edge in a single pane to create a workspace split. A compact workspace
+shows the focused pane and exposes a pane switch.
+
+The window's **Toggle Editor Sidebar** control opens a file-only sidebar.
+Card and Terminals file links open tabs there and leave the source workspace
+in place. File tabs and drafts survive navigation and hiding the sidebar.
+Opening the sidebar preserves the workspace width and extends a normal window
+to the right as far as the current display permits. Horizontal scrolling reaches
+the remaining content in constrained, maximized or full-screen windows.
+Drag the editor divider to change its width.
 
 **Open File…** in Quick Open searches the selected machine and worktree. A query
 such as `>Open File src/main.rs:42:3` passes the path and position directly.
