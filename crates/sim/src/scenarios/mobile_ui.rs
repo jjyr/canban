@@ -80,7 +80,7 @@ pub(super) struct Mounted {
     pub(super) keymap: std::sync::Arc<nsh_core::keymap::Keymap>,
     labels: HashMap<NodeId, String>,
     kinds: HashMap<NodeId, ViewKind>,
-    input_configs: HashMap<NodeId, InputConfig>,
+    pub(super) input_configs: HashMap<NodeId, InputConfig>,
     events: HashMap<NodeId, EventMask>,
     input_values: HashMap<NodeId, String>,
     focus_requests: usize,

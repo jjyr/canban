@@ -88,7 +88,13 @@ files on demand, and explicit saves include the last-read revision. If the disk
 version changed, the draft remains open and the disk version can be inspected.
 With the Editor focused, Command+S saves the active draft and Command+F opens
 Find in File. Linux uses Ctrl+S and Ctrl+F. Find works in both reading and
-editing mode. Enter selects the next match and Escape returns focus to the file.
+editing mode. Enter in Find selects the next match, Shift+Enter the previous
+match, and Escape returns focus to the file. In edit mode, Option+Command+F
+(Ctrl+H on Linux) opens Replace. Enter in the replacement field previews the
+first match if none is selected, then replaces one match at a time. An empty
+replacement deletes matched text. Replace All edits only the current draft and
+undoes in one step. Command+Z (Ctrl+Z on Linux) undoes in the focused field
+or document.
 
 ## NSH reuse boundary
 

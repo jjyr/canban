@@ -1,4 +1,5 @@
 //! Host-scoped file picker and source documents shared by both panes.
+mod find;
 pub(crate) mod sidebar;
 use crate::presenter::Ui;
 use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave};
@@ -768,36 +769,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     });
     let save_doc = doc.clone();
     let save_key = key.clone();
-    let finding = signal(false);
-    let query = signal(String::new());
-    let result = signal(EditorSearchResult::default());
-    let input = element_ref();
-    let open_find = move || {
-        ui.files.sidebar_focused.set(true);
-        if !finding.get_untracked() {
-            if let Some(api) = editor.api::<EditorApi>() {
-                let selected = api.selected_text();
-                if !selected.is_empty() && !selected.contains('\n') {
-                    query.set(selected);
-                }
-            }
-            finding.set(true);
-        } else {
-            input.focus();
-            input.select_all();
-        }
-    };
-    let find = move |command| {
-        if let Some(api) = editor.api::<EditorApi>() {
-            api.run(command);
-        }
-    };
-    let close_find = move || {
-        finding.set(false);
-        if let Some(api) = editor.api::<EditorApi>() {
-            api.focus();
-        }
-    };
+    let find = find::FindBar::new(&doc);
     effect(move || {
         if !ui.files.sidebar_open.get()
             || !ui.files.sidebar_focused.get()
@@ -809,14 +781,11 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             when: When::Always,
             ..Default::default()
         };
-        on_key_with("mod+f", keys, move |_| open_find());
+        find.bind(keys);
         if save_doc.editing.get() {
             let doc = save_doc.clone();
             let key = save_key.clone();
             on_key_with("mod+s", keys, move |_| save(ui, key.clone(), doc.clone()));
-        }
-        if finding.get() {
-            on_key_with("escape", keys, move |_| close_find());
         }
     });
     let scope = doc.scope.clone();
@@ -847,7 +816,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                         .truncate(),
                 )
                 .child(chrome_button(Icon::Search, "Find in File", move |_| {
-                    open_find()
+                    ui.files.sidebar_focused.set(true);
+                    find.show(false)
                 }))
                 .child(dynamic(move || {
                     let save_doc = save_button_doc.clone();
@@ -902,48 +872,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                     }
                 })),
         )
-        .child(when(
-            move || finding.get(),
-            move || {
-                let empty = move || result.with(|r| r.count == 0);
-                view()
-                    .flex_row()
-                    .items_center()
-                    .px_2()
-                    .gap_1()
-                    .child(
-                        field(query, "Find in file")
-                            .label("Find in file")
-                            .element_ref(&input)
-                            .min_w(px(0.))
-                            .flex_1()
-                            .auto_focus(true)
-                            .select_text_on_focus(true)
-                            .on_submit(move |_: &str| find(EditorCommand::FindNext)),
-                    )
-                    .child(muted(move || {
-                        result.with(|r| match r.current {
-                            Some(index) => format!("{}/{}", index + 1, r.count),
-                            None => r.count.to_string(),
-                        })
-                    }))
-                    .child(chrome_button_disabled(
-                        Icon::ArrowUp,
-                        "Previous Match",
-                        empty,
-                        move |_| find(EditorCommand::FindPrevious),
-                    ))
-                    .child(chrome_button_disabled(
-                        Icon::ArrowDown,
-                        "Next Match",
-                        empty,
-                        move |_| find(EditorCommand::FindNext),
-                    ))
-                    .child(chrome_button(Icon::Close, "Close Find", move |_| {
-                        close_find()
-                    }))
-            },
-        ))
+        .child(find.view(ui))
         .child(when(
             move || bar_doc.changed.get().is_some(),
             move || {
@@ -997,8 +926,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 .accessibility_label("Source file")
                 .font_family(MONO_FONT)
                 .language(language(&key.path).map(SharedString::from))
-                .search(move || finding.get().then(|| EditorSearch::new(query.get())))
-                .on_search_change(move |r: &EditorSearchResult| result.set(r.clone()))
+                .search(move || find.search())
+                .on_search_change(move |r: &EditorSearchResult| find.update(r))
                 .line_numbers(true)
                 .highlighting(true)
                 .active_line(true)

@@ -857,6 +857,7 @@ dependencies = [
  "nsh-core",
  "nsh-platform-linux",
  "nsh-platform-macos",
+ "regex",
  "serde",
  "serde_json",
  "signal-hook",

@@ -191,6 +191,11 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
                 offset: api.scroll_offset().y.0,
             });
         }))
+        .child(view().label("Undo document edit").on_press(move |_: &()| {
+            files::active_editor(ui)
+                .unwrap()
+                .run(nsh_base::editor::EditorCommand::Undo);
+        }))
         .child(files::screen(ui))
 }
 
@@ -337,6 +342,85 @@ impl EditorSession {
         Ok(())
     }
 
+    fn input_event(&mut self, field: &str, kind: nsh_core::EventKind, text: &str) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        let node = self
+            .mounted
+            .node(field)
+            .with_context(|| format!("missing {field}"))?;
+        ensure!(self.core.component_event(
+            node,
+            kind,
+            &nsh_core::EventPayload::Text {
+                text: text.into(),
+                count: 1
+            }
+        ));
+        self.mounted.pump(&mut self.core, &self.clock);
+        Ok(())
+    }
+
+    fn verify_replace(&mut self, apple: bool) -> Result<()> {
+        use nsh_core::EventKind::{ChangeText, SubmitEditing};
+        let before = self.read()?.text;
+        self.key(if apple { "meta+alt+f" } else { "ctrl+h" })?;
+        self.input_event("Find in file", ChangeText, "reading line 03")?;
+        self.input_event("Replace with", ChangeText, "match")?;
+        let field = self
+            .mounted
+            .node("Replace with")
+            .context("missing replacement field")?;
+        self.core
+            .set_states(field, nsh_core::tailwind::state::FOCUSED);
+        self.input_event("Replace with", ChangeText, "wrong replacement")?;
+        self.key(if apple { "meta+z" } else { "ctrl+z" })?;
+        ensure!(
+            self.read()?.text == before,
+            "field undo changed the document"
+        );
+        let enter = |s: &mut Self| s.input_event("Replace with", SubmitEditing, "match");
+        let focus = self.mounted.focus_changes();
+        enter(self)?;
+        let preview = self.read()?;
+        ensure!(
+            preview.text == before && preview.selection[0].head.line == 30,
+            "first replacement must preview the first match"
+        );
+        enter(self)?;
+        let one = before.replacen("Reading line 03", "match", 1);
+        ensure!(
+            self.read()?.text == one,
+            "replace must change only the current match"
+        );
+        enter(self)?;
+        ensure!(self.read()?.text == before.replacen("Reading line 03", "match", 2));
+        ensure!(
+            self.mounted.focus_changes() == focus,
+            "replace Enter moved focus"
+        );
+        self.press("Undo document edit")?;
+        ensure!(
+            self.read()?.text == one,
+            "one undo must restore only the last replacement"
+        );
+        self.input_event("Replace with", ChangeText, "")?;
+        self.press("Replace All")?;
+        ensure!(
+            self.read()?.text == one.replace("Reading line 03", ""),
+            "empty replacement must delete all remaining matches"
+        );
+        self.key("escape")?;
+        self.press("Undo document edit")?;
+        ensure!(
+            self.read()?.text == one,
+            "Replace All must be one undo step"
+        );
+        self.press("Undo document edit")?;
+        ensure!(self.read()?.text == before);
+        Ok(())
+    }
+
     fn verify_shortcuts(&mut self, apple: bool) -> Result<()> {
         self.edit(50)?;
         let draft = self.read()?.text;
@@ -352,21 +436,47 @@ impl EditorSession {
                 input,
                 nsh_core::EventKind::ChangeText,
                 &nsh_core::EventPayload::Text {
-                    text: "Reading line 079".into(),
+                    text: "Reading line 07".into(),
                     count: 1
                 }
             ));
             self.mounted.pump(&mut self.core, &self.clock);
         }
-        self.press("Next Match")?;
-        let found = self.read()?;
+        let input = self
+            .mounted
+            .node("Find in file")
+            .context("missing search input")?;
         ensure!(
-            found.selection
-                == [EditorSelection::new(
-                    EditorPosition::new(79, 0),
-                    EditorPosition::new(79, 16)
-                )]
+            self.mounted.input_configs[&input].submit() == nsh_core::SubmitBehavior::Submit,
+            "Enter must submit without blurring the search input"
         );
+        let focus = self.mounted.focus_changes();
+        for line in [70, 71] {
+            let _time = self.clock.enter();
+            let _rt = self.runtime.enter();
+            ensure!(self.core.component_event(
+                input,
+                nsh_core::EventKind::SubmitEditing,
+                &nsh_core::EventPayload::Text {
+                    text: "Reading line 07".into(),
+                    count: 1
+                }
+            ));
+            self.mounted.pump(&mut self.core, &self.clock);
+            drop(_rt);
+            ensure!(
+                self.read()?.selection
+                    == [EditorSelection::new(
+                        EditorPosition::new(line, 0),
+                        EditorPosition::new(line, 15)
+                    )]
+            );
+            ensure!(
+                self.mounted.node("Find in file") == Some(input)
+                    && self.mounted.focus_changes() == focus,
+                "finding the next match moved focus or replaced the input"
+            );
+        }
         self.key("escape")?;
         ensure!(self.mounted.node("Close Find").is_none());
         self.key(if apple { "meta+s" } else { "ctrl+s" })?;
@@ -374,7 +484,7 @@ impl EditorSession {
             self.driver.0.lock().unwrap().saved.as_ref() == Some(&draft),
             "shortcut did not save the draft"
         );
-        Ok(())
+        self.verify_replace(apple)
     }
 
     fn jump_and_close(&mut self) -> Result<()> {
@@ -451,6 +561,21 @@ pub(super) fn verify(now: u64, seed: u64, snapshot: &Snapshot, file: Value) -> R
     editor.press("Find in File")?;
     editor.key("escape")?;
     editor.verify_shortcuts(true)?;
-    EditorSession::on_platform(now, seed, file, nsh_core::platform::Os::Linux)?
-        .verify_shortcuts(false)
+    EditorSession::on_platform(now, seed, file.clone(), nsh_core::platform::Os::Linux)?
+        .verify_shortcuts(false)?;
+    let mut large_file = file;
+    let original = "Aa\n".repeat(10_001);
+    large_file["text"] = Value::String(original.clone());
+    let mut large = EditorSession::new(now, seed, large_file)?;
+    large.key("meta+alt+f")?;
+    large.input_event("Find in file", nsh_core::EventKind::ChangeText, "aa")?;
+    large.input_event("Replace with", nsh_core::EventKind::ChangeText, "$1aa")?;
+    large.press("Replace All")?;
+    ensure!(
+        large.read()?.text == "$1aa\n".repeat(10_001),
+        "replace all truncated at the editor highlight limit"
+    );
+    large.press("Undo document edit")?;
+    ensure!(large.read()?.text == original);
+    Ok(())
 }
