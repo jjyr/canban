@@ -2963,6 +2963,14 @@ impl MultiHostClient {
         client_opt: Option<&Arc<ClientTransport>>,
         res: &mut Value,
     ) {
+        // File contents and their receipts are on-demand and never refresh the
+        // application snapshot or pass through recursive entity ID qualification.
+        if matches!(
+            method,
+            "workspace.file.search" | "workspace.file.read" | "workspace.file.save"
+        ) {
+            return;
+        }
         let is_read_only = matches!(
             method,
             "app.ping"

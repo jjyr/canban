@@ -723,6 +723,8 @@ pub struct PortableOptions {
     pub mobile_controls: bool,
     pub on_fullscreen: Option<Rc<dyn Fn()>>,
     pub offline_notice: Option<Rc<dyn Fn() -> String>>,
+    pub on_file_link: Option<Rc<dyn Fn(crate::FileLink)>>,
+    pub on_focus: Option<Rc<dyn Fn()>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -748,6 +750,8 @@ fn mount_terminal_surface(
     let mobile_controls = options.mobile_controls;
     let on_fullscreen = options.on_fullscreen;
     let offline_notice = options.offline_notice;
+    let on_file_link = options.on_file_link;
+    let on_focus = options.on_focus;
 
     view().relative().overflow_hidden().child(dynamic(move || {
         let slot = Rc::new(RefCell::new(ControllerSlot::new(is_preview)));
@@ -1111,6 +1115,32 @@ fn mount_terminal_surface(
                     guard.send_bytes(bytes);
                 }
             });
+
+        if on_focus.is_some() || on_file_link.is_some() {
+            let slot_link = slot.clone();
+            let on_focus = on_focus.clone();
+            let on_file_link = on_file_link.clone();
+            surface = surface.on_press_down(move |ev: &nsh_core::PressEvent| {
+                if let Some(handler) = &on_focus {
+                    handler();
+                }
+                if (ev.modifiers.ctrl || ev.modifiers.cmd)
+                    && let Some(handler) = &on_file_link
+                {
+                    let link = {
+                        let slot = slot_link.borrow();
+                        crate::input::link_at_px(
+                            &slot.state,
+                            f64::from(ev.position.x.0),
+                            f64::from(ev.position.y.0),
+                        )
+                    };
+                    if let Some(link) = link.and_then(|link| crate::view::file_link(&link.uri)) {
+                        handler(link);
+                    }
+                }
+            });
+        }
 
         if mobile_controls {
             let base_font_memo = font_memo;

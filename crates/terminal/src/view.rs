@@ -154,6 +154,27 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLink {
+    pub path: String,
+    pub authority: Option<String>,
+}
+
+pub(crate) fn file_link(uri: &str) -> Option<FileLink> {
+    if let Some(path) = uri.strip_prefix("canban-path:") {
+        return Some(FileLink {
+            path: path.to_owned(),
+            authority: None,
+        });
+    }
+    let (host, path) = uri.strip_prefix("file://")?.split_once('/')?;
+    let path = path.split(['#', '?']).next()?;
+    let path = decode_file_uri(&format!("file:///{path}"))?;
+    let authority =
+        (!host.is_empty() && !host.eq_ignore_ascii_case("localhost")).then(|| host.to_owned());
+    Some(FileLink { path, authority })
+}
+
 enum TerminalSurface {
     Live(Rc<dyn Fn() -> Option<LiveBinding>>),
     Preview(String),
@@ -175,6 +196,8 @@ pub struct TerminalView {
     mobile_controls: bool,
     on_fullscreen: Option<Rc<dyn Fn()>>,
     offline_notice: Option<Rc<dyn Fn() -> String>>,
+    on_file_link: Option<Rc<dyn Fn(FileLink)>>,
+    on_focus: Option<Rc<dyn Fn()>>,
 }
 
 impl TerminalView {
@@ -198,6 +221,8 @@ impl TerminalView {
             mobile_controls: false,
             on_fullscreen: None,
             offline_notice: None,
+            on_file_link: None,
+            on_focus: None,
         }
     }
 
@@ -221,6 +246,8 @@ impl TerminalView {
             mobile_controls: false,
             on_fullscreen: None,
             offline_notice: None,
+            on_file_link: None,
+            on_focus: None,
         }
     }
 
@@ -272,12 +299,25 @@ impl TerminalView {
         self.offline_notice = Some(Rc::new(offline_notice));
         self
     }
+
+    pub fn on_file_link(mut self, handler: impl Fn(FileLink) + 'static) -> Self {
+        self.on_file_link = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_focus(mut self, handler: impl Fn() + 'static) -> Self {
+        self.on_focus = Some(Rc::new(handler));
+        self
+    }
 }
 
 impl IntoElement for TerminalView {
     fn into_element(self) -> AnyElement {
         #[cfg(target_os = "macos")]
         if !self.mobile_controls {
+            let on_file_link = self.on_file_link;
+            let file_links = on_file_link.is_some();
+            let on_focus = self.on_focus;
             let theme = self.theme;
             let font = self.font;
             let focus = self.focus;
@@ -286,6 +326,24 @@ impl IntoElement for TerminalView {
             let notice_status = self.notice_status;
 
             let mut el = native("canban/terminal")
+                .prop("file_links", json!(file_links))
+                .on_native_event(move |event: &nsh_core::element::NativeEvent| {
+                    match event.name.as_ref() {
+                        "fileLink" => {
+                            if let (Some(handler), Some(link)) =
+                                (&on_file_link, event.data.as_str().and_then(file_link))
+                            {
+                                handler(link);
+                            }
+                        }
+                        "terminalFocus" => {
+                            if let Some(handler) = &on_focus {
+                                handler();
+                            }
+                        }
+                        _ => {}
+                    }
+                })
                 .prop("theme", move || theme())
                 .prop("font", move || font())
                 .prop("focus", move || {
@@ -349,6 +407,8 @@ impl IntoElement for TerminalView {
                 mobile_controls: self.mobile_controls,
                 on_fullscreen: self.on_fullscreen,
                 offline_notice: self.offline_notice,
+                on_file_link: self.on_file_link,
+                on_focus: self.on_focus,
             };
 
             let el = match self.surface {

@@ -175,6 +175,7 @@ pub struct AppServer {
     github_action_gate: (Mutex<bool>, std::sync::Condvar),
     merging_cards: Mutex<std::collections::BTreeSet<String>>,
     terminal_gate: Mutex<()>,
+    workspace_file_writes: Mutex<()>,
     terminal_contexts: Mutex<Vec<TerminalContext>>,
     last_terminal_size: Mutex<Option<canban_herdr::TerminalSize>>,
     presence: presence::PresenceTracker,
@@ -1012,6 +1013,7 @@ impl AppServer {
             github_action_gate: (Mutex::new(false), std::sync::Condvar::new()),
             merging_cards: Mutex::new(Default::default()),
             terminal_gate: Mutex::new(()),
+            workspace_file_writes: Mutex::new(()),
             terminal_contexts: Mutex::new(Vec::new()),
             last_terminal_size: Mutex::new(initial_terminal_size),
             presence: Default::default(),
@@ -1872,6 +1874,7 @@ mod scripts;
 mod sessions;
 mod shell_integration;
 mod terminals;
+mod workspace_files;
 mod worktrees;
 
 pub fn default_home() -> Result<PathBuf> {

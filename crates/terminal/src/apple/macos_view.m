@@ -1808,6 +1808,7 @@ static bool cb_contains_non_ascii(NSString *s) {
   if (cmdHeld && _cb.link_at) {
     CbLinkSpan span = _cb.link_at(_host, pt.x, pt.y);
     if (span.found && span.uri_ptr && span.uri_len > 0) {
+      if (_cb.open_file_link && _cb.open_file_link(_host)) return;
       NSString *uriStr = [[NSString alloc] initWithBytes:span.uri_ptr
                                                   length:span.uri_len
                                                 encoding:NSUTF8StringEncoding];

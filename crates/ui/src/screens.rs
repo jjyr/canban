@@ -9,6 +9,7 @@ pub fn screen(ui: Ui, page: &str) -> AnyElement {
         "project-location" => crate::projects::project_location(ui).into_element(),
         "new-project" => crate::projects::new_project(ui).into_element(),
         "terminals" | "terminal" => crate::terminals::screen(ui).into_element(),
+        "editor" => crate::files::screen(ui).into_element(),
         "overview" | "agents" => crate::overview::screen(ui).into_element(),
         "review" => crate::review::screen(ui).into_element(),
         "board" | "card" | "new-card" => crate::workspace::screen(ui).into_element(),

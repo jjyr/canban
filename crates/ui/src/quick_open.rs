@@ -410,6 +410,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
     when(
         move || ui.quick_open.get(),
         move || {
+            crate::files::watch_picker(ui);
             let projects =
                 computed(move || crate::board::activity::model::projects(&ui.snapshot.get()));
             let all = computed(move || {
@@ -447,6 +448,9 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                 )
             });
             let choices = computed(move || {
+                if crate::files::in_picker(ui) {
+                    return crate::files::choices(ui);
+                }
                 let raw_query = ui.search_query.get();
                 let command_mode = !ui.project_picker.get() && is_command_query(&raw_query);
                 if command_mode {
@@ -487,7 +491,9 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
             });
             search_dialog(
                 move || {
-                    if ui.project_picker.get() {
+                    if crate::files::in_picker(ui) {
+                        "Open File".into()
+                    } else if ui.project_picker.get() {
                         "Switch Project".into()
                     } else if is_command_query(&ui.search_query.get()) {
                         "Commands & Shortcuts".into()
@@ -498,6 +504,10 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                 ui.search_query,
                 choices,
                 move |id| {
+                    if let Some(path) = id.strip_prefix("file:") {
+                        crate::files::choose(ui, path.to_owned());
+                        return;
+                    }
                     if let Some(cmd_id) = id.strip_prefix("cmd:") {
                         crate::commands::execute(ui, cmd_id);
                         return;
@@ -516,9 +526,14 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         ui.quick_open.set(false);
                     }
                 },
-                move || ui.quick_open.set(false),
                 move || {
-                    if ui.project_picker.get() {
+                    ui.files.leave_picker();
+                    ui.quick_open.set(false);
+                },
+                move || {
+                    if crate::files::in_picker(ui) {
+                        "File name or path".into()
+                    } else if ui.project_picker.get() {
                         "Search projects…".into()
                     } else {
                         "Search projects, cards, schedules, #tags, worktrees, agents… or type > for commands"
@@ -527,12 +542,21 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                 },
                 view()
                     .gap_2()
-                    .child(muted(move || {
-                        format!(
-                            "{} results · ↑ ↓ choose · Enter run · > commands · Esc close",
-                            choices.get().len()
-                        )
-                    }))
+                    .child(when(
+                        move || crate::files::in_picker(ui),
+                        move || crate::files::picker_footer(ui),
+                    ))
+                    .child(when(
+                        move || !crate::files::in_picker(ui),
+                        move || {
+                            muted(move || {
+                                format!(
+                                    "{} results · ↑ ↓ choose · Enter run · > commands · Esc close",
+                                    choices.get().len()
+                                )
+                            })
+                        },
+                    ))
                     .child(when(
                         move || ui.project_picker.get(),
                         move || {

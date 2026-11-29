@@ -254,6 +254,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        verify_workspace_files(world)?;
 
         // Register deterministic in-process `SimGitRepo`s on `remote-a` and `remote-b` (zero OS git forks!).
         let dir = world.project_dir(&format!("ws-delivery-{seed}"))?;
@@ -2489,4 +2490,95 @@ pub fn run(seed: u64) -> Result<u64> {
         }
         Ok(finalize_digest(world))
     })
+}
+
+fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
+    let local = std::path::PathBuf::from(world.project_dir("file-local")?);
+    let remote = std::path::PathBuf::from(world.project_dir("file-remote")?);
+    for (root, text) in [(&local, "local\n"), (&remote, "remote\n")] {
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::write(root.join("src/main.rs"), text)?;
+    }
+    let found = world.client_call(
+        "workspace.file.search",
+        json!({"host_id":"remote-a","directory":remote,"query":"main.rs"}),
+        None,
+    )?;
+    ensure!(
+        found.as_array().is_some_and(|files| files.len() == 1)
+            && found[0]["label"] == "src/main.rs",
+        "The remote file search must return the selected worktree's matching source"
+    );
+    let file = world.client_call(
+        "workspace.file.read",
+        json!({"host_id":"remote-a","directory":remote,"path":"src/main.rs"}),
+        None,
+    )?;
+    ensure!(
+        file["text"] == "remote\n",
+        "Picked the wrong machine's file"
+    );
+    ensure!(
+        world.client_call(
+            "workspace.file.read",
+            json!({"host_id":"local","directory":local,"path":"src/main.rs"}),
+            None,
+        )?["text"]
+            == "local\n",
+        "Local and remote worktree contents must remain distinct"
+    );
+    let mut terminal = canban_terminal::model::Model::new(80, 24);
+    terminal.write(b" --> src/main.rs:42:3\r\n");
+    ensure!(
+        terminal
+            .link_at(10, 0)
+            .is_some_and(|link| link.uri == "canban-path:src/main.rs:42:3"),
+        "The real terminal must resolve compiler links with line and column intact"
+    );
+    world.hit("workspaces.files_host_routed");
+
+    let params = json!({
+        "host_id": "remote-a", "path": file["path"], "revision": file["revision"], "text": "edited\n"
+    });
+    let failpoint = "workspace.files.before_replace";
+    world.failpoints("remote-a").arm(
+        failpoint,
+        canban_types::FailpointAction::FailOnce("publication interrupted".into()),
+    );
+    ensure!(
+        world
+            .client_call("workspace.file.save", params.clone(), None)
+            .is_err(),
+        "Expected the staged file publication to fail"
+    );
+    ensure!(
+        std::fs::read_to_string(remote.join("src/main.rs"))? == "remote\n"
+            && std::fs::read_dir(remote.join("src"))?.count() == 1,
+        "Failed publication must leave the original intact and remove the staging file"
+    );
+    let saved = world.client_call("workspace.file.save", params.clone(), None)?;
+    ensure!(
+        saved["state"] == "saved",
+        "Retry did not publish the staged file"
+    );
+    ensure!(
+        world.client_call("workspace.file.save", params, None)? == saved,
+        "Replaying a committed file save must return the same receipt"
+    );
+    world.hit("workspaces.files_atomic_retry");
+
+    std::fs::write(remote.join("src/main.rs"), "agent changed this\n")?;
+    let changed = world.client_call(
+        "workspace.file.save",
+        json!({"host_id":"remote-a","path":file["path"],"revision":saved["revision"],"text":"new draft"}),
+        None,
+    )?;
+    ensure!(
+        changed["state"] == "changed"
+            && changed["file"]["text"] == "agent changed this\n"
+            && std::fs::read_to_string(local.join("src/main.rs"))? == "local\n",
+        "A stale editor revision must return the remote disk version and preserve both hosts"
+    );
+    world.hit("workspaces.files_conflict_keeps_disk");
+    Ok(())
 }

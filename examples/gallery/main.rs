@@ -2465,6 +2465,37 @@ pub fn Gallery() -> impl IntoElement {
         ui.open_terminal("gallery-overflow-shell-12".into());
         return canban_ui::frame::screen(ui).into_element();
     }
+    if std::env::var("CANBAN_GALLERY_SCENE").as_deref() == Ok("workspace-panes") {
+        canban_ui::frame::configure_window_chrome();
+        ui.snapshot.set(fixtures::terminal_many_tabs());
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(42),
+            |method, params, _| async move {
+                use serde_json::json;
+                let file = |path: &str| json!({
+                    "path": path, "text": "fn main() {\n    println!(\"Canban\");\n}\n", "revision": "gallery-1"
+                });
+                match method {
+                    "directory.list" => Ok(json!({"path": "/tmp/gallery"})),
+                    "workspace.file.search" => {
+                        let path = params["directory"].as_str().unwrap_or("/tmp/gallery");
+                        let query = params["query"].as_str().unwrap_or_default();
+                        let files = ["src/main.rs", "src/config.rs"]
+                            .into_iter()
+                            .filter(|name| name.contains(query))
+                            .map(|name| json!({"path": format!("{path}/{name}"), "label": name}))
+                            .collect::<Vec<_>>();
+                        Ok(json!(files))
+                    }
+                    "workspace.file.read" => Ok(file(params["path"].as_str().unwrap_or_default())),
+                    "workspace.file.save" => Ok(json!({"state": "saved", "revision": "gallery-2"})),
+                    _ => Ok(json!({})),
+                }
+            },
+        );
+        ui.open_terminal("gallery-overflow-shell-12".into());
+        return canban_ui::frame::screen(ui).into_element();
+    }
     if std::env::var("CANBAN_GALLERY_SCENE").as_deref() == Ok("terminal-folds") {
         canban_ui::frame::configure_window_chrome();
         ui.snapshot.set(fixtures::terminal_workspace());

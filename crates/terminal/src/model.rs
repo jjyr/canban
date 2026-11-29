@@ -2195,7 +2195,7 @@ impl Model {
                 }
             }
         }
-        detect_url_in_row(&chars, col, row)
+        detect_url_in_row(&chars, col, row).or_else(|| detect_path_in_row(&chars, col, row))
     }
 
     pub fn link_at_px(&self, x_px: f64, y_px: f64) -> Option<LinkMatch> {
@@ -3240,6 +3240,88 @@ pub(crate) struct StyledCell {
     pub text: String,
     pub style: nsh_base::TerminalStyle,
     pub width: u8,
+}
+
+fn detect_path_in_row(chars: &[(u16, u16, char)], col: u16, row: u16) -> Option<LinkMatch> {
+    let delimiter = |ch: char| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '"' | '\''
+                    | '`'
+                    | '│'
+                    | '┃'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+            )
+    };
+    let index = chars
+        .iter()
+        .position(|&(start, end, _)| start <= col && col <= end)?;
+    if delimiter(chars[index].2) {
+        return None;
+    }
+    let start = chars[..index]
+        .iter()
+        .rposition(|cell| delimiter(cell.2))
+        .map_or(0, |i| i + 1);
+    let end = chars[index..]
+        .iter()
+        .position(|cell| delimiter(cell.2))
+        .map_or(chars.len(), |i| index + i);
+    let last = chars[start..end]
+        .iter()
+        .rposition(|cell| !matches!(cell.2, ':' | '.' | '!' | '?'))?
+        + start;
+    if index > last {
+        return None;
+    }
+    let value = chars[start..=last]
+        .iter()
+        .map(|cell| cell.2)
+        .collect::<String>();
+    let uri = if value.starts_with("file://") {
+        value
+    } else {
+        let path = value.split(':').next()?;
+        let positioned = value
+            .rsplit_once(':')
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if path.is_empty()
+            || value.contains("://")
+            || !(path.starts_with('/')
+                || path.starts_with("./")
+                || path.starts_with("../")
+                || path.contains('/')
+                    && path
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.contains('.'))
+                || positioned
+                    && path
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.contains('.')))
+        {
+            return None;
+        }
+        format!("canban-path:{value}")
+    };
+    Some(LinkMatch {
+        uri,
+        row,
+        start_col: chars[start].0,
+        end_col: chars[last].1,
+    })
 }
 
 fn detect_url_in_row(chars: &[(u16, u16, char)], col: u16, row: u16) -> Option<LinkMatch> {

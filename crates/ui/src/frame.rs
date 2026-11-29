@@ -144,6 +144,7 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                 .child(view().flex_1().h_full().window_drag(true))
                 .into_element(),
             ChromeMode::Subpage(p) => match p.as_str() {
+                "editor" => crate::files::chrome(ui).into_element(),
                 "insights" => crate::insights::chrome_bar(ui).into_element(),
                 "inbox" => crate::inbox::chrome_bar(ui).into_element(),
                 "schedules" => crate::schedules::chrome_bar(ui).into_element(),
@@ -286,10 +287,12 @@ fn is_workspace_page(page: &str) -> bool {
                 | "schedules"
                 | "github-account"
                 | "github-repository"
+                | "editor"
         )
 }
 
-pub fn screen(ui: Ui) -> impl IntoElement {
+fn pane_screen(ui: Ui) -> View {
+    let left = ui.pane_side == crate::panes::Side::Left;
     let in_terminals = computed(move || matches!(ui.page.get().as_str(), "terminals" | "terminal"));
     let is_workspace = computed(move || is_workspace_page(&ui.page.get()));
     let is_settings = computed(move || ui.page.get() == "settings");
@@ -360,7 +363,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                             PointerEvents::None
                         }
                     })
-                    .child(terminals::screen(ui))
+                    .child(terminals::pane_screen(ui, left))
             },
         ))
         .child(when(
@@ -389,20 +392,24 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                             .border_b_1()
                             .border_color(canban_ui_kit::tokens::BORDER)
                             .window_drag(true)
-                            .pl(move || px(chrome_left_padding()))
-                            .pr(move || px(chrome_right_padding()))
+                            .pl(move || px(if left { chrome_left_padding() } else { 8. }))
+                            .pr(move || px(if left { chrome_right_padding() } else { 8. }))
                             .child(crate::navigation::controls(ui))
+                            .child(crate::panes::compact_switch(ui))
+                            .on_press_down(move || ui.focus_pane())
                             .child(route_chrome(ui))
-                            .child(crate::hosts::trigger_pill(ui))
-                            .child(crate::overview::trigger_pill(ui)),
+                            .children(left.then(|| crate::hosts::trigger_pill(ui)))
+                            .children(left.then(|| crate::overview::trigger_pill(ui)))
+                            .children((!left).then(|| crate::panes::close_button(ui))),
                     )
                     .child(
                         view()
                             .flex_1()
                             .min_h(px(0.))
                             .flex_row()
-                            .child(sidebar(ui))
-                            .child(
+                            .children(left.then(|| sidebar(ui)))
+                            .child(crate::panes::focused(
+                                ui,
                                 view()
                                     .flex_1()
                                     .min_h(px(0.))
@@ -468,11 +475,22 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                             })),
                                     )
                                     .child(backend_notice(ui))
-                                    .child(crate::utilities::bar(ui)),
-                            ),
+                                    .children(left.then(|| crate::utilities::bar(ui)))
+                                    .into_element(),
+                            )),
                     )
             },
         ))
+}
+
+pub fn screen(ui: Ui) -> impl IntoElement {
+    view()
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .child(crate::panes::layout(ui, |pane| {
+            pane_screen(pane).into_element()
+        }))
         .child({
             let toast_open =
                 computed(move || ui.operation_error.get().is_empty() && !ui.toast.get().is_empty());
@@ -594,14 +612,21 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 },
             )
         })
-        .child(quick_open::overlay(ui))
+        .child(dynamic(move || {
+            let target = ui.focused_pane();
+            quick_open::overlay(target)
+        }))
         .child(crate::utilities::overlay(ui))
-        .child(terminals::tabs::rename_dialog(ui))
-        .child(terminals::tabs::close_confirm_dialog(ui))
+        .child(dynamic(move || {
+            let target = ui.focused_pane();
+            view()
+                .child(terminals::tabs::rename_dialog(target))
+                .child(terminals::tabs::close_confirm_dialog(target))
+                .child(crate::review::git_ops::render_discard_modal(target))
+        }))
         .child(crate::terminals::worktrees::modals(ui))
         .child(crate::projects::archive_confirm_modal(ui))
         .child(crate::projects::restore_project_modal(ui))
-        .child(crate::review::git_ops::render_discard_modal(ui))
 }
 
 #[cfg(test)]

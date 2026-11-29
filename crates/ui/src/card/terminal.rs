@@ -228,7 +228,13 @@ pub fn pane(ui: Ui) -> impl IntoElement {
     let selected_tab_id =
         computed(move || active_entry.get().map(|e| e.saved.id).unwrap_or_default());
     let target = computed(move || {
+        if !ui.is_pane_visible() {
+            return None;
+        }
         active_entry.get().and_then(|e| {
+            if ui.terminal_in_other_pane(&e.saved.id) {
+                return None;
+            }
             let b = e.binding()?;
             Some((
                 b["id"].as_str().unwrap_or("").to_owned(),
@@ -474,7 +480,7 @@ pub fn pane(ui: Ui) -> impl IntoElement {
             if has_live_target.get() {
                 let focus_req = move || canban_terminal::FocusRequest {
                     ticket: ui.terminal_focus.get(),
-                    enabled: ui.card_terminal_focused.get()
+                    enabled: ui.pane_is_active() && ui.card_terminal_focused.get()
                         && !ui.quick_open.get()
                         && ui.utility_popup.get().is_empty()
                         && !ui.native_modal.get()
@@ -542,6 +548,12 @@ pub fn pane(ui: Ui) -> impl IntoElement {
                     focus_req,
                 )
                 .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+                .on_focus(move || ui.focus_pane())
+                .on_file_link(move |link| {
+                    if let Some((id, _, _)) = binding_key.get_untracked() {
+                        crate::files::open_terminal_link(ui, &id, link);
+                    }
+                })
                 .read_only(move || target.with(|t| t.as_ref().is_none_or(|(_, _, _, ro, _, _)| *ro)))
                 .input_status(status_fn)
                 .notice_status(notice_fn)

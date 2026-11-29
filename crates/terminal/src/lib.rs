@@ -27,7 +27,7 @@ pub use mobile_bar::AccessoryKey;
 pub use mobile_term::MobileTerminalSink;
 pub use remote::RemotePtyTransport;
 pub use view::{
-    FocusRequest, FontSpec, LiveBinding, TerminalView, decode_file_uri, parse_font_value,
+    FileLink, FocusRequest, FontSpec, LiveBinding, TerminalView, decode_file_uri, parse_font_value,
 };
 
 /// Installed font family catalog discovered from the host OS.
