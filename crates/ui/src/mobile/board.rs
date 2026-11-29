@@ -1084,7 +1084,7 @@ pub(crate) fn project_picker_sheet_body(ui: Ui, state: MobileState) -> impl Into
     view()
         .w_full()
         .gap_4()
-        .child(mobile_field(query, "Search projects…"))
+        .child(mobile_field(query, "Search projects…").return_key_type(ReturnKeyType::Search))
         .child(dynamic(move || {
             let (active_pid, total_projects, groups) = grouped.get();
             if total_projects == 0 {

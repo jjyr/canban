@@ -18,6 +18,7 @@ canban-notifications.workspace = true
 canban-scheduler.workspace = true
 canban-storage.workspace = true
 canban-sync.workspace = true
+canban-terminal = { workspace = true, default-features = false }
 canban-transport.workspace = true
 canban-types.workspace = true
 canban-ui = { path = "../ui", default-features = false }

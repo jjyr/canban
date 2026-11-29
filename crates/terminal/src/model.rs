@@ -2932,12 +2932,25 @@ impl Model {
     /// Reads line `index` (`0..scrollback_rows` in history, `scrollback_rows..total` on active screen)
     /// as styled 24-bit `TerminalColor::Rgb` runs using Canban's active terminal theme palette.
     pub fn terminal_line(&self, index: usize) -> nsh_base::TerminalLine {
-        use nsh_base::{TerminalColor, TerminalLine, TerminalRun, TerminalStyle};
+        use nsh_base::{TerminalLine, TerminalRun};
+        let mut runs: Vec<TerminalRun> = Vec::new();
+        for cell in self.terminal_row_cells(index) {
+            match runs.last_mut() {
+                Some(last) if last.style == cell.style => last.text.push_str(&cell.text),
+                _ => runs.push(TerminalRun::new(cell.text, cell.style)),
+            }
+        }
+        TerminalLine::new(runs)
+    }
+
+    /// Reads line `index` as individual styled cells carrying Ghostty's exact column width (`1` or `2`).
+    pub(crate) fn terminal_row_cells(&self, index: usize) -> Vec<StyledCell> {
+        use nsh_base::{TerminalColor, TerminalStyle};
 
         let cols = self.cols;
         let rows = self.height;
         if cols == 0 || rows == 0 {
-            return TerminalLine::default();
+            return Vec::new();
         }
         let sb_rows = self.scrollback_rows();
         let (tag, row_y) = if index < sb_rows {
@@ -2945,7 +2958,7 @@ impl Model {
         } else if index < sb_rows + usize::from(rows) {
             (GHOSTTY_POINT_TAG_ACTIVE, (index - sb_rows) as u32)
         } else {
-            return TerminalLine::default();
+            return Vec::new();
         };
 
         let mut palette = [GhosttyColorRgb::default(); 256];
@@ -2983,6 +2996,7 @@ impl Model {
         struct ParsedCell {
             text: String,
             style: TerminalStyle,
+            width: u8,
             trailing_blank: bool,
         }
 
@@ -3010,6 +3024,7 @@ impl Model {
                 parsed.push(ParsedCell {
                     text: " ".into(),
                     style: st,
+                    width: 1,
                     trailing_blank: true,
                 });
                 continue;
@@ -3023,6 +3038,7 @@ impl Model {
                     parsed.push(ParsedCell {
                         text: " ".into(),
                         style: st,
+                        width: 1,
                         trailing_blank: true,
                     });
                     continue;
@@ -3038,6 +3054,7 @@ impl Model {
                     // Wide glyph in preceding cell already occupies 2 columns.
                     continue;
                 }
+                let cell_width: u8 = if wide == GHOSTTY_CELL_WIDE_WIDE { 2 } else { 1 };
 
                 let mut content_tag = GHOSTTY_CELL_CONTENT_CODEPOINT;
                 let _ = ghostty_cell_get(
@@ -3196,6 +3213,7 @@ impl Model {
                 parsed.push(ParsedCell {
                     text: cell_text,
                     style: term_style,
+                    width: cell_width,
                     trailing_blank,
                 });
             }
@@ -3205,15 +3223,23 @@ impl Model {
             .iter()
             .rposition(|c| !c.trailing_blank)
             .map_or(0, |i| i + 1);
-        let mut runs: Vec<TerminalRun> = Vec::new();
-        for cell in parsed.into_iter().take(end) {
-            match runs.last_mut() {
-                Some(last) if last.style == cell.style => last.text.push_str(&cell.text),
-                _ => runs.push(TerminalRun::new(cell.text, cell.style)),
-            }
-        }
-        TerminalLine::new(runs)
+        parsed
+            .into_iter()
+            .take(end)
+            .map(|c| StyledCell {
+                text: c.text,
+                style: c.style,
+                width: c.width,
+            })
+            .collect()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StyledCell {
+    pub text: String,
+    pub style: nsh_base::TerminalStyle,
+    pub width: u8,
 }
 
 fn detect_url_in_row(chars: &[(u16, u16, char)], col: u16, row: u16) -> Option<LinkMatch> {

@@ -313,7 +313,7 @@ impl Future for NextWake {
     }
 }
 
-struct ControllerSlot {
+pub(crate) struct ControllerSlot {
     state: Arc<Mutex<State>>,
     size_cv: Arc<Condvar>,
     input: Option<mpsc::Sender<Input>>,
@@ -454,7 +454,7 @@ impl ControllerSlot {
         )
     }
 
-    fn paste_text_to_pty(&self, text: &str) {
+    pub(crate) fn paste_text_to_pty(&self, text: &str) {
         input::paste_text(&self.state, self.input.as_ref(), self.read_only, text);
     }
 
@@ -464,6 +464,128 @@ impl ControllerSlot {
 
     fn send_auto_bytes(&self, bytes: Vec<u8>) {
         input::send_auto_bytes(self.input.as_ref(), bytes);
+    }
+
+    pub(crate) fn terminal_modes(&self) -> TerminalModes {
+        self.state.lock().unwrap().model.terminal_modes()
+    }
+
+    pub(crate) fn apply_resize(&mut self, size: TerminalSize) {
+        self.view_size = TerminalSize::new(size.cols.max(1), size.rows.max(1));
+        if size.cols < 2 || size.rows < 1 {
+            return;
+        }
+        let (cw, ch) = self.cell_px;
+        input::apply_resize(
+            &self.state,
+            &self.size_cv,
+            self.input.as_ref(),
+            size.cols,
+            size.rows,
+            cw,
+            ch,
+            (6, 6, 6, 6),
+        );
+    }
+
+    pub(crate) fn flush_mobile_frame(&mut self) {
+        let (replies, clip, rev) = {
+            let mut s = self.state.lock().unwrap();
+            let _ = s.model.expire_render_hold_if_due();
+            let _ = s.model.advance_animation_if_due();
+            (
+                s.model.replies(),
+                s.model.take_clipboard(),
+                s.model.revision,
+            )
+        };
+        if !replies.is_empty() {
+            self.send_auto_bytes(replies);
+        }
+        if let Some(text) = clip
+            && try_os().is_some()
+        {
+            drop(set_clipboard(text));
+        }
+        self.seen_rev = rev;
+    }
+
+    pub(crate) fn line_count(&self) -> usize {
+        let sb = self.state.lock().unwrap().model.scrollback_rows();
+        sb + usize::from(self.view_size.rows.max(1))
+    }
+
+    pub(crate) fn row_cells(&self, index: usize) -> Vec<crate::model::StyledCell> {
+        let s = self.state.lock().unwrap();
+        if s.is_attach_settling() {
+            return Vec::new();
+        }
+        s.model.terminal_row_cells(index)
+    }
+
+    pub(crate) fn cursor_position(&self) -> (u16, u16, u16) {
+        let s = self.state.lock().unwrap();
+        let rows = self.view_size.rows.max(1);
+        let Some(cur) = s.model.active_cursor() else {
+            return (0, 0, rows);
+        };
+        (
+            cur.col.min(self.view_size.cols.saturating_sub(1)),
+            cur.row.min(rows.saturating_sub(1)),
+            rows,
+        )
+    }
+
+    pub(crate) fn cursor_col_for_row(&self, index: usize) -> Option<u16> {
+        let s = self.state.lock().unwrap();
+        let rows = usize::from(self.view_size.rows.max(1));
+        let total = s.model.scrollback_rows() + rows;
+        let first_screen = total.checked_sub(rows)?;
+        let cur = s.model.active_cursor()?;
+        let row = cur.row.min(self.view_size.rows.saturating_sub(1));
+        (index == first_screen + usize::from(row))
+            .then_some(cur.col.min(self.view_size.cols.saturating_sub(1)))
+    }
+
+    pub(crate) fn active_cursor_col_for_row(&self, index: usize) -> Option<u16> {
+        let s = self.state.lock().unwrap();
+        if s.is_attach_settling() {
+            return None;
+        }
+        let rows = usize::from(self.view_size.rows.max(1));
+        let total = s.model.scrollback_rows() + rows;
+        let first_screen = total.checked_sub(rows)?;
+        let cur = s.model.active_cursor()?;
+        let row = cur.row.min(self.view_size.rows.saturating_sub(1));
+        (index == first_screen + usize::from(row))
+            .then_some(cur.col.min(self.view_size.cols.saturating_sub(1)))
+    }
+
+    pub(crate) fn send_user_input(&self, data: &str, ctrl_sticky: Signal<bool>) {
+        if self.is_preview || self.read_only || data.is_empty() {
+            return;
+        }
+        let can_send = {
+            let mut s = self.state.lock().unwrap();
+            if !session::accepts_pty_input(&s, self.read_only) {
+                false
+            } else {
+                s.clear_attach_settle();
+                s.model.clear_selection();
+                s.model.scroll_to_bottom();
+                true
+            }
+        };
+        if can_send {
+            if ctrl_sticky.get_untracked()
+                && let Some(ctrl_bytes) = crate::mobile_bar::apply_sticky_ctrl(data)
+            {
+                ctrl_sticky.set(false);
+                self.send_bytes(ctrl_bytes);
+                return;
+            }
+            self.send_bytes(data.as_bytes().to_vec());
+        }
     }
 }
 
@@ -564,7 +686,7 @@ impl TerminalEmulator for SharedSessionEmulator {
     }
 }
 
-fn parse_rgb_or(value: &Value, fallback: [u8; 3]) -> [u8; 3] {
+pub(crate) fn parse_rgb_or(value: &Value, fallback: [u8; 3]) -> [u8; 3] {
     if let Some(a) = value.as_array()
         && a.len() == 3
         && let (Some(r), Some(g), Some(b)) = (a[0].as_u64(), a[1].as_u64(), a[2].as_u64())
@@ -583,7 +705,7 @@ fn adaptive_rgb(c: [u8; 3]) -> AdaptiveColor {
     }
 }
 
-fn adaptive_rgba(c: [u8; 3], alpha: f32) -> AdaptiveColor {
+pub(crate) fn adaptive_rgba(c: [u8; 3], alpha: f32) -> AdaptiveColor {
     let hex = (u32::from(c[0]) << 24)
         | (u32::from(c[1]) << 16)
         | (u32::from(c[2]) << 8)
@@ -656,6 +778,9 @@ fn mount_terminal_surface(
         }));
 
         let term_ref = component_ref::<Terminal>();
+        let mobile_sink_ref = element_ref();
+        let mobile_rows_ref = element_ref();
+        let mobile_rev = signal(0_u64);
         let status_sig = signal(String::new());
 
         let theme_memo = computed({
@@ -713,8 +838,13 @@ fn mount_terminal_surface(
             effect(move || {
                 let next_theme = theme_memo.get();
                 let changed = slot_theme.borrow_mut().apply_theme(&next_theme);
-                if changed && let Some(api) = term_ref_theme.api::<TerminalApi>() {
-                    api.write_bytes(&[]);
+                if changed {
+                    if mobile_controls {
+                        slot_theme.borrow_mut().flush_mobile_frame();
+                        mobile_rev.update(|r| *r += 1);
+                    } else if let Some(api) = term_ref_theme.api::<TerminalApi>() {
+                        api.write_bytes(&[]);
+                    }
                 }
             });
         }
@@ -751,7 +881,10 @@ fn mount_terminal_surface(
                     if status_sig.get_untracked() != next_pill {
                         status_sig.set(next_pill);
                     }
-                    if let Some(api) = term_ref_bind.api::<TerminalApi>() {
+                    if mobile_controls {
+                        slot_bind.borrow_mut().flush_mobile_frame();
+                        mobile_rev.update(|r| *r += 1);
+                    } else if let Some(api) = term_ref_bind.api::<TerminalApi>() {
                         api.write_bytes(&[]);
                     } else {
                         after_answer(move || {
@@ -859,8 +992,13 @@ fn mount_terminal_surface(
                     if status_sig.get_untracked() != next_pill {
                         status_sig.set(next_pill);
                     }
-                    if need_write && let Some(api) = term_ref_wake.api::<TerminalApi>() {
-                        api.write_bytes(&[]);
+                    if need_write {
+                        if mobile_controls {
+                            slot_wake.borrow_mut().flush_mobile_frame();
+                            mobile_rev.update(|r| *r += 1);
+                        } else if let Some(api) = term_ref_wake.api::<TerminalApi>() {
+                            api.write_bytes(&[]);
+                        }
                     }
                 }
             });
@@ -881,46 +1019,37 @@ fn mount_terminal_surface(
         let slot_wheel = slot.clone();
         let term_ref_drop = term_ref;
 
-        let term_el = terminal()
-            .component_ref(&term_ref)
-            .scrollback(4000u32)
-            .font_family(move || font_memo.get().family)
-            .font_size(move || Points(font_memo.get().size))
-            .line_height(move || Points(font_memo.get().line_height))
-            .cursor_style(move |s| {
-                let cur = parse_rgb_or(&theme_memo.get()["cursor"], [224, 228, 236]);
-                s.bg(adaptive_rgba(cur, 0.45))
-            })
-            .accessibility_label(Some(SharedString::from("Terminal")))
-            .on_data(move |data: &SharedString| {
-                let guard = slot_data.borrow();
-                if guard.is_preview || guard.read_only {
-                    return;
-                }
-                let can_send = {
-                    let mut s = guard.state.lock().unwrap();
-                    if !session::accepts_pty_input(&s, guard.read_only) {
-                        false
-                    } else {
-                        s.clear_attach_settle();
-                        s.model.clear_selection();
-                        s.model.scroll_to_bottom();
-                        true
-                    }
-                };
-                if can_send {
-                    if ctrl_sticky.get_untracked()
-                        && let Some(ctrl_bytes) =
-                            crate::mobile_bar::apply_sticky_ctrl(data.as_str())
-                    {
-                        ctrl_sticky.set(false);
-                        guard.send_bytes(ctrl_bytes);
-                        return;
-                    }
-                    guard.send_bytes(data.as_str().as_bytes().to_vec());
-                }
-            })
-            .size_full();
+        let term_el: AnyElement = if mobile_controls {
+            crate::mobile_term::mount_mobile_terminal(
+                slot.clone(),
+                mobile_rev,
+                mobile_sink_ref,
+                mobile_rows_ref,
+                ctrl_sticky,
+                font_memo,
+                theme_memo,
+            )
+            .into_element()
+        } else {
+            terminal()
+                .component_ref(&term_ref)
+                .scrollback(4000u32)
+                .font_family(move || font_memo.get().family)
+                .font_size(move || Points(font_memo.get().size))
+                .line_height(move || Points(font_memo.get().line_height))
+                .cursor_style(move |s| {
+                    let cur = parse_rgb_or(&theme_memo.get()["cursor"], [224, 228, 236]);
+                    s.bg(adaptive_rgba(cur, 0.45))
+                })
+                .accessibility_label(Some(SharedString::from("Terminal")))
+                .on_data(move |data: &SharedString| {
+                    slot_data
+                        .borrow()
+                        .send_user_input(data.as_str(), ctrl_sticky);
+                })
+                .size_full()
+                .into_element()
+        };
 
         let slot_bar_key = slot.clone();
         let slot_bar_paste = slot.clone();
@@ -942,7 +1071,9 @@ fn mount_terminal_surface(
                 let escaped = crate::shell_escape_paths(paths);
                 if !escaped.is_empty() {
                     slot_drop.borrow().paste_text_to_pty(&escaped);
-                    if let Some(api) = term_ref_drop.api::<TerminalApi>() {
+                    if mobile_controls {
+                        mobile_sink_ref.focus();
+                    } else if let Some(api) = term_ref_drop.api::<TerminalApi>() {
                         api.focus();
                     }
                 }
@@ -1047,6 +1178,7 @@ fn mount_terminal_surface(
         let bar = crate::mobile_bar::accessory_bar(
             ctrl_sticky,
             move || ro_bar.get(),
+            move || keyboard_height().0 > 1.0,
             move |key| {
                 let guard = slot_bar_key.borrow();
                 if guard.is_preview || guard.read_only {
@@ -1069,11 +1201,14 @@ fn mount_terminal_surface(
                 };
                 if can_send {
                     guard.send_bytes(bytes);
+                    mobile_rows_ref.scroll_to_end(false);
                 }
             },
-            move || {
-                if let Some(api) = term_ref.api::<TerminalApi>() {
-                    api.focus();
+            move |show| {
+                if show {
+                    mobile_sink_ref.focus();
+                } else {
+                    mobile_sink_ref.blur();
                 }
             },
             move || {

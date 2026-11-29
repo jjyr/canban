@@ -871,6 +871,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.ui_presenter_pagination_checked",
     "client_pages.ui_event_batch_checked",
     "client_pages.mobile_terminal_ui_checked",
+    "client_pages.mobile_terminal_keyboard_enter",
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
     "review_events.git_client_rpcs",

@@ -1,13 +1,19 @@
 use crate::world::{PRIMARY_CLIENT, SimWorld};
 use anyhow::{Context, Result, ensure};
+use canban_terminal::{AccessoryKey, MobileTerminalSink, mobile_bar::encode_accessory_key};
 use canban_types::Snapshot;
 use canban_ui::{
     mobile::{self, MobileState},
     presenter::Ui,
 };
+use nsh_base::TerminalModes;
 use nsh_core::{
-    ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, ViewKind,
-    element::Root, geometry::size, prelude::*, time::Clock,
+    ApproxTextEngine, Command, Core, EventKind, EventMask, EventPayload, InputConfig, MountItem,
+    NodeId, SubmitBehavior, ViewKind,
+    element::{Environment, Root},
+    geometry::size,
+    prelude::*,
+    time::Clock,
 };
 use serde_json::{Value, json};
 use std::{
@@ -67,7 +73,11 @@ fn MobileProbe(props: MobileProbeProps) -> impl IntoElement {
 struct Mounted {
     labels: HashMap<NodeId, String>,
     kinds: HashMap<NodeId, ViewKind>,
+    input_configs: HashMap<NodeId, InputConfig>,
+    events: HashMap<NodeId, EventMask>,
     focus_requests: usize,
+    blur_requests: usize,
+    last_focus_node: Option<NodeId>,
     refresh_animations: usize,
 }
 
@@ -88,6 +98,14 @@ impl Mounted {
                     MountItem::Delete { id } => {
                         self.labels.remove(&id);
                         self.kinds.remove(&id);
+                        self.input_configs.remove(&id);
+                        self.events.remove(&id);
+                    }
+                    MountItem::Input { id, config } => {
+                        self.input_configs.insert(id, *config);
+                    }
+                    MountItem::Events { id, events } => {
+                        self.events.insert(id, events);
                     }
                     MountItem::ViewProps { id, props } => {
                         self.labels.remove(&id);
@@ -95,10 +113,25 @@ impl Mounted {
                             self.labels.insert(id, label.to_string());
                         }
                     }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        self.labels.remove(&id);
+                        if let Some(label) = label {
+                            self.labels.insert(id, label.to_string());
+                        }
+                    }
                     MountItem::Command {
+                        id,
                         command: Command::Focus,
+                    } => {
+                        self.focus_requests += 1;
+                        self.last_focus_node = Some(id);
+                    }
+                    MountItem::Command {
+                        command: Command::Blur,
                         ..
-                    } => self.focus_requests += 1,
+                    } => {
+                        self.blur_requests += 1;
+                    }
                     MountItem::Refreshing {
                         refreshing: true, ..
                     } => self.refresh_animations += 1,
@@ -204,7 +237,9 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     let frames = vec![initial, updated, offline, reconnected];
     verify_card(now_ms, &terminal_id, &frames, card_number)?;
     verify_standalone(now_ms, &terminal_id, &frames)?;
+    verify_mobile_keyboard_sink()?;
     world.hit("client_pages.mobile_terminal_ui_checked");
+    world.hit("client_pages.mobile_terminal_keyboard_enter");
     Ok(())
 }
 
@@ -274,10 +309,9 @@ fn verify_card(
         "Card did not change segment"
     );
     mounted.press(&mut core, &clock, "Show Terminal")?;
-    ensure!(
-        mounted.terminal_input().is_some(),
-        "Card did not return to Terminal"
-    );
+    let returned = mounted
+        .terminal_input()
+        .context("Card did not return to Terminal")?;
     ensure!(
         mounted.focus_requests == 0,
         "Card Terminal requested keyboard focus"
@@ -286,6 +320,7 @@ fn verify_card(
         mounted.refresh_animations == 0,
         "background snapshot started a pull animation"
     );
+    verify_mounted_terminal_sink(&mut core, &mut mounted, &clock, returned)?;
     Ok(())
 }
 
@@ -307,5 +342,129 @@ fn verify_standalone(now_ms: u64, terminal_id: &str, frames: &[Snapshot]) -> Res
         mounted.focus_requests == 0,
         "mobile Terminal requested keyboard focus"
     );
+    verify_mounted_terminal_sink(&mut core, &mut mounted, &clock, terminal)?;
+    Ok(())
+}
+
+fn verify_mounted_terminal_sink(
+    core: &mut Core<ApproxTextEngine>,
+    mounted: &mut Mounted,
+    clock: &Clock,
+    terminal: NodeId,
+) -> Result<()> {
+    let cfg = mounted
+        .input_configs
+        .get(&terminal)
+        .context("mobile Terminal input config")?;
+    ensure!(
+        cfg.multiline && cfg.submit() == SubmitBehavior::Submit,
+        "mobile Terminal input must use multiline + SubmitBehavior::Submit for Android/iOS soft Enter, got multiline={} submit={:?}",
+        cfg.multiline,
+        cfg.submit()
+    );
+    let mask = mounted
+        .events
+        .get(&terminal)
+        .copied()
+        .context("mobile Terminal event mask")?;
+    ensure!(
+        mask.contains(EventKind::SubmitEditing)
+            && mask.contains(EventKind::KeyPress)
+            && mask.contains(EventKind::ChangeText)
+            && mask.contains(EventKind::CompositionChange),
+        "mobile Terminal input missing soft-keyboard event listeners"
+    );
+
+    // Tapping the keyboard button focuses the mobile Terminal sink, and submitting Enter keeps focus without blurring.
+    mounted.press(core, clock, "Show Keyboard")?;
+    ensure!(
+        mounted.focus_requests == 1 && mounted.last_focus_node == Some(terminal),
+        "Show Keyboard must focus mobile Terminal sink"
+    );
+    ensure!(
+        core.component_event(
+            terminal,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "ls".into(),
+                count: 1,
+            },
+        ),
+        "mobile Terminal sink must accept SubmitEditing (Android/iOS soft Enter)"
+    );
+    mounted.pump(core, clock);
+    ensure!(
+        mounted.blur_requests == 0,
+        "mobile Terminal Enter must not blur/dismiss soft keyboard"
+    );
+    mounted.press(core, clock, "Enter")?;
+
+    // When the soft keyboard opens, the pinned left button toggles to "Hide Keyboard" and blurs on tap;
+    // once collapsed again, "Show Keyboard" returns and reliably re-focuses the terminal sink.
+    let viewport = size(px(412.), px(915.));
+    core.set_environment(Environment {
+        window: viewport,
+        keyboard_height: px(300.0),
+        ..Default::default()
+    });
+    mounted.pump(core, clock);
+    mounted.press(core, clock, "Hide Keyboard")?;
+    ensure!(
+        mounted.blur_requests == 1,
+        "Hide Keyboard must blur the mobile Terminal sink"
+    );
+    core.set_environment(Environment {
+        window: viewport,
+        ..Default::default()
+    });
+    mounted.pump(core, clock);
+    mounted.press(core, clock, "Show Keyboard")?;
+    ensure!(
+        mounted.focus_requests == 2 && mounted.last_focus_node == Some(terminal),
+        "Show Keyboard must re-focus mobile Terminal sink after keyboard collapses"
+    );
+    Ok(())
+}
+
+fn verify_mobile_keyboard_sink() -> Result<()> {
+    ensure!(
+        encode_accessory_key(AccessoryKey::Enter, TerminalModes::default()) == b"\r",
+        "AccessoryKey::Enter must emit CR"
+    );
+    let mut sink = MobileTerminalSink::default();
+    ensure!(sink.changed("echo hi") == "echo hi");
+    // Android IMEs report key("Enter") alongside onEditorAction/submit: only submitted() emits CR.
+    ensure!(sink.key_press("Enter").is_none());
+    ensure!(sink.submitted() == "\r");
+
+    // Soft Backspace via deleteSurroundingText(1, 0): key_press emits one DEL, on_change reconciles.
+    ensure!(sink.key_press("Backspace") == Some("\x7f"));
+    ensure!(sink.changed("echo h").is_empty());
+
+    // Multi-char soft delete (word delete): key_press emits 1 DEL and on_change emits remaining 3 DELs.
+    ensure!(sink.key_press("Backspace") == Some("\x7f"));
+    ensure!(sink.changed("ec") == "\x7f\x7f\x7f");
+
+    // Backspace inside IME preedit composition must NOT emit DEL to the PTY.
+    ensure!(sink.composed(true).is_empty());
+    ensure!(sink.changed("ecni").is_empty());
+    ensure!(sink.key_press("Backspace").is_none());
+    ensure!(sink.changed("ec你").is_empty());
+    ensure!(sink.composed(false) == "你");
+
+    // Enter while still composing flushes pending composition before CR.
+    ensure!(sink.composed(true).is_empty());
+    ensure!(sink.changed("ec你好").is_empty());
+    ensure!(sink.submitted() == "好\r");
+
+    // Embedded newlines in committed text normalize to CR.
+    ensure!(sink.changed("ec你好\nab\r\n") == "\rab\r");
+
+    // Empty-field Backspace still emits DEL.
+    let mut empty = MobileTerminalSink::default();
+    ensure!(empty.key_press("Backspace") == Some("\x7f"));
+    ensure!(empty.changed("a") == "a");
+    ensure!(empty.key_press("Backspace") == Some("\x7f"));
+    ensure!(empty.changed("").is_empty());
     Ok(())
 }

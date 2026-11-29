@@ -721,6 +721,7 @@ dependencies = [
  "canban-scheduler",
  "canban-storage",
  "canban-sync",
+ "canban-terminal",
  "canban-transport",
  "canban-types",
  "canban-ui",

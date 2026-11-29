@@ -1,6 +1,6 @@
 //! Mobile terminal accessory key bar, sticky `Ctrl` encoding, and pinch-zoom scaling helpers.
 use nsh_base::TerminalModes;
-use nsh_core::{Haptic, platform::Os, prelude::*};
+use nsh_core::{Haptic, element::ImageSrc, platform::Os, prelude::*};
 use std::rc::Rc;
 
 /// Minimum and maximum font size (in points) allowed by pinch-to-zoom on mobile terminals.
@@ -12,6 +12,7 @@ pub const MAX_TERMINAL_FONT_PT: f32 = 28.0;
 pub enum AccessoryKey {
     Esc,
     Tab,
+    Enter,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -24,6 +25,7 @@ pub fn encode_accessory_key(key: AccessoryKey, modes: TerminalModes) -> &'static
     match key {
         AccessoryKey::Esc => b"\x1b",
         AccessoryKey::Tab => b"\t",
+        AccessoryKey::Enter => b"\r",
         AccessoryKey::CtrlC => b"\x03",
         AccessoryKey::ArrowUp => {
             if modes.application_cursor {
@@ -146,14 +148,19 @@ fn accessory_button(
         })
 }
 
-/// Renders a docked accessory strip for mobile terminals (`Esc`, `Tab`, sticky `Ctrl`,
-/// arrows, `^C`, keyboard, `Paste`, and optional `⤢` fullscreen/landscape toggle).
+const KEYBOARD_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg>"#;
+const CHEVRON_DOWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
+
+/// Renders a docked accessory strip for mobile terminals with a pinned left keyboard toggle
+/// (`Show Keyboard` when collapsed / `Hide Keyboard` when open) and a horizontally scrollable
+/// key row (`Esc`, `Tab`, sticky `Ctrl`, `↵`, arrows, `^C`, `Paste`, and optional `⤢` fullscreen).
 #[allow(clippy::too_many_arguments)]
 pub fn accessory_bar(
     ctrl_sticky: Signal<bool>,
     read_only: impl Fn() -> bool + Copy + 'static,
+    keyboard_open: impl Fn() -> bool + Copy + 'static,
     on_key: impl Fn(AccessoryKey) + Clone + 'static,
-    on_keyboard: impl Fn() + 'static,
+    on_keyboard: impl Fn(bool) + 'static,
     on_paste: impl Fn() + 'static,
     on_fullscreen: Option<Rc<dyn Fn()>>,
 ) -> View {
@@ -161,6 +168,56 @@ pub fn accessory_bar(
         let on_key = on_key.clone();
         accessory_button(label_text, a11y, read_only, move || on_key(key))
     };
+
+    let keyboard_btn = view()
+        .focusable(false)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .h(px(36.))
+        .w(px(42.))
+        .rounded(px(8.))
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(move || {
+            if keyboard_open() {
+                bar_color(0xffffff, 0.16)
+            } else {
+                bar_color(0xffffff, 0.24)
+            }
+        })
+        .bg(move || {
+            if keyboard_open() {
+                bar_color(0x2c2f38, 0.94)
+            } else {
+                bar_color(0x353a47, 0.98)
+            }
+        })
+        .active(|s| s.opacity(0.65))
+        .label(move || {
+            if keyboard_open() {
+                SharedString::from("Hide Keyboard")
+            } else {
+                SharedString::from("Show Keyboard")
+            }
+        })
+        .child(dynamic(move || {
+            let markup = if keyboard_open() {
+                CHEVRON_DOWN_SVG
+            } else {
+                KEYBOARD_SVG
+            };
+            svg(ImageSrc::svg_markup(markup))
+                .w(px(18.))
+                .h(px(18.))
+                .text_color(bar_color(0xf0f2f7, 1.0))
+                .pointer_events(PointerEvents::None)
+        }))
+        .on_press(move |_: &PressEvent| {
+            let open = keyboard_open();
+            maybe_haptic();
+            on_keyboard(!open);
+        });
 
     let ctrl_btn = view()
         .focusable(false)
@@ -235,17 +292,12 @@ pub fn accessory_bar(
         .flex_row()
         .items_center()
         .gap(px(7.))
-        .px(px(10.))
+        .px(px(8.))
         .h_full()
-        .child(accessory_button(
-            "⌨",
-            "Show Keyboard",
-            read_only,
-            on_keyboard,
-        ))
         .child(key_btn("Esc", "Escape", AccessoryKey::Esc))
         .child(key_btn("Tab", "Tab", AccessoryKey::Tab))
         .child(ctrl_btn)
+        .child(key_btn("↵", "Enter", AccessoryKey::Enter))
         .child(key_btn("↑", "Up Arrow", AccessoryKey::ArrowUp))
         .child(key_btn("↓", "Down Arrow", AccessoryKey::ArrowDown))
         .child(key_btn("←", "Left Arrow", AccessoryKey::ArrowLeft))
@@ -285,14 +337,30 @@ pub fn accessory_bar(
         .w_full()
         .h(px(48.))
         .flex_shrink_0()
+        .flex_row()
+        .items_center()
         .border_t_1()
         .border_color(bar_color(0xffffff, 0.10))
         .bg(bar_color(0x181a20, 0.98))
         .child(
+            view()
+                .flex_shrink_0()
+                .h_full()
+                .pl(px(8.))
+                .pr(px(8.))
+                .flex_row()
+                .items_center()
+                .border_r_1()
+                .border_color(bar_color(0xffffff, 0.10))
+                .child(keyboard_btn),
+        )
+        .child(
             scroll()
                 .horizontal()
                 .scrollbar(false)
-                .size_full()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
                 .child(row),
         )
 }
