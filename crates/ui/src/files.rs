@@ -1,0 +1,897 @@
+//! Host-scoped file picker and source documents shared by both panes.
+use crate::presenter::Ui;
+use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave};
+use canban_ui_kit::{tokens::*, *};
+use nsh_base::editor::{Editor, EditorApi, EditorPosition, EditorSelection};
+use nsh_core::{keymap::When, prelude::*};
+use serde_json::json;
+use std::{collections::BTreeMap, path::Path, time::Duration};
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Key {
+    host: String,
+    path: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Scope {
+    host: String,
+    directory: String,
+    label: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct Document {
+    scope: Scope,
+    baseline: Signal<WorkspaceFile>,
+    text: Signal<String>,
+    editing: Signal<bool>,
+    saving: Signal<bool>,
+    changed: Signal<Option<WorkspaceFile>>,
+    disk_view: Signal<bool>,
+    selection: Signal<Vec<EditorSelection>>,
+    jump: Signal<Option<(u32, u32)>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct State {
+    docs: Signal<BTreeMap<Key, Document>>,
+    tabs: Signal<Vec<Key>>,
+    pub(crate) selected: Signal<Option<Key>>,
+    picker: Signal<bool>,
+    scope: Signal<Option<Scope>>,
+    results: Signal<Vec<WorkspaceFileMatch>>,
+    error: Signal<String>,
+    pending: Signal<bool>,
+    search_epoch: Signal<u64>,
+    open_epoch: Signal<u64>,
+}
+
+impl State {
+    pub(crate) fn new() -> Self {
+        Self::with_docs(signal(BTreeMap::new()))
+    }
+
+    pub(crate) fn for_pane(self) -> Self {
+        Self::with_docs(self.docs)
+    }
+
+    fn with_docs(docs: Signal<BTreeMap<Key, Document>>) -> Self {
+        Self {
+            docs,
+            tabs: signal(Vec::new()),
+            selected: signal(None),
+            picker: signal(false),
+            scope: signal(None),
+            results: signal(Vec::new()),
+            error: signal(String::new()),
+            pending: signal(false),
+            search_epoch: signal(0),
+            open_epoch: signal(0),
+        }
+    }
+
+    pub(crate) fn restore_selection(self, key: Option<Key>) {
+        if let Some(key) = key
+            && self.tabs.with_untracked(|tabs| tabs.contains(&key))
+        {
+            self.selected.set(Some(key));
+        }
+    }
+
+    pub(crate) fn leave_picker(self) {
+        self.picker.set(false);
+        self.scope.set(None);
+        self.search_epoch.update(|epoch| *epoch += 1);
+    }
+}
+
+fn split_number(text: &str) -> Option<(&str, u32)> {
+    let (left, last) = text.rsplit_once(':')?;
+    let value = last.parse::<u32>().ok()?;
+    (value > 0 && !left.is_empty()).then(|| (left, value - 1))
+}
+
+fn parse_location(text: &str) -> (&str, Option<(u32, u32)>) {
+    let text = text.trim();
+    if let Some((prefix, last)) = split_number(text) {
+        if let Some((path, line)) = split_number(prefix) {
+            return (path, Some((line, last)));
+        }
+        return (prefix, Some((last, 0)));
+    }
+    (text, None)
+}
+
+pub(crate) fn command_argument(query: &str) -> Option<&str> {
+    let query = query.trim_start().strip_prefix('>')?.trim_start();
+    let prefix = query.get(..9)?;
+    if !prefix.eq_ignore_ascii_case("open file") {
+        return None;
+    }
+    let tail = &query[9..];
+    if !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let tail = tail.trim();
+    (!tail.is_empty()).then_some(tail)
+}
+
+fn make_scope(host: String, directory: String, label: String) -> Scope {
+    Scope {
+        host,
+        directory,
+        label,
+    }
+}
+
+fn scope_label(ui: Ui, scope: &Scope) -> String {
+    let host = ui
+        .snapshot
+        .with(|s| s.host_display_name(&scope.host).to_owned());
+    if scope.label.is_empty() {
+        host
+    } else {
+        format!("{host} · {}", scope.label)
+    }
+}
+
+fn terminal_scope(ui: Ui, id: &str, use_cwd: bool) -> Option<Scope> {
+    let entry = ui
+        .terminal_entries
+        .with_untracked(|entries| entries.iter().find(|entry| entry.saved.id == id).cloned())?;
+    let context = entry.location.as_ref();
+    let root = (!use_cwd)
+        .then(|| context.and_then(|loc| loc.directory_root.clone()))
+        .flatten();
+    let directory = root
+        .or_else(|| entry.cwd())
+        .or_else(|| entry.saved.agent.as_ref().map(|agent| agent.cwd.clone()))
+        .unwrap_or_default();
+    let label = context
+        .and_then(|loc| loc.branch.clone())
+        .unwrap_or_else(|| directory.clone());
+    Some(make_scope(entry.host_id, directory, label))
+}
+
+fn default_scope(ui: Ui) -> Scope {
+    match ui.page.get_untracked().as_str() {
+        "terminals" | "terminal" => {
+            if let Some(scope) = terminal_scope(ui, &ui.terminal_selection.get_untracked(), false) {
+                return scope;
+            }
+        }
+        "editor" => {
+            if let Some(scope) = ui.files.selected.with(|key| {
+                ui.files.docs.with(|docs| {
+                    key.as_ref()
+                        .and_then(|key| docs.get(key))
+                        .map(|doc| doc.scope.clone())
+                })
+            }) {
+                return scope;
+            }
+        }
+        "card" => {
+            if let Some(scope) = terminal_scope(ui, &ui.card_tab.get_untracked(), false) {
+                return scope;
+            }
+            if let Some(card) = ui.current_card()
+                && let Some(workspace) = card.workspace.as_ref()
+            {
+                let host = ui
+                    .snapshot
+                    .with_untracked(|s| s.card_host(&card.id).to_owned());
+                return make_scope(
+                    host,
+                    workspace.path.clone(),
+                    format!("Card #{}", card.number),
+                );
+            }
+        }
+        "review" => {
+            let directory = ui.review_state.checkout_cwd.get_untracked();
+            if !directory.is_empty() {
+                return make_scope(ui.active_project_host(), directory.clone(), directory);
+            }
+        }
+        _ => {}
+    }
+    ui.current_project().map_or_else(
+        || {
+            let host =
+                crate::backend::resolve_target_host("workspace.file.search", &json!({}), None);
+            make_scope(host, String::new(), String::new())
+        },
+        |project| make_scope(ui.active_project_host(), project.directory, project.name),
+    )
+}
+
+fn scopes(ui: Ui) -> Vec<Scope> {
+    ui.snapshot.with(|snapshot| {
+        let mut by_path = BTreeMap::new();
+        for project in &snapshot.projects {
+            let host = snapshot.project_host(&project.id).to_owned();
+            let path = project.directory.clone();
+            by_path.insert(
+                (host.clone(), path.clone()),
+                make_scope(host, path, project.name.clone()),
+            );
+        }
+        for tree in &snapshot.worktrees {
+            let host = snapshot.project_host(&tree.project_id).to_owned();
+            let path = tree.path.clone();
+            by_path.insert(
+                (host.clone(), path.clone()),
+                make_scope(host, path, tree.branch.clone()),
+            );
+        }
+        for card in &snapshot.cards {
+            if let Some(workspace) = card.workspace.as_ref() {
+                let host = snapshot.card_host(&card.id).to_owned();
+                let path = workspace.path.clone();
+                let label = workspace
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| format!("Card #{}", card.number));
+                by_path.insert((host.clone(), path.clone()), make_scope(host, path, label));
+            }
+        }
+        for host in ui.hosts.get() {
+            by_path.insert(
+                (host.id.clone(), String::new()),
+                make_scope(host.id, String::new(), "Home".into()),
+            );
+        }
+        by_path.into_values().collect()
+    })
+}
+
+pub(crate) fn show_picker(ui: Ui) {
+    crate::utilities::close(ui);
+    ui.files.scope.set(Some(default_scope(ui)));
+    ui.files.picker.set(true);
+    ui.project_picker.set(false);
+    ui.search_query.set(String::new());
+    ui.quick_open.set(true);
+}
+
+pub(crate) fn in_picker(ui: Ui) -> bool {
+    ui.files.picker.get()
+        || ui
+            .search_query
+            .with(|query| command_argument(query).is_some())
+}
+
+fn picker_query(ui: Ui) -> String {
+    let query = ui.search_query.get();
+    command_argument(&query).unwrap_or(&query).to_owned()
+}
+
+pub(crate) fn watch_picker(ui: Ui) {
+    effect(move || {
+        if !ui.quick_open.get() || !in_picker(ui) {
+            ui.files.search_epoch.update(|n| *n += 1);
+            return;
+        }
+        let scope = ui.files.scope.get().unwrap_or_else(|| default_scope(ui));
+        let raw = picker_query(ui);
+        let query = parse_location(&raw).0.to_owned();
+        let epoch = ui.files.search_epoch.get_untracked().wrapping_add(1);
+        ui.files.search_epoch.set(epoch);
+        ui.files.results.set(Vec::new());
+        ui.files.error.set(String::new());
+        ui.files.pending.set(true);
+        set_timeout(Duration::from_millis(100), move || {
+            if ui.files.search_epoch.try_get() != Some(epoch) {
+                return;
+            }
+            ui.spawn(async move {
+                let result = async {
+                    let directory =
+                        if scope.directory.is_empty() && !Path::new(&query).is_absolute() {
+                            let browse = ui
+                                .call_pane_rpc("directory.list", json!({"host_id":scope.host}))
+                                .await?;
+                            browse["path"].as_str().unwrap_or("/").to_owned()
+                        } else if scope.directory.is_empty() {
+                            "/".to_owned()
+                        } else {
+                            scope.directory
+                        };
+                    let value = ui
+                        .call_pane_rpc(
+                            "workspace.file.search",
+                            json!({"host_id":scope.host,"directory":directory,"query":query}),
+                        )
+                        .await?;
+                    Ok::<Vec<WorkspaceFileMatch>, anyhow::Error>(serde_json::from_value(value)?)
+                }
+                .await;
+                if ui.files.search_epoch.try_get() != Some(epoch) {
+                    return;
+                }
+                ui.files.pending.set(false);
+                match result {
+                    Ok(rows) => ui.files.results.set(rows),
+                    Err(error) => ui.files.error.set(error.to_string()),
+                }
+            });
+        });
+    });
+}
+
+pub(crate) fn choices(ui: Ui) -> Vec<SearchChoice> {
+    ui.files.results.with(|items| {
+        items
+            .iter()
+            .map(|item| SearchChoice {
+                id: format!("file:{}", item.path),
+                title: item.label.clone(),
+                detail: String::new(),
+                icon: Icon::Folder,
+                selected: false,
+                attention: 0,
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn picker_footer(ui: Ui) -> impl IntoElement {
+    let options = computed(move || scopes(ui));
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            canban_ui_kit::picker::search_popover(
+                canban_ui_kit::press_target()
+                    .flex_row()
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        label(move || {
+                            let scope = ui.files.scope.get().unwrap_or_else(|| default_scope(ui));
+                            scope_label(ui, &scope)
+                        })
+                        .truncate(),
+                    )
+                    .child(icon(Icon::ChevronDown).w(px(12.)).h(px(12.))),
+                move || {
+                    options.with(|items| {
+                        items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, scope)| {
+                                canban_ui_kit::picker::PickerOption::new(
+                                    i.to_string(),
+                                    scope_label(ui, scope),
+                                )
+                                .detail(scope.directory.clone())
+                            })
+                            .collect()
+                    })
+                },
+                move |id| {
+                    if let Ok(index) = id.parse::<usize>()
+                        && let Some(scope) = options.with(|items| items.get(index).cloned())
+                    {
+                        ui.files.scope.set(Some(scope));
+                    }
+                },
+            )
+            .placeholder("Machine or worktree"),
+        )
+        .child(
+            muted(move || {
+                let error = ui.files.error.get();
+                if !error.is_empty() {
+                    error
+                } else if ui.files.pending.get() {
+                    "Searching…".into()
+                } else if ui.files.results.with(Vec::is_empty) {
+                    "No matching files".into()
+                } else {
+                    String::new()
+                }
+            })
+            .truncate(),
+        )
+}
+
+pub(crate) fn choose(ui: Ui, path: String) {
+    let raw = picker_query(ui);
+    let jump = parse_location(&raw).1;
+    let scope = ui
+        .files
+        .scope
+        .get_untracked()
+        .unwrap_or_else(|| default_scope(ui));
+    ui.files.leave_picker();
+    ui.quick_open.set(false);
+    open(ui, scope, path, jump);
+}
+
+pub(crate) fn open_terminal_link(ui: Ui, terminal_id: &str, link: canban_terminal::FileLink) {
+    let Some(scope) = terminal_scope(ui, terminal_id, true) else {
+        return;
+    };
+    if let Some(hostname) = link.authority.as_deref() {
+        let authority = ui.hosts.with_untracked(|hosts| {
+            hosts
+                .iter()
+                .find(|host| {
+                    host.name.eq_ignore_ascii_case(hostname)
+                        || host.endpoint_label.eq_ignore_ascii_case(hostname)
+                        || host.ssh_target.as_deref().is_some_and(|target| {
+                            target
+                                .rsplit('@')
+                                .next()
+                                .is_some_and(|target| target.eq_ignore_ascii_case(hostname))
+                        })
+                })
+                .map(|host| host.id.clone())
+        });
+        if authority.as_ref().is_some_and(|host| *host != scope.host)
+            || authority.is_none()
+                && scope.host == "local"
+                && std::env::var("HOSTNAME")
+                    .ok()
+                    .is_none_or(|host| !host.eq_ignore_ascii_case(hostname))
+        {
+            ui.notify("File link points to another machine");
+            return;
+        }
+    }
+    ui.focus_pane();
+    let (path, jump) = parse_location(&link.path);
+    open(ui, scope, path.to_owned(), jump);
+}
+
+fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
+    let epoch = ui.files.open_epoch.get_untracked().wrapping_add(1);
+    ui.files.open_epoch.set(epoch);
+    let location = ui.location();
+    ui.spawn(async move {
+        let result = ui
+            .call_pane_rpc(
+                "workspace.file.read",
+                json!({"host_id":scope.host,"directory":scope.directory,"path":path}),
+            )
+            .await
+            .and_then(|value| Ok(serde_json::from_value::<WorkspaceFile>(value)?));
+        if ui.files.open_epoch.try_get() != Some(epoch) || ui.location() != location {
+            return;
+        }
+        let file = match result {
+            Ok(file) => file,
+            Err(error) => {
+                ui.operation_error.set(error.to_string());
+                return;
+            }
+        };
+        let key = Key {
+            host: scope.host.clone(),
+            path: file.path.clone(),
+        };
+        let existing = ui.files.docs.with_untracked(|docs| docs.get(&key).cloned());
+        if let Some(document) = existing {
+            if !document.editing.get_untracked() {
+                document.text.set(file.text.clone());
+                document.baseline.set(file);
+            }
+            document.jump.set(jump);
+        } else {
+            let document = ui.owner.run(|| Document {
+                scope,
+                text: signal(file.text.clone()),
+                baseline: signal(file),
+                editing: signal(false),
+                saving: signal(false),
+                changed: signal(None),
+                disk_view: signal(false),
+                selection: signal(Vec::new()),
+                jump: signal(jump),
+            });
+            ui.files.docs.update(|docs| {
+                docs.insert(key.clone(), document);
+            });
+        }
+        select_tab(ui, key);
+    });
+}
+
+fn select_tab(ui: Ui, key: Key) {
+    if let Some(other) = ui.other_visible_pane()
+        && other.files.tabs.with_untracked(|tabs| tabs.contains(&key))
+        && !ui.files.tabs.with_untracked(|tabs| tabs.contains(&key))
+    {
+        other.focus_pane();
+        select_tab(other, key);
+        return;
+    }
+    ui.files.tabs.update(|tabs| {
+        if !tabs.contains(&key) {
+            tabs.push(key.clone());
+        }
+    });
+    ui.files.selected.set(Some(key));
+    if ui.page.get_untracked() != "editor" {
+        ui.navigate("editor");
+    }
+}
+
+fn remove_tab(ui: Ui, key: &Key) {
+    ui.files.tabs.update(|tabs| {
+        if let Some(index) = tabs.iter().position(|id| id == key) {
+            tabs.remove(index);
+            if ui.files.selected.get_untracked().as_ref() == Some(key) {
+                ui.files
+                    .selected
+                    .set(tabs.get(index.saturating_sub(1)).cloned());
+            }
+        }
+    });
+}
+
+pub(crate) fn transfer_tab(from: Ui, to: Ui, key: &Key) {
+    remove_tab(from, key);
+    select_tab(to, key.clone());
+}
+
+pub(crate) fn merge_tab_lists(from: Ui, to: Ui) {
+    to.files.tabs.update(|tabs| {
+        for key in from.files.tabs.get_untracked() {
+            if !tabs.contains(&key) {
+                tabs.push(key);
+            }
+        }
+    });
+    if to.files.selected.get_untracked().is_none() {
+        to.files.selected.set(from.files.selected.get_untracked());
+    }
+    from.files.tabs.set(Vec::new());
+    from.files.selected.set(None);
+}
+
+fn close_tab(ui: Ui, key: &Key) {
+    if ui
+        .files
+        .docs
+        .with_untracked(|docs| docs.get(key).is_some_and(dirty))
+    {
+        ui.notify("Save the file before closing its tab");
+        return;
+    }
+    remove_tab(ui, key);
+    if ui
+        .other_visible_pane()
+        .is_none_or(|other| !other.files.tabs.with_untracked(|tabs| tabs.contains(key)))
+    {
+        ui.files.docs.update(|docs| {
+            docs.remove(key);
+        });
+    }
+}
+
+fn dirty(doc: &Document) -> bool {
+    doc.baseline
+        .with(|file| doc.text.with(|text| &file.text != text))
+}
+
+fn filename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
+    view()
+        .h_full()
+        .min_w(px(0.))
+        .flex_1()
+        .flex_row()
+        .items_center()
+        .child(
+            scroll()
+                .horizontal()
+                .scrollbar(false)
+                .flex_1()
+                .min_w(px(0.))
+                .child(view().flex_row().h_full().child(dynamic(move || {
+                    let keys = ui.files.tabs.get();
+                    let selected = ui.files.selected.get();
+                    view().flex_row().h_full().children(keys.iter().map(|key| {
+                        let name = filename(&key.path);
+                        let title = if keys
+                            .iter()
+                            .filter(|other| filename(&other.path) == name)
+                            .count()
+                            > 1
+                        {
+                            let host = ui
+                                .snapshot
+                                .with(|s| s.host_display_name(&key.host).to_owned());
+                            format!("{name} · {host}")
+                        } else {
+                            name.to_owned()
+                        };
+                        let key_select = key.clone();
+                        let key_close = key.clone();
+                        let key_dirty = key.clone();
+                        let active = selected.as_ref() == Some(key);
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .h_full()
+                            .bg(if active { SELECTED } else { CLEAR })
+                            .child(crate::panes::draggable(
+                                ui,
+                                view()
+                                    .focusable(true)
+                                    .cursor_pointer()
+                                    .window_drag(false)
+                                    .px_2()
+                                    .h_full()
+                                    .justify_center()
+                                    .role(AccessibilityRole::Tab)
+                                    .accessibility_state(move || nsh_core::AccessibilityState {
+                                        selected: active,
+                                        ..Default::default()
+                                    })
+                                    .child(label(move || {
+                                        if ui
+                                            .files
+                                            .docs
+                                            .with(|docs| docs.get(&key_dirty).is_some_and(dirty))
+                                        {
+                                            format!("• {title}")
+                                        } else {
+                                            title.clone()
+                                        }
+                                    }))
+                                    .on_press(move || select_tab(ui, key_select.clone())),
+                                crate::panes::Tab::File(key.clone()),
+                            ))
+                            .child(chrome_button(
+                                Icon::Close,
+                                format!("Close {name}"),
+                                move |_| close_tab(ui, &key_close),
+                            ))
+                    }))
+                }))),
+        )
+        .child(chrome_button(Icon::Plus, "Open File", move |_| {
+            show_picker(ui)
+        }))
+}
+
+fn save(ui: Ui, key: Key, doc: Document) {
+    if doc.saving.get_untracked() || !dirty(&doc) || doc.disk_view.get_untracked() {
+        return;
+    }
+    let text = doc.text.get_untracked();
+    let revision = doc.baseline.with_untracked(|file| file.revision.clone());
+    doc.saving.set(true);
+    ui.spawn(async move {
+        let result = ui
+            .call_pane_rpc(
+                "workspace.file.save",
+                json!({
+                    "host_id": key.host, "path": key.path, "revision": revision, "text": text,
+                }),
+            )
+            .await
+            .and_then(|value| Ok(serde_json::from_value::<WorkspaceFileSave>(value)?));
+        doc.saving.set(false);
+        match result {
+            Ok(WorkspaceFileSave::Saved { revision }) => {
+                doc.baseline.set(WorkspaceFile {
+                    path: key.path,
+                    text,
+                    revision,
+                });
+                doc.changed.set(None);
+                ui.notify("File saved");
+            }
+            Ok(WorkspaceFileSave::Changed { file }) => doc.changed.set(Some(file)),
+            Err(error) => ui.operation_error.set(error.to_string()),
+        }
+    });
+}
+
+fn language(path: &str) -> Option<String> {
+    let ext = Path::new(path).extension()?.to_str()?;
+    Some(
+        match ext {
+            "rs" => "rust",
+            "py" => "python",
+            "js" | "jsx" => "javascript",
+            "ts" | "tsx" => "typescript",
+            "md" => "markdown",
+            "yml" => "yaml",
+            "sh" | "bash" | "zsh" => "bash",
+            other => other,
+        }
+        .to_owned(),
+    )
+}
+
+fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
+    let editor = component_ref::<Editor>();
+    let edit_doc = doc.clone();
+    let value_doc = doc.clone();
+    let snapshot_doc = doc.clone();
+    let jump = doc.jump;
+    let selection = doc.selection;
+    let text = doc.text;
+    effect(move || {
+        let request = jump.get();
+        ui.spawn(async move {
+            next_frame().await;
+            let Some(api) = editor.api::<EditorApi>() else {
+                return;
+            };
+            if let Some((line, column)) = request {
+                let max =
+                    text.with_untracked(|value| value.split('\n').count().saturating_sub(1) as u32);
+                let at = EditorPosition::new(line.min(max), column);
+                api.set_selections(vec![EditorSelection::caret(at)]);
+                api.reveal_position(at, true);
+                jump.set(None);
+            } else if !selection.with_untracked(Vec::is_empty) {
+                api.set_selections(selection.get_untracked());
+            }
+        });
+    });
+    let save_doc = doc.clone();
+    let save_key = key.clone();
+    effect(move || {
+        if ui.pane_is_active() && save_doc.editing.get() && !ui.quick_open.get() {
+            let doc = save_doc.clone();
+            let key = save_key.clone();
+            on_key_with(
+                "mod+s",
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| save(ui, key.clone(), doc.clone()),
+            );
+        }
+    });
+    let name = scope_label(ui, &doc.scope);
+    let bar_doc = doc.clone();
+    let buttons_doc = doc.clone();
+    let reload_doc = doc.clone();
+    let save_button_doc = doc.clone();
+    let save_button_key = key.clone();
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .h(px(35.))
+                .border_b_1()
+                .border_color(BORDER)
+                .child(
+                    muted(format!("{name} · {}", key.path))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                )
+                .child(dynamic(move || {
+                    let save_doc = save_button_doc.clone();
+                    let edit_doc = buttons_doc.clone();
+                    let key = save_button_key.clone();
+                    if save_doc.editing.get() {
+                        action(
+                            if save_doc.saving.get() {
+                                "Saving…"
+                            } else {
+                                "Save"
+                            },
+                            Variant::Quiet,
+                            move |_| save(ui, key.clone(), save_doc.clone()),
+                        )
+                        .into_element()
+                    } else {
+                        action("Edit", Variant::Quiet, move |_| {
+                            edit_doc.editing.set(true);
+                            if let Some(api) = editor.api::<EditorApi>() {
+                                api.focus();
+                            }
+                        })
+                        .into_element()
+                    }
+                })),
+        )
+        .child(when(
+            move || bar_doc.changed.get().is_some(),
+            move || {
+                let doc = reload_doc.clone();
+                let disk = doc.disk_view;
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .child(label("File changed on disk").flex_1())
+                    .child(dynamic(move || {
+                        action(
+                            if disk.get() {
+                                "View Draft"
+                            } else {
+                                "View Disk Version"
+                            },
+                            Variant::Quiet,
+                            move |_| disk.update(|show| *show = !*show),
+                        )
+                    }))
+                    .child(action("Reload from Disk", Variant::Quiet, move |_| {
+                        if let Some(file) = doc.changed.get_untracked() {
+                            doc.text.set(file.text.clone());
+                            doc.baseline.set(file);
+                            doc.changed.set(None);
+                            disk.set(false);
+                        }
+                    }))
+            },
+        ))
+        .child(
+            nsh_base::editor()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .component_ref(&editor)
+                .accessibility_label("Source file")
+                .font_family(MONO_FONT)
+                .language(language(&key.path).map(SharedString::from))
+                .line_numbers(true)
+                .highlighting(true)
+                .active_line(true)
+                .read_only(move || !edit_doc.editing.get() || edit_doc.disk_view.get())
+                .value(move || {
+                    if value_doc.disk_view.get() {
+                        return value_doc
+                            .changed
+                            .with(|file| file.as_ref().map(|file| file.text.clone().into()));
+                    }
+                    Some(value_doc.text.get().into())
+                })
+                .on_change(move |value: &SharedString| {
+                    if !snapshot_doc.disk_view.get_untracked() {
+                        snapshot_doc.text.set(value.to_string());
+                    }
+                })
+                .on_selection_change(move |selections: &Vec<EditorSelection>| {
+                    selection.set(selections.clone())
+                }),
+        )
+}
+
+pub(crate) fn screen(ui: Ui) -> impl IntoElement {
+    dynamic(move || {
+        let key = ui.files.selected.get();
+        let Some((key, document)) = key.and_then(|key| {
+            ui.files
+                .docs
+                .with(|docs| docs.get(&key).cloned())
+                .map(|doc| (key, doc))
+        }) else {
+            return view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(action("Open File…", Variant::Quiet, move |_| {
+                    show_picker(ui)
+                }))
+                .into_element();
+        };
+        source_editor(ui, key, document).into_element()
+    })
+}

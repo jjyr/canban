@@ -89,7 +89,7 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
     let target = computed(move || {
         // Keep the retained Terminals shell free of an active native PTY viewer when off-page
         // so the Card split can own the sole active viewer without double-attaching.
-        if !in_terminals.get() {
+        if !in_terminals.get() || !ui.is_pane_visible() {
             return None;
         }
         let id = selected_id.get();
@@ -99,6 +99,9 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
         ui.terminal_entries
             .with(|rows| rows.iter().find(|e| e.saved.id == id).cloned())
             .and_then(|e| {
+                if ui.terminal_in_other_pane(&e.saved.id) {
+                    return None;
+                }
                 let b = e.binding()?;
                 Some((
                     b["id"].as_str().unwrap_or("").to_owned(),
@@ -186,7 +189,8 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
         };
         let focus_req = move || canban_terminal::FocusRequest {
             ticket: ui.terminal_focus.get(),
-            enabled: has_live_target.get()
+            enabled: ui.pane_is_active()
+                && has_live_target.get()
                 && !ui.quick_open.get()
                 && ui.utility_popup.get().is_empty()
                 && !ui.native_modal.get()
@@ -299,6 +303,12 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
                 focus_req,
             )
             .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+            .on_focus(move || ui.focus_pane())
+            .on_file_link(move |link| {
+                if let Some((id, _, _)) = binding_key.get_untracked() {
+                    crate::files::open_terminal_link(ui, &id, link);
+                }
+            })
             .read_only(move || target.with(|t| t.as_ref().is_none_or(|(_, _, _, ro, _, _)| *ro)))
             .input_status(status_fn)
             .notice_status(notice_fn)

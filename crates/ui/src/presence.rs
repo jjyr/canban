@@ -22,13 +22,13 @@ fn client_id() -> &'static str {
     ID.get_or_init(canban_types::uuid_v4).as_str()
 }
 
-fn active_target_slot() -> &'static Mutex<Option<PresenceTarget>> {
-    static TARGET: OnceLock<Mutex<Option<PresenceTarget>>> = OnceLock::new();
+fn active_target_slot() -> &'static Mutex<[Option<PresenceTarget>; 2]> {
+    static TARGET: OnceLock<Mutex<[Option<PresenceTarget>; 2]>> = OnceLock::new();
     TARGET.get_or_init(Default::default)
 }
 
-fn last_sent_slot() -> &'static Mutex<Option<PresenceTarget>> {
-    static SENT: OnceLock<Mutex<Option<PresenceTarget>>> = OnceLock::new();
+fn last_sent_slot() -> &'static Mutex<[Option<PresenceTarget>; 2]> {
+    static SENT: OnceLock<Mutex<[Option<PresenceTarget>; 2]>> = OnceLock::new();
     SENT.get_or_init(Default::default)
 }
 
@@ -90,12 +90,12 @@ pub fn resolve_presence(
     }
 }
 
-fn send_presence(host_id: &str, card_id: Option<&str>, terminal_id: Option<&str>) {
+fn send_presence(pane: usize, host_id: &str, card_id: Option<&str>, terminal_id: Option<&str>) {
     if !crate::backend::is_connected() {
         return;
     }
     let mut payload = json!({
-        "client_id": client_id(),
+        "client_id": format!("{}:{pane}", client_id()),
         "host_id": host_id,
         "card_id": card_id,
         "terminal_id": terminal_id,
@@ -127,17 +127,24 @@ fn flush_presence_sync(heartbeat: bool) {
     if !heartbeat && prev == desired {
         return;
     }
-    if let Some(old) = &prev
-        && desired.as_ref().is_none_or(|d| d.host_id != old.host_id)
-    {
-        send_presence(&old.host_id, None, None);
-    }
-    if let Some(next) = &desired {
-        send_presence(
-            &next.host_id,
-            next.card_id.as_deref(),
-            next.terminal_id.as_deref(),
-        );
+    for (pane, (old, next)) in prev.iter().zip(&desired).enumerate() {
+        if let Some(old) = old
+            && next
+                .as_ref()
+                .is_none_or(|target| target.host_id != old.host_id)
+        {
+            send_presence(pane, &old.host_id, None, None);
+        }
+        if let Some(next) = next
+            && (heartbeat || Some(next) != old.as_ref())
+        {
+            send_presence(
+                pane,
+                &next.host_id,
+                next.card_id.as_deref(),
+                next.terminal_id.as_deref(),
+            );
+        }
     }
     *last_sent_slot().lock().unwrap_or_else(|e| e.into_inner()) = desired;
 }
@@ -163,30 +170,27 @@ pub fn init(ui: Ui) {
             .unwrap_or_else(|e| e.into_inner()) = next;
     });
     let current_target = computed(move || {
-        if !ui.snapshot_ready.get() {
-            return None;
+        if !ui.snapshot_ready.get() || lifecycle() != Lifecycle::Active {
+            return [None, None];
         }
-        let page = ui.page.get();
-        let card = ui.card.get();
-        let card_terminal_open = ui.card_terminal_open.get();
-        let card_tab = ui.card_tab.get();
-        let terminal_selection = ui.terminal_selection.get();
-        let narrow = ui.narrow.get();
-        let terminal_sidebar = ui.terminal_sidebar.get();
-        let active_window = lifecycle() == Lifecycle::Active;
-        ui.snapshot.with_untracked(|s| {
-            resolve_presence(
-                s,
-                &page,
-                &card,
-                card_terminal_open,
-                &card_tab,
-                &terminal_selection,
-                narrow,
-                terminal_sidebar,
-                active_window,
-            )
-        })
+        let target = |pane: Ui| {
+            if !pane.is_pane_visible() {
+                return None;
+            }
+            let page = pane.page.get();
+            let card = pane.card.get();
+            let card_open = pane.card_terminal_open.get();
+            let card_tab = pane.card_tab.get();
+            let terminal = pane.terminal_selection.get();
+            let narrow = pane.narrow.get();
+            let sidebar = pane.terminal_sidebar.get();
+            pane.snapshot.with_untracked(|s| {
+                resolve_presence(
+                    s, &page, &card, card_open, &card_tab, &terminal, narrow, sidebar, true,
+                )
+            })
+        };
+        [target(ui), ui.other_visible_pane().and_then(target)]
     });
 
     effect(move || {
@@ -216,7 +220,8 @@ pub fn init(ui: Ui) {
         let has_target = active_target_slot()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some();
+            .iter()
+            .any(Option::is_some);
         if has_target {
             ui.spawn(async move {
                 let _ = blocking(move || flush_presence_sync(true)).await;
@@ -229,7 +234,7 @@ pub fn init(ui: Ui) {
 pub(crate) fn clear_blocking() {
     *active_target_slot()
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+        .unwrap_or_else(|e| e.into_inner()) = [None, None];
     flush_presence_sync(false);
 }
 

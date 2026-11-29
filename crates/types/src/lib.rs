@@ -4,6 +4,7 @@ mod clock;
 mod env;
 mod failpoints;
 mod id_gen;
+mod workspace_files;
 pub use activity::*;
 pub use board_filter::BoardFilter;
 pub use clock::*;
@@ -13,6 +14,7 @@ pub use id_gen::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+pub use workspace_files::*;
 
 pub fn id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()

@@ -193,6 +193,7 @@ mod tests {
     fn location(page: &str) -> Location {
         Location {
             new_draft: String::new(),
+            file: None,
             page: page.into(),
             project: "project".into(),
             card: "card".into(),

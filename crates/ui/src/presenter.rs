@@ -98,6 +98,8 @@ pub struct Location {
     pub card_tab: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<crate::review::RepositoryLocation>,
+    #[serde(default)]
+    pub(crate) file: Option<crate::files::Key>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,6 +114,9 @@ pub(crate) enum RefreshPending {
 pub struct Ui {
     /// Commands outlive transient buttons/lists, but end with the window.
     pub owner: Owner,
+    pub(crate) panes: crate::panes::Panes,
+    pub(crate) pane_side: crate::panes::Side,
+    pub(crate) files: crate::files::State,
     pub(crate) rpc_dispatcher: Stored<Option<WindowRpc>>,
     pub github: crate::github::Browser,
     pub inbox: crate::inbox::State,
@@ -616,6 +621,15 @@ impl Ui {
         }
     }
 
+    pub(crate) async fn call_pane_rpc(
+        self,
+        method: &'static str,
+        params: Value,
+    ) -> anyhow::Result<Value> {
+        self.call_in_window(method, params, self.project.get_untracked())
+            .await
+    }
+
     /// Mount with an explicit clock and a fixed UTC Inbox day.
     pub fn with_clock(now_ms: impl Fn() -> u64 + 'static) -> Self {
         Self::with_clock_and_offset(now_ms, |_| 0)
@@ -693,6 +707,9 @@ impl Ui {
         });
         Self {
             owner: Owner::current(),
+            panes: crate::panes::Panes::new(),
+            pane_side: crate::panes::Side::Left,
+            files: crate::files::State::new(),
             rpc_dispatcher: stored(None),
             github: crate::github::Browser::new(),
             inbox,
@@ -869,6 +886,90 @@ impl Ui {
             discovery_loading: signal(false),
         }
     }
+
+    /// Give the second pane its own navigation, selection and presentation.
+    /// Snapshot, shared caches, command receipts and the backend stay window-owned.
+    pub(crate) fn make_right_pane(self) -> Self {
+        let project = signal(String::new());
+        let card = signal(String::new());
+        let snapshot = self.snapshot;
+        Self {
+            pane_side: crate::panes::Side::Right,
+            files: self.files.for_pane(),
+            project,
+            card,
+            active_card: computed(move || {
+                let id = card.get();
+                snapshot.with(|s| s.cards.iter().find(|c| c.id == id).cloned())
+            }),
+            active_project: computed(move || {
+                let id = project.get();
+                snapshot.with(|s| s.projects.iter().find(|p| p.id == id).cloned())
+            }),
+            github: crate::github::Browser::new(),
+            insights: crate::insights::State::new(),
+            schedules: crate::schedules::State::new(),
+            workflows: crate::workflows::State::new(),
+            review_state: crate::review::State::new(),
+            page: signal("board".into()),
+            history: signal(Default::default()),
+            new_draft: signal(String::new()),
+            card_target: signal(String::new()),
+            card_submit: signal(0),
+            comment_submit: signal(0),
+            task_submit: signal(0),
+            editor_focus: signal(0),
+            terminal_selection: signal(String::new()),
+            terminal_tabs: signal(Vec::new()),
+            terminal_details: signal(false),
+            terminal_focus: signal(0),
+            terminal_rename: signal(None),
+            terminal_close_confirm: signal(None),
+            terminal_sidebar: signal(false),
+            terminal_folds: signal(BTreeSet::new()),
+            terminal_width: signal(230.),
+            terminal_pending_open: signal(None),
+            terminal_card_context: signal(String::new()),
+            card_standalone: signal(false),
+            card_tab: signal(String::new()),
+            card_event: signal(None),
+            editing_comment: signal(None),
+            deleting_comment: signal(None),
+            request: signal(String::new()),
+            quick_open: signal(false),
+            project_picker: signal(false),
+            search_query: signal(String::new()),
+            archive_query: signal(String::new()),
+            archive_folds: signal(BTreeSet::new()),
+            settings_section: signal(String::new()),
+            settings_host: signal("local".into()),
+            output: signal(String::new()),
+            output_observed_at: signal(None),
+            output_request: signal(0),
+            review: signal(None),
+            review_request: signal(0),
+            quick_merge: signal(None),
+            resolve_confirm: signal(None),
+            scrolls: stored(BTreeMap::new()),
+            window_size: signal((0., 0.)),
+            narrow: signal(false),
+            expanded: signal(false),
+            focused_card: signal(false),
+            board_width: signal(700.),
+            focus_width: signal(420.),
+            card_terminal_open: signal(false),
+            card_terminal_width: signal(520.),
+            card_terminal_focused: signal(false),
+            profiles: signal(self.profiles.get_untracked()),
+            all_profiles: signal(self.all_profiles.get_untracked()),
+            default_agent: signal(self.default_agent.get_untracked()),
+            max_agents: signal(self.max_agents.get_untracked()),
+            idle_minutes: signal(self.idle_minutes.get_untracked()),
+            terminal_env_mode: signal(self.terminal_env_mode.get_untracked()),
+            onboarded: signal(self.onboarded.get_untracked()),
+            ..self
+        }
+    }
     pub fn location(self) -> Location {
         Location {
             new_draft: if self.page.get_untracked() == "new-card" {
@@ -877,6 +978,9 @@ impl Ui {
                 String::new()
             },
             page: self.page.get_untracked(),
+            file: (self.page.get_untracked() == "editor")
+                .then(|| self.files.selected.get_untracked())
+                .flatten(),
             project: self.project.get_untracked(),
             card: self.card.get_untracked(),
             request: self.request.get_untracked(),
@@ -950,6 +1054,10 @@ impl Ui {
             }
             return;
         }
+        if self.activate_terminal_owner(&conversation) {
+            return;
+        }
+        self.claim_terminal(&conversation);
         if let Some(card) = &entry.card {
             self.terminal_recent.with(|recent| {
                 recent.insert(card.id.clone(), conversation.clone());
@@ -992,6 +1100,7 @@ impl Ui {
         self.card_standalone.set(true);
     }
     pub fn show_search(self, projects: bool) {
+        self.files.leave_picker();
         self.utility_popup.set(String::new());
         self.agent_popover.close();
         self.search_query.set(String::new());

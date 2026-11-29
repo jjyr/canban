@@ -9,7 +9,7 @@ use crate::{
 };
 use canban_types::Config;
 use nsh_platform_macos::{
-    Components, NativeComponent,
+    ComponentContext, Components, NativeComponent,
     objc2::{MainThreadMarker, rc::Retained},
     objc2_app_kit::NSView,
 };
@@ -106,6 +106,7 @@ pub struct CbCallbacks {
     pub copy_text: extern "C" fn(*mut c_void, *mut usize) -> *const u8,
     pub has_selection: extern "C" fn(*mut c_void) -> bool,
     pub link_at: extern "C" fn(*mut c_void, f64, f64) -> CbLinkSpan,
+    pub open_file_link: extern "C" fn(*mut c_void) -> bool,
     pub focus: extern "C" fn(*mut c_void, bool),
     pub clear_screen: extern "C" fn(*mut c_void),
     pub accessibility_text: extern "C" fn(*mut c_void, *mut usize) -> *const u8,
@@ -255,6 +256,8 @@ struct Host {
     notice_status: String,
     font_family: Option<String>,
     font_size: f64,
+    context: Option<ComponentContext>,
+    file_links: bool,
 }
 
 impl Host {
@@ -270,6 +273,8 @@ impl Host {
         }
         Self {
             state: Arc::new(Mutex::new(initial_state)),
+            context: None,
+            file_links: false,
             size_cv: Arc::new(Condvar::new()),
             wake: Arc::new(WakeHub::new()),
             input: None,
@@ -793,7 +798,7 @@ extern "C" fn cb_link_at(host_ptr: *mut c_void, x_px: f64, y_px: f64) -> CbLinkS
     let host = unsafe { &mut *(host_ptr as *mut Host) };
     let found = input::link_at_px(&host.state, x_px, y_px);
     match found {
-        Some(link) => {
+        Some(link) if host.file_links || !link.uri.starts_with("canban-path:") => {
             host.link_scratch = link.uri;
             CbLinkSpan {
                 found: 1,
@@ -804,13 +809,28 @@ extern "C" fn cb_link_at(host_ptr: *mut c_void, x_px: f64, y_px: f64) -> CbLinkS
                 uri_len: host.link_scratch.len(),
             }
         }
-        None => CbLinkSpan::default(),
+        _ => CbLinkSpan::default(),
     }
+}
+
+extern "C" fn cb_open_file_link(host_ptr: *mut c_void) -> bool {
+    let host = unsafe { &*(host_ptr as *const Host) };
+    if host.file_links
+        && crate::view::file_link(&host.link_scratch).is_some()
+        && let Some(context) = &host.context
+    {
+        context.emit("fileLink", json!(host.link_scratch));
+        return true;
+    }
+    false
 }
 
 extern "C" fn cb_focus(host_ptr: *mut c_void, focused: bool) {
     let host = unsafe { &mut *(host_ptr as *mut Host) };
     input::apply_focus(&host.state, host.input.as_ref(), host.read_only, focused);
+    if focused && let Some(context) = &host.context {
+        context.emit("terminalFocus", Value::Null);
+    }
 }
 
 extern "C" fn cb_clear_screen(host_ptr: *mut c_void) {
@@ -922,6 +942,7 @@ fn callbacks() -> CbCallbacks {
         copy_text: cb_copy_text,
         has_selection: cb_has_selection,
         link_at: cb_link_at,
+        open_file_link: cb_open_file_link,
         focus: cb_focus,
         clear_screen: cb_clear_screen,
         accessibility_text: cb_accessibility_text,
@@ -957,6 +978,9 @@ impl NativeComponent for Terminal {
 
     fn set_prop(&mut self, name: &str, value: Option<&nsh_core::JsonValue>) {
         let view_ptr = Retained::as_ptr(&self.view) as *mut c_void;
+        if name == "file_links" {
+            self.host.file_links = value.and_then(Value::as_bool).unwrap_or(false);
+        }
         if name == "ui_command_keys"
             && let Some(value) = value
             && let Ok(data) = CString::new(value.to_string())
@@ -1073,7 +1097,14 @@ impl Drop for Terminal {
 }
 
 pub fn register(components: &Components) {
-    components.register("canban/terminal", Rc::new(|_| Box::new(Terminal::new())));
+    components.register(
+        "canban/terminal",
+        Rc::new(|context| {
+            let mut terminal = Terminal::new();
+            terminal.host.context = Some(context);
+            Box::new(terminal)
+        }),
+    );
 }
 
 #[cfg(test)]

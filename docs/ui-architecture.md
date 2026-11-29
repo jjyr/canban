@@ -64,6 +64,23 @@ Board is the management center. Global cross-Project execution and human interve
 - **Single active native PTY attachment:** A Herdr PTY stream may be mounted in at most one active `canban/terminal` viewer at any time (either inside the Card's side-by-side split on the Card workspace or inside `Terminals`, never double-mounted simultaneously). Hiding the Card Terminal pane or navigating away detaches only the UI viewer without terminating the underlying PTY; explicit focus ownership keeps Card Markdown editing (`composer` / `task`) separate from embedded PTY key capture.
 - Preserve drafts, selected context, scroll and focus across navigation and background refresh. Do not remount a native Terminal because unrelated metadata changed. Async results must remain fenced to the resource/binding and current generation.
 
+## Desktop workspace panes
+
+The desktop can show two workspaces with one navigation rail. Each pane owns
+its navigation history, Project selection, and displayed tabs. The navigation
+rail and Quick Open use the focused pane. **Open in Other Pane…** opens the same
+Quick Open picker for the other pane. The workspace divider is resizable.
+
+Drag a Terminal or Editor tab onto the other pane to transfer it. Drag to the
+right edge in a single pane to create a split. Transfers preserve the PTY or file
+document. A compact window shows the focused pane and exposes a pane switch.
+
+**Open File…** in Quick Open searches the selected machine and worktree. A query
+such as `>Open File src/main.rs:42:3` passes the path and position directly.
+File links use the emitting Terminal's machine. The Editor loads UTF-8 source
+files on demand, and explicit saves include the last-read revision. If the disk
+version changed, the draft remains open and the disk version can be inspected.
+
 ## NSH reuse boundary
 
 The original NSH research inspected revision b7a69186d3c20a59690f2ac834dc527bee7f8438; this is a historical source reference, not the current dependency pin. See [implementation](implementation.md) and Cargo.lock for the shipped revision. Its [component documentation](https://github.com/longbridge/nsh/blob/b7a69186d3c20a59690f2ac834dc527bee7f8438/docs/dev/components.md) explicitly separates nsh-base behavior from the app-owned styled layer. Base controls handle behavior/focus/keyboard/accessibility and accept application styling; they are generally unstyled, with documented reading/editor/diff exceptions. Rust apps have direct builders. Canban needs its own consistent visual layer rather than assuming NSH supplies a finished product design system.

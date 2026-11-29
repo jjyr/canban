@@ -20,9 +20,9 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                 "Quick Open · {}",
                 crate::commands::shortcuts::QUICK_OPEN_DISPLAY
             ),
-            move || ui.quick_open.get() && !ui.project_picker.get(),
+            move || ui.focused_pane().quick_open.get() && !ui.focused_pane().project_picker.get(),
             || 0,
-            move |_| ui.show_search(false),
+            move |_| ui.focused_pane().show_search(false),
         ));
     let inbox_count = computed(move || {
         ui.daily_inbox
@@ -32,16 +32,16 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
         .child(icon_action(
             Icon::Inbox,
             "Inbox · Today".into(),
-            move || ui.page.get() == "inbox",
+            move || ui.focused_pane().page.get() == "inbox",
             move || inbox_count.get(),
-            move |_| ui.navigate("inbox"),
+            move |_| ui.focused_pane().navigate("inbox"),
         ))
         .child(icon_action(
             Icon::Board,
             "Board".into(),
             move || {
                 matches!(
-                    ui.page.get().as_str(),
+                    ui.focused_pane().page.get().as_str(),
                     "board"
                         | "card"
                         | "new-project"
@@ -53,7 +53,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                 )
             },
             || 0,
-            move |_| ui.open_board(),
+            move |_| ui.focused_pane().open_board(),
         ));
     let terminal_attention = computed(move || {
         ui.closing_terminals.with(|closing| {
@@ -72,41 +72,48 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
         .child(icon_action(
             Icon::Terminal,
             "Terminals".into(),
-            move || ui.page.get() == "terminals",
+            move || ui.focused_pane().page.get() == "terminals",
             move || terminal_attention.get(),
-            move |_| ui.navigate("terminals"),
+            move |_| ui.focused_pane().navigate("terminals"),
         ))
         .child(icon_action(
             Icon::Compare,
             "Git".into(),
-            move || ui.page.get() == "review",
+            move || ui.focused_pane().page.get() == "review",
             move || crate::review::rail_pending_comment_count(ui),
-            move |_| crate::review::open_compare(ui),
+            move |_| crate::review::open_compare(ui.focused_pane()),
+        ))
+        .child(icon_action(
+            Icon::Edit,
+            "Editor".into(),
+            move || ui.focused_pane().page.get() == "editor",
+            || 0,
+            move |_| ui.focused_pane().navigate("editor"),
         ));
     rail.child(icon_action(
         Icon::Clock,
         "Schedules".into(),
-        move || ui.page.get() == "schedules",
+        move || ui.focused_pane().page.get() == "schedules",
         move || crate::schedules::attention_count(ui),
-        move |_| crate::schedules::open(ui, None, None),
+        move |_| crate::schedules::open(ui.focused_pane(), None, None),
     ))
     .child(icon_action(
         Icon::Insights,
         "Insights".into(),
-        move || ui.page.get() == "insights",
+        move || ui.focused_pane().page.get() == "insights",
         || 0,
-        move |_| ui.navigate("insights"),
+        move |_| ui.focused_pane().navigate("insights"),
     ))
     .child(view().flex_1())
     .child(crate::updates::rail(ui))
     .child(icon_action(
         Icon::Settings,
         "Settings".into(),
-        move || ui.page.get() == "settings",
+        move || ui.focused_pane().page.get() == "settings",
         || 0,
         move |_| {
             crate::utilities::close(ui);
-            ui.navigate("settings");
+            ui.focused_pane().navigate("settings");
         },
     ))
 }

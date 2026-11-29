@@ -270,6 +270,9 @@ impl AppServer {
                 }))
             }
             "directory.list" => self.browse_directory(p),
+            "workspace.file.search" => self.workspace_file_search(p),
+            "workspace.file.read" => self.workspace_file_read(p),
+            "workspace.file.save" => self.workspace_file_save(p),
             "project.update" => self.update_project(p),
             "project.agents" => self.update_project_agents(p),
             "agent.catalog" => self.agent_catalog(p),

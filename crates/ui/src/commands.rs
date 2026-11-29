@@ -138,6 +138,38 @@ pub const CATALOG: &[Command] = &[
         keywords: "search jump",
     },
     Command {
+        id: "open-file",
+        title: "Open File…",
+        key: "",
+        display: "",
+        context: "Global",
+        keywords: "file editor path code remote",
+    },
+    Command {
+        id: "open-editor",
+        title: "Show Editor",
+        key: "",
+        display: "",
+        context: "Global",
+        keywords: "files source tabs",
+    },
+    Command {
+        id: "open-other-pane",
+        title: "Open in Other Pane…",
+        key: "",
+        display: "",
+        context: "Global",
+        keywords: "split right left side navigation",
+    },
+    Command {
+        id: "close-pane",
+        title: "Close Split Pane",
+        key: "",
+        display: "",
+        context: "Global",
+        keywords: "split right single pane",
+    },
+    Command {
         id: "shortcuts",
         title: "Commands & Shortcuts",
         key: shortcuts::COMMANDS_KEY,
@@ -720,6 +752,30 @@ pub fn execute(ui: Ui, id: &str) {
         ui.quick_open.set(false);
         crate::overview::toggle(ui);
         return;
+    }
+    match id {
+        "open-file" => {
+            crate::files::show_picker(ui);
+            return;
+        }
+        "open-editor" => {
+            ui.quick_open.set(false);
+            ui.navigate("editor");
+            return;
+        }
+        "open-other-pane" => {
+            ui.quick_open.set(false);
+            if let Some(other) = ui.open_other_pane() {
+                other.show_search(false);
+            }
+            return;
+        }
+        "close-pane" => {
+            ui.quick_open.set(false);
+            crate::panes::close(ui);
+            return;
+        }
+        _ => {}
     }
     crate::utilities::close(ui);
     ui.quick_open.set(false);
@@ -1616,11 +1672,12 @@ pub fn execute(ui: Ui, id: &str) {
     }
 }
 
-pub fn bindings(ui: Ui) {
-    crate::navigation::watch(ui);
-    crate::terminals::watch(ui);
+pub(crate) fn pane_bindings(ui: Ui) {
     effect(move || {
-        if ui.page.get() == "new-card" && !ui.quick_open.get() && ui.utility_popup.get().is_empty()
+        if ui.pane_is_active()
+            && ui.page.get() == "new-card"
+            && !ui.quick_open.get()
+            && ui.utility_popup.get().is_empty()
         {
             on_key_with(
                 CREATE_CARD.key,
@@ -1635,7 +1692,8 @@ pub fn bindings(ui: Ui) {
         }
     });
     effect(move || {
-        if ui.page.get() == "card"
+        if ui.pane_is_active()
+            && ui.page.get() == "card"
             && !ui.card.get().is_empty()
             && !ui.quick_open.get()
             && ui.utility_popup.get().is_empty()
@@ -1651,6 +1709,12 @@ pub fn bindings(ui: Ui) {
             );
         }
     });
+}
+
+pub fn bindings(ui: Ui) {
+    crate::navigation::watch(ui);
+    crate::terminals::watch(ui);
+    pane_bindings(ui);
     for command in CATALOG
         .iter()
         .filter(|c| c.context == "Global" && !c.key.is_empty())
@@ -1662,6 +1726,7 @@ pub fn bindings(ui: Ui) {
                 ..Default::default()
             },
             move |_| {
+                let ui = ui.focused_pane();
                 if command.id == "new-terminal"
                     && (ui.quick_open.get_untracked()
                         || !ui.utility_popup.get_untracked().is_empty()
@@ -1698,7 +1763,7 @@ pub fn bindings(ui: Ui) {
                     when,
                     ..Default::default()
                 },
-                move |_| execute(ui, id),
+                move |_| execute(ui.focused_pane(), id),
             );
         }
     }
@@ -1721,6 +1786,7 @@ pub fn bindings(ui: Ui) {
                 && ui.project_archive_confirm.get_untracked().is_none()
                 && ui.project_restore_modal.get_untracked().is_none()
             {
+                ui.files.leave_picker();
                 ui.project_picker.set(false);
                 ui.search_query.set(">".into());
                 ui.quick_open.set(true);

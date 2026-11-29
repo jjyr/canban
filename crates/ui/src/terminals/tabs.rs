@@ -47,7 +47,7 @@ pub fn context_updates(ui: Ui) {
     });
     let window = current_window();
     effect(move || {
-        if !matches!(ui.page.get().as_str(), "terminals" | "terminal") {
+        if !ui.pane_is_active() || !matches!(ui.page.get().as_str(), "terminals" | "terminal") {
             return;
         }
         let mut attributes = nsh_core::desktop::WindowAttributes::default();
@@ -276,7 +276,11 @@ fn tab(ui: Ui, e: Entry, max_tab_w: Memo<f32>, show_card_number: bool) -> impl I
             .border_r_1()
             .border_color(BORDER)
             .tooltip(hint_tooltip(hint.clone()).placement(Placement::Bottom))
-            .child(tab_button)
+            .child(crate::panes::draggable(
+                ui,
+                tab_button,
+                crate::panes::Tab::Terminal(e.saved.id.clone()),
+            ))
             .child(chrome_button(
                 Icon::Close,
                 format!("Close terminal {}", e.title()),
@@ -309,7 +313,7 @@ fn tab(ui: Ui, e: Entry, max_tab_w: Memo<f32>, show_card_number: bool) -> impl I
         cell
     })
 }
-pub fn header(ui: Ui) -> impl IntoElement {
+pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
     let active_scope = computed(move || {
         let cur = current(ui)?;
         Some(ui.snapshot.with(|s| super::worktrees::entry_scope(s, &cur)))
@@ -332,6 +336,7 @@ pub fn header(ui: Ui) -> impl IntoElement {
                         .filter(|e| {
                             e.listed()
                                 && !closing.contains(&e.saved.id)
+                                && !ui.terminal_in_other_pane(&e.saved.id)
                                 && super::worktrees::entry_scope(s, e) == target_scope
                         })
                         .map(|e| {
@@ -436,11 +441,19 @@ pub fn header(ui: Ui) -> impl IntoElement {
         .pl(move || {
             px(if ui.terminal_sidebar.get() {
                 0.
-            } else {
+            } else if primary {
                 (crate::frame::chrome_left_padding() - 56.).max(6.)
+            } else {
+                6.
             })
         })
-        .pr(move || px(crate::frame::chrome_right_padding()))
+        .pr(move || {
+            px(if primary {
+                crate::frame::chrome_right_padding()
+            } else {
+                6.
+            })
+        })
         .child(when(
             move || !ui.terminal_sidebar.get(),
             move || super::controls(ui),
@@ -773,8 +786,9 @@ pub fn header(ui: Ui) -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .window_drag(false)
-                .child(crate::hosts::trigger_pill(ui))
-                .child(crate::overview::trigger_pill(ui)),
+                .children(primary.then(|| crate::hosts::trigger_pill(ui)))
+                .children(primary.then(|| crate::overview::trigger_pill(ui)))
+                .children((!primary).then(|| crate::panes::close_button(ui))),
         )
 }
 pub fn rename_dialog(ui: Ui) -> impl IntoElement {

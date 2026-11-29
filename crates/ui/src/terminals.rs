@@ -14,7 +14,9 @@ use canban_ui_kit::{tokens::*, *};
 pub use entries::{Entry, entries};
 use nsh_core::prelude::*;
 use serde_json::json;
-pub use tabs::header as terminal_toolbar;
+pub fn terminal_toolbar(ui: Ui) -> impl IntoElement {
+    tabs::header(ui, ui.pane_side == crate::panes::Side::Left)
+}
 
 pub(crate) fn host_connect_epoch(ui: Ui, host_id: &str) -> u64 {
     if host_id.is_empty() || host_id == "local" {
@@ -313,6 +315,7 @@ pub fn scope_tabs(ui: Ui) -> Vec<Entry> {
                     .filter(|e| {
                         e.listed()
                             && !closing.contains(&e.saved.id)
+                            && !ui.terminal_in_other_pane(&e.saved.id)
                             && worktrees::location_key(e) == target_scope
                     })
                     .cloned()
@@ -462,15 +465,24 @@ pub fn restore_selection(ui: Ui) {
                         .and_then(|id| rows.iter().find(|e| &e.saved.id == id))
                         .cloned()
                 })
-                .filter(|e| e.listed() && !closing.contains(&e.saved.id))
+                .filter(|e| {
+                    e.listed()
+                        && !closing.contains(&e.saved.id)
+                        && !ui.terminal_in_other_pane(&e.saved.id)
+                })
                 .or_else(|| {
                     rows.iter()
-                        .find(|e| e.listed() && !closing.contains(&e.saved.id))
+                        .find(|e| {
+                            e.listed()
+                                && !closing.contains(&e.saved.id)
+                                && !ui.terminal_in_other_pane(&e.saved.id)
+                        })
                         .cloned()
                 })
         })
     });
     if let Some(entry) = entry {
+        ui.claim_terminal(&entry.saved.id);
         ui.terminal_selection.set(entry.saved.id.clone());
         ui.terminal_tabs.update(|tabs| {
             if !tabs.contains(&entry.saved.id) {
@@ -1368,6 +1380,16 @@ pub fn close_tab(ui: Ui, id: &str) {
     close_entry(ui, id);
 }
 
+/// Move only the viewer tab. Its existing Terminal remains live.
+pub(crate) fn detach_tab_for_move(ui: Ui, id: &str) {
+    let next = scope_tabs(ui)
+        .into_iter()
+        .find(|entry| entry.saved.id != id)
+        .map(|entry| entry.saved.id);
+    apply_tab_removal(ui, id, next);
+    crate::navigation::replace(ui);
+}
+
 fn apply_tab_removal(ui: Ui, id: &str, fallback: Option<String>) {
     ui.terminal_focus.update(|v| *v += 1);
     let mut tabs = ui.terminal_tabs.get_untracked();
@@ -1513,7 +1535,8 @@ pub fn bindings(ui: Ui) {
     effect(move || {
         let on_terminals = ui.page.get() == "terminals";
         let on_card_terminal = ui.page.get() == "card" && ui.card_terminal_open.get();
-        if (!on_terminals && !on_card_terminal)
+        if !ui.pane_is_active()
+            || (!on_terminals && !on_card_terminal)
             || ui.quick_open.get()
             || ui.terminal_rename.get().is_some()
             || ui.terminal_close_confirm.get().is_some()
@@ -1564,6 +1587,7 @@ fn controls(ui: Ui) -> impl IntoElement {
         .items_center()
         .gap_1()
         .child(when(|| true, move || crate::navigation::controls(ui)))
+        .child(crate::panes::compact_switch(ui))
         .child(chrome_button(
             Icon::Sidebar,
             "Show / hide terminal list",
@@ -1575,6 +1599,9 @@ fn controls(ui: Ui) -> impl IntoElement {
         ))
 }
 pub fn screen(ui: Ui) -> impl IntoElement {
+    pane_screen(ui, true)
+}
+pub(crate) fn pane_screen(ui: Ui, primary: bool) -> impl IntoElement {
     tabs::context_updates(ui);
 
     view()
@@ -1582,7 +1609,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         .min_h(px(0.))
         .min_w(px(0.))
         .flex_row()
-        .child(
+        .children(primary.then(|| {
             view()
                 .w(px(56.))
                 .flex_shrink_0()
@@ -1601,9 +1628,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .flex_1()
                         .min_h(px(0.))
                         .child(crate::rail::sidebar(ui)),
-                ),
-        )
-        .child(
+                )
+        }))
+        .child(crate::panes::focused(
+            ui,
             view()
                 .flex_1()
                 .min_h(px(0.))
@@ -1624,7 +1652,13 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                 .border_b_1()
                                 .border_color(BORDER)
                                 .window_drag(true)
-                                .pl(move || px((crate::frame::chrome_left_padding() - 56.).max(6.)))
+                                .pl(move || {
+                                    px(if primary {
+                                        (crate::frame::chrome_left_padding() - 56.).max(6.)
+                                    } else {
+                                        6.
+                                    })
+                                })
                                 .child(controls(ui)),
                         )
                         .child(tree::sidebar(ui))
@@ -1651,7 +1685,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         },
                     )
                 })
-                .child(crate::frame::backend_notice(ui))
-                .child(crate::utilities::bar(ui)),
-        )
+                .children(primary.then(|| crate::frame::backend_notice(ui)))
+                .children(primary.then(|| crate::utilities::bar(ui)))
+                .into_element(),
+        ))
 }

@@ -159,6 +159,7 @@ typedef struct {
   const uint8_t *(*copy_text)(void *, size_t *);
   bool (*has_selection)(void *);
   CbLinkSpan (*link_at)(void *, double, double);
+  bool (*open_file_link)(void *);
   void (*focus)(void *, bool);
   void (*clear_screen)(void *);
   const uint8_t *(*accessibility_text)(void *, size_t *);
