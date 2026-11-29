@@ -1640,7 +1640,8 @@ impl SimWorld {
     pub fn project_dir(&self, name: &str) -> Result<String> {
         let dir = self._tempdir.path().join("repos").join(name);
         std::fs::create_dir_all(&dir)?;
-        Ok(dir.to_string_lossy().into_owned())
+        // Git reports physical worktree roots even when TMPDIR is a symlink.
+        Ok(dir.canonicalize()?.to_string_lossy().into_owned())
     }
 
     /// Returns an isolated absolute file path inside the simulation tempdir (creating parent dirs).
