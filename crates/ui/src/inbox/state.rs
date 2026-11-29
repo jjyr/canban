@@ -708,6 +708,11 @@ pub fn triage_items(ui: Ui, patches: Vec<Value>, undo_label: Option<String>) {
         .iter()
         .filter_map(|p| p["id"].as_str().map(str::to_owned))
         .collect();
+    let removed_ids: Vec<String> = patches
+        .iter()
+        .filter(|p| p["state"].as_str() == Some("active"))
+        .filter_map(|p| p["id"].as_str().map(str::to_owned))
+        .collect();
     let prev = apply_inbox_entries_local(ui, &patches);
     if let Some(label) = undo_label {
         show_undo_banner(ui, label, keys);
@@ -719,8 +724,22 @@ pub fn triage_items(ui: Ui, patches: Vec<Value>, undo_label: Option<String>) {
         ui,
         "inbox.triage",
         json!({ "items": patches }),
-        move |res| {
-            if res.is_err() {
+        move |res| match res {
+            Ok(val) => {
+                let saved: Vec<InboxEntry> = val["entries"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| serde_json::from_value::<InboxEntry>(v.clone()).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let removed_at = canban_types::now();
+                let _ = ui
+                    .committed_writes
+                    .try_with(|w| w.record_inbox_entries(&saved, &removed_ids, removed_at));
+            }
+            Err(_) => {
                 ui.snapshot.update(|s| s.inbox_entries = prev);
             }
         },

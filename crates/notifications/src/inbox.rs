@@ -624,6 +624,71 @@ fn is_github_reminder(r: &Reminder) -> bool {
         .is_some_and(|m| m.kind.starts_with("github."))
 }
 
+/// Canonical triage watermark for `card:{card_id}` shared between Daily Inbox and the
+/// top-right Live Activity popover so dismissing a Card in either surface hides it in both
+/// and wakes both up consistently when newer Card activity arrives.
+pub fn card_triage_watermark(snapshot: &Snapshot, card_id: &str) -> u64 {
+    let mut wm = snapshot
+        .card_summaries
+        .get(card_id)
+        .map(|s| {
+            s.last_event_seq
+                .max(s.last_activity_at)
+                .max(s.last_user_activity_at)
+        })
+        .unwrap_or(0);
+    if let Some(card) = snapshot.cards.iter().find(|c| c.id == card_id) {
+        wm = wm.max(card.created_at);
+    }
+    for rem in &snapshot.reminders {
+        if rem.card_id == card_id && rem.unread && !is_github_reminder(rem) {
+            wm = wm.max(rem.sequence).max(rem.created_at);
+        }
+    }
+    for term in &snapshot.terminals {
+        if let Some(agent) = &term.agent
+            && agent.card_id == card_id
+        {
+            wm = wm
+                .max(agent.updated_at)
+                .max(agent.lifecycle.last_interaction_at.unwrap_or(0));
+        }
+    }
+    wm
+}
+
+/// Canonical triage watermark for `terminal:{entry.id}` shared between Daily Inbox and the
+/// top-right Live Activity popover.
+pub fn terminal_triage_watermark(entry: &TerminalEntry) -> u64 {
+    entry
+        .agent
+        .as_ref()
+        .map(|a| {
+            a.lifecycle
+                .last_interaction_at
+                .unwrap_or(0)
+                .max(a.updated_at)
+                .max(entry.created_at)
+        })
+        .unwrap_or(entry.created_at)
+}
+
+/// Returns `true` when `key` is currently deferred (until after `now_ms`) or dismissed at a
+/// watermark `>= watermark` in `snapshot.inbox_entries`.
+pub fn is_triaged_out(snapshot: &Snapshot, key: &str, now_ms: u64, watermark: Option<u64>) -> bool {
+    let Some(entry) = snapshot.inbox_entries.iter().find(|e| e.id == key) else {
+        return false;
+    };
+    match entry.state.as_str() {
+        "deferred" => entry.defer_until.is_some_and(|t| t > now_ms),
+        "dismissed" => {
+            let superseded = watermark.is_some_and(|w| entry.watermark.is_some_and(|ew| w > ew));
+            !superseded
+        }
+        _ => false,
+    }
+}
+
 fn project_host_label(snapshot: &Snapshot, project_id: &str) -> Option<String> {
     if !snapshot.has_remote_hosts() {
         return None;
@@ -1192,7 +1257,7 @@ pub fn build_daily_inbox(
             };
 
         let key = format!("card:{}", card.id);
-        let wm = Some(max_seq.max(ts));
+        let wm = Some(card_triage_watermark(snapshot, card.id.as_str()).max(ts));
         match classify_triage(&triage_map, &key, now_ms, day_start_ms, wm) {
             TriageDisposition::Active | TriageDisposition::PinnedToday => {
                 handled_card_ids.insert(card.id.clone());
@@ -1825,9 +1890,8 @@ pub fn build_daily_inbox(
                     card.created_at
                 })
         };
-        let max_seq = summary.map(|s| s.last_event_seq).unwrap_or(0);
         let key = format!("card:{}", card.id);
-        let wm = Some(max_seq.max(last_act));
+        let wm = Some(card_triage_watermark(snapshot, &card.id).max(last_act));
         let disp = classify_triage(&triage_map, &key, now_ms, day_start_ms, wm);
 
         let pr_summary = card
@@ -2093,17 +2157,7 @@ pub fn build_daily_inbox(
             continue;
         }
         let is_agent = entry.has_active_agent() || entry.agent.is_some();
-        let ts = entry
-            .agent
-            .as_ref()
-            .map(|a| {
-                a.lifecycle
-                    .last_interaction_at
-                    .unwrap_or(0)
-                    .max(a.updated_at)
-                    .max(entry.created_at)
-            })
-            .unwrap_or(entry.created_at);
+        let ts = terminal_triage_watermark(entry);
         let is_urgent_term = is_agent
             && (matches!(status, HerdrStatus::Blocked | HerdrStatus::Error)
                 || (status == HerdrStatus::Disconnected && ts >= day_start_ms));

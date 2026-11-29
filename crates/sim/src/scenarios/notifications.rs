@@ -1032,33 +1032,152 @@ pub fn run(seed: u64) -> Result<u64> {
             "Deferred card failed to resurface after virtual clock passed defer_until"
         );
 
-        // Dismiss then undo (`active`) -> transitions done_today -> active cleanly.
-        let _ = world.client_call(
+        // Dismiss with canonical watermark (shared between Inbox Done and top-right Live Activity
+        // Mark done) -> hides in BOTH surfaces, survives stale snapshot overlay via CommittedWrites,
+        // wakes up on genuinely newer Card activity, and transitions cleanly back via undo (`active`).
+        let snap_pre_dismiss = world.client_merged_snapshot()?;
+        let card_wm = canban_notifications::card_triage_watermark(&snap_pre_dismiss, &cid_a1);
+        let card_seq = snap_pre_dismiss
+            .card_summaries
+            .get(&cid_a1)
+            .map(|c| c.last_event_seq)
+            .unwrap_or(0);
+        ensure!(
+            card_wm > card_seq,
+            "Expected millisecond watermark ({card_wm}) to exceed event sequence ({card_seq})"
+        );
+        // Verify Inbox NeedsYou watermark matches `card_triage_watermark` even when an unread
+        // reminder predates `card_summaries.last_activity_at` (regression: Inbox Done previously
+        // saved only `latest_unread.created_at`, leaving the top-right popover unsuppressed).
+        {
+            let mut probe_snap = snap_pre_dismiss.clone();
+            let older_ts = card_wm.saturating_sub(5_000).max(1);
+            probe_snap.reminders.push(canban_types::Reminder {
+                id: "rem-older-than-activity".into(),
+                project_id: pid_a.clone(),
+                card_id: cid_a1.clone(),
+                sequence: card_seq.max(1),
+                message: "Older unread reminder".into(),
+                unread: true,
+                audible_when_unread: true,
+                pending: false,
+                created_at: older_ts,
+                event: None,
+            });
+            let probe_inbox =
+                canban_notifications::build_daily_inbox(&probe_snap, &[], world.now_ms(), 0, 360);
+            let probe_item = probe_inbox
+                .needs_you
+                .iter()
+                .find(|item| item.key == card_key)
+                .ok_or_else(|| anyhow::anyhow!("Expected {card_key} in probe Inbox needs_you"))?;
+            let probe_wm = canban_notifications::card_triage_watermark(&probe_snap, &cid_a1);
+            ensure!(
+                probe_item.watermark == Some(probe_wm),
+                "Inbox NeedsYou watermark ({:?}) diverged from canonical card_triage_watermark ({probe_wm})",
+                probe_item.watermark
+            );
+        }
+
+        let dismiss_res = world.client_call(
             "inbox.triage",
             json!({
                 "items": [{
                     "id": card_key,
                     "state": "dismissed",
                     "day_start_ms": inbox_woken.day_start_ms,
+                    "watermark": card_wm,
                 }]
             }),
             None,
         )?;
-        world.advance(Duration::from_millis(150))?;
-        let inbox_dismissed = canban_notifications::build_daily_inbox(
-            &world.client_merged_snapshot()?,
-            &[],
-            world.now_ms(),
-            0,
-            360,
+        let saved_entries: Vec<canban_types::InboxEntry> = dismiss_res["entries"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ensure!(
+            saved_entries.len() == 1 && saved_entries[0].watermark == Some(card_wm),
+            "inbox.triage dismiss receipt missing canonical watermark: {dismiss_res:?}"
         );
+        // Verify CommittedWrites preserves the dismissed entry across a stale pre-triage snapshot.
+        {
+            let mut writes = canban_ui::presenter::submission::CommittedWrites::default();
+            writes.record_inbox_entries(&saved_entries, &[], world.now_ms());
+            let mut stale = snap_pre_dismiss.clone();
+            writes.overlay(&mut stale);
+            ensure!(
+                canban_notifications::is_triaged_out(
+                    &stale,
+                    &card_key,
+                    world.now_ms(),
+                    Some(canban_notifications::card_triage_watermark(&stale, &cid_a1)),
+                ),
+                "CommittedWrites overlay failed to keep dismissed card hidden on stale snapshot"
+            );
+        }
+
+        if card_seq > 0 {
+            let _ = world.client_call(
+                "notifications.read",
+                json!({ "card_id": cid_a1, "sequence": card_seq }),
+                Some(&cid_a1),
+            )?;
+        }
+        world.advance(Duration::from_millis(150))?;
+        let snap_dismissed = world.client_merged_snapshot()?;
+        ensure!(
+            canban_notifications::is_triaged_out(
+                &snap_dismissed,
+                &card_key,
+                world.now_ms(),
+                Some(canban_notifications::card_triage_watermark(
+                    &snap_dismissed,
+                    &cid_a1
+                )),
+            ),
+            "Dismissed card remained visible in Live Activity popover after Mark done"
+        );
+        let inbox_dismissed =
+            canban_notifications::build_daily_inbox(&snap_dismissed, &[], world.now_ms(), 0, 360);
         ensure!(
             inbox_dismissed
                 .done_today_items
                 .iter()
-                .any(|d| d.key == card_key),
-            "Dismissed card missing from done_today_items"
+                .any(|d| d.key == card_key)
+                && !inbox_dismissed.needs_you.iter().any(|i| i.key == card_key),
+            "Dismissed card missing from done_today_items or still in needs_you"
         );
+
+        // Genuine new Card activity after dismissal must supersede the watermark in BOTH surfaces.
+        world.advance(Duration::from_secs(2))?;
+        let _ = world.client_call(
+            "comment.add",
+            json!({ "card_id": cid_a1, "body": "Fresh follow-up after dismiss" }),
+            Some(&cid_a1),
+        )?;
+        world.wait_until(5_000, |w| {
+            let snap = w.client_merged_snapshot()?;
+            Ok(canban_notifications::card_triage_watermark(&snap, &cid_a1) > card_wm)
+        })?;
+        let snap_resurfaced = world.client_merged_snapshot()?;
+        ensure!(
+            !canban_notifications::is_triaged_out(
+                &snap_resurfaced,
+                &card_key,
+                world.now_ms(),
+                Some(canban_notifications::card_triage_watermark(
+                    &snap_resurfaced,
+                    &cid_a1
+                )),
+            ),
+            "New Card activity failed to supersede dismissed watermark in Live Activity popover"
+        );
+        world.hit("notifications.triage_watermark_sync");
+
         let _ = world.client_call(
             "inbox.triage",
             json!({ "items": [{ "id": card_key, "state": "active" }] }),

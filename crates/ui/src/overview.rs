@@ -210,25 +210,6 @@ pub fn running_agents_count_from(
     card_running + standalone_running
 }
 
-fn is_triaged_out_in_inbox(
-    s: &canban_types::Snapshot,
-    key: &str,
-    now_ms: u64,
-    watermark: Option<u64>,
-) -> bool {
-    let Some(entry) = s.inbox_entries.iter().find(|e| e.id == key) else {
-        return false;
-    };
-    match entry.state.as_str() {
-        "deferred" => entry.defer_until.is_some_and(|t| t > now_ms),
-        "dismissed" => {
-            let superseded = watermark.is_some_and(|w| entry.watermark.is_some_and(|ew| w > ew));
-            !superseded
-        }
-        _ => false,
-    }
-}
-
 fn live_pulse_summary(ui: Ui) -> (usize, usize, usize, usize) {
     let all_rows = ui.overview_rows.get();
     let now_ms = ui
@@ -241,11 +222,8 @@ fn live_pulse_summary(ui: Ui) -> (usize, usize, usize, usize) {
             let mut urgent_cards = std::collections::BTreeSet::new();
             for row in all_rows.iter().filter(|r| r.actionable()) {
                 let key = format!("card:{}", row.card.id);
-                let wm = s
-                    .card_summaries
-                    .get(&row.card.id)
-                    .map(|c| c.last_event_seq.max(c.last_activity_at));
-                if !is_triaged_out_in_inbox(s, &key, now_ms, wm) {
+                let wm = Some(canban_notifications::card_triage_watermark(s, &row.card.id));
+                if !canban_notifications::is_triaged_out(s, &key, now_ms, wm) {
                     urgent_cards.insert(row.card.id.as_str());
                 }
             }
@@ -253,11 +231,11 @@ fn live_pulse_summary(ui: Ui) -> (usize, usize, usize, usize) {
                 .iter()
                 .filter(|e| {
                     standalone_terminal_needs_you(s, e)
-                        && !is_triaged_out_in_inbox(
+                        && !canban_notifications::is_triaged_out(
                             s,
                             &format!("terminal:{}", e.saved.id),
                             now_ms,
-                            Some(e.saved.created_at),
+                            Some(canban_notifications::terminal_triage_watermark(&e.saved)),
                         )
                 })
                 .count();
@@ -421,13 +399,11 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                 .iter()
                 .filter(|r| {
                     r.actionable()
-                        && !is_triaged_out_in_inbox(
+                        && !canban_notifications::is_triaged_out(
                             s,
                             &format!("card:{}", r.card.id),
                             now_ms,
-                            s.card_summaries
-                                .get(&r.card.id)
-                                .map(|c| c.last_event_seq.max(c.last_activity_at)),
+                            Some(canban_notifications::card_triage_watermark(s, &r.card.id)),
                         )
                 })
                 .cloned()
@@ -437,11 +413,11 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                 .iter()
                 .filter(|e| {
                     standalone_terminal_needs_you(s, e)
-                        && !is_triaged_out_in_inbox(
+                        && !canban_notifications::is_triaged_out(
                             s,
                             &format!("terminal:{}", e.saved.id),
                             now_ms,
-                            Some(e.saved.created_at),
+                            Some(canban_notifications::terminal_triage_watermark(&e.saved)),
                         )
                 })
                 .map(|e| prepare_standalone_row(ui, s, e, true))
@@ -707,6 +683,7 @@ fn render_pulse_urgent_card(ui: Ui, prepared: PreparedOverviewRow) -> impl IntoE
     let key_dismiss = key_defer.clone();
     let defer_label = format!("#{card_num} {card_title}");
     let dismiss_label = format!("Handled #{card_num} {card_title}");
+    let cid_defer = card_id.clone();
     let cid_read = card_id.clone();
     let activate_row = prepared.row.clone();
     let top_trailing = waiting_status_pill(ui, prepared.waiting_since);
@@ -764,25 +741,31 @@ fn render_pulse_urgent_card(ui: Ui, prepared: PreparedOverviewRow) -> impl IntoE
                 .gap_1()
                 .flex_shrink_0()
                 .child(chrome_button(Icon::Clock, "Defer", move |_| {
+                    let wm = ui.snapshot.with_untracked(|s| {
+                        Some(canban_notifications::card_triage_watermark(s, &cid_defer))
+                    });
                     crate::inbox::state::open_defer_menu(
                         ui,
-                        vec![(key_defer.clone(), None)],
+                        vec![(key_defer.clone(), wm)],
                         defer_label.clone(),
                     );
                 }))
                 .child(chrome_button(Icon::Check, "Mark done", move |_| {
-                    let max_seq = ui.snapshot.with_untracked(|s| {
-                        s.card_summaries
+                    let (max_seq, wm) = ui.snapshot.with_untracked(|s| {
+                        let seq = s
+                            .card_summaries
                             .get(&cid_read)
                             .map(|c| c.last_event_seq)
-                            .unwrap_or(0)
+                            .unwrap_or(0);
+                        let wm = canban_notifications::card_triage_watermark(s, &cid_read);
+                        (seq, wm)
                     });
                     if max_seq > 0 {
                         mark_card_read(ui, cid_read.clone(), max_seq);
                     }
                     crate::inbox::state::dismiss_items(
                         ui,
-                        vec![(key_dismiss.clone(), Some(max_seq))],
+                        vec![(key_dismiss.clone(), Some(wm))],
                         dismiss_label.clone(),
                     );
                 })),
@@ -792,6 +775,8 @@ fn render_pulse_urgent_card(ui: Ui, prepared: PreparedOverviewRow) -> impl IntoE
 fn render_pulse_urgent_standalone(ui: Ui, row: PreparedStandaloneRow) -> impl IntoElement {
     let tid = row.id.clone();
     let tid_press = tid.clone();
+    let tid_defer = tid.clone();
+    let tid_dismiss = tid.clone();
     let card_dest = row.card_dest.clone();
     let key_defer = format!("terminal:{tid}");
     let key_dismiss = key_defer.clone();
@@ -857,16 +842,28 @@ fn render_pulse_urgent_standalone(ui: Ui, row: PreparedStandaloneRow) -> impl In
                 .gap_1()
                 .flex_shrink_0()
                 .child(chrome_button(Icon::Clock, "Defer", move |_| {
+                    let wm = ui.snapshot.with_untracked(|s| {
+                        s.terminals
+                            .iter()
+                            .find(|t| t.id == tid_defer)
+                            .map(canban_notifications::terminal_triage_watermark)
+                    });
                     crate::inbox::state::open_defer_menu(
                         ui,
-                        vec![(key_defer.clone(), None)],
+                        vec![(key_defer.clone(), wm)],
                         title_defer.clone(),
                     );
                 }))
                 .child(chrome_button(Icon::Check, "Dismiss", move |_| {
+                    let wm = ui.snapshot.with_untracked(|s| {
+                        s.terminals
+                            .iter()
+                            .find(|t| t.id == tid_dismiss)
+                            .map(canban_notifications::terminal_triage_watermark)
+                    });
                     crate::inbox::state::dismiss_items(
                         ui,
-                        vec![(key_dismiss.clone(), None)],
+                        vec![(key_dismiss.clone(), wm)],
                         title_dismiss.clone(),
                     );
                 })),

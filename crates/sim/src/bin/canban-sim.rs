@@ -773,6 +773,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "world.quiesce_natural",
     "notifications.non_empty_both_hosts",
     "notifications.daily_inbox_triage",
+    "notifications.triage_watermark_sync",
     "notifications.daily_inbox_terminal_inline",
     "oracle.ui_daily_inbox_checked",
     "workflow.rework",

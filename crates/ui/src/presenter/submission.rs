@@ -1,8 +1,8 @@
 //! Read-your-writes while a background (possibly cached remote) snapshot catches up.
 //! Only server-confirmed replies enter this overlay; failed submissions never do.
 use canban_types::{
-    Card, CardRead, ConfigurationSession, EnvEntryMeta, Event, ManagedWorktree, Project,
-    ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry,
+    Card, CardRead, ConfigurationSession, EnvEntryMeta, Event, InboxEntry, ManagedWorktree,
+    Project, ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +66,7 @@ pub struct CommittedWrites {
     comments: BTreeMap<String, Event>,
     deleted_comments: BTreeSet<String>,
     card_reads: BTreeMap<String, CardRead>,
+    inbox_entries: BTreeMap<String, (Option<InboxEntry>, u64)>,
     schedule_states: BTreeMap<String, ScheduleState>,
     terminals: BTreeMap<String, (TerminalEntry, String)>,
     terminal_hints: BTreeMap<String, TerminalContext>,
@@ -234,6 +235,21 @@ impl CommittedWrites {
                 .entry(read.card_id.clone())
                 .and_modify(|cur| cur.sequence = cur.sequence.max(read.sequence))
                 .or_insert_with(|| read.clone());
+        }
+    }
+
+    pub fn record_inbox_entries(
+        &mut self,
+        entries: &[InboxEntry],
+        removed_ids: &[String],
+        removed_at_ms: u64,
+    ) {
+        for entry in entries {
+            self.inbox_entries
+                .insert(entry.id.clone(), (Some(entry.clone()), entry.updated_at));
+        }
+        for id in removed_ids {
+            self.inbox_entries.insert(id.clone(), (None, removed_at_ms));
         }
     }
 
@@ -548,6 +564,25 @@ impl CommittedWrites {
                 snapshot.card_reads.push(read.clone());
             }
         }
+        for (id, (entry_opt, ts)) in &self.inbox_entries {
+            match entry_opt {
+                Some(entry) => {
+                    if let Some(existing) = snapshot.inbox_entries.iter_mut().find(|e| e.id == *id)
+                    {
+                        if existing.updated_at <= entry.updated_at {
+                            *existing = entry.clone();
+                        }
+                    } else {
+                        snapshot.inbox_entries.push(entry.clone());
+                    }
+                }
+                None => {
+                    snapshot
+                        .inbox_entries
+                        .retain(|e| !(e.id == *id && e.updated_at <= *ts));
+                }
+            }
+        }
         for st in self.schedule_states.values() {
             if let Some(existing) = snapshot.schedule_states.iter_mut().find(|s| s.id == st.id) {
                 if st.updated_at >= existing.updated_at {
@@ -703,6 +738,17 @@ impl CommittedWrites {
                 .iter()
                 .any(|r| &r.card_id == id && r.sequence >= read.sequence)
         });
+        self.inbox_entries
+            .retain(|id, (entry_opt, ts)| match entry_opt {
+                Some(entry) => !snapshot
+                    .inbox_entries
+                    .iter()
+                    .any(|e| e.id == *id && e.updated_at >= entry.updated_at),
+                None => snapshot
+                    .inbox_entries
+                    .iter()
+                    .any(|e| e.id == *id && e.updated_at <= *ts),
+            });
         self.schedule_states.retain(|id, st| {
             !snapshot
                 .schedule_states
