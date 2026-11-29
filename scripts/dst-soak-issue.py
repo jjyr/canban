@@ -322,7 +322,7 @@ def format_issue(
     else:
         ref_label = ref.strip() or "unknown"
         run_label = f"run #{run_number}" if run_number else "run #unknown"
-        title = _truncate_title("[DST] Scheduled DST soak failed on ", ref_label, f" ({run_label})")
+        title = _truncate_title("[DST] DST soak failed on ", ref_label, f" ({run_label})")
 
     # 2. Gather additional failures across all reports (excluding the exact primary failure slot).
     additional_failures: list[tuple[str, dict[str, Any]]] = []

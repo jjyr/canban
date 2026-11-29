@@ -320,7 +320,7 @@ class DstSoakIssueTests(unittest.TestCase):
 
             title = title_path.read_text(encoding="utf-8").strip()
             body = body_path.read_text(encoding="utf-8")
-            self.assertEqual(title, "[DST] Scheduled DST soak failed on main (run #77)")
+            self.assertEqual(title, "[DST] DST soak failed on main (run #77)")
             self.assertIn("corrupt JSON", body)
             self.assertIn("error[E0425]: cannot find value `broken` in this scope", body)
             self.assertIn("log-line-041", body)

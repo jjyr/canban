@@ -1,8 +1,5 @@
 name: DST Soak
 on:
-  schedule:
-    # Twice weekly: Monday & Thursday 18:00 UTC (Tuesday & Friday 02:00 CST)
-    - cron: '0 18 * * 1,4'
   workflow_dispatch:
     inputs:
       duration:
@@ -233,7 +230,7 @@ jobs:
             .local/sim-failures/
           if-no-files-found: ignore
       - name: Create GitHub Issue on DST failure
-        if: (failure() || steps.run_dst.outputs.failed == 'true') && !cancelled() && (github.event_name == 'schedule' || (inputs.open_issue != false && inputs.open_issue != 'false'))
+        if: (failure() || steps.run_dst.outputs.failed == 'true') && !cancelled() && inputs.open_issue
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
