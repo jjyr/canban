@@ -1380,16 +1380,6 @@ pub fn close_tab(ui: Ui, id: &str) {
     close_entry(ui, id);
 }
 
-/// Move only the viewer tab. Its existing Terminal remains live.
-pub(crate) fn detach_tab_for_move(ui: Ui, id: &str) {
-    let next = scope_tabs(ui)
-        .into_iter()
-        .find(|entry| entry.saved.id != id)
-        .map(|entry| entry.saved.id);
-    apply_tab_removal(ui, id, next);
-    crate::navigation::replace(ui);
-}
-
 fn apply_tab_removal(ui: Ui, id: &str, fallback: Option<String>) {
     ui.terminal_focus.update(|v| *v += 1);
     let mut tabs = ui.terminal_tabs.get_untracked();

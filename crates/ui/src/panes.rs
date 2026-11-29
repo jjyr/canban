@@ -1,6 +1,6 @@
-//! Window composition, pane focus, and drag-only tab transfers.
+//! Window composition, pane focus, and Terminal ownership.
 use crate::presenter::Ui;
-use canban_ui_kit::{tokens::*, *};
+use canban_ui_kit::*;
 use nsh_core::prelude::*;
 use std::collections::BTreeMap;
 
@@ -28,7 +28,6 @@ pub(crate) struct Panes {
     pub active: Signal<Side>,
     size: Signal<(f32, f32)>,
     width: Signal<f32>,
-    target: Signal<Option<Side>>,
     terminals: Signal<BTreeMap<String, Side>>,
 }
 
@@ -41,7 +40,6 @@ impl Panes {
             active: signal(Side::Left),
             size: signal((0., 0.)),
             width: signal(0.),
-            target: signal(None),
             terminals: signal(BTreeMap::new()),
         }
     }
@@ -155,7 +153,6 @@ pub(crate) fn close(ui: Ui) {
         right.card_terminal_open.set(false);
         right.navigate("board");
     }
-    panes.target.set(None);
     panes.open.set(false);
     panes.active.set(Side::Left);
     panes.terminals.set(BTreeMap::new());
@@ -179,61 +176,6 @@ pub(crate) fn compact_switch(ui: Ui) -> impl IntoElement {
             })
         },
     )
-}
-
-fn drop_side(ui: Ui, point: Point<Points>) -> Option<Side> {
-    let panes = ui.panes;
-    let (width, height) = panes.size.get_untracked();
-    let (x, y) = (point.x.0, point.y.0);
-    if x < 0. || x > width || y < 0. || y > height {
-        return None;
-    }
-    if !panes.open.get_untracked() {
-        return (x >= width - 64.).then_some(Side::Right);
-    }
-    let split_at = panes
-        .width
-        .get_untracked()
-        .clamp(320., (width - 320.).max(320.));
-    let side = if x < split_at {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    (side != ui.pane_side).then_some(side)
-}
-
-fn transfer_terminal(from: Ui, id: &str) {
-    let Some(to) = from.open_other_pane() else {
-        return;
-    };
-    batch(|| {
-        to.claim_terminal(id);
-        crate::terminals::detach_tab_for_move(from, id);
-        to.open_terminal(id.to_owned());
-    });
-}
-
-pub(crate) fn draggable_terminal(ui: Ui, element: View, id: String) -> View {
-    let target = ui.panes.target;
-    element
-        .claim_touches(TouchClaim::on_move().ask(|request: &ClaimRequest| {
-            let delta = request.event.gesture.delta;
-            if delta.x.0.hypot(delta.y.0) >= 6. {
-                request.claim();
-            }
-        }))
-        .keep_touches(true)
-        .on_responder_move(move |event: &ResponderEvent| {
-            target.set(drop_side(ui, event.page));
-        })
-        .on_responder_release(move |event: &ResponderEvent| {
-            target.set(None);
-            if drop_side(ui, event.page).is_some() {
-                transfer_terminal(ui, &id);
-            }
-        })
-        .on_responder_terminate(move |_: &ResponderEvent| target.set(None))
 }
 
 pub(crate) fn focused(ui: Ui, child: AnyElement) -> impl IntoElement {
@@ -282,33 +224,6 @@ pub(crate) fn layout(ui: Ui, render: impl Fn(Ui) -> AnyElement + 'static) -> imp
     let wide = move || panes.open.get() && panes.size.get().0 >= 660.;
     let left_hidden = move || panes.open.get() && !wide() && panes.active.get() == Side::Right;
     let right_hidden = move || !panes.open.get() || !wide() && panes.active.get() == Side::Left;
-    let highlight = move || {
-        let target = panes.target.get()?;
-        let (width, _) = panes.size.get();
-        let left = if !panes.open.get() {
-            (width - 64.).max(0.)
-        } else if target == Side::Right {
-            panes.width.get()
-        } else {
-            0.
-        };
-        let right = if panes.open.get() && target == Side::Left {
-            (width - panes.width.get()).max(0.)
-        } else {
-            0.
-        };
-        Some(
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(left))
-                .right(px(right))
-                .bg(ACCENT)
-                .opacity(0.14)
-                .pointer_events(PointerEvents::None),
-        )
-    };
     view()
         .relative()
         .flex_1()
@@ -383,5 +298,4 @@ pub(crate) fn layout(ui: Ui, render: impl Fn(Ui) -> AnyElement + 'static) -> imp
                         .child(right_view),
                 ),
         )
-        .child(dynamic(highlight))
 }

@@ -71,9 +71,7 @@ its navigation history, Project selection, and displayed tabs. The navigation
 rail and Quick Open use the focused pane. **Open in Other Pane…** opens the same
 Quick Open picker for the other pane. The workspace divider is resizable.
 
-Drag a Terminal tab onto the other workspace pane to transfer its PTY. Drag to
-the right edge in a single pane to create a workspace split. A compact workspace
-shows the focused pane and exposes a pane switch.
+A compact workspace shows the focused pane and exposes a pane switch.
 
 The window's **Toggle Editor Sidebar** control opens a file-only sidebar.
 Card and Terminals file links open tabs there and leave the source workspace

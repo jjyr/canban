@@ -276,11 +276,7 @@ fn tab(ui: Ui, e: Entry, max_tab_w: Memo<f32>, show_card_number: bool) -> impl I
             .border_r_1()
             .border_color(BORDER)
             .tooltip(hint_tooltip(hint.clone()).placement(Placement::Bottom))
-            .child(crate::panes::draggable_terminal(
-                ui,
-                tab_button,
-                e.saved.id.clone(),
-            ))
+            .child(tab_button)
             .child(chrome_button(
                 Icon::Close,
                 format!("Close terminal {}", e.title()),
