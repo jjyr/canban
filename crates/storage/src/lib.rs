@@ -237,31 +237,16 @@ impl Record for Event {
 
 type CommitHook = std::sync::Arc<dyn Fn(u64, &'static str) + Send + Sync>;
 
+mod wal_fault;
+
 /// Storage fault class that [`StorageFaultInjector`] can deterministically inject
 /// into [`Store::write_topic`] / [`Store::write`] transactions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageFaultKind {
-    /// Simulates SQLite write-lock contention (`SQLITE_BUSY`) at transaction entry.
+    /// Holds a competing SQLite write transaction when the store attempts to begin.
     Busy,
-    /// Simulates a transient disk/WAL I/O error (`SQLITE_IOERR`) before transaction commit,
-    /// cleanly rolling back uncommitted writes.
+    /// Fails the SQLite WAL write during transaction commit.
     IoError,
-}
-
-impl StorageFaultKind {
-    /// Constructs the corresponding [`rusqlite::Error::SqliteFailure`].
-    pub fn into_rusqlite_error(self) -> rusqlite::Error {
-        match self {
-            Self::Busy => rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                Some("injected SQLITE_BUSY fault".into()),
-            ),
-            Self::IoError => rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
-                Some("injected SQLITE_IOERR fault".into()),
-            ),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,19 +294,29 @@ impl StorageFaultInjector {
         self.triggered.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Advance write-entry state by one transaction and return the fault to inject, if any.
-    pub fn take_next_fault(&self) -> Option<StorageFaultKind> {
+    fn take_next_fault(&self) -> Option<StorageFaultKind> {
         let mut guard = self.queue.lock().unwrap();
         let front = guard.front_mut()?;
         if front.skip_writes > 0 {
             front.skip_writes -= 1;
             return None;
         }
-        let fault = guard.pop_front()?;
-        drop(guard);
+        guard.pop_front().map(|fault| fault.kind)
+    }
+
+    fn fired(&self) {
         self.triggered
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(fault.kind)
+    }
+
+    fn retry_on_next_write(&self, kind: StorageFaultKind) {
+        self.queue
+            .lock()
+            .unwrap()
+            .push_front(ScheduledStorageFault {
+                skip_writes: 0,
+                kind,
+            });
     }
 }
 
@@ -366,7 +361,12 @@ impl Store {
         }
         on_progress("storage", "Opening canban.sqlite (WAL mode)…");
         let mut conn = Connection::open(home.join("canban.sqlite"))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let busy_timeout = if options.fault_injector.is_some() {
+            0
+        } else {
+            5
+        };
+        conn.busy_timeout(std::time::Duration::from_secs(busy_timeout))?;
         let sync_mode = if options.synchronous_off {
             "OFF"
         } else {
@@ -524,21 +524,61 @@ impl Store {
         let injected_fault = self
             .fault_injector
             .as_deref()
-            .and_then(StorageFaultInjector::take_next_fault);
-        if let Some(StorageFaultKind::Busy) = injected_fault {
-            return Err(StorageFaultKind::Busy.into_rusqlite_error().into());
+            .and_then(|injector| injector.take_next_fault().map(|kind| (injector, kind)));
+        if let Some((injector, StorageFaultKind::Busy)) = injected_fault {
+            let mut competing = Connection::open(self.home.join("canban.sqlite"))?;
+            competing.busy_timeout(std::time::Duration::ZERO)?;
+            let _held =
+                competing.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let err = self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .err()
+                .context("SQLite allowed a second immediate write transaction")?;
+            anyhow::ensure!(
+                err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy),
+                "Expected SQLITE_BUSY from competing write transaction, got {err}"
+            );
+            injector.fired();
+            return Err(
+                anyhow::Error::new(err).context("SQLITE_BUSY from competing write transaction")
+            );
         }
         let before = self.conn.total_changes();
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let out_res = f(Db { conn: &tx });
-        if let Some(fault) = injected_fault {
+        let out = f(Db { conn: &tx });
+        let out = if let Some((injector, StorageFaultKind::IoError)) = injected_fault {
+            let value = match out {
+                Ok(value) => value,
+                Err(err) => {
+                    injector.retry_on_next_write(StorageFaultKind::IoError);
+                    return Err(err);
+                }
+            };
+            let (commit, fired) = wal_fault::commit_with_write_error(&tx)?;
+            if fired {
+                anyhow::ensure!(
+                    matches!(&commit, Err(rusqlite::Error::SqliteFailure(code, _))
+                        if code.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                    "Expected SQLITE_IOERR_WRITE from SQLite WAL commit, got {commit:?}"
+                );
+                injector.fired();
+                return commit
+                    .context("SQLITE_IOERR_WRITE from SQLite WAL commit")
+                    .map(|()| value);
+            }
+            // A no-op can commit without reaching a WAL write.
+            injector.retry_on_next_write(StorageFaultKind::IoError);
+            commit?;
             drop(tx);
-            return Err(fault.into_rusqlite_error().into());
-        }
-        let out = out_res?;
-        tx.commit()?;
+            value
+        } else {
+            let out = out?;
+            tx.commit()?;
+            out
+        };
         let after = self.conn.total_changes();
         if after != before
             && let Some(hook) = &self.on_commit

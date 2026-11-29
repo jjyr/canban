@@ -1420,6 +1420,57 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("transport_auth.polling_fallback_and_discovery");
 
         world.heal_and_quiesce(15_000)?;
+
+        // Here the half-open stream is the only active fault. A real subscription deadline
+        // must fire, followed by unassisted reconnect and a write to the same server.
+        let client = world.client();
+        let before = client.heartbeat_timeouts("remote-a");
+        world
+            .stream_fault_policy()
+            .arm_half_open_blackhole("remote-a", None);
+        world.wait_until(50_000, |_| {
+            Ok(client.heartbeat_timeouts("remote-a") > before)
+        })?;
+        world.stream_fault_policy().heal_host("remote-a");
+        world.quiesce_natural(60_000)?;
+        let title = format!("Post-heartbeat Card {seed}");
+        let receipt = world.client_call(
+            "card.create",
+            json!({ "project_id": pid_a, "title": title }),
+            Some(&pid_a),
+        )?;
+        ensure!(
+            receipt["offline_queued"] != true
+                && srv_a
+                    .snapshot()?
+                    .cards
+                    .iter()
+                    .any(|card| card.title == title),
+            "Recovered write did not commit on remote-a after subscription timeout"
+        );
+        world.quiesce_natural_with(30_000, |world| {
+            oracle.check_client_server_convergence_with(world, |_| false)
+        })?;
+        world.hit("transport_auth.heartbeat_timeout_recovery");
+
+        let before = crate::trace::coverage_hit_count("net.fault.read_rst");
+        world.stream_fault_policy().set_for_host(
+            "remote-a",
+            crate::net::StreamFaultConfig {
+                rst_after_read_bytes: Some(1),
+                ..Default::default()
+            },
+        );
+        let _ = world.client_call("card.list", json!({"project_id": pid_a}), Some(&pid_a));
+        world.stream_fault_policy().heal_host("remote-a");
+        ensure!(
+            crate::trace::coverage_hit_count("net.fault.read_rst") > before,
+            "Framed remote RPC never reached the read reset boundary"
+        );
+        world.quiesce_natural_with(30_000, |world| {
+            oracle.check_client_server_convergence_with(world, |_| false)
+        })?;
+        world.hit("transport_auth.stream_rst");
         oracle.check_quiescent_invariants(world)?;
 
         for host in ["remote-a", "remote-b.ts.net"] {

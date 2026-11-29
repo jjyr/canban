@@ -529,9 +529,7 @@ pub fn run(seed: u64) -> Result<u64> {
     cfg.host_script_execution_modes
         .insert("remote-a".into(), ScriptExecutionMode::Herdr);
     cfg.tick_ms = 50;
-    // Constant message latency + deterministic host step order keep this heavy multi-slice
-    // scenario 100% immune to `yamux-0.14.1`'s wall-clock 10s RTT `PING_INTERVAL`
-    // (`yamux/src/connection/rtt.rs:24`) shifting turmoil's RNG under parallel CI CPU load.
+    // Keep the fixed contention schedule stable across Turmoil seeds.
     cfg.min_latency_ms = 5;
     cfg.max_latency_ms = 5;
     cfg.enable_random_order = false;

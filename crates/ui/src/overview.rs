@@ -80,7 +80,7 @@ fn apply_all_cards_read_local(ui: Ui, project_scope: Option<&str>) -> Vec<canban
 }
 
 pub fn mark_card_read(ui: Ui, card_id: String, sequence: u64) {
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         apply_card_read_local(ui, &card_id, sequence);
         return;
     }
@@ -212,11 +212,7 @@ pub fn running_agents_count_from(
 
 fn live_pulse_summary(ui: Ui) -> (usize, usize, usize, usize) {
     let all_rows = ui.overview_rows.get();
-    let now_ms = ui
-        .utility_clock
-        .get()
-        .saturating_mul(1000)
-        .max(canban_types::now());
+    let now_ms = ui.utility_clock.get().saturating_mul(1000).max(ui.now_ms());
     let (urgent, running, queued) = ui.snapshot.with(|s| {
         ui.terminal_entries.with(|entries| {
             let mut urgent_cards = std::collections::BTreeSet::new();
@@ -379,11 +375,7 @@ pub fn popover(ui: Ui) -> impl IntoElement {
         let counts = ui.reminder_counts.get();
         let profiles = ui.profiles.get();
         let idx = ui.index.get();
-        let now_ms = ui
-            .utility_clock
-            .get()
-            .saturating_mul(1000)
-            .max(canban_types::now());
+        let now_ms = ui.utility_clock.get().saturating_mul(1000).max(ui.now_ms());
 
         ui.snapshot.with(|s| {
             let mut rows: Vec<_> = all_rows.iter().cloned().collect();
@@ -2001,7 +1993,7 @@ fn prepare_overview_row(
     row: OverviewRow,
     show_project: bool,
 ) -> PreparedOverviewRow {
-    let event = describe_row(s, &row);
+    let event = describe_row_at(s, &row, ui.now_ms());
     let profile_tag = row.agent().map(|a| format!("@{}", a.profile.id));
     let card_host = s.card_host(&row.card.id);
     let remote_host = (card_host != "local" && !card_host.is_empty())

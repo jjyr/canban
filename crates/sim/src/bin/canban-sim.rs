@@ -232,6 +232,47 @@ struct FailureReport {
     shrunk: Option<ShrunkReport>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SeedDigest {
+    scenario: &'static str,
+    seed: u64,
+    ops: usize,
+    digest: u64,
+}
+
+// Collect only for requested, bounded reports. Sort by replay identity so
+// completing the same seeds in a different worker order produces the same array.
+#[derive(Clone)]
+struct SeedDigests(Option<Arc<Mutex<Vec<SeedDigest>>>>);
+
+impl SeedDigests {
+    fn new(enabled: bool) -> Self {
+        Self(enabled.then(|| Arc::new(Mutex::new(Vec::new()))))
+    }
+
+    fn record(&self, scenario: Scenario, seed: u64, ops: usize, digest: u64) {
+        if let Some(rows) = &self.0 {
+            rows.lock().unwrap().push(SeedDigest {
+                scenario: scenario.name(),
+                seed,
+                ops,
+                digest,
+            });
+        }
+    }
+
+    fn report(&self) -> Vec<SeedDigest> {
+        // The watchdog must be able to write a partial report even if a worker is stuck.
+        let mut rows = self
+            .0
+            .as_ref()
+            .and_then(|rows| rows.try_lock().ok().map(|rows| rows.clone()))
+            .unwrap_or_default();
+        rows.sort_unstable();
+        rows
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SimReport {
     command: &'static str,
@@ -245,6 +286,7 @@ struct SimReport {
     timed_out: u64,
     total: u64,
     coverage: CoverageReport,
+    successful_seeds: Vec<SeedDigest>,
     failures: Vec<FailureReport>,
 }
 
@@ -330,6 +372,12 @@ impl SimReport {
                     "natural_quiesce_recovered": self.coverage.highlights.natural_quiesce_recovered,
                 },
             },
+            "successful_seeds": self.successful_seeds.iter().map(|run| serde_json::json!({
+                "scenario": run.scenario,
+                "seed": run.seed,
+                "ops": run.ops,
+                "digest": format!("{:#018x}", run.digest),
+            })).collect::<Vec<_>>(),
             "failures": failures,
         })
     }
@@ -762,7 +810,7 @@ const BASE_REQUIRED_COVERAGE: &[&str] = &[
     "sim.scenario.started",
     "sim.scenario.passed",
     "sim.canonical_digest_mixed",
-    "world.heal_and_quiesce",
+    "oracle.quiescent_invariants_checked",
     "oracle.sqlite_integrity_checked",
 ];
 
@@ -860,8 +908,11 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "workflow_faults.external_secret_stripping",
     "sessions.two_phase_adopt_and_cwd_rename",
     "herdr.foreground_push_and_reminders",
+    "herdr.remote_observation_freshness",
     "delivery.manual_deliver_gc_and_target_advanced",
     "transport_auth.polling_fallback_and_discovery",
+    "transport_auth.heartbeat_timeout_recovery",
+    "transport_auth.stream_rst",
     // Phase 1B: Shadow UI Projection Oracles & presenter pagination/event batch
     "oracle.ui_committed_writes_checked",
     "oracle.ui_index_checked",
@@ -930,6 +981,8 @@ const TRANSPORT_AUTH_REQUIRED_COVERAGE: &[&str] = &[
     "noise.tailscale_tofu_pinned",
     "noise.key_rotation_mismatch",
     "transport_auth.polling_fallback_and_discovery",
+    "transport_auth.heartbeat_timeout_recovery",
+    "transport_auth.stream_rst",
     "oracle.auth_failed_zero_dials_checked",
 ];
 
@@ -962,7 +1015,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.client_bounce",
     "chaos.env_save",
     "chaos.faulty_stream_chunk",
-    "chaos.faulty_stream_rst",
+    "chaos.faulty_stream_rst_or_eof",
     "chaos.faulty_stream_stall",
     "chaos.half_open_blackhole",
     "chaos.keepalive_timeout_fired",
@@ -1249,6 +1302,7 @@ fn run_corpus(
     let _ = io::stdout().flush();
 
     let next_idx = Arc::new(AtomicUsize::new(0));
+    let digests = SeedDigests::new(report_json.is_some());
     let passed_count = Arc::new(AtomicU64::new(0));
     let failed_count = Arc::new(AtomicU64::new(0));
     let failures: Arc<Mutex<Vec<CorpusFailure>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1257,6 +1311,7 @@ fn run_corpus(
     let started = Instant::now();
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
+        let digests = digests.clone();
         let passed_ref = Arc::clone(&passed_count);
         let failed_ref = Arc::clone(&failed_count);
         let failures_ref = Arc::clone(&failures);
@@ -1295,6 +1350,7 @@ fn run_corpus(
                     timed_out: 1,
                     total: passed + failed + 1,
                     coverage,
+                    successful_seeds: digests.report(),
                     failures: fail_list,
                 };
                 let _ = persist_optional_report(Some(&report_path), &report, false);
@@ -1311,6 +1367,7 @@ fn run_corpus(
         for worker_id in 0..workers {
             let entries = Arc::clone(&entries_ref);
             let next_idx = Arc::clone(&next_idx);
+            let digests = digests.clone();
             let passed_count = Arc::clone(&passed_count);
             let failed_count = Arc::clone(&failed_count);
             let failures = Arc::clone(&failures);
@@ -1340,6 +1397,7 @@ fn run_corpus(
 
                     match res {
                         Ok(digest) => {
+                            digests.record(entry.scenario, entry.seed, entry.ops, digest);
                             passed_count.fetch_add(1, Ordering::Relaxed);
                             println!(
                                 "[{n}/{total} w{worker_id}] PASS  {:<15} seed={:<20} ops={:<4} digest={:#018x} ({:.2}s)",
@@ -1412,6 +1470,7 @@ fn run_corpus(
         timed_out: 0,
         total: passed + failed,
         coverage: build_coverage_report(&cov, false, &[], &[]),
+        successful_seeds: digests.report(),
         failures: recorded.iter().map(|f| f.report.clone()).collect(),
     };
     persist_optional_report(report_json.as_deref(), &report, recorded.is_empty())?;
@@ -1511,11 +1570,13 @@ fn run_suite(
     };
 
     let started = Instant::now();
+    let digests = SeedDigests::new(report_json.is_some());
     let passed_count = Arc::new(AtomicU64::new(0));
     let failures: Arc<Mutex<Vec<SuiteFailure>>> = Arc::new(Mutex::new(Vec::new()));
     let total_coverage: Arc<Mutex<CoverageTracker>> = Arc::new(Mutex::new(CoverageTracker::new()));
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
+        let digests = digests.clone();
         let passed_ref = Arc::clone(&passed_count);
         let failures_ref = Arc::clone(&failures);
         let cov_ref = Arc::clone(&total_coverage);
@@ -1562,6 +1623,7 @@ fn run_suite(
                     timed_out: 1,
                     total: passed + prior_failed + 1,
                     coverage,
+                    successful_seeds: digests.report(),
                     failures: fail_list,
                 };
                 let _ = persist_optional_report(Some(&report_path), &report, false);
@@ -1588,6 +1650,7 @@ fn run_suite(
 
         match res {
             Ok(digest) => {
+                digests.record(entry.scenario, entry.seed, entry.ops, digest);
                 passed_count.fetch_add(1, Ordering::Relaxed);
                 println!(
                     "PASS  {:<20} seed={:<12} digest={:#018x} ({:.2}s)",
@@ -1661,6 +1724,7 @@ fn run_suite(
             timed_out: 0,
             total: passed + failed,
             coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+            successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
         persist_optional_report(report_json.as_deref(), &report, false)?;
@@ -1696,6 +1760,7 @@ fn run_suite(
             timed_out: 0,
             total: passed + failed,
             coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+            successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
         persist_optional_report(report_json.as_deref(), &report, false)?;
@@ -1729,6 +1794,7 @@ fn run_suite(
         timed_out: 0,
         total: passed,
         coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+        successful_seeds: digests.report(),
         failures: Vec::new(),
     };
     persist_optional_report(report_json.as_deref(), &report, cov_res.is_ok())?;
@@ -1839,6 +1905,8 @@ fn run_random(
     let started = Instant::now();
     let deadline = duration_secs.map(|s| started + Duration::from_secs(s));
     let claimed = Arc::new(AtomicU64::new(0));
+    let digests =
+        SeedDigests::new(report_json.is_some() && (max_seeds.is_some() || duration_secs.is_some()));
     let passed_count = Arc::new(AtomicU64::new(0));
     let failed_count = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
@@ -1847,6 +1915,7 @@ fn run_random(
     let shrink_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
+        let digests = digests.clone();
         let passed_ref = Arc::clone(&passed_count);
         let failed_ref = Arc::clone(&failed_count);
         let failures_ref = Arc::clone(&failures);
@@ -1895,6 +1964,7 @@ fn run_random(
                     timed_out: 1,
                     total: passed + failed + 1,
                     coverage,
+                    successful_seeds: digests.report(),
                     failures: fail_list,
                 };
                 let _ = persist_optional_report(Some(&report_path), &report, false);
@@ -1927,6 +1997,7 @@ fn run_random(
             let target = Arc::clone(&target);
             let generator = Arc::clone(&generator);
             let claimed = Arc::clone(&claimed);
+            let digests = digests.clone();
             let passed_count = Arc::clone(&passed_count);
             let failed_count = Arc::clone(&failed_count);
             let stop = Arc::clone(&stop);
@@ -1973,6 +2044,7 @@ fn run_random(
 
                     match res {
                         Ok(digest) => {
+                            digests.record(sc, seed, ops, digest);
                             passed_count.fetch_add(1, Ordering::Relaxed);
                             println!(
                                 "[w{worker_id} #{n:<5}] PASS {:<15} seed={:<20} digest={:#018x} ({:.2}s)",
@@ -2096,6 +2168,7 @@ fn run_random(
             timed_out: 0,
             total: passed + failed,
             coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &random_req),
+            successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
         persist_optional_report(report_json.as_deref(), &report, false)?;
@@ -2115,6 +2188,7 @@ fn run_random(
         timed_out: 0,
         total: passed,
         coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &random_req),
+        successful_seeds: digests.report(),
         failures: Vec::new(),
     };
     persist_optional_report(report_json.as_deref(), &report, cov_res.is_ok())?;
@@ -2273,8 +2347,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            128,
-            "full suite coverage gate must require 128 properties"
+            135,
+            "full suite coverage gate must require 135 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2588,6 +2662,12 @@ mod tests {
             timed_out: 0,
             total: 20,
             coverage,
+            successful_seeds: vec![SeedDigest {
+                scenario: "chaos",
+                seed: 7,
+                ops: 60,
+                digest: 0x99,
+            }],
             failures: vec![fail_rep],
         };
 
@@ -2641,6 +2721,10 @@ mod tests {
         assert_eq!(f0["seed"], 42);
         assert_eq!(f0["ops"], 60);
         assert_eq!(f0["timed_out"], false);
+        assert_eq!(
+            parsed["successful_seeds"][0]["digest"],
+            "0x0000000000000099"
+        );
         assert_eq!(f0["digest"], "0x0011223344556677");
         assert_eq!(f0["shrunk"]["orig_ops"], 60);
         assert_eq!(f0["shrunk"]["shrunk_ops"], 2);

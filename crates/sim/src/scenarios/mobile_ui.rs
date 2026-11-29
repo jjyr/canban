@@ -70,7 +70,7 @@ fn MobileProbe(props: MobileProbeProps) -> impl IntoElement {
 }
 
 #[derive(Default)]
-struct Mounted {
+pub(super) struct Mounted {
     labels: HashMap<NodeId, String>,
     kinds: HashMap<NodeId, ViewKind>,
     input_configs: HashMap<NodeId, InputConfig>,
@@ -82,7 +82,7 @@ struct Mounted {
 }
 
 impl Mounted {
-    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) {
+    pub(super) fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) {
         for _ in 0..8 {
             clock.advance_to(clock.now() + Duration::from_millis(16));
             core.run_frame(clock.now());
@@ -141,7 +141,7 @@ impl Mounted {
         }
     }
 
-    fn node(&self, label: &str) -> Option<NodeId> {
+    pub(super) fn node(&self, label: &str) -> Option<NodeId> {
         self.labels
             .iter()
             .find_map(|(id, found)| (found == label).then_some(*id))
@@ -153,7 +153,7 @@ impl Mounted {
         })
     }
 
-    fn press(
+    pub(super) fn press(
         &mut self,
         core: &mut Core<ApproxTextEngine>,
         clock: &Clock,

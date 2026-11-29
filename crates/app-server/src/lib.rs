@@ -1402,10 +1402,15 @@ impl AppServer {
         rx
     }
     fn emit(&self, topic: &'static str, card: Option<String>) {
-        if topic == "configuration" {
-            self.herdr_notify.notify_one();
+        self.publish_state_change(topic, card, true);
+    }
+    fn publish_state_change(&self, topic: &'static str, card: Option<String>, state_changed: bool) {
+        if state_changed {
+            if topic == "configuration" {
+                self.herdr_notify.notify_one();
+            }
+            self.state_revision.fetch_add(1, Ordering::SeqCst);
         }
-        self.state_revision.fetch_add(1, Ordering::SeqCst);
         let gh_rev = if topic == "github" {
             self.github_revision.fetch_add(1, Ordering::SeqCst) + 1
         } else {
@@ -1418,7 +1423,9 @@ impl AppServer {
             card_id: card.clone(),
             github_revision: gh_rev,
         });
-        self.wake_runtime();
+        if state_changed {
+            self.wake_runtime();
+        }
         let event = AppEvent::Changed {
             topic,
             card_id: card,

@@ -17,3 +17,13 @@ chaos 5215407837432958784 60  # Bug #17: Concurrent refresh regressing merged_sn
 chaos 17295058876053817750 60 # Bug #18 + Archive/Restore RYW race (push refresh retry + archive epoch)
 chaos 1983678568783011277 60 # Cardless ScheduledRun blocked->working slot-release accounting vs max_agents
 chaos 18325773721672025168 60 # Offline ranked card.move with stale before_card_id failing with Drop target changed
+chaos 8034696698574247475 40 # Discarding a blocked outbox head must wake queued writes
+chaos 10340282861214508660 60 # Quiet Herdr heartbeats must keep remote Agent observations fresh
+chaos 10431384624759856354 60 # Quiet Herdr heartbeats must keep remote Agent observations fresh
+chaos 14825400419944216077 60 # Project placement distinguishes a failed shell launch from a live terminal
+chaos 5176770463631185197 60 # Project placement distinguishes a failed shell launch from a live terminal
+chaos 17882885703220189995 60 # Project placement distinguishes a failed shell launch from a live terminal
+chaos 9150498337681296725 60 # Project placement distinguishes a failed shell launch from a live terminal
+chaos 90106031610159508 60 # Outbox truncation probe must preserve pending Global Env sync
+chaos 3991732681359397417 60 # Ranked moves must exclude host-qualified aliases of the moved Card
+chaos 9629898903262644374 60 # Conflict resolution must become visible to other clients before strict convergence

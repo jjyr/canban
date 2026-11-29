@@ -549,6 +549,10 @@ pub fn record_coverage_hit(property: &str) {
     });
 }
 
+pub(crate) fn coverage_hit_count(property: &str) -> u64 {
+    THREAD_COVERAGE.with(|cell| cell.borrow().count(property))
+}
+
 /// Records an armed fault on the current simulation worker thread.
 pub fn record_fault_armed(fault: &str) {
     THREAD_COVERAGE.with(|cell| {

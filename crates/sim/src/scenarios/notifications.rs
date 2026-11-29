@@ -1079,18 +1079,7 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
 
-        let dismiss_res = world.client_call(
-            "inbox.triage",
-            json!({
-                "items": [{
-                    "id": card_key,
-                    "state": "dismissed",
-                    "day_start_ms": inbox_woken.day_start_ms,
-                    "watermark": card_wm,
-                }]
-            }),
-            None,
-        )?;
+        let dismiss_res = super::notifications_ui::mark_done(world, &snap_pre_dismiss, &cid_a1)?;
         let saved_entries: Vec<canban_types::InboxEntry> = dismiss_res["entries"]
             .as_array()
             .map(|arr| {
@@ -1120,13 +1109,6 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
 
-        if card_seq > 0 {
-            let _ = world.client_call(
-                "notifications.read",
-                json!({ "card_id": cid_a1, "sequence": card_seq }),
-                Some(&cid_a1),
-            )?;
-        }
         world.advance(Duration::from_millis(150))?;
         let snap_dismissed = world.client_merged_snapshot()?;
         ensure!(

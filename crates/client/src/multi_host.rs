@@ -6,7 +6,7 @@ use crate::{
     connector::{ConnectionLease, HostConnector, TcpConnector},
     pairing::PairingInvite,
     preferences::ClientPreferencesStore,
-    push::{PushFrame, change_topic, open_async_subscribe, state_marker},
+    push::{HeartbeatTimeout, PushFrame, change_topic, open_async_subscribe, state_marker},
     session::{ApiMismatchError, SingleHostSession},
     store::{
         CachedHostData, CredentialHostStore, CredentialStore, HostStore, load_cache,
@@ -146,6 +146,7 @@ struct RemoteHostSlot {
     home: String,
     notice: Option<String>,
     reconnect_count: u32,
+    heartbeat_timeouts: u64,
     last_synced_at: Option<u64>,
     last_marker: Value,
     last_runtime_marker: Value,
@@ -210,6 +211,7 @@ impl RemoteHostSlot {
             home: String::new(),
             notice: None,
             reconnect_count: 0,
+            heartbeat_timeouts: 0,
             last_synced_at: cached_at,
             last_marker: Value::Null,
             last_runtime_marker: Value::Null,
@@ -983,6 +985,15 @@ impl MultiHostClient {
     /// Returns the optional per-instance [`Failpoints`] registry attached to this client.
     pub fn failpoints(&self) -> Option<Arc<Failpoints>> {
         self.failpoints.read().unwrap().clone()
+    }
+
+    /// Number of subscription heartbeat timeouts observed for this remote slot.
+    pub fn heartbeat_timeouts(&self, host_id: &str) -> u64 {
+        self.hosts
+            .read()
+            .unwrap()
+            .get(host_id)
+            .map_or(0, |slot| slot.heartbeat_timeouts)
     }
 
     fn build(
@@ -3519,8 +3530,14 @@ impl MultiHostClient {
             match action {
                 SyncAction::Discard => {
                     let removed = outbox.remove_by_id(mutation_id)?;
-                    outbox.save()?;
-                    (removed.map(|m| m.card_id), false)
+                    // Removing a failed or conflicting head can unblock queued writes.
+                    let wake = slot.saved.enabled
+                        && removed.is_some()
+                        && outbox
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op.state, MutationState::Queued));
+                    (removed.map(|m| m.card_id), wake)
                 }
                 SyncAction::Retry => {
                     let op = outbox
@@ -5610,6 +5627,14 @@ async fn host_supervisor_task(
                             break;
                         }
                         Err(err) => {
+                            if err.downcast_ref::<std::io::Error>()
+                                .and_then(std::io::Error::get_ref)
+                                .is_some_and(|cause| cause.is::<HeartbeatTimeout>())
+                                && let Some(slot) = rc.hosts.write().unwrap().get_mut(&host_id)
+                                && slot.conn_gen == conn_gen
+                            {
+                                slot.heartbeat_timeouts += 1;
+                            }
                             rc.mark_slot_disconnected(&host_id, Some(conn_gen), err.to_string(), false);
                             break;
                         }

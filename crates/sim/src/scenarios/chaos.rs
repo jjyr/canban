@@ -13,8 +13,8 @@
 //!   `project.archive`/`restore`, NTP clock steps/drift, and `FsDurability::Full` slices.
 //! - Honest Armed-vs-Fired fault telemetry (`record_fault_armed` / `record_fault_fired`) with
 //!   zero vacuous armed faults, split `chaos.delivery_batch_entered` vs `chaos.worktree_delivery_ops`,
-//!   live-stream-gated `chaos.faulty_stream_*`, and a natural-quiesce verification slice before
-//!   final forced heal and strict `InvariantOracle` checks.
+//!   live-stream-gated `chaos.faulty_stream_*`, and unassisted convergence before conflict
+//!   resolution and final `InvariantOracle` checks.
 use crate::{
     exec::{SimGitRepo, SimShellOutcome},
     github::SimIssue,
@@ -44,6 +44,7 @@ use std::time::Duration;
 
 const SECONDARY_CLIENT: &str = "ui-client-2";
 const NUM_CHAOS_OP_KINDS: usize = 42;
+const RPC_READ_TIMEOUT_MS: u64 = canban_transport::DEFAULT_RPC_READ_TIMEOUT.as_millis() as u64;
 
 const CHAOS_WORKFLOW_YAML: &str = r#"schema: 12
 id: chaos-flow
@@ -1905,7 +1906,14 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                         pick_active_card(world, PRIMARY_CLIENT, &cards, &archived_cards, *card_pick)
                     {
                         let merged_snap = world.client_merged_snapshot()?;
-                        let cur_card = merged_snap.cards.iter().find(|c| c.id == cid);
+                        // Tracked remote IDs can be qualified even when the merged snapshot
+                        // uses raw IDs. Compare the host and raw identity before placing a Card.
+                        let raw_cid = unqualified_entity_id(&cid);
+                        let raw_pid = unqualified_entity_id(&pid);
+                        let cur_card = merged_snap.cards.iter().find(|c| {
+                            merged_snap.card_host(&c.id) == host
+                                && unqualified_entity_id(&c.id) == raw_cid
+                        });
                         let rev = cur_card.map(|c| c.revision).unwrap_or(1);
                         let cur_stage = cur_card
                             .map(|c| c.stage.as_str())
@@ -1930,9 +1938,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                 .filter(|c| {
                                     c.active()
                                         && !c.resolved()
-                                        && c.project_id == pid
+                                        && merged_snap.card_host(&c.id) == host
+                                        && unqualified_entity_id(&c.project_id) == raw_pid
                                         && c.stage == target_stage
-                                        && c.id != cid
+                                        && unqualified_entity_id(&c.id) != raw_cid
                                 })
                                 .collect();
                             peers.sort_by(|a, b| a.board_cmp(b));
@@ -2182,11 +2191,19 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                             );
                         }
                         let tid = tid.to_owned();
-                        if world
-                            .client_merged_snapshot()?
-                            .terminals
-                            .iter()
-                            .any(|t| t.id == tid)
+                        let runtime = &res["runtime"];
+                        // Failed launches retain an error row but have no observed terminal
+                        // location. Project placement applies to a successfully launched shell.
+                        let failed_launch = runtime["state"] == "unknown"
+                            && runtime["connection"] == "unavailable"
+                            && runtime["terminal"].is_null()
+                            && runtime["error"].as_str().is_some_and(|e| !e.is_empty());
+                        if !failed_launch
+                            && world
+                                .client_merged_snapshot()?
+                                .terminals
+                                .iter()
+                                .any(|t| t.id == tid)
                         {
                             InvariantOracle::assert_terminal_in_project(world, &tid, pid)?;
                         }
@@ -2998,6 +3015,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                 0 | 6 => {
                                     // 1-byte framing chunking across live yamux + JSON-RPC frames.
                                     crate::trace::record_fault_armed("net.stream_chunk");
+                                    let before =
+                                        crate::trace::coverage_hit_count("net.fault.read_chunk");
                                     world.stream_fault_policy().set_for_host(
                                         target.clone(),
                                         StreamFaultConfig {
@@ -3006,12 +3025,14 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                         },
                                     );
                                     let h = spawn_probe(world)?;
-                                    let res = check_expected_chaos_err(
+                                    check_expected_chaos_err(
                                         "stream_fault.chunk",
                                         world.await_call(h, 60_000),
                                     )?;
                                     world.stream_fault_policy().clear_for_host(&target);
-                                    if res.is_some() {
+                                    if crate::trace::coverage_hit_count("net.fault.read_chunk")
+                                        > before
+                                    {
                                         crate::trace::record_fault_fired("net.stream_chunk");
                                         world.hit("chaos.faulty_stream_chunk");
                                     }
@@ -3019,6 +3040,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                 1 => {
                                     // Mid-stream TCP RST during write.
                                     crate::trace::record_fault_armed("net.stream_write_rst");
+                                    let before =
+                                        crate::trace::coverage_hit_count("net.fault.write_rst");
                                     world.stream_fault_policy().set_for_host(
                                         target.clone(),
                                         StreamFaultConfig {
@@ -3027,24 +3050,24 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                         },
                                     );
                                     let h = spawn_probe(world)?;
-                                    let res = check_expected_chaos_err(
+                                    check_expected_chaos_err(
                                         "stream_fault.write_rst",
                                         world.await_call(h, 15_000),
                                     )?;
-                                    let disconnected =
-                                        !host_is_connected(world, PRIMARY_CLIENT, &target);
                                     world.stream_fault_policy().clear_for_host(&target);
-                                    if res.is_none()
-                                        || res.as_ref().is_some_and(is_offline_queued)
-                                        || disconnected
+                                    if crate::trace::coverage_hit_count("net.fault.write_rst")
+                                        > before
                                     {
                                         crate::trace::record_fault_fired("net.stream_write_rst");
                                         world.hit("chaos.faulty_stream_rst");
+                                        world.hit("chaos.faulty_stream_rst_or_eof");
                                     }
                                 }
                                 2 => {
                                     // Mid-stream TCP RST during read.
                                     crate::trace::record_fault_armed("net.stream_read_rst");
+                                    let before =
+                                        crate::trace::coverage_hit_count("net.fault.read_rst");
                                     world.stream_fault_policy().set_for_host(
                                         target.clone(),
                                         StreamFaultConfig {
@@ -3053,24 +3076,24 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                         },
                                     );
                                     let h = spawn_probe(world)?;
-                                    let res = check_expected_chaos_err(
+                                    check_expected_chaos_err(
                                         "stream_fault.read_rst",
                                         world.await_call(h, 15_000),
                                     )?;
-                                    let disconnected =
-                                        !host_is_connected(world, PRIMARY_CLIENT, &target);
                                     world.stream_fault_policy().clear_for_host(&target);
-                                    if res.is_none()
-                                        || res.as_ref().is_some_and(is_offline_queued)
-                                        || disconnected
+                                    if crate::trace::coverage_hit_count("net.fault.read_rst")
+                                        > before
                                     {
                                         crate::trace::record_fault_fired("net.stream_read_rst");
                                         world.hit("chaos.faulty_stream_rst");
+                                        world.hit("chaos.faulty_stream_rst_or_eof");
                                     }
                                 }
                                 3 => {
                                     // Mid-stream clean 0-byte EOF truncation.
                                     crate::trace::record_fault_armed("net.stream_read_eof");
+                                    let before =
+                                        crate::trace::coverage_hit_count("net.fault.read_eof");
                                     world.stream_fault_policy().set_for_host(
                                         target.clone(),
                                         StreamFaultConfig {
@@ -3079,25 +3102,25 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                         },
                                     );
                                     let h = spawn_probe(world)?;
-                                    let res = check_expected_chaos_err(
+                                    check_expected_chaos_err(
                                         "stream_fault.read_eof",
                                         world.await_call(h, 15_000),
                                     )?;
-                                    let disconnected =
-                                        !host_is_connected(world, PRIMARY_CLIENT, &target);
                                     world.stream_fault_policy().clear_for_host(&target);
-                                    if res.is_none()
-                                        || res.as_ref().is_some_and(is_offline_queued)
-                                        || disconnected
+                                    if crate::trace::coverage_hit_count("net.fault.read_eof")
+                                        > before
                                     {
                                         crate::trace::record_fault_fired("net.stream_read_eof");
-                                        world.hit("chaos.faulty_stream_rst");
                                         world.hit("chaos.faulty_stream_eof");
+                                        world.hit("chaos.faulty_stream_rst_or_eof");
                                     }
                                 }
                                 4 => {
                                     // Transient half-open read blackhole stall -> clear to resume.
                                     crate::trace::record_fault_armed("net.stream_stall_reads");
+                                    let before = crate::trace::coverage_hit_count(
+                                        "net.fault.read_blackhole",
+                                    );
                                     world.stream_fault_policy().set_for_host(
                                         target.clone(),
                                         StreamFaultConfig {
@@ -3106,17 +3129,15 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                         },
                                     );
                                     let h = spawn_probe(world)?;
-                                    world.advance(Duration::from_millis(120))?;
-                                    let mut parked =
-                                        world.stream_fault_policy().parked_waker_count() > 0;
-                                    world.advance(Duration::from_millis(120))?;
-                                    parked |= world.stream_fault_policy().parked_waker_count() > 0;
+                                    world.advance(Duration::from_millis(240))?;
                                     world.stream_fault_policy().clear_for_host(&target);
-                                    let res = check_expected_chaos_err(
+                                    check_expected_chaos_err(
                                         "stream_fault.stall_reads",
                                         world.await_call(h, 60_000),
                                     )?;
-                                    if parked || res.is_none() {
+                                    if crate::trace::coverage_hit_count("net.fault.read_blackhole")
+                                        > before
+                                    {
                                         crate::trace::record_fault_fired("net.stream_stall_reads");
                                         world.hit("chaos.faulty_stream_stall");
                                     }
@@ -3124,6 +3145,9 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                 5 => {
                                     // Transient half-open write blackhole stall -> clear to resume.
                                     crate::trace::record_fault_armed("net.stream_stall_writes");
+                                    let before = crate::trace::coverage_hit_count(
+                                        "net.fault.write_blackhole",
+                                    );
                                     world.stream_fault_policy().set_for_host(
                                         target.clone(),
                                         StreamFaultConfig {
@@ -3132,17 +3156,15 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                         },
                                     );
                                     let h = spawn_probe(world)?;
-                                    world.advance(Duration::from_millis(120))?;
-                                    let mut parked =
-                                        world.stream_fault_policy().parked_waker_count() > 0;
-                                    world.advance(Duration::from_millis(120))?;
-                                    parked |= world.stream_fault_policy().parked_waker_count() > 0;
+                                    world.advance(Duration::from_millis(240))?;
                                     world.stream_fault_policy().clear_for_host(&target);
-                                    let res = check_expected_chaos_err(
+                                    check_expected_chaos_err(
                                         "stream_fault.stall_writes",
                                         world.await_call(h, 60_000),
                                     )?;
-                                    if parked || res.is_none() {
+                                    if crate::trace::coverage_hit_count("net.fault.write_blackhole")
+                                        > before
+                                    {
                                         crate::trace::record_fault_fired("net.stream_stall_writes");
                                         world.hit("chaos.faulty_stream_stall");
                                     }
@@ -4449,6 +4471,26 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                 .stream_fault_policy()
                                 .arm_half_open_blackhole(&target, Some(*duration_ms));
 
+                            let client = world.client_named(PRIMARY_CLIENT).unwrap();
+                            let before_timeout = client.heartbeat_timeouts(&target);
+                            let blackhole_hits = || {
+                                crate::trace::coverage_hit_count("net.fault.read_blackhole")
+                                    + crate::trace::coverage_hit_count("net.fault.write_blackhole")
+                            };
+                            let before_blackhole = blackhole_hits();
+
+                            // Leave the subscription in charge of detecting this fault. A routed
+                            // RPC has its own deadline and can disconnect the transport earlier.
+                            let start_ms = world.elapsed_ms();
+                            while world.elapsed_ms() - start_ms < 48_000
+                                && client.heartbeat_timeouts(&target) == before_timeout
+                            {
+                                world.advance(Duration::from_millis(500))?;
+                            }
+                            let saw_keepalive_timeout =
+                                client.heartbeat_timeouts(&target) > before_timeout;
+                            let blackhole_fired = blackhole_hits() > before_blackhole;
+                            world.stream_fault_policy().heal_host(&target);
                             let h = if *mutate && let Some(ref cid) = target_card {
                                 world.client_spawn(
                                     "comment.add",
@@ -4466,31 +4508,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                 )?
                             };
 
-                            world.advance(Duration::from_millis(200))?;
-                            let mut saw_parked =
-                                world.stream_fault_policy().parked_waker_count() > 0;
-
-                            // Advance virtual time in chunks past the 45s `app.subscribe`
-                            // keepalive timeout until the client detects the half-open stall
-                            // and transitions the host out of Connected (capped at 48s).
-                            let mut elapsed_bh_ms = 200u64;
-                            let mut saw_keepalive_timeout = false;
-                            while elapsed_bh_ms < 48_000 {
-                                world.advance(Duration::from_secs(2))?;
-                                elapsed_bh_ms += 2_000;
-                                saw_parked |= world.stream_fault_policy().parked_waker_count() > 0;
-                                if !host_is_connected(world, PRIMARY_CLIENT, &target) {
-                                    saw_keepalive_timeout = true;
-                                    break;
-                                }
-                            }
-
-                            world.stream_fault_policy().heal_host(&target);
-                            let probe_res = check_expected_chaos_err(
+                            // Other active faults can still affect this host. The end-of-run
+                            // natural gate checks recovery once all faults have been repaired.
+                            check_expected_chaos_err(
                                 "half_open_blackhole.probe",
                                 world.await_call(h, 60_000),
                             )?;
-                            if saw_parked || saw_keepalive_timeout || probe_res.is_none() {
+                            if blackhole_fired {
                                 crate::trace::record_fault_fired("net.half_open_blackhole");
                                 world.hit("chaos.half_open_blackhole");
                                 world.hit("chaos.faulty_stream_stall");
@@ -5959,18 +5983,21 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                             }
                             _ => {
                                 // FP #5: `FP_OUTBOX_MID_WRITE_TRUNCATE`
-                                // Only arm when target remote has 0 existing outbox items so
-                                // quarantining the torn `.outbox.json` never drops unrelated items.
+                                // Only arm against an empty outbox. Host summaries count the
+                                // internal Global Env sync pointers that the sync list hides.
+                                // A torn production temp file preserves the previous outbox.
+                                let outbox_is_empty = |world: &SimWorld, host: &str| {
+                                    world.client_host_summaries().iter().any(|summary| {
+                                        summary.id == host && summary.pending_mutations == 0
+                                    })
+                                };
                                 if !remotes.is_empty() {
                                     let candidate = remotes
                                         .iter()
                                         .rev()
                                         .find(|r| {
                                             !(auth_revoked && **r == auth_host)
-                                                && world
-                                                    .client_sync_items_on(PRIMARY_CLIENT)
-                                                    .iter()
-                                                    .all(|it| it.host_id != **r)
+                                                && outbox_is_empty(world, r)
                                                 && ((partitioned_remotes.contains(*r)
                                                     && !host_is_connected(
                                                         world,
@@ -6011,7 +6038,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                                                         HostConnectionState::AuthFailed { .. }
                                                     )
                                             });
-                                        if still_disconnected {
+                                        if still_disconnected && outbox_is_empty(world, &target) {
                                             let fp = world.client_failpoints(PRIMARY_CLIENT);
                                             let before_fired =
                                                 fp.stats_for(FP_OUTBOX_MID_WRITE_TRUNCATE).fired;
@@ -6271,9 +6298,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
             world.bounce_client_named(&name)?;
         }
 
-        // 2. Disable cron schedules and flush any pending GitHub issue/PR cache updates before
-        //    quiescence drain so background server timers do not mutate state mid-way between
-        //    sequential multi-client `poll_remotes_once_async()` calls inside `heal_and_quiesce`.
+        // 2. Disable cron schedules and flush pending GitHub cache updates so the convergence
+        //    check sees stable authoritative state after the last generated operation.
         for (sid, _) in &schedule_entries {
             let _ = world.server_call(
                 &wf_host,
@@ -6331,16 +6357,32 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
             world.hit("chaos.project_archive_restore");
         }
 
-        // 5. Natural Quiesce verification slice: advance virtual time WITHOUT calling manual
-        //    `reconnect` / `clear_retry_backoff` / `poll_remotes_once_async` and verify
-        //    unassisted reconnect + outbox drain convergence!
+        // Observe recovery before any forced polling or conflict resolution. The exact archive
+        // race can require user action, just like a Conflict, and is handled separately below.
         world.hit("chaos.natural_quiesce_checked");
-        world.quiesce_natural(120_000)?;
+        let check_global_env = profile.desktop_local && env_secret_saved_count > 0;
+        // Allow a pending RPC to exhaust its deadline and the push supervisor to recover
+        // even if it starts another refresh while processing events on the old connection.
+        world.quiesce_natural_with(2 * RPC_READ_TIMEOUT_MS, |world| {
+            oracle.check_client_server_convergence_with(world, |item| {
+                archived_edit_race(world, item)
+            })?;
+            if check_global_env {
+                let local_env = world.server("local-server").unwrap().snapshot()?.global_env;
+                for remote in &remotes {
+                    let remote_env = world.server(remote).unwrap().snapshot()?.global_env;
+                    ensure!(
+                        remote_env == local_env,
+                        "Chaos remote host `{remote}` global_env diverged during natural recovery"
+                    );
+                }
+            }
+            Ok(())
+        })?;
         world.hit("chaos.natural_quiesce_recovered");
-
-        // Final forced heal & poll so Herdr observers and latest remote snapshots settle before
-        // conflict resolution and strict quiescent oracle assertions.
-        world.heal_and_quiesce(25_000)?;
+        if check_global_env {
+            world.hit("chaos.global_env_converged");
+        }
 
         // Resolve ONLY genuine `SyncItemState::Conflict` items (cycling through ALL SyncAction
         // variants: Retry, UseMine, UseEdited, Discard!) plus the specific expected offline-edit
@@ -6359,24 +6401,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
                     .collect();
                 let expected_archived_fails: Vec<_> = sync_items
                     .iter()
-                    .filter(|i| {
-                        if !matches!(i.state, SyncItemState::Failed) {
-                            return false;
-                        }
-                        let msg = i.message.to_ascii_lowercase();
-                        let is_archived_err = msg.contains("archived or removed")
-                            || msg.contains("restore the card before");
-                        if !is_archived_err {
-                            return false;
-                        }
-                        let srv_name = server_key(&i.host_id);
-                        let raw_cid = strip_host_id(&i.card_id);
-                        world
-                            .server(srv_name)
-                            .and_then(|s| s.snapshot().ok())
-                            .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
-                            .is_some_and(|c| !c.active())
-                    })
+                    .filter(|item| archived_edit_race(world, item))
                     .cloned()
                     .collect();
                 if conflicts.is_empty() && expected_archived_fails.is_empty() {
@@ -6419,31 +6444,14 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
             if !any_resolved {
                 break;
             }
-            world.heal_and_quiesce(20_000)?;
-        }
-
-        // Explicitly assert remote global-env convergence when global env was saved on Desktop!
-        if profile.desktop_local && env_secret_saved_count > 0 {
-            let local_env = world.server("local-server").unwrap().snapshot()?.global_env;
-            let needs_env_resync = remotes.iter().any(|r| {
-                world
-                    .server(r)
-                    .and_then(|s| s.snapshot().ok())
-                    .is_some_and(|snap| snap.global_env != local_env)
-            });
-            if needs_env_resync {
-                world.client_sync_global_env_now()?;
-                world.heal_and_quiesce(20_000)?;
-            }
-            let local_env = world.server("local-server").unwrap().snapshot()?.global_env;
-            for r in &remotes {
-                let r_env = world.server(r).unwrap().snapshot()?.global_env;
-                ensure!(
-                    r_env == local_env,
-                    "Chaos remote host `{r}` global_env diverged from local at quiescence!"
-                );
-            }
-            world.hit("chaos.global_env_converged");
+            // An empty outbox does not make the conflict resolution visible on other clients.
+            // Wait for their subscriptions to catch up, while allowing the next round to resolve
+            // any remaining per-Card conflicts or verified archive races.
+            world.quiesce_natural_with(RPC_READ_TIMEOUT_MS + 30_000, |world| {
+                oracle.check_client_server_convergence_with(world, |item| {
+                    archived_edit_race(world, item)
+                })
+            })?;
         }
 
         if profile.enable_worktree_delivery {
@@ -6465,6 +6473,22 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
 
         Ok(finalize_digest(world))
     })
+}
+
+fn archived_edit_race(world: &SimWorld, item: &canban_types::SyncItemView) -> bool {
+    if item.state != SyncItemState::Failed {
+        return false;
+    }
+    let message = item.message.to_ascii_lowercase();
+    if !message.contains("archived or removed") && !message.contains("restore the card before") {
+        return false;
+    }
+    let raw_card = strip_host_id(&item.card_id);
+    world
+        .server(server_key(&item.host_id))
+        .and_then(|server| server.snapshot().ok())
+        .and_then(|snapshot| snapshot.cards.into_iter().find(|card| card.id == raw_card))
+        .is_some_and(|card| !card.active())
 }
 
 fn is_offline_queued(val: &Value) -> bool {

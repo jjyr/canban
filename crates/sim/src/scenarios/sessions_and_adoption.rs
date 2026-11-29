@@ -1233,10 +1233,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .client_call("card.create", busy_params.clone(), Some(&pid))
             .expect_err("Expected SQLITE_BUSY error on live card.create");
         ensure!(
-            format!("{busy_err:#}").contains("SQLITE_BUSY")
-                || format!("{busy_err:#}")
-                    .to_ascii_lowercase()
-                    .contains("database is locked"),
+            format!("{busy_err:#}").contains("SQLITE_BUSY from competing write transaction"),
             "Expected SQLITE_BUSY error, got: {busy_err:#}"
         );
         ensure!(
@@ -1289,10 +1286,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .client_call("comment.add", io_params.clone(), Some(&pid))
             .expect_err("Expected SQLITE_IOERR error on live comment.add");
         ensure!(
-            format!("{io_err:#}").contains("SQLITE_IOERR")
-                || format!("{io_err:#}")
-                    .to_ascii_lowercase()
-                    .contains("disk i/o error"),
+            format!("{io_err:#}").contains("SQLITE_IOERR_WRITE from SQLite WAL commit"),
             "Expected SQLITE_IOERR error, got: {io_err:#}"
         );
         ensure!(

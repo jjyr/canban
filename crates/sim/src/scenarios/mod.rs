@@ -7,6 +7,7 @@ pub mod herdr_lifecycle;
 mod mobile_ui;
 pub mod multi_client_sync;
 pub mod notifications;
+mod notifications_ui;
 pub mod project_import_export;
 pub mod reclaim;
 pub mod remote_faults;

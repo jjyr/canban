@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 const MIN_AGENT_WORK_MS: u64 = 2_000;
+const OBSERVATION_FRESHNESS_PUSH_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct OpenAgentWork {
@@ -30,6 +31,7 @@ pub(super) struct Inventory {
     pub generation: u64,
     pub error: Option<String>,
     seq: u64,
+    freshness_published_at: u64,
 }
 impl Inventory {
     pub(super) fn is_working(record: &Value) -> bool {
@@ -221,6 +223,37 @@ impl Inventory {
     }
 }
 impl AppServer {
+    fn apply_observer_message(&self, message: &Value) {
+        let now = self.now_ms();
+        let (changed, publish_freshness) = {
+            let mut inventory = self.inventory.lock().unwrap();
+            let changed = inventory.apply_at(message, now);
+            let publish_freshness = message["method"] == "heartbeat"
+                && !inventory.records.is_empty()
+                && (now < inventory.freshness_published_at
+                    || now - inventory.freshness_published_at >= OBSERVATION_FRESHNESS_PUSH_MS);
+            if changed || publish_freshness {
+                inventory.freshness_published_at = now;
+            }
+            self.observed_at.store(inventory.last_at, Ordering::SeqCst);
+            (changed, publish_freshness)
+        };
+        if changed {
+            self.emit("terminals", None);
+        } else if publish_freshness {
+            // Observation time is already in the cursor. Refresh runtime projections without
+            // changing the workspace revision or waking the scheduler for a quiet heartbeat.
+            self.publish_state_change("terminals", None, false);
+        }
+        if matches!(
+            message["params"]["type"].as_str(),
+            Some("finished" | "removed")
+        ) || message["method"] == "missed"
+        {
+            self.wake_scripts();
+        }
+    }
+
     pub fn wake_runtime(&self) {
         if let Some(notify) = self.runtime_wake.lock().unwrap().as_ref() {
             notify.notify_one();
@@ -543,6 +576,7 @@ async fn observer_loop(
                         inv.generation += 1;
                         inv.snapshot_at(&subscription.snapshot, ts);
                         inv.last_at = ts;
+                        inv.freshness_published_at = ts;
                         inv.error = None;
                         server.observed_at.store(inv.last_at, Ordering::SeqCst);
                     }
@@ -569,26 +603,7 @@ async fn observer_loop(
                         let mut stream_err: Option<anyhow::Error> = None;
                         loop {
                             match rx.try_recv() {
-                                Ok(Ok(message)) => {
-                                    let ts = server.now_ms();
-                                    let (changed, last_at) = {
-                                        let mut inv = server.inventory.lock().unwrap();
-                                        let changed = inv.apply_at(&message, ts);
-                                        (changed, inv.last_at)
-                                    };
-                                    server.observed_at.store(last_at, Ordering::SeqCst);
-                                    if changed {
-                                        server.emit("terminals", None);
-                                        server.wake_runtime();
-                                    }
-                                    if matches!(
-                                        message["params"]["type"].as_str(),
-                                        Some("finished" | "removed")
-                                    ) || message["method"] == "missed"
-                                    {
-                                        server.wake_scripts();
-                                    }
-                                }
+                                Ok(Ok(message)) => server.apply_observer_message(&message),
                                 Ok(Err(e)) => {
                                     stream_err = Some(e);
                                     break;
@@ -659,6 +674,7 @@ async fn observer_loop(
                         inv.generation += 1;
                         inv.snapshot_at(&subscription.snapshot, ts);
                         inv.last_at = ts;
+                        inv.freshness_published_at = ts;
                         inv.error = None;
                         server.observed_at.store(inv.last_at, Ordering::SeqCst);
                     }
@@ -693,25 +709,7 @@ async fn observer_loop(
                                 return Some(Err(anyhow::anyhow!("Herdr configuration changed")));
                             }
                             match subscription.recv_timeout(Duration::from_millis(250)) {
-                                Ok(Ok(message)) => {
-                                    let ts = server.now_ms();
-                                    let (changed, last_at) = {
-                                        let mut inv = server.inventory.lock().unwrap();
-                                        let changed = inv.apply_at(&message, ts);
-                                        (changed, inv.last_at)
-                                    };
-                                    server.observed_at.store(last_at, Ordering::SeqCst);
-                                    if changed {
-                                        server.emit("terminals", None);
-                                    }
-                                    if matches!(
-                                        message["params"]["type"].as_str(),
-                                        Some("finished" | "removed")
-                                    ) || message["method"] == "missed"
-                                    {
-                                        server.wake_scripts();
-                                    }
-                                }
+                                Ok(Ok(message)) => server.apply_observer_message(&message),
                                 Ok(Err(e)) => return Some(Err(e)),
                                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                                     return Some(Err(anyhow::anyhow!(

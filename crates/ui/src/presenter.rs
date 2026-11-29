@@ -6,7 +6,10 @@ use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
     rc::Rc,
+    sync::Arc,
 };
 pub use submission::CommittedWrites;
 
@@ -15,6 +18,15 @@ pub const LINK_PREVIEW_CACHE_CAP: usize = 128;
 pub const PARSED_MARKDOWN_CACHE_CAP: usize = 192;
 pub const MAX_CACHED_MARKDOWN_BYTES: usize = 256 * 1024;
 const PREFETCH_REPORT_BATCH_LIMIT: usize = 48;
+
+type DispatchFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>>>>;
+type RpcDispatcher = Rc<dyn Fn(&'static str, Value, String) -> DispatchFuture>;
+
+#[derive(Clone)]
+pub(crate) struct WindowRpc {
+    ids: Arc<dyn IdGen>,
+    dispatch: RpcDispatcher,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedReportBody {
@@ -98,6 +110,7 @@ pub(crate) enum RefreshPending {
 pub struct Ui {
     /// Commands outlive transient buttons/lists, but end with the window.
     pub owner: Owner,
+    pub(crate) rpc_dispatcher: Stored<Option<WindowRpc>>,
     pub github: crate::github::Browser,
     pub inbox: crate::inbox::State,
     pub insights: crate::insights::State,
@@ -553,14 +566,40 @@ impl Ui {
         }
     }
     pub fn new() -> Self {
-        Self::with_clock(now)
+        Self::with_clock_and_offset(now, crate::inbox::state::local_tz_offset_secs_at)
     }
 
     pub(crate) fn now_ms(self) -> u64 {
         self.clock.with(|now| now())
     }
 
+    /// Use a window-scoped RPC adapter for presenter dispatch.
+    pub fn set_rpc_dispatcher<F, Fut>(self, ids: Arc<dyn IdGen>, dispatch: F)
+    where
+        F: Fn(&'static str, Value, String) -> Fut + 'static,
+        Fut: Future<Output = anyhow::Result<Value>> + 'static,
+    {
+        let dispatcher: RpcDispatcher =
+            Rc::new(move |method, params, project| Box::pin(dispatch(method, params, project)));
+        self.rpc_dispatcher.replace(Some(WindowRpc {
+            ids,
+            dispatch: dispatcher,
+        }));
+    }
+
+    pub(crate) fn has_rpc_dispatcher(self) -> bool {
+        self.rpc_dispatcher.with(|rpc| rpc.is_some()) || crate::backend::is_connected()
+    }
+
+    /// Mount with an explicit clock and a fixed UTC Inbox day.
     pub fn with_clock(now_ms: impl Fn() -> u64 + 'static) -> Self {
+        Self::with_clock_and_offset(now_ms, |_| 0)
+    }
+
+    fn with_clock_and_offset(
+        now_ms: impl Fn() -> u64 + 'static,
+        inbox_offset_secs: fn(u64) -> i64,
+    ) -> Self {
         let initial_now = now_ms();
         let clock = stored(Box::new(now_ms) as Box<dyn Fn() -> u64>);
         let snapshot = signal(Snapshot::default());
@@ -582,8 +621,10 @@ impl Ui {
         let known_tags = computed(move || {
             local_tags.with(|lt| Rc::new(crate::index::KnownTagsIndex::build(&index.get(), lt)))
         });
-        let overview_rows =
-            computed(move || snapshot.with(|s| Rc::new(canban_notifications::overview(s))));
+        let overview_rows = computed(move || {
+            let at = clock.with(|now| now());
+            snapshot.with(|s| Rc::new(canban_notifications::overview_at(s, at)))
+        });
         let reminders = computed(move || snapshot.with(canban_notifications::reminders));
         let sound_items = computed(move || {
             snapshot.with(|s| {
@@ -616,7 +657,7 @@ impl Ui {
                 .get()
                 .saturating_mul(1000)
                 .max(clock.with(|now| now()));
-            let tz = crate::inbox::state::local_tz_offset_secs_at(now_ms);
+            let tz = inbox_offset_secs(now_ms);
             snapshot.with(|s| {
                 inbox.github_notifications.with(|gh| {
                     Rc::new(canban_notifications::build_daily_inbox(
@@ -627,6 +668,7 @@ impl Ui {
         });
         Self {
             owner: Owner::current(),
+            rpc_dispatcher: stored(None),
             github: crate::github::Browser::new(),
             inbox,
             insights: crate::insights::State::new(),
@@ -1805,7 +1847,7 @@ pub fn dispatch_complete(
         ));
         return;
     }
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         after(Err("Gallery preview: no AppServer connected".into()));
         return;
     }
@@ -1826,8 +1868,13 @@ pub fn dispatch_complete(
     ui.pending.set(true);
     ui.operation_error.set(String::new());
     ui.status.set(format!("{method}…"));
+    let rpc_dispatcher = ui.rpc_dispatcher.with(|rpc| rpc.clone());
     if params.get("request_key").is_none() {
-        params["request_key"] = json!(id());
+        params["request_key"] = json!(
+            rpc_dispatcher
+                .as_ref()
+                .map_or_else(id, |rpc| rpc.ids.next_id())
+        );
     }
     if params.get("host_id").is_none()
         && matches!(
@@ -1858,16 +1905,21 @@ pub fn dispatch_complete(
     let terminal_launch = (method == "terminal.create").then(|| params.clone());
     let epoch = ui.snapshot_epoch.get_untracked();
     ui.spawn(async move {
-        let result = blocking(move || {
-            let value = crate::routed_call(method, params, Some(active_project.as_str()))?;
-            let refreshed = if skip_snapshot {
-                None
-            } else {
-                Some((crate::merged_snapshot()?, crate::config_for_host(&cfg_host)))
-            };
-            Ok::<_, anyhow::Error>((value, refreshed))
-        })
-        .await;
+        let result = if let Some(rpc) = rpc_dispatcher {
+            let params = crate::with_ui_projection(method, params);
+            Ok((rpc.dispatch)(method, params, active_project).await.map(|value| (value, None)))
+        } else {
+            blocking(move || {
+                let value = crate::routed_call(method, params, Some(active_project.as_str()))?;
+                let refreshed = if skip_snapshot {
+                    None
+                } else {
+                    Some((crate::merged_snapshot()?, crate::config_for_host(&cfg_host)))
+                };
+                Ok::<_, anyhow::Error>((value, refreshed))
+            })
+            .await
+        };
         ui.pending_methods.update(|s| {
             s.remove(method);
         });
@@ -1939,7 +1991,7 @@ pub fn dispatch_complete(
                             ui.snapshot.update(|snapshot| writes.overlay(snapshot));
                         });
                     }
-                    ui.runtime_clock.set(now());
+                    ui.runtime_clock.set(ui.now_ms());
                 });
                 if !config_only
                     && matches!(method, "comment.add" | "comment.update" | "comment.delete")

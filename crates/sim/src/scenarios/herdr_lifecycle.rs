@@ -11,7 +11,7 @@ use crate::{
     exec::{SimGitRepo, SimShellOutcome},
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    world::{SimWorldConfig, run_with_world},
+    world::{SimWorld, SimWorldConfig, run_with_world},
 };
 use anyhow::{Context, Result, ensure};
 use canban_notifications::OverviewRow;
@@ -213,6 +213,63 @@ pub fn run(seed: u64) -> Result<u64> {
             }))
         })?;
         oracle.check_step_invariants(world)?;
+
+        // The remote cache must stay fresh when the only Herdr traffic is heartbeats.
+        let remote_is_working = |w: &SimWorld| -> Result<bool> {
+            let snapshot = w.client_merged_snapshot()?;
+            Ok(snapshot.terminals.iter().any(|t| {
+                t.agent.as_ref().is_some_and(|agent| {
+                    canban_types::unqualified_entity_id(&agent.card_id) == raw_cid
+                        && agent.runtime_status_at(w.now_ms()) == "working"
+                })
+            }))
+        };
+        world.wait_until(5_000, remote_is_working)?;
+        world.advance(Duration::from_millis(750))?;
+        let remote_server = world.server("remote-a").unwrap();
+        world.set_suppress_herdr_heartbeats(true);
+        for _ in 0..3 {
+            world.advance(Duration::from_secs(11))?;
+            let full_reads = remote_server.app_state_call_count();
+            let runtime_reads = remote_server.runtime_state_call_count();
+            let heartbeat_at = remote_server.now_ms();
+            herdr.emit_heartbeat();
+            world
+                .wait_until(2_000, |w| {
+                    Ok(w.client_merged_snapshot()?.terminals.iter().any(|t| {
+                        t.agent.as_ref().is_some_and(|agent| {
+                            canban_types::unqualified_entity_id(&agent.card_id) == raw_cid
+                                && agent
+                                    .lifecycle
+                                    .observed_at
+                                    .is_some_and(|at| at >= heartbeat_at)
+                        })
+                    }))
+                })
+                .context("Quiet Herdr heartbeat did not reach the remote Agent cache")?;
+            ensure!(
+                remote_server.runtime_state_call_count() > runtime_reads
+                    && remote_server.app_state_call_count() == full_reads,
+                "Quiet heartbeat must refresh only runtime.state (runtime {} -> {}, full {} -> {})",
+                runtime_reads,
+                remote_server.runtime_state_call_count(),
+                full_reads,
+                remote_server.app_state_call_count(),
+            );
+        }
+        world.set_suppress_herdr_heartbeats(false);
+        ensure!(
+            remote_is_working(world)?,
+            "Quiet Herdr heartbeats left the connected remote Agent observation stale"
+        );
+        ensure!(
+            world.client_merged_snapshot()?.reminders.iter().all(|r| {
+                canban_types::unqualified_entity_id(&r.card_id) != raw_cid
+                    || !r.id.starts_with("recovery:")
+            }),
+            "Quiet Herdr heartbeats produced a false recovery reminder"
+        );
+        world.hit("herdr.remote_observation_freshness");
 
         // 2. Output capture via `terminal.read` / `execution.output` routed through `MultiHostClient`.
         herdr.append_output(&herdr_addr, ["sim-log-line-1", "sim-log-line-2"]);

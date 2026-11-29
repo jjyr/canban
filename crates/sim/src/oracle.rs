@@ -1192,6 +1192,7 @@ impl InvariantOracle {
         Self::check_no_zombie_replaced_schedules(world)?;
         Self::check_sqlite_integrity(world)?;
         Self::check_post_bounce_recovery_all(world)?;
+        world.hit("oracle.quiescent_invariants_checked");
         Ok(())
     }
 
@@ -2634,6 +2635,14 @@ impl InvariantOracle {
     /// exempting ONLY the exact `(host_id, raw_card_id)` pairs with an active
     /// `SyncItemState::Conflict`, and FAILING if any live enabled host is still disconnected!
     fn check_client_server_convergence(&self, world: &SimWorld) -> Result<()> {
+        self.check_client_server_convergence_with(world, |_| false)
+    }
+
+    pub(crate) fn check_client_server_convergence_with(
+        &self,
+        world: &SimWorld,
+        allow_failed: impl Fn(&canban_types::SyncItemView) -> bool,
+    ) -> Result<()> {
         let local_global_env = world
             .server("local-server")
             .and_then(|s| s.snapshot().ok())
@@ -2655,7 +2664,8 @@ impl InvariantOracle {
                         conflict_cards.insert((item.host_id.clone(), raw_cid));
                     }
                     SyncItemState::Failed => {
-                        if !self.allow_failed_ids.contains(&item.mutation_id) {
+                        if !self.allow_failed_ids.contains(&item.mutation_id) && !allow_failed(item)
+                        {
                             bail!(
                                 "[{client_name}] Unexpected Failed sync item {} on host {} during convergence check: {:?}",
                                 item.mutation_id,

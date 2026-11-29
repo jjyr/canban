@@ -2814,8 +2814,7 @@ impl SimWorld {
             return false;
         };
         // Compare `[identity, state_instance, db_changes, state_revision]` while ignoring element
-        // `[4]` (`observed_at`), which ticks silently on periodic 15s Herdr heartbeats without
-        // emitting a `StateChanged` push event when no snapshot state changed.
+        // `[4]` (`observed_at`), which can advance on Herdr heartbeats without a workspace change.
         fn revision_state_prefix(rev: &Value) -> Option<&[Value]> {
             rev.as_array().map(|arr| &arr[..arr.len().min(4)])
         }
@@ -2840,6 +2839,15 @@ impl SimWorld {
     /// `clear_retry_backoff`, or `poll_remotes_once_async`.
     /// Returns `Err(...)` with full diagnostic state if convergence does not complete in time.
     pub fn quiesce_natural(&mut self, max_virtual_ms: u64) -> Result<()> {
+        self.quiesce_natural_with(max_virtual_ms, |_| Ok(()))
+    }
+
+    /// Waits for an additional read-only convergence assertion without nudging any workers.
+    pub fn quiesce_natural_with(
+        &mut self,
+        max_virtual_ms: u64,
+        mut check: impl FnMut(&Self) -> Result<()>,
+    ) -> Result<()> {
         self.trace.record_actor(
             self.step_count,
             self.elapsed_ms(),
@@ -2854,6 +2862,7 @@ impl SimWorld {
         let mut stable_checks = 0u32;
         let mut iter = 0u32;
         let mut converged = false;
+        let mut last_mismatch = None;
         while self.sim.elapsed() < deadline {
             self.step_once()?;
             iter += 1;
@@ -2864,6 +2873,11 @@ impl SimWorld {
                 && self.all_servers_herdr_observed()
                 && self.all_framed_local_caches_converged()
             {
+                if let Err(err) = check(self) {
+                    last_mismatch = Some(err);
+                    stable_checks = 0;
+                    continue;
+                }
                 stable_checks += 1;
                 if stable_checks >= 5 {
                     converged = true;
@@ -2874,11 +2888,14 @@ impl SimWorld {
             }
         }
         if !converged {
+            let detail = last_mismatch
+                .map(|err| format!(": {err:#}"))
+                .unwrap_or_default();
             bail!(
                 "{}",
                 self.trace.format_failure_with_state(
                     &format!(
-                        "SimWorld::quiesce_natural timed out after {max_virtual_ms}ms virtual time without unassisted convergence"
+                        "SimWorld::quiesce_natural timed out after {max_virtual_ms}ms virtual time without unassisted convergence{detail}"
                     ),
                     Some(&self.state_summary()),
                 )

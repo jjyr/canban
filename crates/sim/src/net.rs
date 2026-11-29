@@ -500,6 +500,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
 
         // 1. Half-open read blackhole / timed stall + 2. Extra virtual read latency.
         let cfg = loop {
@@ -549,6 +552,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
 
         // 4. Compute effective read cap (chunking + remaining bytes before EOF/RST).
         let mut cap = buf.remaining();
+        let chunk_limited = cfg.max_read_chunk.is_some_and(|chunk| chunk < cap);
         if let Some(chunk) = cfg.max_read_chunk {
             cap = cap.min(chunk.max(1));
         }
@@ -561,7 +565,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
             cap = cap.min(rem);
         }
 
-        if cap == 0 || buf.remaining() == 0 {
+        if cap == 0 {
             return Poll::Ready(Ok(()));
         }
 
@@ -572,6 +576,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) => {
                     let n = sub.filled().len();
+                    if chunk_limited && n > 0 {
+                        crate::trace::record_coverage_hit("net.fault.read_chunk");
+                    }
                     if let Some(tap) = this.policy.wire_tap_for(this.host_id.as_deref()) {
                         tap.lock().unwrap().extend_from_slice(sub.filled());
                     }

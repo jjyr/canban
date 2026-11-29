@@ -67,6 +67,17 @@ pub struct AsyncSubscribeStream {
     last_marker: Value,
 }
 
+#[derive(Debug)]
+pub(crate) struct HeartbeatTimeout;
+
+impl std::fmt::Display for HeartbeatTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("app.subscribe heartbeat timed out")
+    }
+}
+
+impl std::error::Error for HeartbeatTimeout {}
+
 impl AsyncSubscribeStream {
     pub fn read_timeout(&self) -> Duration {
         Duration::from_millis(self.heartbeat_ms.saturating_mul(3).max(500))
@@ -85,7 +96,7 @@ impl AsyncSubscribeStream {
                 Err(_) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "app.subscribe heartbeat timed out",
+                        HeartbeatTimeout,
                     )
                     .into());
                 }

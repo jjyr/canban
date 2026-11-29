@@ -654,7 +654,7 @@ pub fn fetch_terminal_preview(ui: Ui, terminal_id: String, lines: u64) {
 
 fn apply_inbox_entries_local(ui: Ui, patches: &[Value]) -> Vec<InboxEntry> {
     let mut prev = Vec::new();
-    let now_ms = canban_types::now();
+    let now_ms = ui.now_ms();
     ui.snapshot.update(|s| {
         prev = s.inbox_entries.clone();
         for patch in patches {
@@ -717,7 +717,7 @@ pub fn triage_items(ui: Ui, patches: Vec<Value>, undo_label: Option<String>) {
     if let Some(label) = undo_label {
         show_undo_banner(ui, label, keys);
     }
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         return;
     }
     dispatch_complete(
@@ -734,7 +734,7 @@ pub fn triage_items(ui: Ui, patches: Vec<Value>, undo_label: Option<String>) {
                             .collect()
                     })
                     .unwrap_or_default();
-                let removed_at = canban_types::now();
+                let removed_at = ui.now_ms();
                 let _ = ui
                     .committed_writes
                     .try_with(|w| w.record_inbox_entries(&saved, &removed_ids, removed_at));
