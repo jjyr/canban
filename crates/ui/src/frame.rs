@@ -333,6 +333,18 @@ fn pane_screen(ui: Ui) -> View {
             Some((page, ui.card.get(), ui.project.get()))
         }
     });
+    effect(move || {
+        let breakpoint = if ui.files.sidebar_open.get() {
+            match ui.page.get().as_str() {
+                "card" if ui.card_terminal_open.get() => 56. + 540. + 340.,
+                "terminals" => 56. + ui.terminal_width.get() + 300.,
+                _ => 950.,
+            }
+        } else {
+            950.
+        };
+        ui.narrow.set(ui.window_size.get().0 + 0.5 < breakpoint);
+    });
     view()
         .flex_1()
         .min_h(px(0.))
@@ -343,7 +355,6 @@ fn pane_screen(ui: Ui) -> View {
             if (next.0 - prev.0).abs() > 0.5 || (next.1 - prev.1).abs() > 0.5 {
                 ui.window_size.set(next);
             }
-            ui.narrow.set(b.size.width.0 < 950.);
         })
         .child(when(
             move || terminals_mounted.get(),

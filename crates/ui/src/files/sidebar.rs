@@ -1,4 +1,4 @@
-//! Window-owned source editor and horizontal overflow.
+//! Window-owned source editor and workspace split.
 use super::*;
 
 pub(crate) fn toggle(ui: Ui) {
@@ -29,149 +29,136 @@ pub(super) fn picker(ui: Ui) {
 }
 
 pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
-    use nsh_core::desktop::{WindowFrame, WindowMode};
-    use nsh_core::element::desktop::{current_window, displays};
-    let viewport = signal(0_f32);
-    let main_width = signal(0_f32);
-    let editor_width = signal(420_f32);
-    let drag_start = stored(0_f32);
-    let viewport_ref = element_ref();
-    let editor_ref = element_ref();
-    editor_ref.on_focus_in(move || ui.files.sidebar_focused.set(true));
-    let window = current_window();
-    let grown_by = stored(0_f32);
-    let was_open = stored(false);
+    const MIN_EDITOR: f32 = 240.;
+    let total = signal(0_f32);
+    let preferred = signal(None::<f32>);
+    let open = ui.files.sidebar_open;
     let mounted = signal(false);
     effect(move || {
-        let open = ui.files.sidebar_open.get();
-        let width = editor_width.get();
-        let available = viewport.get_untracked();
-        if open && !was_open.get() {
-            main_width.set(available);
+        if open.get() && total.get() > 0. && preferred.get_untracked().is_none() {
             mounted.set(true);
+            preferred.set(Some(total.get() / 3.));
         }
-        was_open.replace(open);
-        // Account only for the extension requested by this sidebar.
-        let previous_growth = if open {
-            grown_by.get()
-        } else {
-            grown_by.replace(0.)
-        };
-        untracked(|| {
-            if let Some(state) = window.state()
-                && state.mode == WindowMode::Normal
-                && let Some(display) = displays().iter().find(|d| Some(d.id) == state.display)
-            {
-                let grow = if open {
-                    let room = (display.visible_bounds.right() - state.bounds.right())
-                        .0
-                        .max(0.);
-                    (width - previous_growth).min(room)
-                } else {
-                    -previous_growth
-                };
-                if grow.abs() >= 1. {
-                    window.set_bounds(WindowFrame {
-                        width: Some(state.bounds.size.width + px(grow)),
-                        ..Default::default()
-                    });
-                }
-                grown_by.replace(if open { previous_growth + grow } else { 0. });
-            }
-        });
     });
-    let content_width = move || {
-        if ui.files.sidebar_open.get() {
-            main_width.get() + editor_width.get()
+    let min_editor = move || {
+        if open.get() {
+            MIN_EDITOR.min(total.get() / 2.)
         } else {
-            viewport.get()
+            0.
         }
     };
-    effect(move || {
-        // Reveal the file even when the user scrolled back to the workspace.
-        ui.files.selected.with(|_| ());
-        let overflow = (content_width() - viewport.get()).max(0.);
-        ui.spawn(async move {
-            next_frame().await;
-            viewport_ref.scroll_to(Point::new(px(overflow), px(0.)), false);
-        });
-    });
+    let max_editor = move || {
+        if !open.get() {
+            return 0.;
+        }
+        // Reserve the left column and the middle viewer's minimum width.
+        let workspace = match ui.page.get().as_str() {
+            "card" if ui.card_terminal_open.get() => {
+                56. + ui.card_terminal_width.get().max(540.) + 340.
+            }
+            "terminals" if ui.terminal_sidebar.get() => 56. + ui.terminal_width.get() + 300.,
+            _ => 376.,
+        };
+        // Once the workspace needs its compact layout, let the divider use
+        // the space freed by that layout as well.
+        let available = total.get() - min_editor();
+        let minimum = if workspace > available {
+            376.
+        } else {
+            workspace
+        };
+        (total.get() - minimum).max(min_editor())
+    };
+    let width = move || {
+        px(preferred
+            .get()
+            .unwrap_or_default()
+            .clamp(min_editor(), max_editor()))
+    };
+    let editor_ref = element_ref();
+    editor_ref.on_focus_in(move || ui.files.sidebar_focused.set(true));
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
+        .overflow_hidden()
         .on_layout(move |bounds: &Bounds<Points>| {
-            if viewport.get_untracked() != bounds.size.width.0 {
-                viewport.set(bounds.size.width.0);
+            let next = bounds.size.width.0;
+            if (total.get_untracked() - next).abs() > 0.5 {
+                total.set(next);
             }
         })
         .child(
-            scroll()
-                .element_ref(&viewport_ref)
-                .horizontal()
-                .flex_1()
-                .min_h(px(0.))
+            canban_ui_kit::split::horizontal_group("Resize Editor Sidebar")
+                .disabled(move || !open.get())
+                .handle_class(move || {
+                    Some(SharedString::from(if open.get() {
+                        canban_ui_kit::split::HANDLE_CLASS
+                    } else {
+                        "w-0"
+                    }))
+                })
+                .on_resize(move |sizes: &Vec<Points>| {
+                    if open.get_untracked()
+                        && let Some(size) = sizes.last()
+                    {
+                        preferred.set(Some(size.0));
+                    }
+                })
                 .child(
-                    view()
-                        .flex_row()
-                        .h_full()
-                        .w(move || px(content_width()))
-                        .child(view().flex_1().min_w(px(0.)).min_h(px(0.)).child(main))
-                        .child(when(
-                            move || mounted.get(),
-                            move || {
-                                let handle = nsh_base::resize_handle()
-                                    .edge(nsh_base::HandleEdge::Leading)
-                                    .accessibility_label("Resize Editor Sidebar")
-                                    .on_drag_start(move || {
-                                        drag_start.replace(editor_width.get_untracked());
-                                    })
-                                    .on_drag_move(move |offset: &Points| {
-                                        editor_width.set(
-                                            (drag_start.get() - offset.0)
-                                                .clamp(240., viewport.get_untracked().max(240.)),
-                                        );
-                                    })
-                                    .child(view().h_full().w(px(1.)).bg(BORDER));
-                                view()
-                                    .relative()
-                                    .style_when(
-                                        move || !ui.files.sidebar_open.get(),
-                                        |s| s.hidden(),
-                                    )
-                                    .accessibility_elements_hidden(move || {
-                                        !ui.files.sidebar_open.get()
-                                    })
-                                    .w(move || px(editor_width.get()))
-                                    .flex_shrink_0()
-                                    .flex_row()
-                                    .bg(BACKGROUND)
-                                    .element_ref(&editor_ref)
-                                    .on_press_down(move || ui.files.sidebar_focused.set(true))
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .child(
-                                                view()
-                                                    .h(px(42.))
-                                                    .flex_shrink_0()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .border_b_1()
-                                                    .border_color(BORDER)
-                                                    .child(chrome(ui))
-                                                    .child(chrome_button(
-                                                        Icon::Close,
-                                                        "Hide Editor Sidebar",
-                                                        move |_| toggle(ui),
-                                                    )),
-                                            )
-                                            .child(screen(ui)),
-                                    )
-                                    .child(handle)
-                            },
-                        )),
+                    nsh_base::resizable_panel()
+                        .size(move || px(total.get()) - width())
+                        .min_size(move || px(total.get() - max_editor()))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(0.))
+                                .overflow_hidden()
+                                .child(main),
+                        ),
+                )
+                .child(
+                    nsh_base::resizable_panel()
+                        .size(width)
+                        .min_size(move || px(min_editor()))
+                        .max_size(move || px(max_editor()))
+                        .fixed(move || !open.get())
+                        .child(
+                            view()
+                                .element_ref(&editor_ref)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(0.))
+                                .overflow_hidden()
+                                .style_when(move || !open.get(), |s| s.hidden())
+                                .accessibility_elements_hidden(move || !open.get())
+                                .on_press_down(move || ui.files.sidebar_focused.set(true))
+                                .bg(BACKGROUND)
+                                .child(when(move || mounted.get(), move || editor(ui))),
+                        ),
                 ),
         )
+}
+
+fn editor(ui: Ui) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_w(px(0.))
+        .child(
+            view()
+                .h(px(42.))
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(chrome(ui))
+                .child(chrome_button(
+                    Icon::Close,
+                    "Hide Editor Sidebar",
+                    move |_| toggle(ui),
+                )),
+        )
+        .child(screen(ui))
 }

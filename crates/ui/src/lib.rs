@@ -13,7 +13,7 @@ pub mod components;
 pub mod diagnostics;
 pub mod drafts;
 pub mod editor;
-mod files;
+pub mod files;
 pub mod frame;
 pub mod github;
 pub mod hosts;

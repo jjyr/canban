@@ -3,7 +3,7 @@
 //!   `WorkflowAndSchedule`, `AuthMultiClientBlackhole`, `SessionsMentionReclaimClock`,
 //!   `BundleGitHubPartition`, `FullMix`) selected deterministically from `seed` and preserved
 //!   verbatim by `chaos::shrink`.
-//! - 100% materialized `Vec<ChaosOp>` enabling exact replay & prefix+ddmin shrinking across
+//! - 100% materialized `Vec<ChaosStep>` enabling exact replay & prefix+ddmin shrinking across
 //!   core Kanban CRUD, workflows (`agent`/`script`/`deliver` + `workflow.apply` hot-updates),
 //!   cron schedules (`skip`/`queue`/`allow`, carded & cardless), worktree + merge batches,
 //!   `StorageFaultInjector` (`Busy`/`IoError`), `FaultyStream` byte-stream faults & >keepalive
@@ -753,6 +753,20 @@ impl ChaosProfile {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChaosStep {
+    backend: ChaosOp,
+    editor: Option<EditorInteraction>,
+    output: Option<(bool, u32)>,
+    reply: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EditorInteraction {
+    EditAt(u32),
+    SwitchWithPendingRead,
+}
+
 /// Deterministic materialized operation for Chaos DST replay and shrinking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChaosOp {
@@ -981,14 +995,15 @@ pub struct ShrinkReport {
     pub original_len: usize,
     pub minimized_len: usize,
     pub attempts: usize,
-    pub ops: Vec<ChaosOp>,
+    pub ops: Vec<ChaosStep>,
     pub error: String,
 }
 
-/// Generate a deterministic `(ChaosProfile, Vec<ChaosOp>)` for `(seed, max_ops)`.
-pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosOp>) {
+/// Generate a deterministic `(ChaosProfile, Vec<ChaosStep>)` for `(seed, max_ops)`.
+pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>) {
     let profile = ChaosProfile::from_seed(seed);
     let mut rng = StdRng::seed_from_u64(seed ^ 0x517C_C1B7_2722_0A95);
+    let mut ui_rng = StdRng::seed_from_u64(seed ^ 0xED17_0A12);
     let total_weight: u32 = profile.weights.iter().sum::<u32>().max(1);
     let mut ops = Vec::with_capacity(max_ops);
 
@@ -1220,7 +1235,21 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosOp>) {
                 card_pick: rng.random_range(0..64),
             },
         };
-        ops.push(op);
+        let editor = match ui_rng.random_range(0..12) {
+            0 => Some(EditorInteraction::SwitchWithPendingRead),
+            1..=4 => Some(EditorInteraction::EditAt(ui_rng.random_range(12..120))),
+            _ => None,
+        };
+        let output = ui_rng
+            .random_bool(0.3)
+            .then(|| (ui_rng.random_bool(0.5), ui_rng.random_range(1..=6)));
+        let reply = ui_rng.random_bool(0.25).then_some(tag);
+        ops.push(ChaosStep {
+            backend: op,
+            editor,
+            output,
+            reply,
+        });
     }
 
     (profile, ops)
@@ -1360,8 +1389,30 @@ pub fn run(seed: u64, ops: usize) -> Result<u64> {
     run_ops(seed, &profile, &seq)
 }
 
+fn comment_snapshot(snapshot: &canban_types::Snapshot, id: &str) -> canban_types::Snapshot {
+    let mut frame = canban_types::Snapshot::default();
+    if let Some(card) = snapshot.cards.iter().find(|c| c.id == id) {
+        frame.projects.extend(
+            snapshot
+                .projects
+                .iter()
+                .filter(|p| p.id == card.project_id)
+                .cloned(),
+        );
+        frame.cards.push(card.clone());
+        if let Some(summary) = snapshot.card_summaries.get(id) {
+            frame.card_summaries.insert(id.to_owned(), summary.clone());
+        }
+        frame
+            .entity_hosts
+            .insert(id.to_owned(), snapshot.card_host(id).to_owned());
+    }
+    frame.host_summaries.clone_from(&snapshot.host_summaries);
+    frame
+}
+
 /// Execute an explicit `(profile, ops)` sequence deterministically.
-pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64> {
+pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u64> {
     let mut cfg = if profile.desktop_local {
         SimWorldConfig::desktop_default(seed, "chaos")
     } else {
@@ -1796,7 +1847,43 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
         let stages = ["backlog", "develop", "review"];
         let mut env_secret_saved_count = 0u32;
 
-        for (step_idx, op) in ops.iter().enumerate() {
+        let mut editor = super::file_editor_ui::EditorSession::new(
+            world.now_ms(),
+            seed,
+            json!({"path":"/sim/reading.txt","text":super::file_editor_ui::fixture(),"revision":"1"}),
+        )?;
+        editor.edit(48)?;
+        let mut terminal = super::terminal_reading::TerminalReading::new();
+        let first = world.client_merged_snapshot()?;
+        let comment_card = first
+            .cards
+            .first()
+            .context("no Card for conversation replay")?
+            .id
+            .clone();
+        let mut comment_frames = vec![comment_snapshot(&first, &comment_card)];
+        let mut typing = vec![Some(0)];
+        for (step_idx, step) in ops.iter().enumerate() {
+            let op = &step.backend;
+            if let Some((history, count)) = step.output {
+                terminal.output(history, count)?;
+                world.hit(if history {
+                    "chaos.terminal_history_held"
+                } else {
+                    "chaos.terminal_followed"
+                });
+            }
+            match step.editor {
+                Some(EditorInteraction::EditAt(line)) => {
+                    editor.edit(line)?;
+                    world.hit("chaos.editor_draft_selection");
+                }
+                Some(EditorInteraction::SwitchWithPendingRead) => {
+                    editor.late_read(world.client_merged_snapshot()?)?;
+                    world.hit("chaos.editor_late_read");
+                }
+                None => {}
+            }
             world.trace.mix_u64(step_idx as u64);
 
             match op {
@@ -6260,7 +6347,29 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosOp]) -> Result<u64
             if auth_revoked {
                 oracle.check_auth_failed_zero_dials(world)?;
             }
+            let snapshot = world.client_merged_snapshot()?;
+            // The conversation owns its input until the Card is removed.
+            if comment_frames.len() == step_idx + 1
+                && snapshot.cards.iter().any(|c| c.id == comment_card)
+            {
+                comment_frames.push(comment_snapshot(&snapshot, &comment_card));
+                typing.push(step.reply);
+            }
+            editor
+                .refresh(snapshot)
+                .with_context(|| format!("Editor refresh after step {step_idx}: {op:?}"))?;
+            world.hit("chaos.editor_snapshot_stable");
             oracle.check_step_invariants(world)?;
+        }
+
+        if comment_frames.len() > 1 {
+            super::mobile_ui::verify_comment(
+                world.now_ms(),
+                &comment_card,
+                &comment_frames,
+                &typing,
+            )?;
+            world.hit("chaos.comment_draft_survives_sync");
         }
 
         // Clean pre-quiescence recovery:

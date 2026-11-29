@@ -2549,6 +2549,15 @@ fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
             .is_some_and(|link| link.uri == "canban-path:src/main.rs:42:3"),
         "The real terminal must resolve compiler links with line and column intact"
     );
+    let snapshot = world.client_merged_snapshot()?;
+    std::fs::write(remote.join("reading.txt"), super::file_editor_ui::fixture())?;
+    let reading = world.client_call(
+        "workspace.file.read",
+        json!({"host_id":"remote-a","directory":remote,"path":"reading.txt"}),
+        None,
+    )?;
+    super::file_editor_ui::verify(world.now_ms(), world.trace.seed(), &snapshot, reading)?;
+    world.hit("workspaces.editor_survives_sync");
     world.hit("workspaces.files_host_routed");
 
     let params = json!({

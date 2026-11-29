@@ -76,10 +76,10 @@ A compact workspace shows the focused pane and exposes a pane switch.
 The window's **Toggle Editor Sidebar** control opens a file-only sidebar.
 Card and Terminals file links open tabs there and leave the source workspace
 in place. File tabs and drafts survive navigation and hiding the sidebar.
-Opening the sidebar preserves the workspace width and extends a normal window
-to the right as far as the current display permits. Horizontal scrolling reaches
-the remaining content in constrained, maximized or full-screen windows.
-Drag the editor divider to change its width.
+The editor takes space from the workspace inside the current window. Its initial
+width is one third of the window, subject to pane minimums. Dragging the divider
+trades width between adjacent panes. Closing returns the space to the workspace.
+Reopening or widening the window restores the preferred editor width when it fits.
 
 **Open File…** in Quick Open searches the selected machine and worktree. A query
 such as `>Open File src/main.rs:42:3` passes the path and position directly.

@@ -851,6 +851,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "noise.key_rotation_mismatch",
     "workspaces.worktree_created",
     "workspaces.files_host_routed",
+    "workspaces.editor_survives_sync",
     "workspaces.files_atomic_retry",
     "workspaces.files_conflict_keeps_disk",
     "workflow.script_executed",
@@ -927,6 +928,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.ui_presenter_pagination_checked",
     "client_pages.ui_event_batch_checked",
     "client_pages.mobile_terminal_ui_checked",
+    "client_pages.comment_draft_survives_sync",
     "client_pages.mobile_terminal_keyboard_enter",
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
@@ -999,6 +1001,12 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
 }
 
 const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
+    "chaos.editor_snapshot_stable",
+    "chaos.editor_draft_selection",
+    "chaos.editor_late_read",
+    "chaos.terminal_history_held",
+    "chaos.terminal_followed",
+    "chaos.comment_draft_survives_sync",
     "oracle.committed_durability_checked",
     "oracle.committed_merge_batch_checked",
     "oracle.read_your_writes_checked",
@@ -2351,8 +2359,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            136,
-            "full suite coverage gate must require 136 properties"
+            141,
+            "full suite coverage gate must require 141 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2400,8 +2408,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            42,
-            "chaos random coverage gate must require 42 properties"
+            48,
+            "chaos random coverage gate must require 54 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -2417,8 +2425,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            48,
-            "chaos 24-seed coverage gate must require 48 properties"
+            54,
+            "chaos 24-seed coverage gate must require 54 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

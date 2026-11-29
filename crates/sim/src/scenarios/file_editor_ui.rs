@@ -1,0 +1,372 @@
+use super::mobile_ui::Mounted;
+use anyhow::{Context, Result, ensure};
+use canban_types::{Snapshot, WorkspaceFile};
+use canban_ui::{files, presenter::Ui};
+use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection};
+use nsh_core::{
+    ApproxTextEngine, Core,
+    element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
+    geometry::size,
+    prelude::*,
+    time::Clock,
+};
+use serde_json::Value;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, UNIX_EPOCH},
+};
+use tokio::sync::oneshot;
+
+const APPLY: &str = "Apply snapshot";
+const READ: &str = "Observe file";
+const EDIT: &str = "Type and select";
+const OPEN_A: &str = "Open first file";
+const OPEN_B: &str = "Open second file";
+const JUMP: &str = "Open first file at line 42";
+const TOGGLE: &str = "Toggle file sidebar";
+
+#[derive(Clone, PartialEq, Debug)]
+struct Reading {
+    text: String,
+    selection: Vec<EditorSelection>,
+    visible: EditorRange,
+    offset: f32,
+}
+
+#[derive(Default)]
+struct Input {
+    snapshot: Option<Snapshot>,
+    reading: Option<Reading>,
+    line: u32,
+    hold: bool,
+    release: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default, Clone)]
+struct Driver(Arc<Mutex<Input>>);
+impl PartialEq for Driver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Local for Driver {}
+impl JsValue for Driver {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "never".into()
+    }
+    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+        Err(PropError("Rust-only file probe".into()))
+    }
+    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+        Err(PropError("Rust-only file probe".into()))
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FileProbeProps {
+    #[prop(default)]
+    file: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    #[prop(default)]
+    driver: Prop<Driver>,
+}
+
+#[component]
+fn FileProbe(props: FileProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now);
+    let file: WorkspaceFile =
+        serde_json::from_value(props.file.get_untracked()).expect("file fixture");
+    let driver = props.driver.get_untracked();
+    let rpc = driver.clone();
+    let path = file.path.clone();
+    let other = format!("{}.other", path);
+    let second = other.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, _| {
+            let mut result = file.clone();
+            if params["path"] == second {
+                result.path = second.clone();
+                result.text = "Second file".into();
+            }
+            let mut input = rpc.0.lock().unwrap();
+            let delayed = std::mem::take(&mut input.hold).then(|| {
+                let (send, recv) = oneshot::channel();
+                input.release = Some(send);
+                recv
+            });
+            async move {
+                ensure!(
+                    method == "workspace.file.read"
+                        && params["host_id"] == "remote-a"
+                        && params["path"] == result.path
+                );
+                if let Some(wait) = delayed {
+                    wait.await?;
+                }
+                Ok(serde_json::to_value(result)?)
+            }
+        },
+    );
+    let jump_path = path.clone();
+    let open = move |path, position| {
+        files::open(
+            ui,
+            files::Scope {
+                host: "remote-a".into(),
+                ..Default::default()
+            },
+            path,
+            position,
+        )
+    };
+    open(path.clone(), None);
+    let update = driver.clone();
+    let observe = driver.clone();
+    view()
+        .size_full()
+        .child(view().label(APPLY).on_press(move |_: &()| {
+            let snapshot = update
+                .0
+                .lock()
+                .unwrap()
+                .snapshot
+                .take()
+                .expect("snapshot delivery");
+            ui.snapshot.set(snapshot);
+        }))
+        .child(
+            view()
+                .label(OPEN_A)
+                .on_press(move |_: &()| open(path.clone(), None)),
+        )
+        .child(
+            view()
+                .label(OPEN_B)
+                .on_press(move |_: &()| open(other.clone(), None)),
+        )
+        .child(
+            view()
+                .label(JUMP)
+                .on_press(move |_: &()| open(jump_path.clone(), Some((41, 0)))),
+        )
+        .child(
+            view()
+                .label(TOGGLE)
+                .on_press(move |_: &()| canban_ui::commands::execute(ui, "open-editor")),
+        )
+        .child(view().label(EDIT).on_press(move |_: &()| {
+            let line = driver.0.lock().unwrap().line;
+            let api = files::active_editor(ui).expect("mounted editor");
+            api.set_selections(vec![EditorSelection::caret(EditorPosition::new(line, 0))]);
+            api.insert("draft ".into());
+            api.set_selections(vec![EditorSelection::new(
+                EditorPosition::new(line, 0),
+                EditorPosition::new(line, 5),
+            )]);
+            api.set_scroll_offset(Point::new(px(0.), px(line as f32 * 16.)));
+        }))
+        .child(view().label(READ).on_press(move |_: &()| {
+            let api = files::active_editor(ui).expect("mounted editor");
+            observe.0.lock().unwrap().reading = Some(Reading {
+                text: api.value(),
+                selection: api.selections(),
+                visible: api.visible_range(),
+                offset: api.scroll_offset().y.0,
+            });
+        }))
+        .child(files::screen(ui))
+}
+
+pub(super) struct EditorSession {
+    core: Core<ApproxTextEngine>,
+    mounted: Mounted,
+    clock: Clock,
+    runtime: tokio::runtime::Runtime,
+    driver: Driver,
+}
+
+impl EditorSession {
+    pub(super) fn new(now: u64, seed: u64, file: Value) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now));
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(700.), px(500.)));
+        core.set_components(nsh_base::registry());
+        let driver = Driver::default();
+        let capture = driver.clone();
+        core.mount_root(&Root::new::<FileProbe>(move || FileProbeProps {
+            file: file.clone().into(),
+            now_ms: now.into(),
+            seed: seed.into(),
+            driver: capture.clone().into(),
+        }));
+        let mut mounted = Mounted::default();
+        mounted.pump(&mut core, &clock);
+        drop(_rt);
+        let mut session = Self {
+            core,
+            mounted,
+            clock,
+            runtime,
+            driver,
+        };
+        session.press("Edit source file")?;
+        Ok(session)
+    }
+
+    fn press(&mut self, label: &str) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted.press(&mut self.core, &self.clock, label)
+    }
+
+    fn read(&mut self) -> Result<Reading> {
+        self.press(READ)?;
+        self.driver
+            .0
+            .lock()
+            .unwrap()
+            .reading
+            .take()
+            .context("missing editor reading")
+    }
+
+    pub(super) fn edit(&mut self, line: u32) -> Result<()> {
+        let before = self.read()?;
+        self.driver.0.lock().unwrap().line = line;
+        self.press(EDIT)?;
+        let after = self.read()?;
+        ensure!(
+            after.text.len() == before.text.len() + 6
+                && after
+                    .text
+                    .lines()
+                    .nth(line as usize)
+                    .is_some_and(|text| text.starts_with("draft ")),
+            "typing did not update the active draft"
+        );
+        ensure!(
+            after.selection
+                == [EditorSelection::new(
+                    EditorPosition::new(line, 0),
+                    EditorPosition::new(line, 5)
+                )]
+                && after.offset > 0.,
+            "selection or scroll did not take effect: {:?}, {}",
+            after.selection,
+            after.offset
+        );
+        Ok(())
+    }
+
+    pub(super) fn refresh(&mut self, snapshot: Snapshot) -> Result<()> {
+        let before = self.read()?;
+        let node = self
+            .mounted
+            .node("Source file")
+            .context("missing source editor")?;
+        let focus = self.mounted.focus_changes();
+        self.driver.0.lock().unwrap().snapshot = Some(snapshot);
+        self.press(APPLY)?;
+        ensure!(
+            self.mounted.node("Source file") == Some(node),
+            "snapshot remounted source editor"
+        );
+        ensure!(
+            self.read()? == before && self.mounted.focus_changes() == focus,
+            "snapshot moved reading position, selection, focus or draft"
+        );
+        Ok(())
+    }
+
+    fn delay_read(&mut self, path_action: &str) -> Result<oneshot::Sender<()>> {
+        self.driver.0.lock().unwrap().hold = true;
+        self.press(path_action)?;
+        self.driver
+            .0
+            .lock()
+            .unwrap()
+            .release
+            .take()
+            .context("delayed read did not start")
+    }
+
+    fn jump_and_close(&mut self) -> Result<()> {
+        self.press(JUMP)?;
+        let target = [EditorSelection::caret(EditorPosition::new(41, 0))];
+        let mut jumped = self.read()?;
+        for _ in 0..8 {
+            if jumped.selection == target {
+                break;
+            }
+            jumped = self.read()?;
+        }
+        ensure!(
+            jumped.selection == target,
+            "file link did not reveal its requested line: {:?}",
+            jumped.selection
+        );
+        let release = self.delay_read(OPEN_B)?;
+        self.press(TOGGLE)?;
+        release
+            .send(())
+            .map_err(|_| anyhow::anyhow!("pending read was dropped"))?;
+        self.press(READ)?;
+        self.press(TOGGLE)?;
+        ensure!(
+            self.read()?.text == jumped.text,
+            "a closed sidebar accepted a stale file read"
+        );
+        Ok(())
+    }
+
+    pub(super) fn late_read(&mut self, snapshot: Snapshot) -> Result<()> {
+        let draft = self.read()?.text;
+        let release = self.delay_read(OPEN_A)?;
+        self.press(OPEN_B)?;
+        ensure!(
+            self.read()?.text == "Second file",
+            "explicit navigation did not open B"
+        );
+        let node = self.mounted.node("Source file");
+        self.refresh(snapshot)?;
+        release
+            .send(())
+            .map_err(|_| anyhow::anyhow!("old read was dropped"))?;
+        self.press(READ)?;
+        ensure!(
+            self.read()?.text == "Second file" && self.mounted.node("Source file") == node,
+            "late read stole the active file"
+        );
+        self.press(OPEN_A)?;
+        ensure!(self.read()?.text == draft, "switching back lost the draft");
+        Ok(())
+    }
+}
+
+pub(super) fn fixture() -> String {
+    (0..180).map(|i| format!("Reading line {i:03}\n")).collect()
+}
+
+pub(super) fn verify(now: u64, seed: u64, snapshot: &Snapshot, file: Value) -> Result<()> {
+    let mut editor = EditorSession::new(now, seed, file)?;
+    editor.edit(48)?;
+    for i in 0..3 {
+        let mut update = snapshot.clone();
+        update
+            .host_summaries
+            .get_mut("remote-a")
+            .context("remote file host")?
+            .reconnect_count += i;
+        editor.refresh(update)?;
+    }
+    editor.late_read(snapshot.clone())?;
+    editor.jump_and_close()
+}

@@ -15,14 +15,15 @@ pub(crate) struct Key {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Scope {
-    host: String,
-    directory: String,
-    label: String,
+pub struct Scope {
+    pub host: String,
+    pub directory: String,
+    pub label: String,
 }
 
 #[derive(Clone, PartialEq)]
 struct Document {
+    editor: ComponentRef<Editor>,
     scope: Scope,
     baseline: Signal<WorkspaceFile>,
     text: Signal<String>,
@@ -473,7 +474,7 @@ pub(crate) fn open_terminal_link(ui: Ui, scope: Scope, link: canban_terminal::Fi
     open(ui, scope, path.to_owned(), jump);
 }
 
-fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
+pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
     let epoch = ui.files.open_epoch.get_untracked().wrapping_add(1);
     ui.files.open_epoch.set(epoch);
     let location = ui.location();
@@ -517,6 +518,7 @@ fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
             }
         } else {
             let document = ui.owner.run(|| Document {
+                editor: component_ref(),
                 scope,
                 text: signal(file.text.clone()),
                 baseline: signal(file),
@@ -721,7 +723,7 @@ fn language(path: &str) -> Option<String> {
 }
 
 fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
-    let editor = component_ref::<Editor>();
+    let editor = doc.editor;
     let edit_doc = doc.clone();
     let value_doc = doc.clone();
     let snapshot_doc = doc.clone();
@@ -780,7 +782,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             );
         }
     });
-    let name = scope_label(ui, &doc.scope);
+    let scope = doc.scope.clone();
+    let path = key.path.clone();
     let bar_doc = doc.clone();
     let buttons_doc = doc.clone();
     let reload_doc = doc.clone();
@@ -801,7 +804,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 .border_b_1()
                 .border_color(BORDER)
                 .child(
-                    muted(format!("{name} · {}", key.path))
+                    muted(move || format!("{} · {path}", scope_label(ui, &scope)))
                         .flex_1()
                         .min_w(px(0.))
                         .truncate(),
@@ -853,6 +856,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                                 api.focus();
                             }
                         })
+                        .accessibility_label("Edit source file")
                         .into_element()
                     }
                 })),
@@ -933,15 +937,25 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
         )
 }
 
-pub(crate) fn screen(ui: Ui) -> impl IntoElement {
-    dynamic(move || {
-        let key = ui.files.selected.get();
-        let Some((key, document)) = key.and_then(|key| {
+/// The mounted editor for the selected host and path.
+pub fn active_editor(ui: Ui) -> Option<std::rc::Rc<EditorApi>> {
+    let key = ui.files.selected.get_untracked()?;
+    ui.files
+        .docs
+        .with_untracked(|docs| docs.get(&key)?.editor.api())
+}
+
+pub fn screen(ui: Ui) -> impl IntoElement {
+    let active = computed(move || {
+        ui.files.selected.get().and_then(|key| {
             ui.files
                 .docs
                 .with(|docs| docs.get(&key).cloned())
                 .map(|doc| (key, doc))
-        }) else {
+        })
+    });
+    dynamic(move || {
+        let Some((key, document)) = active.get() else {
             return view()
                 .flex_1()
                 .items_center()
@@ -951,6 +965,6 @@ pub(crate) fn screen(ui: Ui) -> impl IntoElement {
                 }))
                 .into_element();
         };
-        source_editor(ui, key, document).into_element()
+        untracked(|| source_editor(ui, key, document).into_element())
     })
 }

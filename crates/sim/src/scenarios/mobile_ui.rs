@@ -32,6 +32,8 @@ struct MobileProbeProps {
     now_ms: Prop<u64>,
     #[prop(default)]
     terminal_id: Prop<String>,
+    #[prop(default)]
+    card_id: Prop<String>,
 }
 
 #[component]
@@ -55,6 +57,10 @@ fn MobileProbe(props: MobileProbeProps) -> impl IntoElement {
         });
     };
     apply(0);
+    let card_id = props.card_id.get_untracked();
+    if !card_id.is_empty() {
+        state.push_card(card_id, mobile::CardSegment::Conversation);
+    }
 
     view()
         .size_full()
@@ -75,6 +81,7 @@ pub(super) struct Mounted {
     kinds: HashMap<NodeId, ViewKind>,
     input_configs: HashMap<NodeId, InputConfig>,
     events: HashMap<NodeId, EventMask>,
+    input_values: HashMap<NodeId, String>,
     focus_requests: usize,
     blur_requests: usize,
     last_focus_node: Option<NodeId>,
@@ -100,9 +107,13 @@ impl Mounted {
                         self.kinds.remove(&id);
                         self.input_configs.remove(&id);
                         self.events.remove(&id);
+                        self.input_values.remove(&id);
                     }
                     MountItem::Input { id, config } => {
                         self.input_configs.insert(id, *config);
+                    }
+                    MountItem::InputValue { id, text, .. } => {
+                        self.input_values.insert(id, text);
                     }
                     MountItem::Events { id, events } => {
                         self.events.insert(id, events);
@@ -145,6 +156,10 @@ impl Mounted {
         self.labels
             .iter()
             .find_map(|(id, found)| (found == label).then_some(*id))
+    }
+
+    pub(super) fn focus_changes(&self) -> (usize, usize) {
+        (self.focus_requests, self.blur_requests)
     }
 
     fn terminal_input(&self) -> Option<NodeId> {
@@ -236,8 +251,13 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     let now_ms = world.now_ms();
     let frames = vec![initial, updated, offline, reconnected];
     verify_card(now_ms, &terminal_id, &frames, card_number)?;
+    verify_comment(now_ms, card_id, &frames, &[Some(1), None, Some(2), None])?;
+    world.hit("client_pages.comment_draft_survives_sync");
     verify_standalone(now_ms, &terminal_id, &frames)?;
     verify_mobile_keyboard_sink()?;
+    let mut output = super::terminal_reading::TerminalReading::new();
+    output.output(true, 5)?;
+    output.output(false, 3)?;
     world.hit("client_pages.mobile_terminal_ui_checked");
     world.hit("client_pages.mobile_terminal_keyboard_enter");
     Ok(())
@@ -247,6 +267,7 @@ fn mount(
     now_ms: u64,
     terminal_id: &str,
     frames: &[Snapshot],
+    card_id: &str,
 ) -> (Core<ApproxTextEngine>, Mounted, Clock) {
     let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
     let _clock = clock.enter();
@@ -254,10 +275,12 @@ fn mount(
     core.set_components(nsh_base::registry());
     let frames = json!(frames);
     let terminal_id = terminal_id.to_owned();
+    let card_id = card_id.to_owned();
     core.mount_root(&Root::new::<MobileProbe>(move || MobileProbeProps {
         frames: frames.clone().into(),
         now_ms: now_ms.into(),
         terminal_id: terminal_id.clone().into(),
+        card_id: card_id.clone().into(),
     }));
     let mut mounted = Mounted::default();
     mounted.pump(&mut core, &clock);
@@ -271,7 +294,7 @@ fn verify_card(
     card_number: u64,
 ) -> Result<()> {
     // Drive the production Inbox press under the source row's actual NSH owner.
-    let (mut core, mut mounted, clock) = mount(now_ms, terminal_id, frames);
+    let (mut core, mut mounted, clock) = mount(now_ms, terminal_id, frames, "");
     let _clock = clock.enter();
     let inbox_row_label = format!("Open #{card_number} Mobile Card A");
     let source = mounted
@@ -324,8 +347,63 @@ fn verify_card(
     Ok(())
 }
 
+/// Replay delivered snapshots against one conversation while a reply is being composed.
+pub(super) fn verify_comment(
+    now_ms: u64,
+    card_id: &str,
+    frames: &[Snapshot],
+    typing: &[Option<u32>],
+) -> Result<()> {
+    ensure!(
+        frames.len() == typing.len() && !frames.is_empty(),
+        "missing conversation frames"
+    );
+    let (mut core, mut mounted, clock) = mount(now_ms, "", frames, card_id);
+    let _clock = clock.enter();
+    let input = mounted
+        .input_configs
+        .iter()
+        .find_map(|(&id, cfg)| (cfg.placeholder == "Reply or @agent…").then_some(id))
+        .context("missing Card reply input")?;
+    let focus = mounted.focus_changes();
+    let mut draft = String::new();
+    for (index, piece) in typing.iter().enumerate() {
+        if let Some(piece) = piece {
+            draft.push_str(&format!(" reply {piece}"));
+            // Native text precedes the ChangeText event. A later controlled value
+            // overrides it just as it would on the host.
+            mounted.input_values.insert(input, draft.clone());
+            ensure!(
+                core.component_event(
+                    input,
+                    EventKind::ChangeText,
+                    &EventPayload::Text {
+                        text: draft.clone(),
+                        count: index as u32 + 1
+                    }
+                ),
+                "reply input rejected typing"
+            );
+            mounted.pump(&mut core, &clock);
+        }
+        if index + 1 < frames.len() {
+            mounted.press(&mut core, &clock, APPLY)?;
+        }
+        ensure!(
+            mounted.input_configs.contains_key(&input)
+                && mounted.input_values.get(&input) == Some(&draft),
+            "snapshot reset the Card comment input or draft"
+        );
+        ensure!(
+            mounted.focus_changes() == focus,
+            "snapshot changed comment focus"
+        );
+    }
+    Ok(())
+}
+
 fn verify_standalone(now_ms: u64, terminal_id: &str, frames: &[Snapshot]) -> Result<()> {
-    let (mut core, mut mounted, clock) = mount(now_ms, terminal_id, frames);
+    let (mut core, mut mounted, clock) = mount(now_ms, terminal_id, frames, "");
     let _clock = clock.enter();
     mounted.press(&mut core, &clock, OPEN)?;
     let terminal = mounted
