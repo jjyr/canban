@@ -1125,7 +1125,11 @@ struct OfflineBannerModel {
 pub fn offline_banner(ui: Ui) -> impl IntoElement {
     let banner_model = computed(move || {
         let _ = ui.project.get();
-        let host_id = ui.active_project_host();
+        let host_id = if ui.page.get() == "review" {
+            crate::review::git_host(ui)
+        } else {
+            ui.active_project_host()
+        };
         let list = effective_hosts(ui);
         let host_sum = list
             .into_iter()
@@ -1158,7 +1162,13 @@ pub fn offline_banner(ui: Ui) -> impl IntoElement {
         }
     });
     when(
-        move || ui.is_active_project_offline(),
+        move || {
+            if ui.page.get() == "review" {
+                crate::review::git_host_offline(ui)
+            } else {
+                ui.is_active_project_offline()
+            }
+        },
         move || {
             dynamic(move || {
                 let OfflineBannerModel {

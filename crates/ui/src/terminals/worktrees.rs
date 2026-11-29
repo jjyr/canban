@@ -1,7 +1,7 @@
 //! Unified Worktree scopes, standalone Canban-managed Git branch worktrees,
 //! Git status summaries, Card promotion, and guarded deletion.
 use super::*;
-use canban_types::{ManagedWorktree, Project, Snapshot};
+use canban_types::{ManagedWorktree, Project, Snapshot, TerminalGitSync};
 use canban_ui_kit::compact_home;
 use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
 use serde_json::Value;
@@ -693,6 +693,7 @@ pub fn open_agent(ui: Ui, wt: &ManagedWorktree, profile_id: &str) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompareTarget {
     Card(String),
+    Repository(crate::review::RepositoryLocation),
     Checkout {
         project: String,
         cwd: String,
@@ -704,7 +705,10 @@ pub enum CompareTarget {
 
 pub fn compare_target(s: &Snapshot, e: &Entry) -> Option<CompareTarget> {
     let loc = e.location.as_ref()?;
-    let branch = loc.branch.as_ref()?.clone();
+    let branch = loc
+        .branch
+        .clone()
+        .or_else(|| loc.git.as_ref().map(|_| "HEAD".into()))?;
     loc.cwd.as_ref()?;
     match entry_scope(s, e) {
         WorktreeScope::CardWorktree(id) => Some(CompareTarget::Card(id)),
@@ -728,7 +732,13 @@ pub fn compare_target(s: &Snapshot, e: &Entry) -> Option<CompareTarget> {
                 three_dot: false,
             })
         }
-        WorktreeScope::Directory { .. } | WorktreeScope::Unassigned(_) => None,
+        WorktreeScope::Directory { .. } => loc.git.as_ref().map(|git| {
+            CompareTarget::Repository(crate::review::RepositoryLocation {
+                host_id: e.host_id.clone(),
+                root: git.root.clone(),
+            })
+        }),
+        WorktreeScope::Unassigned(_) => None,
     }
 }
 
@@ -742,22 +752,22 @@ pub fn open_current_diff(ui: Ui) {
 }
 
 pub fn open_compare_target(ui: Ui, target: &CompareTarget) {
-    if let CompareTarget::Card(id) = target {
-        crate::review::open_card(ui, id);
-        return;
-    }
-    let CompareTarget::Checkout {
-        project,
-        cwd,
-        base,
-        branch,
-        three_dot,
-    } = target
-    else {
-        unreachable!()
+    let (project, cwd, base, branch, three_dot) = match target {
+        CompareTarget::Card(id) => return crate::review::open_card(ui, id),
+        CompareTarget::Repository(repository) => {
+            return crate::review::open_repository(ui, repository.clone());
+        }
+        CompareTarget::Checkout {
+            project,
+            cwd,
+            base,
+            branch,
+            three_dot,
+        } => (project, cwd, base, branch, three_dot),
     };
     crate::navigation::checkpoint(ui);
     batch(|| {
+        crate::review::bind_repository(ui, None);
         ui.project.set(project.clone());
         ui.review_state.checkout_cwd.set(cwd.clone());
         ui.review_state.log_branch.set(branch.clone());
@@ -772,6 +782,7 @@ pub fn open_compare_target(ui: Ui, target: &CompareTarget) {
 
 pub fn open_diff(ui: Ui, wt: &ManagedWorktree) {
     crate::navigation::checkpoint(ui);
+    crate::review::bind_repository(ui, None);
     ui.project.set(wt.project_id.clone());
     crate::review::git_ops::select_checkout(ui, wt.path.clone());
     ui.navigate("review");
@@ -783,85 +794,76 @@ pub struct GitSyncTarget {
     pub host_id: String,
     pub project_id: String,
     pub card_id: Option<String>,
+    pub terminal_id: String,
     pub cwd: String,
     pub branch: String,
     pub scope_key: String,
+    pub availability: TerminalGitSync,
 }
 
 impl GitSyncTarget {
     pub fn sync_key(&self) -> String {
         format!("{}:{}", self.host_id, self.cwd)
     }
+
+    pub fn unavailable_reason(&self) -> Option<&'static str> {
+        match self.availability {
+            TerminalGitSync::Ready => None,
+            TerminalGitSync::Detached => Some("Git sync unavailable: detached HEAD"),
+            TerminalGitSync::NoCommits => Some("Git sync unavailable: no commits"),
+            TerminalGitSync::NoRemote => Some("Git sync unavailable: no remote configured"),
+        }
+    }
 }
 
 pub fn git_sync_target(s: &Snapshot, e: &Entry) -> Option<GitSyncTarget> {
     let loc = e.location.as_ref()?;
+    let git = loc.git.as_ref();
     let branch = loc
         .branch
         .as_deref()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())?
-        .to_owned();
+        .filter(|b| !b.is_empty())
+        .or_else(|| git.map(|_| "HEAD"))?;
     loc.cwd.as_ref()?;
     let scope = entry_scope(s, e);
     let scope_key = scope.recent_key();
-    match scope {
+    let (project_id, card_id, cwd) = match scope {
         WorktreeScope::CardWorktree(id) => {
             let card = s.cards.iter().find(|c| c.id == id)?;
-            let cwd = loc
-                .directory_root
-                .clone()
+            let cwd = git
+                .map(|g| g.root.clone())
+                .or_else(|| loc.directory_root.clone())
                 .or_else(|| card.worktree.clone())
                 .or_else(|| loc.cwd.clone())?;
-            Some(GitSyncTarget {
-                host_id: e.host_id.clone(),
-                project_id: card.project_id.clone(),
-                card_id: Some(card.id.clone()),
-                cwd,
-                branch,
-                scope_key,
-            })
+            (card.project_id.clone(), Some(card.id.clone()), cwd)
         }
         WorktreeScope::ManagedWorktree(id) => {
             let wt = s.worktrees.iter().find(|w| w.id == id)?;
-            Some(GitSyncTarget {
-                host_id: e.host_id.clone(),
-                project_id: wt.project_id.clone(),
-                card_id: None,
-                cwd: wt.path.clone(),
-                branch,
-                scope_key,
-            })
+            (wt.project_id.clone(), None, wt.path.clone())
         }
         WorktreeScope::ProjectRoot(id) => {
             let proj = s.projects.iter().find(|p| p.id == id)?;
-            Some(GitSyncTarget {
-                host_id: e.host_id.clone(),
-                project_id: proj.id.clone(),
-                card_id: None,
-                cwd: proj.directory.clone(),
-                branch,
-                scope_key,
-            })
+            (proj.id.clone(), None, proj.directory.clone())
         }
-        WorktreeScope::Directory {
-            path,
-            project: Some(pid),
-            ..
-        } => s
-            .projects
-            .iter()
-            .any(|p| p.id == pid)
-            .then(|| GitSyncTarget {
-                host_id: e.host_id.clone(),
-                project_id: pid,
-                card_id: None,
-                cwd: path,
-                branch,
-                scope_key,
-            }),
-        WorktreeScope::Directory { project: None, .. } | WorktreeScope::Unassigned(_) => None,
-    }
+        WorktreeScope::Directory { path, project, .. } => {
+            if let Some(pid) = project.filter(|pid| s.projects.iter().any(|p| &p.id == pid)) {
+                (pid, None, path)
+            } else {
+                (String::new(), None, git?.root.clone())
+            }
+        }
+        WorktreeScope::Unassigned(_) => return None,
+    };
+    Some(GitSyncTarget {
+        host_id: e.host_id.clone(),
+        project_id,
+        card_id,
+        terminal_id: e.saved.id.clone(),
+        cwd,
+        branch: branch.to_owned(),
+        scope_key,
+        availability: git.map_or(TerminalGitSync::Ready, |g| g.sync),
+    })
 }
 
 pub fn sync_git_button_hint(
@@ -924,6 +926,10 @@ pub fn format_git_sync_summary(val: &Value, fallback_branch: &str) -> String {
 }
 
 pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
+    if let Some(reason) = target.unavailable_reason() {
+        ui.notify(reason);
+        return;
+    }
     if ui.page.get_untracked() == "terminals" {
         ui.terminal_focus.update(|v| *v += 1);
     }
@@ -944,7 +950,7 @@ pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
     {
         return;
     }
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         let scope_key = target.scope_key.clone();
         let target_cwd = target.cwd.clone();
         let target_branch = target.branch.clone();
@@ -1019,19 +1025,26 @@ pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
     });
 
     let mut params = json!({
-        "project_id": target.project_id,
-        "cwd": target.cwd,
-        "request_key": canban_types::id(),
+        "host_id": target.host_id,
+        "expected_branch": target.branch,
+        "request_key": ui.next_request_key(),
     });
-    if let Some(cid) = &target.card_id {
-        params["card_id"] = json!(cid);
+    if target.project_id.is_empty() {
+        params["repository_path"] = json!(target.cwd);
+        params["terminal_id"] = json!(target.terminal_id);
+    } else {
+        params["project_id"] = json!(target.project_id);
+        params["cwd"] = json!(target.cwd);
+        if let Some(cid) = &target.card_id {
+            params["card_id"] = json!(cid);
+        }
     }
     let project_for_route = target.project_id.clone();
 
     ui.spawn(async move {
-        let result =
-            blocking(move || crate::routed_call("git.sync", params, Some(&project_for_route)))
-                .await;
+        let result = ui
+            .call_in_window("git.sync", params, project_for_route)
+            .await;
         if let Some(mut set) = ui.terminal_git_syncing.try_get() {
             set.remove(&key);
             let _ = ui.terminal_git_syncing.try_set(set);
@@ -1045,10 +1058,12 @@ pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
             );
         });
         match result {
-            Ok(Ok(val)) => {
+            Ok(val) => {
                 ui.notify(format_git_sync_summary(&val, &target.branch));
                 if ui.page.try_get() == Some("review".into())
-                    && ui.project.try_get().as_deref() == Some(target.project_id.as_str())
+                    && crate::review::git_scope(ui) == (target.host_id, target.project_id)
+                    && ui.review_state.checkout_cwd.try_get().as_deref()
+                        == Some(target.cwd.as_str())
                 {
                     crate::review::load_refs(ui);
                     let branch = ui.review_state.log_branch.get_untracked();
@@ -1056,13 +1071,8 @@ pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
                     crate::review::refresh_active_diff(ui, false);
                 }
             }
-            Ok(Err(e)) => {
-                let err = format!("Git sync ({}): {e:#}", target.branch);
-                let _ = ui.status.try_set(err.clone());
-                let _ = ui.operation_error.try_set(err);
-            }
             Err(e) => {
-                let err = format!("Git sync ({}): {e}", target.branch);
+                let err = format!("Git sync ({}): {e:#}", target.branch);
                 let _ = ui.status.try_set(err.clone());
                 let _ = ui.operation_error.try_set(err);
             }
@@ -1075,7 +1085,7 @@ pub fn sync_current_git(ui: Ui) {
     if let Some(target) = target {
         sync_git_target(ui, target);
     } else {
-        ui.notify("Git sync unavailable: no registered Git branch checkout for this terminal");
+        ui.notify("Git sync unavailable: no Git checkout for this terminal");
     }
 }
 

@@ -2161,6 +2161,7 @@ steps:
                     .any(|p| p.id == raw_pid2)
         );
 
+        super::standalone_git::verify(world)?;
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))

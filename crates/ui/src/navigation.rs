@@ -98,6 +98,7 @@ pub fn watch(ui: Ui) {
             ui.terminal_selection.get(),
             ui.card_standalone.get(),
             ui.terminal_card_context.get(),
+            ui.review_state.repository.get(),
         );
         let ticket = generation.get_untracked() + 1;
         generation.set(ticket);
@@ -161,6 +162,8 @@ pub fn go(ui: Ui, forward: bool) {
         target.new_draft.clear();
     }
     let returning_from_compare = ui.page.get_untracked() == "review" && target.page == "card";
+    let repository_changed = ui.review_state.repository.get_untracked() != target.repository;
+    let restore_git = target.page == "review" && target.card.is_empty() && repository_changed;
     history.entries[history.index] = target.clone();
     ui.history.set(history);
     batch(move || {
@@ -182,6 +185,9 @@ pub fn go(ui: Ui, forward: bool) {
             ui.new_draft.set(target.new_draft);
         }
         ui.project.set(target.project);
+        if repository_changed {
+            crate::review::bind_repository(ui, target.repository);
+        }
         let default_card_tab = if target.page == "card" && !target.card.is_empty() {
             let recent = ui.terminal_recent.with(|m| m.get(&target.card).cloned());
             crate::terminals::default_card_terminal(
@@ -225,6 +231,9 @@ pub fn go(ui: Ui, forward: bool) {
         ui.page.set(target.page);
         ui.terminal_focus.update(|n| *n += 1);
     });
+    if restore_git {
+        crate::review::load_refs_and_compare(ui, false);
+    }
 }
 pub fn controls(ui: Ui) -> View {
     view()
@@ -256,6 +265,7 @@ mod tests {
             terminal: String::new(),
             card_terminal_open: false,
             card_tab: String::new(),
+            repository: None,
             standalone: false,
             terminal_card: String::new(),
         }

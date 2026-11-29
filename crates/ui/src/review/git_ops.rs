@@ -28,16 +28,18 @@ fn active_checkout_param(ui: Ui) -> Option<String> {
     None
 }
 
-fn git_params(ui: Ui, mut extra: Value) -> Option<Value> {
-    let proj = ui.current_project()?;
-    extra["project_id"] = json!(proj.id);
-    if let Some(cwd) = active_checkout_param(ui) {
-        extra["cwd"] = json!(cwd);
+pub(super) fn git_params(ui: Ui, extra: Value) -> Option<Value> {
+    let mut params = super::checkout_params(ui, extra)?;
+    if params["repository_path"].is_null() {
+        if let Some(cwd) = active_checkout_param(ui) {
+            params["cwd"] = json!(cwd);
+        }
+        let card = ui.card.get_untracked();
+        if !card.is_empty() {
+            params["card_id"] = json!(card);
+        }
     }
-    if !ui.card.get_untracked().is_empty() {
-        extra["card_id"] = json!(ui.card.get_untracked());
-    }
-    Some(extra)
+    Some(params)
 }
 
 /// Starts the pull-to-refresh spinner on `target` and holds it for at least
@@ -69,16 +71,16 @@ fn refresh_worktrees_in_background(ui: Ui) {
     let st = ui.review_state;
     if !crate::backend::is_connected()
         || st.refs_loading.get_untracked()
-        || untracked(|| ui.is_active_project_offline())
+        || untracked(|| super::git_host_offline(ui))
     {
         return;
     }
-    let Some(project) = ui.current_project() else {
+    let (host, project) = super::git_scope(ui);
+    if project.is_empty() && st.repository.with_untracked(Option::is_none) {
         return;
-    };
-    let host = ui.active_project_host();
+    }
     st.read_cache
-        .with(|c| c.invalidate_method(&host, &project.id, "git.refs"));
+        .with(|c| c.invalidate_method(&host, &project, "git.refs"));
     load_refs(ui);
 }
 
@@ -88,6 +90,10 @@ fn refresh_worktrees_in_background(ui: Ui) {
 pub fn select_checkout(ui: Ui, cwd: String) {
     let st = ui.review_state;
     batch(move || {
+        if let Some(mut repository) = st.repository.get_untracked() {
+            repository.root = cwd.clone();
+            super::bind_repository(ui, Some(repository));
+        }
         ui.card.set(String::new());
         ui.review.set(None);
         st.review_card_id.set(String::new());
@@ -116,16 +122,15 @@ pub fn select_checkout(ui: Ui, cwd: String) {
         super::sync_draft_scope(ui);
     });
     super::prepare_context(ui);
-    if let Some(project) = ui.current_project() {
-        st.read_cache.with(|c| {
-            c.invalidate_checkout(
-                &ui.active_project_host(),
-                &project.id,
-                &st.checkout_cwd.get_untracked(),
-                Some(&ui.card.get_untracked()),
-            )
-        });
-    }
+    let (host, project) = super::git_scope(ui);
+    st.read_cache.with(|c| {
+        c.invalidate_checkout(
+            &host,
+            &project,
+            &st.checkout_cwd.get_untracked(),
+            Some(&ui.card.get_untracked()),
+        )
+    });
     start_pull_refresh_hold(ui, super::PullRefreshTarget::Commits);
     load_refs_and_compare(ui, false);
 }
@@ -135,16 +140,15 @@ pub fn select_checkout(ui: Ui, cwd: String) {
 pub fn select_log_branch(ui: Ui, branch: String) {
     super::prepare_context(ui);
     let st = ui.review_state;
-    if let Some(project) = ui.current_project() {
-        st.read_cache.with(|c| {
-            c.invalidate_checkout(
-                &ui.active_project_host(),
-                &project.id,
-                &st.checkout_cwd.get_untracked(),
-                Some(&ui.card.get_untracked()),
-            )
-        });
-    }
+    let (host, project) = super::git_scope(ui);
+    st.read_cache.with(|c| {
+        c.invalidate_checkout(
+            &host,
+            &project,
+            &st.checkout_cwd.get_untracked(),
+            Some(&ui.card.get_untracked()),
+        )
+    });
     start_pull_refresh_hold(ui, super::PullRefreshTarget::Commits);
     load_branch_log(ui, branch, false);
     st.compare_open.set(false);
@@ -251,7 +255,7 @@ pub fn load_branch_log(ui: Ui, branch: String, append: bool) {
     let ticket = st.log_ticket.get_untracked() + 1;
     st.log_ticket.set(ticket);
     st.log_loading.set(true);
-    let active_proj = ui.project.get_untracked();
+    let (_, active_proj) = super::git_scope(ui);
 
     ui.spawn(async move {
         let res = super::cached_read(ui, "git.log", params, active_proj).await;
@@ -288,8 +292,10 @@ pub fn pull_refresh(ui: Ui, target: super::PullRefreshTarget) {
     let ticket = ticket_sig.get_untracked() + 1;
     ticket_sig.set(ticket);
 
-    if untracked(|| ui.is_active_project_offline())
-        || (crate::backend::is_connected() && ui.current_project().is_none())
+    if untracked(|| super::git_host_offline(ui))
+        || (crate::backend::is_connected()
+            && st.repository.with_untracked(Option::is_none)
+            && ui.current_project().is_none())
     {
         // Briefly toggle `true -> false` across a frame so NSH clears any native
         // `pulled_to_refresh` latch and smoothly bounces back.
@@ -321,13 +327,11 @@ pub fn pull_refresh(ui: Ui, target: super::PullRefreshTarget) {
         return;
     }
 
-    let Some(project) = ui.current_project() else {
-        return;
-    };
+    let (host, project) = super::git_scope(ui);
     st.read_cache.with(|c| {
         c.invalidate_checkout(
-            &ui.active_project_host(),
-            &project.id,
+            &host,
+            &project,
             &st.checkout_cwd.get_untracked(),
             Some(&ui.card.get_untracked()),
         )
@@ -450,9 +454,8 @@ fn run_sync(ui: Ui, method: &'static str, mut params: Value) {
     }
     super::invalidate_reads(ui);
     let context = ui.review_state.read_context.with(|v| v.clone());
-    let project = ui.project.get_untracked();
+    let (original_host, project) = super::git_scope(ui);
     let original_project = project.clone();
-    let original_host = ui.active_project_host();
     let original_cwd = ui.review_state.checkout_cwd.get_untracked();
     let original_card = ui.card.get_untracked();
     params["request_key"] = json!(canban_types::id());
@@ -558,8 +561,7 @@ pub fn run_push(ui: Ui) {
 fn change_status(ui: Ui, method: &'static str, params: Value) {
     let st = ui.review_state;
     let context = st.read_context.with(|v| v.clone());
-    let project = ui.project.get_untracked();
-    let host = ui.active_project_host();
+    let (host, project) = super::git_scope(ui);
     let cwd = st.checkout_cwd.get_untracked();
     dispatch_then(ui, method, params, move |_| {
         st.read_cache
@@ -831,7 +833,7 @@ pub fn render_checkout_picker(ui: Ui) -> impl IntoElement {
         let cwd = st.refs_data.with(|v| v["cwd"].as_str().unwrap_or("").to_owned());
         ui.snapshot.with(|s| {
             if s.has_remote_hosts() {
-                let hid = ui.active_project_host();
+                let hid = super::git_host(ui);
                 let host = s.host_display_name(&hid);
                 if cwd.is_empty() {
                     format!("Host: {host}")
@@ -847,7 +849,7 @@ pub fn render_checkout_picker(ui: Ui) -> impl IntoElement {
             let refs = st.refs_data.get();
             let cur = refs["cwd"].as_str().unwrap_or("");
             let mut checkouts = refs["checkouts"].as_array().cloned().unwrap_or_default();
-            if checkouts.is_empty() && let Some(project) = ui.current_project() {
+            if checkouts.is_empty() && st.repository.with(Option::is_none) && let Some(project) = ui.current_project() {
                 checkouts.push(json!({"path":project.directory, "branch":project.target_branch, "kind":"project"}));
             }
             checkouts.into_iter().map(|checkout| {
@@ -906,7 +908,7 @@ pub fn render_sync_controls(ui: Ui) -> impl IntoElement {
             .gap_1()
             .child(
                 compact_action("Fetch", Variant::Quiet, move |_| run_fetch(ui))
-                    .disabled(move || sync_pending(ui) || ui.is_active_project_offline()),
+                    .disabled(move || sync_pending(ui) || super::git_host_offline(ui)),
             )
             .child(
                 compact_action(
@@ -918,7 +920,7 @@ pub fn render_sync_controls(ui: Ui) -> impl IntoElement {
                     },
                     move |_| run_pull(ui),
                 )
-                .disabled(move || sync_pending(ui) || !on_branch || ui.is_active_project_offline()),
+                .disabled(move || sync_pending(ui) || !on_branch || super::git_host_offline(ui)),
             )
             .child(
                 compact_action(
@@ -930,7 +932,7 @@ pub fn render_sync_controls(ui: Ui) -> impl IntoElement {
                     },
                     move |_| run_push(ui),
                 )
-                .disabled(move || sync_pending(ui) || !on_branch || ui.is_active_project_offline()),
+                .disabled(move || sync_pending(ui) || !on_branch || super::git_host_offline(ui)),
             )
             .into_element()
     })

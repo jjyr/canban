@@ -14,6 +14,7 @@ use canban_ui_kit::{tokens::*, *};
 pub use entries::{Entry, entries};
 use nsh_core::prelude::*;
 use serde_json::json;
+pub use tabs::header as terminal_toolbar;
 
 pub(crate) fn host_connect_epoch(ui: Ui, host_id: &str) -> u64 {
     if host_id.is_empty() || host_id == "local" {
@@ -1632,7 +1633,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .flex_1()
                         .min_h(px(0.))
                         .min_w(px(0.))
-                        .child(tabs::header(ui))
+                        .child(terminal_toolbar(ui))
                         .child(viewer::screen(ui))
                         .into_element();
                     canban_ui_kit::split::reveal_left_split(

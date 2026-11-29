@@ -18,6 +18,15 @@ Worktree picker and Commits column do not repeat Card/PR inventories. Opening a
 local Card or managed worktree in Git selects its checkout and Uncommitted view;
 remote PR diffs remain available from GitHub without a local worktree.
 
+Open any Git working tree from **Open Repository…** in the Git selector or
+from the Terminal's Git button. The selected host resolves nested directories
+and aliases to their physical worktree root. The Terminal entry opens
+**Uncommitted**, and Back restores the original terminal tab. Standalone
+worktrees use the same comparison, history, staging and commit actions.
+The Terminal sync button follows the observed checkout and its configured
+remote. Detached HEAD, repositories without commits, and repositories without a
+remote keep their Diff available with sync disabled.
+
 The Commits column contains one Uncommitted entry followed by searchable commit
 history. Uncommitted displays separate **Staged** (HEAD to index) and **Unstaged**
 (index to working directory, including untracked files) groups in Files and
@@ -99,7 +108,7 @@ checks, build-tool workarounds and unexercised boundaries.
 ## Asynchronous reads and cache
 
 Each window owns a capacity-bounded LRU of 24 Git read results with a ten-second
-reuse interval. Keys include host, Project, method and complete query parameters
+reuse interval. Keys include host, checkout scope, method and complete query parameters
 (including checkout, Card, range, merge-base setting, search and pagination).
 RPC calls and patch-line parsing run on the blocking pool. Concurrent identical
 reads share one request and prepared result. Failed reads are not cached.

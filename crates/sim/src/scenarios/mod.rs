@@ -15,6 +15,7 @@ pub mod review_and_events;
 pub mod scheduler_cross_contention;
 pub mod schedules_and_budget;
 pub mod sessions_and_adoption;
+mod standalone_git;
 pub mod transport_auth;
 pub mod workflow_faults;
 pub mod workspaces_delivery;

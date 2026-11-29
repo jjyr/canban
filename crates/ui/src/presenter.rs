@@ -96,6 +96,8 @@ pub struct Location {
     pub card_terminal_open: bool,
     #[serde(default)]
     pub card_tab: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<crate::review::RepositoryLocation>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -490,6 +492,9 @@ impl Ui {
         batch(move || {
             self.agent_popover.close();
             self.card_standalone.set(false);
+            if dest != "review" {
+                self.review_state.repository_picker.set(false);
+            }
             if dest == "terminals" {
                 self.terminal_focus.update(|v| *v += 1);
                 self.terminal_card_context.set(String::new());
@@ -529,6 +534,7 @@ impl Ui {
         self.quick_open.get_untracked()
             || !self.utility_popup.get_untracked().is_empty()
             || self.native_modal.get_untracked()
+            || self.review_state.repository_picker.get_untracked()
             || self.open_popovers.get_untracked() > 0
             || self.quick_merge.get_untracked().is_some()
             || self.resolve_confirm.get_untracked().is_some()
@@ -589,6 +595,25 @@ impl Ui {
 
     pub(crate) fn has_rpc_dispatcher(self) -> bool {
         self.rpc_dispatcher.with(|rpc| rpc.is_some()) || crate::backend::is_connected()
+    }
+
+    pub(crate) fn next_request_key(self) -> String {
+        self.rpc_dispatcher
+            .with(|rpc| rpc.as_ref().map_or_else(id, |rpc| rpc.ids.next_id()))
+    }
+
+    pub(crate) async fn call_in_window(
+        self,
+        method: &'static str,
+        params: Value,
+        project: String,
+    ) -> anyhow::Result<Value> {
+        let dispatcher = self.rpc_dispatcher.with(|rpc| rpc.clone());
+        if let Some(rpc) = dispatcher {
+            (rpc.dispatch)(method, crate::with_ui_projection(method, params), project).await
+        } else {
+            blocking(move || crate::routed_call(method, params, Some(&project))).await?
+        }
     }
 
     /// Mount with an explicit clock and a fixed UTC Inbox day.
@@ -866,6 +891,11 @@ impl Ui {
                 self.card_tab.get_untracked()
             } else {
                 String::new()
+            },
+            repository: if self.page.get_untracked() == "review" {
+                self.review_state.repository.get_untracked()
+            } else {
+                None
             },
             standalone: self.card_standalone.get_untracked(),
             terminal_card: if self.page.get_untracked() == "terminals" {

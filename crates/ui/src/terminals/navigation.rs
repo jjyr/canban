@@ -200,6 +200,7 @@ mod tests {
             terminal: String::new(),
             card_terminal_open: false,
             card_tab: String::new(),
+            repository: None,
             standalone: true,
             terminal_card: String::new(),
         }

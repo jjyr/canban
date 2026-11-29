@@ -2085,6 +2085,21 @@ impl TerminalEntry {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalGitSync {
+    Ready,
+    Detached,
+    NoCommits,
+    NoRemote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalGitWorktree {
+    pub root: String,
+    pub sync: TerminalGitSync,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TerminalContext {
     pub terminal_id: String,
@@ -2094,6 +2109,8 @@ pub struct TerminalContext {
     /// Canonical worktree root, or canonical cwd outside Git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<TerminalGitWorktree>,
     pub project_id: Option<String>,
     pub card_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

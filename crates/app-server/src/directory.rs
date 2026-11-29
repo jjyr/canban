@@ -389,6 +389,7 @@ impl AppServer {
                 terminal: terminal.into(),
                 cwd: Some(cwd.into()),
                 directory_root: None,
+                git: None,
                 project_id: None,
                 card_id: None,
                 worktree_id: None,
@@ -649,6 +650,7 @@ async fn context_worker_loop(
             {
                 let mut context = job.context.clone();
                 context.directory_root = resolved.directory_root;
+                context.git = resolved.git;
                 context.project_id = resolved.project_id;
                 context.card_id = resolved.card_id;
                 context.worktree_id = resolved.worktree_id;

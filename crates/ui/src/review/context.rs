@@ -296,8 +296,7 @@ pub fn expand_context_gap(
     let ticket = st.compare_ticket.get_untracked();
     let context = st.read_context.with(|v| v.clone());
     let file_key = ctx.key.clone();
-    let project_id = ui.project.get_untracked();
-    let card_id = ui.card.get_untracked();
+    let (_, project_id) = super::git_scope(ui);
 
     let (method, params, proj_scope): (&'static str, Value, Option<String>) =
         if ctx.mode == "github_pr" {
@@ -335,17 +334,20 @@ pub fn expand_context_gap(
             } else {
                 ctx.compare_ref.clone()
             };
-            let mut p = json!({
-                "project_id": project_id,
-                "path": ctx.path,
-                "source": source,
-                "rev": rev,
-            });
-            if let Some(ref cwd) = ctx.cwd {
+            let Some(mut p) = super::git_ops::git_params(
+                ui,
+                json!({
+                    "path": ctx.path,
+                    "source": source,
+                    "rev": rev,
+                }),
+            ) else {
+                return;
+            };
+            if p["repository_path"].is_null()
+                && let Some(ref cwd) = ctx.cwd
+            {
                 p["cwd"] = json!(cwd);
-            }
-            if !card_id.is_empty() {
-                p["card_id"] = json!(card_id);
             }
             ("git.file_lines", p, Some(project_id.clone()))
         };
@@ -358,15 +360,15 @@ pub fn expand_context_gap(
     });
 
     ui.spawn(async move {
-        let res = blocking(move || {
-            crate::routed_call(method, params, proj_scope.as_deref()).map_err(|e| format!("{e:#}"))
-        })
-        .await;
+        let res = ui
+            .call_in_window(method, params, proj_scope.unwrap_or_default())
+            .await
+            .map_err(|e| format!("{e:#}"));
 
         if st.compare_ticket.try_get() != Some(ticket) || st.read_context.with(|v| *v != context) {
             return;
         }
-        let payload = match res.map_err(|err| err.to_string()).and_then(|result| result) {
+        let payload = match res {
             Ok(val) => val,
             Err(err) => {
                 batch(|| {

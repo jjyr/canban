@@ -5,7 +5,7 @@ use super::*;
 type IdempotentKey = (String, String);
 
 pub(super) struct CheckoutResolution {
-    pub project: Project,
+    pub project: Option<Project>,
     pub cwd: String,
     pub is_project_root: bool,
     pub card_id: Option<String>,
@@ -15,6 +15,10 @@ pub(super) struct CheckoutResolution {
 impl AppServer {
     pub(super) fn git_call(&self, method: &str, p: Value) -> Result<Value> {
         match method {
+            "git.open" => {
+                let root = self.resolve_git_repository(&p, true)?;
+                Ok(json!({"cwd": root}))
+            }
             "git.refs" => self.git_refs_rpc(p),
             "git.compare" => self.git_compare(p),
             "git.file_lines" => self.git_file_lines_rpc(p),
@@ -32,10 +36,47 @@ impl AppServer {
         }
     }
 
-    /// Resolves the target `Project`, available checkouts (`project` + active `Card` worktrees +
-    /// standalone `ManagedWorktree`s), and validates that any requested `cwd` belongs to one of
-    /// this Project's registered checkouts (rejecting arbitrary filesystem traversal).
-    pub(super) fn resolve_project_checkout(&self, p: &Value) -> Result<CheckoutResolution> {
+    fn resolve_git_repository(&self, p: &Value, allow_subdirectory: bool) -> Result<String> {
+        let path = strp(p, "repository_path")?;
+        ensure!(
+            p["execution"].is_null()
+                && p["project_id"].is_null()
+                && p["card_id"].is_null()
+                && p["card"].is_null()
+                && p["cwd"].is_null(),
+            "Opening a Git repository requires a direct request with one checkout target"
+        );
+        let _permit = self.check();
+        let ops = self.ops();
+        let expanded;
+        let path = if path == "~" || path.starts_with("~/") {
+            expanded = PathBuf::from(ops.host.home()?).join(path.get(2..).unwrap_or(""));
+            expanded.as_path()
+        } else {
+            Path::new(path)
+        };
+        let root = ops.git_worktree_root(path)?;
+        ensure!(
+            allow_subdirectory || ops.host.canonical(path)? == root,
+            "The Git worktree root changed; reopen the repository",
+        );
+        Ok(root
+            .to_str()
+            .context("Invalid Git worktree path")?
+            .to_owned())
+    }
+
+    /// Resolve a standalone Git root or validate a checkout belonging to a Project.
+    pub(super) fn resolve_git_checkout(&self, p: &Value) -> Result<CheckoutResolution> {
+        if p["repository_path"].is_string() {
+            return Ok(CheckoutResolution {
+                project: None,
+                cwd: self.resolve_git_repository(p, false)?,
+                is_project_root: false,
+                card_id: None,
+                checkouts: Vec::new(),
+            });
+        }
         let (project, card_from_param, cards, managed) = {
             let store = self.store.lock().unwrap();
             let db = store.db();
@@ -181,12 +222,39 @@ impl AppServer {
         let card_id = matched_card.or_else(|| card_from_param.map(|c| c.id));
 
         Ok(CheckoutResolution {
-            project,
+            project: Some(project),
             cwd: resolved_cwd,
             is_project_root,
             card_id,
             checkouts,
         })
+    }
+
+    fn lock_git_checkout(
+        &self,
+        ctx: &CheckoutResolution,
+        action: &str,
+        branch: Option<&str>,
+    ) -> Result<Option<delivery_gates::GateGuard>> {
+        match &ctx.project {
+            Some(project) if ctx.is_project_root => {
+                let holder = self.checkout_holder_label(action, project, branch);
+                self.try_lock_checkout(project, holder)
+                    .map(Some)
+                    .map_err(anyhow::Error::msg)
+            }
+            None => self
+                .checkout_gates
+                .gate(PathBuf::from(&ctx.cwd))
+                .try_lock(action)
+                .map(Some)
+                .map_err(|holder| {
+                    anyhow::anyhow!(delivery_gates::format_checkout_busy_message(
+                        holder.as_deref()
+                    ))
+                }),
+            Some(_) => Ok(None),
+        }
     }
 
     fn check_idempotent_operation(
@@ -235,18 +303,29 @@ impl AppServer {
     }
 
     fn git_refs_rpc(&self, p: Value) -> Result<Value> {
-        let mut ctx = self.resolve_project_checkout(&p)?;
+        let mut ctx = self.resolve_git_checkout(&p)?;
         let _permit = self.check();
         let ops = self.ops();
-        let sync_remote = self.resolve_sync_remote(&ops, &ctx.project);
-        let github_default = self.cached_github_default_branch(&ctx.project);
-        let mut resp = ops.git_refs_in_with_context(
-            &ctx.project,
-            Some(&ctx.cwd),
-            Some(sync_remote.as_str()),
+        let (sync_remote, github_default, worktree_source) = match ctx.project.as_ref() {
+            Some(project) => (
+                Some(self.resolve_sync_remote(&ops, project)),
+                self.cached_github_default_branch(project),
+                project.directory.as_str(),
+            ),
+            None => (
+                ops.resolve_remote_name(None, Path::new(&ctx.cwd), None)
+                    .ok(),
+                None,
+                ctx.cwd.as_str(),
+            ),
+        };
+        let mut resp = ops.git_refs_at(
+            &ctx.cwd,
+            ctx.project.as_ref(),
+            sync_remote.as_deref(),
             github_default.as_deref(),
         )?;
-        for wt in ops.list_git_worktrees(Path::new(&ctx.project.directory)) {
+        for wt in ops.list_git_worktrees(Path::new(worktree_source)) {
             let label = wt
                 .branch
                 .as_deref()
@@ -263,6 +342,13 @@ impl AppServer {
                 "label": label,
                 "path": wt.path,
                 "branch": wt.branch,
+            }));
+        }
+        if ctx.checkouts.is_empty() {
+            ctx.checkouts.push(json!({
+                "kind": "worktree",
+                "path": ctx.cwd,
+                "branch": resp["current_branch"],
             }));
         }
         // Match on this host's canonical checkout path, never on a branch name.
@@ -300,7 +386,7 @@ impl AppServer {
     }
 
     fn git_log_rpc(&self, p: Value) -> Result<Value> {
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let _permit = self.check();
         let rev = p["rev"].as_str();
         let skip = p["skip"].as_u64().unwrap_or(0) as usize;
@@ -311,16 +397,16 @@ impl AppServer {
     }
 
     fn git_commit_detail_rpc(&self, p: Value) -> Result<Value> {
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let _permit = self.check();
         let sha = strp(&p, "sha")?;
         let parent_index = p["parent_index"].as_u64().unwrap_or(0) as usize;
         self.ops()
-            .git_commit_detail(&ctx.project, Some(&ctx.cwd), sha, parent_index)
+            .git_commit_detail(Path::new(&ctx.cwd), sha, parent_index)
     }
 
     fn git_file_lines_rpc(&self, p: Value) -> Result<Value> {
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let _permit = self.check();
         let path = strp(&p, "path")?;
         let source = p["source"].as_str().unwrap_or("workdir");
@@ -329,8 +415,7 @@ impl AppServer {
         let end_line = p["end_line"].as_u64().map(|n| n as usize);
         self.ops()
             .git_file_lines(canban_workspaces::compare::FileLinesRequest {
-                project: &ctx.project,
-                cwd_override: Some(&ctx.cwd),
+                dir: Path::new(&ctx.cwd),
                 path,
                 source,
                 rev,
@@ -348,7 +433,7 @@ impl AppServer {
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let paths = strings(&p, "paths");
         let all = p["all"].as_bool().unwrap_or(false);
         let res = {
@@ -370,7 +455,7 @@ impl AppServer {
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let paths = strings(&p, "paths");
         let all = p["all"].as_bool().unwrap_or(false);
         let res = {
@@ -392,7 +477,7 @@ impl AppServer {
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let paths = strings(&p, "paths");
         let res = {
             let _permit = self.check();
@@ -414,20 +499,8 @@ impl AppServer {
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_project_checkout(&p)?;
-        let _gate = if ctx.is_project_root {
-            let holder = self.checkout_holder_label(
-                "Git commit",
-                &ctx.project,
-                ctx.project.target_branch.as_deref(),
-            );
-            Some(
-                self.try_lock_checkout(&ctx.project, holder)
-                    .map_err(anyhow::Error::msg)?,
-            )
-        } else {
-            None
-        };
+        let ctx = self.resolve_git_checkout(&p)?;
+        let _gate = self.lock_git_checkout(&ctx, "Git commit", None)?;
         let message = strp(&p, "message")?;
         let amend = p["amend"].as_bool().unwrap_or(false);
         let stage_all = p["stage_all"].as_bool().unwrap_or(false);
@@ -439,7 +512,7 @@ impl AppServer {
             let mut commit_res = ops.git_commit(Path::new(&ctx.cwd), message, amend, stage_all)?;
             if and_push {
                 match ops.git_push(
-                    &ctx.project,
+                    ctx.project.as_ref(),
                     Path::new(&ctx.cwd),
                     p["remote"].as_str(),
                     p["set_upstream"].as_bool().unwrap_or(false),
@@ -477,12 +550,12 @@ impl AppServer {
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let prune = p["prune"].as_bool().unwrap_or(true);
         let res = {
             let _permit = self.check();
             self.ops().git_fetch(
-                &ctx.project,
+                ctx.project.as_ref(),
                 Path::new(&ctx.cwd),
                 p["remote"].as_str(),
                 prune,
@@ -504,23 +577,12 @@ impl AppServer {
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_project_checkout(&p)?;
-        let _gate = if ctx.is_project_root {
-            let branch = p["branch"]
-                .as_str()
-                .or(ctx.project.target_branch.as_deref());
-            let holder = self.checkout_holder_label("Git pull", &ctx.project, branch);
-            Some(
-                self.try_lock_checkout(&ctx.project, holder)
-                    .map_err(anyhow::Error::msg)?,
-            )
-        } else {
-            None
-        };
+        let ctx = self.resolve_git_checkout(&p)?;
+        let _gate = self.lock_git_checkout(&ctx, "Git pull", p["branch"].as_str())?;
         let res = {
             let _permit = self.check();
             self.ops().git_pull(
-                &ctx.project,
+                ctx.project.as_ref(),
                 Path::new(&ctx.cwd),
                 p["remote"].as_str(),
                 p["branch"].as_str(),
@@ -543,12 +605,12 @@ impl AppServer {
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let set_upstream = p["set_upstream"].as_bool().unwrap_or(false);
         let res = {
             let _permit = self.check();
             self.ops().git_push(
-                &ctx.project,
+                ctx.project.as_ref(),
                 Path::new(&ctx.cwd),
                 p["remote"].as_str(),
                 set_upstream,
@@ -569,24 +631,28 @@ impl AppServer {
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_project_checkout(&p)?;
-        let _gate = if ctx.is_project_root {
-            let holder = self.checkout_holder_label(
-                "Git sync",
-                &ctx.project,
-                ctx.project.target_branch.as_deref(),
+        let ctx = self.resolve_git_checkout(&p)?;
+        if ctx.project.is_none()
+            && let Some(terminal_id) = p["terminal_id"].as_str()
+        {
+            let context = self.terminal_context(json!({"terminal_id": terminal_id}))?;
+            ensure!(
+                context["git"]["root"].as_str() == Some(ctx.cwd.as_str()),
+                "The terminal's Git checkout changed. Retry from the current terminal."
             );
-            Some(
-                self.try_lock_checkout(&ctx.project, holder)
-                    .map_err(anyhow::Error::msg)?,
-            )
-        } else {
-            None
-        };
+        }
+        let _gate = self.lock_git_checkout(&ctx, "Git sync", None)?;
         let res = {
             let _permit = self.check();
-            self.ops()
-                .git_sync(&ctx.project, Path::new(&ctx.cwd), p["remote"].as_str())
+            let ops = self.ops();
+            let dir = Path::new(&ctx.cwd);
+            if let Some(expected) = p["expected_branch"].as_str() {
+                ensure!(
+                    ops.current_branch(&ctx.cwd).as_deref() == Some(expected),
+                    "The Git branch changed before sync. Retry from the current terminal."
+                );
+            }
+            ops.git_sync(ctx.project.as_ref(), dir, p["remote"].as_str())
         };
         let res = match res {
             Ok(res) => res,

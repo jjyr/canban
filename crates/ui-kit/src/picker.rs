@@ -9,7 +9,7 @@ use super::{
 };
 use nsh_base::PopoverEvent;
 use nsh_core::{keymap::When, prelude::*};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickerOption {
@@ -234,7 +234,7 @@ impl SearchPopover {
 impl IntoElement for SearchPopover {
     fn into_element(self) -> AnyElement {
         let open = signal(false);
-        let reported_open = stored(false);
+        let reported_open = Rc::new(Cell::new(false));
         let query = signal(String::new());
         let search_input = element_ref();
         let options_fn = self.options;
@@ -252,19 +252,22 @@ impl IntoElement for SearchPopover {
         let set_open: Rc<dyn Fn(bool)> = {
             let on_open_fn = on_open_fn.clone();
             let on_open_change_fn = on_open_change_fn.clone();
+            let reported_open = reported_open.clone();
             Rc::new(move |next: bool| {
+                if open.try_get().is_none() {
+                    return;
+                }
                 if next {
                     query.set(String::new());
                     if let Some(cb) = &on_open_fn {
                         cb();
                     }
                 }
-                open.set(next);
-                if reported_open.get() != next {
-                    reported_open.replace(next);
-                    if let Some(cb) = &on_open_change_fn {
-                        cb(next);
-                    }
+                if open.try_set(next)
+                    && reported_open.replace(next) != next
+                    && let Some(cb) = &on_open_change_fn
+                {
+                    cb(next);
                 }
             })
         };

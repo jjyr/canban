@@ -101,8 +101,9 @@ pub(crate) fn terminal_menu_entries(
         out.push(TerminalMenuEntry::DisabledInfo(line));
     }
     if let Some(target) = super::worktrees::git_sync_target(s, e) {
-        let disabled =
-            s.is_host_offline(&target.host_id) || syncing_keys.contains(&target.sync_key());
+        let disabled = s.is_host_offline(&target.host_id)
+            || syncing_keys.contains(&target.sync_key())
+            || target.unavailable_reason().is_some();
         out.push(TerminalMenuEntry::SyncGitBranch { target, disabled });
     }
     if let Some(agent) = &e.agent {
@@ -668,7 +669,11 @@ pub fn header(ui: Ui) -> impl IntoElement {
                             .child(icon(Icon::Branch).w(px(13.)).h(px(13.)).flex_shrink_0())
                             .child(
                                 muted(compact(
-                                    branch.as_deref().unwrap_or("No Git checkout"),
+                                    branch.as_deref().unwrap_or(if target.is_some() {
+                                        "Detached HEAD"
+                                    } else {
+                                        "No Git checkout"
+                                    }),
                                     limit,
                                 ))
                                 .flex_shrink(1.)
@@ -722,18 +727,21 @@ pub fn header(ui: Ui) -> impl IntoElement {
                             context_bar = context_bar.child(dynamic(move || {
                                 let syncing =
                                     ui.terminal_git_syncing.with(|set| set.contains(&sync_key));
-                                let title = super::worktrees::sync_git_button_hint(
-                                    &sync_branch,
-                                    ahead,
-                                    behind,
-                                    syncing,
-                                    host_offline,
-                                );
+                                let unavailable = sync_target.unavailable_reason();
+                                let title = unavailable.map(str::to_owned).unwrap_or_else(|| {
+                                    super::worktrees::sync_git_button_hint(
+                                        &sync_branch,
+                                        ahead,
+                                        behind,
+                                        syncing,
+                                        host_offline,
+                                    )
+                                });
                                 let target_for_press = sync_target.clone();
                                 canban_ui_kit::chrome::sync_action(
                                     Icon::Refresh,
                                     title,
-                                    syncing || host_offline,
+                                    syncing || host_offline || unavailable.is_some(),
                                     syncing,
                                     move |_| {
                                         super::worktrees::sync_git_target(

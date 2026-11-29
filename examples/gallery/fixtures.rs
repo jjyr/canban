@@ -1520,6 +1520,7 @@ pub fn overview() -> canban_types::Snapshot {
         created_at: now() - 60_000,
     });
     s.terminal_contexts.push(TerminalContext {
+        git: None,
         terminal_id: "overview-manual-agent".into(),
         core_id: "gallery-core".into(),
         terminal: "manual-pty-2".into(),
@@ -1724,6 +1725,7 @@ pub fn terminal_workspace() -> canban_types::Snapshot {
     let card_project_id = card.project_id.clone();
     let card_id = card.id.clone();
     s.terminal_contexts.push(canban_types::TerminalContext {
+        git: None,
         directory_root: None,
         terminal_id: "gallery-linked-shell".into(),
         core_id: "gallery".into(),
@@ -1765,6 +1767,7 @@ pub fn terminal_workspace() -> canban_types::Snapshot {
         created_at: 0,
     });
     s.terminal_contexts.push(canban_types::TerminalContext {
+        git: None,
         directory_root: None,
         terminal_id: "gallery-project-root-shell".into(),
         core_id: "gallery".into(),
@@ -1823,6 +1826,7 @@ pub fn terminal_workspace() -> canban_types::Snapshot {
         created_at: 0,
     });
     s.terminal_contexts.push(canban_types::TerminalContext {
+        git: None,
         directory_root: None,
         terminal_id: "gallery-wt-shell".into(),
         core_id: "gallery".into(),
@@ -1889,6 +1893,7 @@ pub fn terminal_workspace() -> canban_types::Snapshot {
         created_at: 0,
     });
     s.terminal_contexts.push(canban_types::TerminalContext {
+        git: None,
         directory_root: None,
         terminal_id: "gallery-ephemeral-agent".into(),
         core_id: "gallery".into(),
@@ -1952,6 +1957,7 @@ pub fn terminal_workspace() -> canban_types::Snapshot {
             created_at: idx as u64 + 1,
         });
         s.terminal_contexts.push(canban_types::TerminalContext {
+            git: None,
             directory_root: None,
             terminal_id: (*id).into(),
             core_id: "gallery".into(),
@@ -1969,6 +1975,7 @@ pub fn terminal_workspace() -> canban_types::Snapshot {
         });
     }
     s.terminal_contexts.push(canban_types::TerminalContext {
+        git: None,
         directory_root: None,
         terminal_id: "gallery-wt-shell-2".into(),
         core_id: "gallery".into(),
@@ -2033,6 +2040,7 @@ pub fn terminal_many_tabs() -> canban_types::Snapshot {
             created_at: idx,
         });
         s.terminal_contexts.push(canban_types::TerminalContext {
+            git: None,
             directory_root: None,
             terminal_id: id,
             core_id: "gallery".into(),

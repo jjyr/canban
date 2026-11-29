@@ -1,6 +1,6 @@
 //! Directory context is a presentation hint, never a task assignment.
 use super::*;
-use canban_types::Snapshot;
+use canban_types::{Snapshot, TerminalGitSync, TerminalGitWorktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatus {
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<TerminalGitSync>,
+    #[serde(skip)]
+    has_commit: Option<bool>,
     pub dirty: bool,
     #[serde(default)]
     pub additions: u32,
@@ -20,6 +24,7 @@ pub struct GitStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedContext {
     pub directory_root: Option<String>,
+    pub git: Option<TerminalGitWorktree>,
     pub project_id: Option<String>,
     pub card_id: Option<String>,
     pub worktree_id: Option<String>,
@@ -90,7 +95,9 @@ fn parse_porcelain_v2_z(raw: &[u8]) -> (GitStatus, Vec<PathBuf>) {
         }
         if let Some(rest) = rec.strip_prefix(b"# ") {
             if let Ok(rest) = std::str::from_utf8(rest) {
-                if let Some(head) = rest.strip_prefix("branch.head ") {
+                if let Some(oid) = rest.strip_prefix("branch.oid ") {
+                    status.has_commit = Some(oid != "(initial)");
+                } else if let Some(head) = rest.strip_prefix("branch.head ") {
                     let head = head.trim();
                     if !head.is_empty() && head != "(detached)" {
                         status.branch = Some(head.to_owned());
@@ -254,8 +261,24 @@ impl Ops {
             Ok(out) if out.status.success() => {
                 let (mut status, untracked) = parse_porcelain_v2_z(&out.stdout);
                 if status.branch.is_none() {
-                    status.branch = self.rebase_branch(cwd_path);
+                    status.branch = self.current_branch(cwd);
                 }
+                status.sync = Some(if status.branch.is_none() {
+                    status.branch = self.rebase_branch(cwd_path);
+                    TerminalGitSync::Detached
+                } else if !status.has_commit.unwrap_or_else(|| {
+                    self.checked(cwd_path, &["rev-parse", "--verify", "HEAD"])
+                        .is_ok()
+                }) {
+                    TerminalGitSync::NoCommits
+                } else if self
+                    .checked(cwd_path, &["remote"])
+                    .is_ok_and(|names| !names.trim().is_empty())
+                {
+                    TerminalGitSync::Ready
+                } else {
+                    TerminalGitSync::NoRemote
+                });
                 if status.dirty {
                     if let Ok(numstat) = self.checked(
                         cwd_path,
@@ -496,9 +519,17 @@ impl Ops {
             .get(cwd)
             .and_then(|v| v["top"].as_str().or_else(|| v["path"].as_str()))
             .map(str::to_owned);
+        let git = rows
+            .get(cwd)
+            .and_then(|v| v["top"].as_str())
+            .map(|root| TerminalGitWorktree {
+                root: root.to_owned(),
+                sync: git_status.sync.unwrap_or(TerminalGitSync::Detached),
+            });
         let Some(path) = canonical(cwd) else {
             return Ok(ResolvedContext {
                 directory_root,
+                git,
                 branch,
                 dirty: git_status.dirty,
                 additions: git_status.additions,
@@ -508,8 +539,14 @@ impl Ops {
                 ..Default::default()
             });
         };
+        let checkout_repo = repo(cwd);
         let mut direct = roots
             .iter()
+            .filter(|(p, _)| {
+                checkout_repo
+                    .as_ref()
+                    .is_none_or(|common| repo(p).as_ref() == Some(common))
+            })
             .filter_map(|(p, id)| canonical(p).map(|p| (p, id.clone())))
             .filter(|(p, _)| path.starts_with(p))
             .collect::<Vec<_>>();
@@ -537,6 +574,7 @@ impl Ops {
         let Some(project) = project else {
             return Ok(ResolvedContext {
                 directory_root,
+                git,
                 branch,
                 dirty: git_status.dirty,
                 additions: git_status.additions,
@@ -586,6 +624,7 @@ impl Ops {
         };
         Ok(ResolvedContext {
             directory_root,
+            git,
             project_id: Some(project),
             card_id: card,
             worktree_id,

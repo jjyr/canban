@@ -3,11 +3,12 @@
 //! matching flights so older requests cannot repopulate invalidated entries.
 use super::model::{DiffHunk, DiffLine, parse_unified_hunks};
 use crate::cache::LruCache;
+use nsh_core::time::{Instant, now};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub type PreparedLines = BTreeMap<String, Arc<Vec<DiffLine>>>;
@@ -139,10 +140,14 @@ impl ReadValue {
 }
 
 type ReadResult = Result<Arc<ReadValue>, String>;
-type Flight = Arc<OnceLock<ReadResult>>;
+#[derive(Default)]
+struct Flight {
+    result: OnceLock<ReadResult>,
+    ready: tokio::sync::Notify,
+}
 struct Inner {
     entries: LruCache<String, (Instant, Arc<ReadValue>)>,
-    inflight: BTreeMap<String, Flight>,
+    inflight: BTreeMap<String, Arc<Flight>>,
 }
 
 pub struct ReadCache {
@@ -219,7 +224,11 @@ impl ReadCache {
             if params["use_card_worktree"] == true {
                 card.is_some() && params["card_id"].as_str() == card
             } else {
-                params["cwd"].as_str().unwrap_or("") == cwd
+                params["cwd"]
+                    .as_str()
+                    .or_else(|| params["repository_path"].as_str())
+                    .unwrap_or("")
+                    == cwd
             }
         };
         let mut inner = self.inner.lock().unwrap();
@@ -230,49 +239,78 @@ impl ReadCache {
     pub fn peek_fresh(&self, key: &str) -> Option<Arc<ReadValue>> {
         let mut inner = self.inner.lock().unwrap();
         if let Some((at, value)) = inner.entries.get(key)
-            && at.elapsed() < self.ttl
+            && now().saturating_duration_since(*at) < self.ttl
         {
             return Some(value.clone());
         }
         None
     }
 
-    pub fn load(&self, key: String, fetch: impl FnOnce() -> Result<Value, String>) -> ReadResult {
-        let (flight, owner) = {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some((at, value)) = inner.entries.get(&key)
-                && at.elapsed() < self.ttl
-            {
-                return Ok(value.clone());
-            }
-            match inner.inflight.get(&key) {
-                Some(flight) => (flight.clone(), false),
-                None => {
-                    let flight = Arc::new(OnceLock::new());
-                    inner.inflight.insert(key.clone(), flight.clone());
-                    (flight, true)
-                }
-            }
-        };
-        if !owner {
-            return flight.wait().clone();
+    fn start(&self, key: &str) -> Result<(Arc<Flight>, bool), Arc<ReadValue>> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some((at, value)) = inner.entries.get(key)
+            && now().saturating_duration_since(*at) < self.ttl
+        {
+            return Err(value.clone());
         }
-        let result = fetch().map(|v| Arc::new(ReadValue::new(v)));
+        if let Some(flight) = inner.inflight.get(key) {
+            return Ok((flight.clone(), false));
+        }
+        let flight = Arc::new(Flight::default());
+        inner.inflight.insert(key.into(), flight.clone());
+        Ok((flight, true))
+    }
+
+    fn finish(
+        &self,
+        key: String,
+        flight: &Arc<Flight>,
+        fetch: Result<Value, String>,
+    ) -> ReadResult {
+        let result = fetch.map(|v| Arc::new(ReadValue::new(v)));
         {
             let mut inner = self.inner.lock().unwrap();
             if inner
                 .inflight
                 .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+                .is_some_and(|current| Arc::ptr_eq(current, flight))
             {
                 inner.inflight.remove(&key);
                 if let Ok(value) = &result {
-                    inner.entries.insert(key, (Instant::now(), value.clone()));
+                    inner.entries.insert(key, (now(), value.clone()));
                 }
             }
         }
-        let _ = flight.set(result.clone());
+        let _ = flight.result.set(result.clone());
+        flight.ready.notify_waiters();
         result
+    }
+
+    pub fn load(&self, key: String, fetch: impl FnOnce() -> Result<Value, String>) -> ReadResult {
+        match self.start(&key) {
+            Err(value) => Ok(value),
+            Ok((flight, false)) => flight.result.wait().clone(),
+            Ok((flight, true)) => self.finish(key, &flight, fetch()),
+        }
+    }
+
+    pub async fn load_async(
+        &self,
+        key: String,
+        fetch: impl AsyncFnOnce() -> Result<Value, String>,
+    ) -> ReadResult {
+        match self.start(&key) {
+            Err(value) => Ok(value),
+            Ok((flight, true)) => self.finish(key, &flight, fetch().await),
+            Ok((flight, false)) => {
+                let ready = flight.ready.notified();
+                if let Some(result) = flight.result.get() {
+                    return result.clone();
+                }
+                ready.await;
+                flight.result.get().expect("flight completed").clone()
+            }
+        }
     }
 }
 

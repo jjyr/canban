@@ -11,8 +11,8 @@ pub mod sidebar;
 pub mod submit;
 
 pub use model::{
-    LineTarget, PendingInlineComment, PullRefreshTarget, ReviewDraftScope, ReviewDraftSnapshot,
-    ReviewDraftStore, State,
+    LineTarget, PendingInlineComment, PullRefreshTarget, RepositoryLocation, ReviewDraftScope,
+    ReviewDraftSnapshot, ReviewDraftStore, State,
 };
 
 use crate::presenter::*;
@@ -292,7 +292,7 @@ pub fn start_agent_review(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| crate::sessions::default_review_profile(ui));
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         ui.notify(format!(
             "Gallery preview · started Agent review (@{profile})"
         ));
@@ -310,6 +310,76 @@ pub fn start_agent_review(
     dispatch_then(ui, "review.run_agent", payload, move |_| {
         ui.notify(format!("Started Agent PR review (@{notify_profile})"));
     });
+}
+
+pub(crate) fn git_scope(ui: Ui) -> (String, String) {
+    if let Some(repository) = ui.review_state.repository.get_untracked() {
+        (repository.host_id, String::new())
+    } else {
+        (ui.active_project_host(), ui.project.get_untracked())
+    }
+}
+
+pub(crate) fn git_host(ui: Ui) -> String {
+    ui.review_state
+        .repository
+        .get()
+        .map_or_else(|| ui.active_project_host(), |repository| repository.host_id)
+}
+
+pub(crate) fn git_host_offline(ui: Ui) -> bool {
+    ui.review_state.repository.get().map_or_else(
+        || ui.is_active_project_offline(),
+        |repository| ui.snapshot.with(|s| s.is_host_offline(&repository.host_id)),
+    )
+}
+
+fn checkout_params(ui: Ui, mut params: Value) -> Option<Value> {
+    if let Some(repository) = ui.review_state.repository.get_untracked() {
+        params["host_id"] = json!(repository.host_id);
+        params["repository_path"] = json!(repository.root);
+    } else {
+        params["project_id"] = json!(ui.current_project()?.id);
+        let cwd = ui.review_state.checkout_cwd.get_untracked();
+        if !cwd.is_empty() {
+            params["cwd"] = json!(cwd);
+        }
+    }
+    Some(params)
+}
+
+pub(crate) fn bind_repository(ui: Ui, repository: Option<RepositoryLocation>) {
+    let st = ui.review_state;
+    if st.repository.get_untracked() == repository {
+        return;
+    }
+    let root = repository.as_ref().map(|r| r.root.clone());
+    batch(|| {
+        st.repository.set(repository);
+        reset_git_selection(ui);
+        if let Some(root) = root {
+            st.checkout_cwd.set(root);
+            st.base_ref.set("HEAD".into());
+            st.compare_ref.set("UNCOMMITTED".into());
+            st.three_dot.set(false);
+        }
+    });
+}
+
+pub(crate) fn open_repository(ui: Ui, repository: RepositoryLocation) {
+    crate::navigation::checkpoint(ui);
+    batch(|| {
+        ui.card.set(String::new());
+        ui.review.set(None);
+        bind_repository(ui, Some(repository));
+        let st = ui.review_state;
+        st.log_branch.set(String::new());
+        st.three_dot.set(false);
+        select_git_pair(ui, "HEAD", "UNCOMMITTED");
+        ui.navigate("review");
+    });
+    crate::navigation::checkpoint(ui);
+    load_refs_and_compare(ui, false);
 }
 
 fn project_directory_untracked(ui: Ui, project_id: &str) -> Option<String> {
@@ -336,6 +406,13 @@ fn card_host_project_untracked(ui: Ui, card_id: &str) -> Option<(String, String)
 
 pub(crate) fn current_draft_scope(ui: Ui) -> model::ReviewDraftScope {
     let st = ui.review_state;
+    if let Some(repository) = st.repository.get_untracked() {
+        return model::ReviewDraftScope::Checkout {
+            host: repository.host_id,
+            project_id: String::new(),
+            cwd: repository.root,
+        };
+    }
     let host = ui.active_project_host();
     let project_id = ui.project.get_untracked();
     let project_dir = project_directory_untracked(ui, &project_id);
@@ -517,6 +594,7 @@ pub fn rail_pending_comment_count(ui: Ui) -> usize {
 }
 
 pub fn open_standalone_pr(ui: Ui, repository: String, number: u64, url: String) {
+    bind_repository(ui, None);
     let st = ui.review_state;
     batch(move || {
         ui.card.set(String::new());
@@ -538,7 +616,7 @@ pub fn open_standalone_pr(ui: Ui, repository: String, number: u64, url: String) 
 }
 
 pub fn discard_review_draft(ui: Ui, card_id: &str) {
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         let cid = card_id.to_owned();
         ui.snapshot.update(|s| {
             s.review_drafts.retain(|d| d.card_id != cid);
@@ -560,7 +638,7 @@ pub fn discard_review_draft(ui: Ui, card_id: &str) {
 }
 
 pub fn sync_pending_draft_to_server(ui: Ui) {
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         return;
     }
     let cid = ui.card.get_untracked();
@@ -654,10 +732,16 @@ pub fn hydrate_card_review_draft(ui: Ui, card_id: &str, force: bool) {
 
 /// Re-entering Git retains this Project's selected checkout and comparison.
 pub fn open_compare(ui: Ui) {
+    let st = ui.review_state;
     if let Some(project) = ui.navigation_project() {
+        bind_repository(ui, None);
         ui.project.set(project);
     }
-    let st = ui.review_state;
+    if st.repository.with_untracked(Option::is_some) {
+        ui.navigate("review");
+        load_refs_and_compare(ui, false);
+        return;
+    }
     let same_project = st.read_context.with(|key| {
         let value: Value = serde_json::from_str(key).unwrap_or_default();
         value[0] == ui.active_project_host() && value[1] == ui.project.get_untracked()
@@ -771,6 +855,7 @@ pub fn open_card_pr(ui: Ui, card_id: &str) {
     };
     if let Some((repository, number, url)) = card_pr_info(&card) {
         crate::navigation::checkpoint(ui);
+        bind_repository(ui, None);
         ui.project.set(card.project_id.clone());
         let st = ui.review_state;
         let same_pr =
@@ -813,6 +898,7 @@ pub fn open_card(ui: Ui, card_id: &str) {
         return;
     }
     crate::navigation::checkpoint(ui);
+    bind_repository(ui, None);
     ui.project.set(card.project_id.clone());
     let st = ui.review_state;
     let same_project = st.read_context.with(|key| {
@@ -969,10 +1055,11 @@ pub fn show_all_files(ui: Ui) {
 /// cannot update the screen or refill the cache.
 pub fn invalidate_reads(ui: Ui) {
     let st = ui.review_state;
+    let (host, project) = git_scope(ui);
     st.read_cache.with(|c| {
         c.invalidate_checkout(
-            &ui.active_project_host(),
-            &ui.project.get_untracked(),
+            &host,
+            &project,
             &st.checkout_cwd.get_untracked(),
             Some(&ui.card.get_untracked()),
         )
@@ -1052,13 +1139,14 @@ pub(crate) fn reset_pull_refresh(st: State) {
 
 fn prepare_context(ui: Ui) {
     sync_draft_scope(ui);
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         return;
     }
     let st = ui.review_state;
+    let (host, project) = git_scope(ui);
     let context = cache::key(
-        &ui.active_project_host(),
-        &ui.project.get_untracked(),
+        &host,
+        &project,
         "checkout",
         &json!(st.checkout_cwd.get_untracked()),
     );
@@ -1092,10 +1180,23 @@ pub(crate) async fn cached_read(
     project: String,
 ) -> Result<std::sync::Arc<cache::ReadValue>, String> {
     let cache = ui.review_state.read_cache.with(|v| v.clone());
-    let host = ui
-        .snapshot
-        .with_untracked(|s| s.project_host(&project).to_owned());
+    let host = params["host_id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            ui.snapshot
+                .with_untracked(|s| s.project_host(&project).to_owned())
+        });
     let key = cache::key(&host, &project, method, &params);
+    if ui.rpc_dispatcher.with(|rpc| rpc.is_some()) {
+        return cache
+            .load_async(key, async move || {
+                ui.call_in_window(method, params, project)
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await;
+    }
     blocking(move || {
         cache.load(key, || {
             crate::routed_call(method, params, Some(&project)).map_err(|e| format!("{e:#}"))
@@ -1150,7 +1251,7 @@ pub fn show_more_files(ui: Ui) {
 pub fn refresh(ui: Ui) {
     prepare_context(ui);
     let st = ui.review_state;
-    if untracked(|| ui.is_active_project_offline()) {
+    if untracked(|| git_host_offline(ui)) {
         st.refresh_pending.set(false);
         return;
     }
@@ -1186,8 +1287,7 @@ pub(crate) fn init(ui: Ui) {
 }
 
 pub(crate) fn handle_host_events(ui: Ui, events: &[crate::backend::BackendEvent]) {
-    let host = ui.active_project_host();
-    let project = ui.project.get_untracked();
+    let (host, project) = git_scope(ui);
     let mut active_changed = false;
     for event in events {
         let Some(canban_types::AppEvent::Changed { topic, card_id }) = event.app_event() else {
@@ -1274,24 +1374,19 @@ pub(crate) fn sync_log_commits_from_refs(st: State, val: &Value, current: &str) 
 
 fn load_refs_impl(ui: Ui, compare: Option<bool>) {
     let st = ui.review_state;
-    let Some(project) = ui.current_project() else {
+    let Some(req) = checkout_params(ui, json!({})) else {
         return;
     };
     prepare_context(ui);
-    if untracked(|| ui.is_active_project_offline()) {
+    if untracked(|| git_host_offline(ui)) {
         return;
     }
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         git_ops::load_branch_log(ui, String::new(), false);
         return;
     }
-    let pid = project.id;
-    let mut req = json!({"project_id": pid});
-    let cwd = st.checkout_cwd.get_untracked();
-    if !cwd.is_empty() {
-        req["cwd"] = json!(cwd);
-    }
-    let request_key = req.to_string();
+    let (host, pid) = git_scope(ui);
+    let request_key = cache::key(&host, &pid, "git.refs", &req);
     if st.refs_loading.get_untracked() && st.refs_request.with(|v| *v == request_key) {
         return;
     }
@@ -1362,7 +1457,7 @@ pub fn refresh_active_diff(ui: Ui, force_remote_refresh: bool) {
 
 fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
     let st = ui.review_state;
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         if let Some(p) = ui.review.get_untracked() {
             let value = cache::ReadValue::new(preview_to_compare_json(&p));
             apply_compare(ui, &value);
@@ -1370,12 +1465,13 @@ fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
         return;
     }
     prepare_context(ui);
-    if untracked(|| ui.is_active_project_offline()) {
+    if untracked(|| git_host_offline(ui)) {
         return;
     }
-    let Some(project) = ui.current_project() else {
+    let (host, project) = git_scope(ui);
+    if project.is_empty() && st.repository.with_untracked(Option::is_none) {
         return;
-    };
+    }
     let mode = st.mode.get_untracked();
     let (method, params) = if mode == "github_pr" {
         let Some(pr) = st.pr_target.get_untracked() else {
@@ -1396,17 +1492,19 @@ fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
     } else {
         let base = st.base_ref.get_untracked();
         let compare = st.compare_ref.get_untracked();
-        let mut params = json!({"project_id":project.id,
-            "base":if base.is_empty() { "HEAD" } else { &base },
-            "compare":if compare.is_empty() { "UNCOMMITTED" } else { &compare },
-            "three_dot":st.three_dot.get_untracked()});
-        let cwd = st.checkout_cwd.get_untracked();
-        if !cwd.is_empty() {
-            params["cwd"] = json!(cwd);
-        }
+        let Some(params) = checkout_params(
+            ui,
+            json!({
+                "base":if base.is_empty() { "HEAD" } else { &base },
+                "compare":if compare.is_empty() { "UNCOMMITTED" } else { &compare },
+                "three_dot":st.three_dot.get_untracked(),
+            }),
+        ) else {
+            return;
+        };
         ("git.compare", params)
     };
-    let request = cache::key(&ui.active_project_host(), &project.id, method, &params);
+    let request = cache::key(&host, &project, method, &params);
     let same_request = st.compare_request.with(|r| *r == request);
     if same_request && st.compare_loading.get_untracked() {
         return;
@@ -1468,7 +1566,7 @@ fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
     st.compare_loading.set(true);
     st.error.set(String::new());
     ui.spawn(async move {
-        let result = cached_read(ui, method, params, project.id).await;
+        let result = cached_read(ui, method, params, project).await;
         if st.compare_ticket.try_get() != Some(ticket) {
             return;
         }
@@ -1522,11 +1620,11 @@ pub(crate) fn select_git_pair(ui: Ui, base: impl Into<String>, compare: impl Int
 pub fn screen(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
 
-    if crate::backend::is_connected() {
+    if ui.has_rpc_dispatcher() {
         let has_card = !ui.card.get_untracked().is_empty();
         let is_standalone_pr =
             st.mode.get_untracked() == "github_pr" && st.pr_target.with_untracked(Option::is_some);
-        if !has_card && !is_standalone_pr {
+        if !has_card && !is_standalone_pr && st.repository.with_untracked(Option::is_none) {
             clear_foreign_project_selection(ui);
         }
         if has_card {
@@ -1631,6 +1729,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         .min_w(px(0.))
         .bg(BACKGROUND)
         .child(sidebar::render_top_bar(ui))
+        .child(sidebar::repository_picker(ui))
         .child(crate::hosts::offline_banner(ui))
         .child(
             view()

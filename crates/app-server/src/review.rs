@@ -1013,7 +1013,7 @@ impl AppServer {
     }
 
     pub(super) fn git_compare(&self, p: Value) -> Result<Value> {
-        let ctx = self.resolve_project_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
         let card_ctx = {
             let store = self.store.lock().unwrap();
             let db = store.db();
@@ -1027,22 +1027,22 @@ impl AppServer {
                 None
             }
         };
-        let project = ctx.project;
         let _permit = self.check();
         let ops = self.ops();
         let three_dot = p["three_dot"].as_bool().unwrap_or(true);
 
         if p["use_card_worktree"].as_bool().unwrap_or(false)
             && let Some((ref card, ref warning)) = card_ctx
+            && let Some(project) = ctx.project.as_ref()
         {
             if card.worktree.is_some() {
-                let mut plan = ops.review_preview(&project, card, p["target_branch"].as_str())?;
+                let mut plan = ops.review_preview(project, card, p["target_branch"].as_str())?;
                 plan.warning = warning.clone();
                 let (files, total_additions, total_deletions) =
                     canban_workspaces::compare::split_unified_patch(&plan.patch);
                 let commits = ops
                     .git_compare(
-                        &project,
+                        project,
                         &plan.target_head,
                         &plan.card_head,
                         card.worktree.as_deref(),
@@ -1071,13 +1071,13 @@ impl AppServer {
                     .as_str()
                     .or(project.target_branch.as_deref())
                     .unwrap_or("HEAD");
-                return ops.git_compare(&project, base, branch, None, three_dot);
+                return ops.git_compare(project, base, branch, None, three_dot);
             }
         }
 
         let base = strp(&p, "base")?;
         let compare = strp(&p, "compare")?;
-        ops.git_compare(&project, base, compare, Some(&ctx.cwd), three_dot)
+        ops.git_compare_at(Path::new(&ctx.cwd), base, compare, three_dot)
     }
 
     pub(super) fn review_github_pr(&self, p: Value) -> Result<Value> {
@@ -1569,6 +1569,7 @@ impl AppServer {
                 } else {
                     project.directory.clone()
                 }),
+                git: None,
                 project_id: Some(project.id.clone()),
                 card_id: None,
                 worktree_id: None,

@@ -264,7 +264,7 @@ impl Ops {
     fn resolve_default_branch(
         &self,
         dir: &Path,
-        project: &Project,
+        project: Option<&Project>,
         current: &str,
         preferred_remotes: &[&str],
         github_default_branch: Option<&str>,
@@ -279,18 +279,14 @@ impl Ops {
             return gh.to_owned();
         }
         if let Some(t) = project
-            .target_branch
-            .as_deref()
+            .and_then(|p| p.target_branch.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             return t.to_owned();
         }
         if let Some(b) = project
-            .workflow
-            .workspace
-            .base_branch
-            .as_deref()
+            .and_then(|p| p.workflow.workspace.base_branch.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -318,23 +314,36 @@ impl Ops {
         preferred_remote: Option<&str>,
         github_default_branch: Option<&str>,
     ) -> Result<Value> {
-        let dir_str = cwd_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&project.directory);
+        self.git_refs_at(
+            cwd_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&project.directory),
+            Some(project),
+            preferred_remote,
+            github_default_branch,
+        )
+    }
+
+    pub fn git_refs_at(
+        &self,
+        dir_str: &str,
+        project: Option<&Project>,
+        preferred_remote: Option<&str>,
+        github_default_branch: Option<&str>,
+    ) -> Result<Value> {
         let dir = Path::new(dir_str);
         ensure!(
             self.host.is_dir(dir),
             "Repository directory is not available: {}",
             dir.display()
         );
-        let remote_name = if project.workflow.workspace.remote.trim().is_empty()
-            || project.workflow.workspace.remote.trim().starts_with('-')
-        {
-            "origin".to_owned()
-        } else {
-            project.workflow.workspace.remote.trim().to_owned()
-        };
+        let remote_name = project
+            .map(|p| p.workflow.workspace.remote.trim())
+            .filter(|name| !name.is_empty() && !name.starts_with('-'))
+            .or_else(|| project.is_none().then_some(preferred_remote).flatten())
+            .unwrap_or("origin")
+            .to_owned();
         let has_remote = self.has_remote(dir, &remote_name);
         let sync_remote = preferred_remote
             .map(str::trim)
@@ -366,8 +375,7 @@ impl Ops {
                 })
                 .or_else(|| {
                     project
-                        .target_branch
-                        .as_deref()
+                        .and_then(|p| p.target_branch.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
@@ -615,7 +623,21 @@ impl Ops {
         cwd_override: Option<&str>,
         three_dot: bool,
     ) -> Result<Value> {
-        let dir = Path::new(cwd_override.unwrap_or(&project.directory));
+        self.git_compare_at(
+            Path::new(cwd_override.unwrap_or(&project.directory)),
+            base,
+            compare,
+            three_dot,
+        )
+    }
+
+    pub fn git_compare_at(
+        &self,
+        dir: &Path,
+        base: &str,
+        compare: &str,
+        three_dot: bool,
+    ) -> Result<Value> {
         ensure!(
             self.host.is_dir(dir),
             "Comparison directory does not exist: {}",
@@ -639,8 +661,8 @@ impl Ops {
             } else {
                 EMPTY_TREE
             };
-            let mut staged = self.git_compare(project, head, "STAGED", cwd_override, false)?;
-            let unstaged = self.git_compare(project, head, "UNSTAGED", cwd_override, false)?;
+            let mut staged = self.git_compare_at(dir, head, "STAGED", false)?;
+            let unstaged = self.git_compare_at(dir, head, "UNSTAGED", false)?;
             let mut files = Vec::new();
             for (section, data) in [("staged", &staged), ("unstaged", &unstaged)] {
                 for file in data["files"].as_array().into_iter().flatten() {
@@ -1218,8 +1240,7 @@ impl Ops {
     /// Reads text lines from a file in the checkout (`workdir`, `index`, or `rev`) for diff context expansion.
     pub fn git_file_lines(&self, req: FileLinesRequest<'_>) -> Result<Value> {
         let FileLinesRequest {
-            project,
-            cwd_override,
+            dir,
             path,
             source,
             rev,
@@ -1246,7 +1267,6 @@ impl Ops {
             );
         }
 
-        let dir = Path::new(cwd_override.unwrap_or(&project.directory));
         ensure!(
             self.host.is_dir(dir),
             "Comparison directory does not exist: {}",
@@ -1317,8 +1337,7 @@ impl Ops {
 
 /// Request parameters for [`Ops::git_file_lines`].
 pub struct FileLinesRequest<'a> {
-    pub project: &'a Project,
-    pub cwd_override: Option<&'a str>,
+    pub dir: &'a Path,
     pub path: &'a str,
     pub source: &'a str,
     pub rev: Option<&'a str>,
@@ -1695,7 +1714,7 @@ mod tests {
         git(&peer, &["add", "."]);
         git(&peer, &["commit", "-m", "feat: pr commit 2"]);
         git(&peer, &["push", "origin", "feat/pr-branch"]);
-        let pull_res = ops.git_pull(&project, &wt_same, None, None).unwrap();
+        let pull_res = ops.git_pull(Some(&project), &wt_same, None, None).unwrap();
         assert_eq!(pull_res["fast_forwarded"], true);
         assert_eq!(
             fs::read_to_string(wt_same.join("pr_file.txt")).unwrap(),
@@ -1730,7 +1749,9 @@ mod tests {
             .unwrap();
         let info_fork = ops.info(&project, &card_fork).unwrap();
         assert_eq!(info_fork.upstream.as_deref(), Some("origin/pr/42"));
-        let push_err = ops.git_push(&project, &wt_fork, None, false).unwrap_err();
+        let push_err = ops
+            .git_push(Some(&project), &wt_fork, None, false)
+            .unwrap_err();
         assert!(push_err.to_string().contains("read-only GitHub PR ref"));
     }
 
@@ -1751,8 +1772,7 @@ mod tests {
 
         let from_rev = ops
             .git_file_lines(FileLinesRequest {
-                project: &project,
-                cwd_override: None,
+                dir: repo,
                 path: "notes.txt",
                 source: "rev",
                 rev: Some(&head_sha),
@@ -1765,8 +1785,7 @@ mod tests {
 
         let from_index = ops
             .git_file_lines(FileLinesRequest {
-                project: &project,
-                cwd_override: None,
+                dir: repo,
                 path: "notes.txt",
                 source: "index",
                 rev: None,
@@ -1780,8 +1799,7 @@ mod tests {
 
         let from_workdir = ops
             .git_file_lines(FileLinesRequest {
-                project: &project,
-                cwd_override: None,
+                dir: repo,
                 path: "notes.txt",
                 source: "workdir",
                 rev: None,
@@ -1795,8 +1813,7 @@ mod tests {
 
         assert!(
             ops.git_file_lines(FileLinesRequest {
-                project: &project,
-                cwd_override: None,
+                dir: repo,
                 path: "../etc/passwd",
                 source: "workdir",
                 rev: None,
@@ -1808,8 +1825,7 @@ mod tests {
         fs::write(repo.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
         assert!(
             ops.git_file_lines(FileLinesRequest {
-                project: &project,
-                cwd_override: None,
+                dir: repo,
                 path: "bin.dat",
                 source: "workdir",
                 rev: None,

@@ -909,6 +909,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "sessions.two_phase_adopt_and_cwd_rename",
     "herdr.foreground_push_and_reminders",
     "herdr.remote_observation_freshness",
+    "herdr.standalone_git_workbench",
     "delivery.manual_deliver_gc_and_target_advanced",
     "transport_auth.polling_fallback_and_discovery",
     "transport_auth.heartbeat_timeout_recovery",
@@ -2347,8 +2348,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            135,
-            "full suite coverage gate must require 135 properties"
+            136,
+            "full suite coverage gate must require 136 properties"
         );
         assert_eq!(
             unique.len(),

@@ -297,15 +297,29 @@ impl Ops {
         }))
     }
 
+    pub fn git_worktree_root(&self, dir: &Path) -> Result<std::path::PathBuf> {
+        ensure!(dir.is_absolute(), "An absolute Git directory is required");
+        let root = self
+            .checked(
+                dir,
+                &[
+                    "--no-optional-locks",
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--show-toplevel",
+                ],
+            )
+            .context("Directory is not in a Git working tree")?;
+        self.host.canonical(Path::new(&root))
+    }
+
     /// Inspects a single commit's full metadata and unified diff against `parent_index` (default `0`).
     pub fn git_commit_detail(
         &self,
-        project: &Project,
-        cwd_override: Option<&str>,
+        dir: &Path,
         commit_ref: &str,
         parent_index: usize,
     ) -> Result<Value> {
-        let dir = Path::new(cwd_override.unwrap_or(&project.directory));
         ensure!(
             self.host.is_dir(dir),
             "Repository directory does not exist: {}",
@@ -325,7 +339,7 @@ impl Ops {
         };
         meta["parent_index"] = json!(parent_index);
 
-        let mut cmp = self.git_compare(project, &base_spec, &sha, cwd_override, false)?;
+        let mut cmp = self.git_compare_at(dir, &base_spec, &sha, false)?;
         cmp["commit_detail"] = meta;
         Ok(cmp)
     }
@@ -525,9 +539,9 @@ impl Ops {
         }))
     }
 
-    fn resolve_remote_name(
+    pub fn resolve_remote_name(
         &self,
-        project: &Project,
+        project: Option<&Project>,
         dir: &Path,
         remote: Option<&str>,
     ) -> Result<String> {
@@ -547,11 +561,10 @@ impl Ops {
             validate_ref_arg(&r)?;
             return Ok(r);
         }
-        let default_remote = if project.workflow.workspace.remote.trim().is_empty() {
-            "origin"
-        } else {
-            project.workflow.workspace.remote.trim()
-        };
+        let default_remote = project
+            .map(|p| p.workflow.workspace.remote.trim())
+            .filter(|name| !name.is_empty() && !name.starts_with('-'))
+            .unwrap_or("origin");
         if self
             .git(dir, &["remote", "get-url", default_remote])?
             .status
@@ -571,7 +584,7 @@ impl Ops {
     /// Runs `git fetch` (with optional `--prune`) against the resolved remote.
     pub fn git_fetch(
         &self,
-        project: &Project,
+        project: Option<&Project>,
         dir: &Path,
         remote: Option<&str>,
         prune: bool,
@@ -603,7 +616,7 @@ impl Ops {
     /// Never silently creates merge commits or rebases diverged history.
     pub fn git_pull(
         &self,
-        project: &Project,
+        project: Option<&Project>,
         dir: &Path,
         remote: Option<&str>,
         branch: Option<&str>,
@@ -679,7 +692,7 @@ impl Ops {
     /// when `set_upstream` is requested or no upstream tracking branch is configured yet.
     pub fn git_push(
         &self,
-        project: &Project,
+        project: Option<&Project>,
         dir: &Path,
         remote: Option<&str>,
         set_upstream: bool,
@@ -767,7 +780,12 @@ impl Ops {
 
     /// Safely fast-forwards the current branch from remote (`git pull --no-rebase --ff-only`)
     /// and pushes local commits or publishes a new branch (never force-pushing or auto-merging).
-    pub fn git_sync(&self, project: &Project, dir: &Path, remote: Option<&str>) -> Result<Value> {
+    pub fn git_sync(
+        &self,
+        project: Option<&Project>,
+        dir: &Path,
+        remote: Option<&str>,
+    ) -> Result<Value> {
         ensure!(
             self.host.is_dir(dir),
             "Checkout directory does not exist: {}",
@@ -1087,7 +1105,7 @@ mod tests {
         assert_eq!(res["subject"], "feat: add feature");
 
         let detail = ops
-            .git_commit_detail(&project, None, res["sha"].as_str().unwrap(), 0)
+            .git_commit_detail(repo, res["sha"].as_str().unwrap(), 0)
             .unwrap();
         assert_eq!(detail["commit_detail"]["subject"], "feat: add feature");
         assert_eq!(detail["commit_detail"]["body"], "detailed body line");
@@ -1111,7 +1129,7 @@ mod tests {
         fs::write(repo.join("sync.rs"), "pub const V: u32 = 1;\n").unwrap();
         ops.git_commit(repo, "feat: add sync module", false, true)
             .unwrap();
-        let pushed = ops.git_push(&project, repo, None, false).unwrap();
+        let pushed = ops.git_push(Some(&project), repo, None, false).unwrap();
         assert_eq!(pushed["set_upstream"], true);
         assert_eq!(pushed["branch"], "feat/sync");
 
@@ -1142,19 +1160,15 @@ mod tests {
         assert_eq!(filtered["commits"].as_array().unwrap().len(), 1);
 
         // Merge commit parent 0 vs parent 1 diff inspection.
-        let p0 = ops
-            .git_commit_detail(&project, None, &merge_sha, 0)
-            .unwrap();
+        let p0 = ops.git_commit_detail(repo, &merge_sha, 0).unwrap();
         assert_eq!(p0["commit_detail"]["parents"].as_array().unwrap().len(), 2);
         assert_eq!(p0["files"][0]["filename"], "sync.rs");
 
-        let p1 = ops
-            .git_commit_detail(&project, None, &merge_sha, 1)
-            .unwrap();
+        let p1 = ops.git_commit_detail(repo, &merge_sha, 1).unwrap();
         assert_eq!(p1["files"][0]["filename"], "main_only.rs");
 
         // Push main, then simulate collaborator pushing to origin/main and test fetch + pull --ff-only.
-        ops.git_push(&project, repo, None, false).unwrap();
+        ops.git_push(Some(&project), repo, None, false).unwrap();
 
         let peer = tmp.path().join("peer");
         git(
@@ -1174,11 +1188,11 @@ mod tests {
         git(&peer, &["commit", "-m", "feat: peer commit"]);
         git(&peer, &["push", "origin", "main"]);
 
-        ops.git_fetch(&project, repo, None, true).unwrap();
+        ops.git_fetch(Some(&project), repo, None, true).unwrap();
         let refs_before_pull = ops.git_refs(&project).unwrap();
         assert_eq!(refs_before_pull["behind"], 1);
 
-        let pull_res = ops.git_pull(&project, repo, None, None).unwrap();
+        let pull_res = ops.git_pull(Some(&project), repo, None, None).unwrap();
         assert_eq!(pull_res["fast_forwarded"], true);
         assert!(repo.join("remote_update.txt").exists());
 
@@ -1193,7 +1207,7 @@ mod tests {
             .unwrap();
         let local_head = git(repo, &["rev-parse", "HEAD"]);
 
-        let err = ops.git_pull(&project, repo, None, None).unwrap_err();
+        let err = ops.git_pull(Some(&project), repo, None, None).unwrap_err();
         assert!(err.to_string().contains("Fast-forward pull"));
         assert_eq!(git(repo, &["rev-parse", "HEAD"]), local_head);
     }
@@ -1219,7 +1233,7 @@ mod tests {
         }
 
         // 1. Up to date: pulls check passes, nothing fast-forwarded or pushed.
-        let up_to_date = ops.git_sync(&project, repo, None).unwrap();
+        let up_to_date = ops.git_sync(Some(&project), repo, None).unwrap();
         assert_eq!(up_to_date["branch"], "main");
         assert_eq!(up_to_date["remote"], "origin");
         assert_eq!(up_to_date["pulled"], true);
@@ -1235,7 +1249,7 @@ mod tests {
         git(&peer, &["commit", "-m", "feat: peer 1"]);
         git(&peer, &["push", "origin", "main"]);
 
-        let behind = ops.git_sync(&project, repo, None).unwrap();
+        let behind = ops.git_sync(Some(&project), repo, None).unwrap();
         assert_eq!(behind["fast_forwarded"], true);
         assert_eq!(behind["pulled_commits"], 1);
         assert_eq!(behind["pushed"], false);
@@ -1254,7 +1268,7 @@ mod tests {
         fs::write(repo.join("local_b.txt"), "b\n").unwrap();
         ops.git_commit(repo, "feat: local b", false, true).unwrap();
 
-        let ahead = ops.git_sync(&project, repo, None).unwrap();
+        let ahead = ops.git_sync(Some(&project), repo, None).unwrap();
         assert_eq!(ahead["fast_forwarded"], false);
         assert_eq!(ahead["pulled_commits"], 0);
         assert_eq!(ahead["pushed"], true);
@@ -1271,7 +1285,7 @@ mod tests {
         ops.git_commit(repo, "feat: unpublished branch", false, true)
             .unwrap();
 
-        let published = ops.git_sync(&project, repo, None).unwrap();
+        let published = ops.git_sync(Some(&project), repo, None).unwrap();
         assert_eq!(published["branch"], "feat/unpublished");
         assert_eq!(published["pulled"], false);
         assert_eq!(published["fast_forwarded"], false);
@@ -1295,7 +1309,7 @@ mod tests {
         git(&peer, &["push", "origin", "feat/shared"]);
 
         git(repo, &["switch", "-c", "feat/shared", "main"]);
-        let untracked_shared = ops.git_sync(&project, repo, None).unwrap();
+        let untracked_shared = ops.git_sync(Some(&project), repo, None).unwrap();
         assert_eq!(untracked_shared["pulled"], true);
         assert_eq!(untracked_shared["fast_forwarded"], true);
         assert_eq!(untracked_shared["pulled_commits"], 1);
@@ -1319,7 +1333,7 @@ mod tests {
         ops.git_commit(repo, "feat: local divergent", false, true)
             .unwrap();
         let diverged_head = git(repo, &["rev-parse", "HEAD"]);
-        let div_err = ops.git_sync(&project, repo, None).unwrap_err();
+        let div_err = ops.git_sync(Some(&project), repo, None).unwrap_err();
         assert!(div_err.to_string().contains("Fast-forward pull"));
         assert_eq!(git(repo, &["rev-parse", "HEAD"]), diverged_head);
 
@@ -1332,13 +1346,13 @@ mod tests {
         fs::write(repo.join("pr_local.txt"), "local on fork pr\n").unwrap();
         ops.git_commit(repo, "feat: local commit on pr", false, true)
             .unwrap();
-        let pr_err = ops.git_sync(&project, repo, None).unwrap_err();
+        let pr_err = ops.git_sync(Some(&project), repo, None).unwrap_err();
         assert!(pr_err.to_string().contains("read-only GitHub PR ref"));
 
         // 8. Detached HEAD & unborn HEAD errors.
         let head_sha = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "--detach", &head_sha]);
-        let detached_err = ops.git_sync(&project, repo, None).unwrap_err();
+        let detached_err = ops.git_sync(Some(&project), repo, None).unwrap_err();
         assert!(detached_err.to_string().contains("detached HEAD"));
 
         let empty_repo = tmp.path().join("empty_repo");
@@ -1348,7 +1362,7 @@ mod tests {
             &empty_repo,
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
-        let unborn_err = ops.git_sync(&project, &empty_repo, None).unwrap_err();
+        let unborn_err = ops.git_sync(Some(&project), &empty_repo, None).unwrap_err();
         assert!(unborn_err.to_string().contains("No commits to sync yet"));
     }
 }

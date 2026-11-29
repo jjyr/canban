@@ -1469,6 +1469,7 @@ impl AppServer {
             terminal: terminal.into(),
             cwd,
             directory_root: resolved.directory_root,
+            git: resolved.git,
             project_id: resolved.project_id,
             card_id: resolved.card_id,
             worktree_id: resolved.worktree_id,

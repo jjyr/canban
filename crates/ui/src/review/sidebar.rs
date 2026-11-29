@@ -720,6 +720,133 @@ fn render_ref_picker(ui: Ui, is_base: bool) -> impl IntoElement {
     .list_height(300.)
 }
 
+pub fn repository_picker(ui: Ui) -> impl IntoElement {
+    let st = ui.review_state;
+    when(
+        move || st.repository_picker.get(),
+        move || {
+            let hosts = crate::hosts::effective_hosts(ui);
+            let current_host = super::git_host(ui);
+            let initial = hosts
+                .iter()
+                .find(|h| h.id == current_host && h.is_connected())
+                .or_else(|| hosts.iter().find(|h| h.is_connected()))
+                .map(|h| h.id.clone())
+                .unwrap_or(current_host);
+            let host = signal(initial);
+            let directory = signal(String::new());
+            let busy = signal(false);
+            let error = signal(String::new());
+            let close = move || st.repository_picker.set(false);
+            let open = move || {
+                if busy.get_untracked() {
+                    return;
+                }
+                let host_id = host.get_untracked();
+                let path = directory.get_untracked();
+                if path.trim().is_empty() {
+                    return;
+                }
+                busy.set(true);
+                error.set(String::new());
+                ui.spawn(async move {
+                    let params = json!({"host_id":host_id, "repository_path":path});
+                    let result = ui.call_in_window("git.open", params, String::new()).await;
+                    if busy.try_get().is_none() || !st.repository_picker.get_untracked() {
+                        return;
+                    }
+                    busy.set(false);
+                    match result {
+                        Ok(value) => {
+                            if let Some(root) = value["cwd"].as_str() {
+                                close();
+                                super::open_repository(
+                                    ui,
+                                    super::RepositoryLocation {
+                                        host_id,
+                                        root: root.to_owned(),
+                                    },
+                                );
+                            } else {
+                                error.set("Git worktree path is unavailable".into());
+                            }
+                        }
+                        Err(e) => error.set(format!("{e:#}")),
+                    }
+                });
+            };
+
+            nsh_base::dialog()
+                .animation(canban_ui_kit::motion::modal)
+                .close_on_escape(true)
+                .close_on_backdrop_press(true)
+                .on_cancel(close)
+                .child(
+                    view()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0x00000055))
+                        .child(
+                            panel()
+                                .w(px(500.))
+                                .max_w(Percentage(0.95))
+                                .gap_3()
+                                .child(
+                                    label("Open Git Repository").font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(when(move || hosts.len() > 1, {
+                                    let hosts = crate::hosts::effective_hosts(ui);
+                                    move || {
+                                        segmented().children(hosts.iter().map(|entry| {
+                                            let pick = entry.id.clone();
+                                            let selected = pick.clone();
+                                            let enabled = entry.is_connected();
+                                            compact_segment(
+                                                entry.name.clone(),
+                                                Some(Icon::Server),
+                                                move || host.get() == selected,
+                                                move |_| {
+                                                    if enabled
+                                                        && !busy.get_untracked()
+                                                        && host.get_untracked() != pick
+                                                    {
+                                                        host.set(pick.clone());
+                                                        directory.set(String::new());
+                                                        error.set(String::new());
+                                                    }
+                                                },
+                                            )
+                                        }))
+                                    }
+                                }))
+                                .child(crate::projects::directory_picker_for_host(
+                                    ui, host, directory,
+                                ))
+                                .child(when(
+                                    move || !error.get().is_empty(),
+                                    move || notice(error.get(), Tone::Danger),
+                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(action("Cancel", Variant::Quiet, move |_| close()))
+                                        .child(
+                                            action("Open", Variant::Primary, move |_| open())
+                                                .disabled(move || {
+                                                    busy.get()
+                                                        || directory.with(|d| d.trim().is_empty())
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+        },
+    )
+}
+
 pub fn render_top_bar(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
     let project_anchor = element_ref();
@@ -764,6 +891,9 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                 .child(icon(Icon::Projects).w(px(12.)).h(px(12.)))
                                 .child(
                                     label(move || {
+                                        if st.repository.with(Option::is_some) {
+                                            return "Repository".to_owned();
+                                        }
                                         ui.current_project()
                                             .map(|p| {
                                                 ui.snapshot.with(|s| {
@@ -775,7 +905,7 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                                     }
                                                 })
                                             })
-                                            .unwrap_or_else(|| "Select Project".into())
+                                            .unwrap_or_else(|| "Open Git…".into())
                                     })
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM),
@@ -811,12 +941,19 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                         });
                                         rows
                                     });
-                                    if entries.is_empty() {
-                                        return;
-                                    }
-                                    let cur_pid = ui.project.get_untracked();
+                                    let cur_pid = if st.repository.with_untracked(Option::is_some) {
+                                        String::new()
+                                    } else {
+                                        ui.project.get_untracked()
+                                    };
                                     ui.spawn(async move {
-                                        let mut items: Vec<MenuItem> = Vec::new();
+                                        let mut items = vec![
+                                            MenuItem::new("Open Repository…")
+                                                .on_select(move || st.repository_picker.set(true)),
+                                        ];
+                                        if !entries.is_empty() {
+                                            items.push(MenuItem::separator());
+                                        }
                                         let mut last_host: Option<String> = None;
                                         for (pid, hid, host_name, proj_label, grouped) in entries {
                                             if grouped && last_host.as_deref() != Some(hid.as_str())
@@ -836,8 +973,11 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                             };
                                             items.push(MenuItem::new(item_label).on_select(
                                                 move || {
+                                                    crate::navigation::checkpoint(ui);
+                                                    super::bind_repository(ui, None);
                                                     ui.select_project(pid.clone());
                                                     open_compare(ui);
+                                                    crate::navigation::checkpoint(ui);
                                                 },
                                             ));
                                         }

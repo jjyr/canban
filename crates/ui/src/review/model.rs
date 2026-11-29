@@ -2,6 +2,12 @@ use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RepositoryLocation {
+    pub host_id: String,
+    pub root: String,
+}
+
 pub const MAX_SCOPED_REVIEW_DRAFTS: usize = 64;
 
 /// Isolation key for in-progress diff review drafts (`pending_comments`, summary, verdict, anchor).
@@ -483,6 +489,8 @@ pub struct State {
     pub delivery_strategy: Signal<String>,
     /// Active checkout path override for Git client operations (empty = Project main directory).
     pub checkout_cwd: Signal<String>,
+    pub repository: Signal<Option<RepositoryLocation>>,
+    pub repository_picker: Signal<bool>,
     /// Selected branch or ref in the left sidebar `Commits` explorer.
     pub log_branch: Signal<String>,
     pub log_query: Signal<String>,
@@ -583,6 +591,8 @@ impl State {
             delivery_mode: signal("local".into()),
             delivery_strategy: signal("rebase".into()),
             checkout_cwd: signal(String::new()),
+            repository: signal(None),
+            repository_picker: signal(false),
             log_branch: signal(String::new()),
             log_query: signal(String::new()),
             card_query: signal(String::new()),
