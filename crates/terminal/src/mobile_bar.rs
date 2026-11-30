@@ -3,6 +3,48 @@ use nsh_base::TerminalModes;
 use nsh_core::{Haptic, element::ImageSrc, platform::Os, prelude::*};
 use std::rc::Rc;
 
+#[derive(Clone, Copy)]
+pub struct MobileModifiers {
+    pub(crate) ctrl: Signal<bool>,
+    pub(crate) shift: Signal<bool>,
+}
+
+impl Default for MobileModifiers {
+    fn default() -> Self {
+        Self {
+            ctrl: signal(false),
+            shift: signal(false),
+        }
+    }
+}
+
+/// Encode a one-shot Shift chord using the active terminal keyboard protocol.
+pub fn shifted_input(model: &mut crate::model::Model, data: &str, ctrl: bool) -> Vec<u8> {
+    use crate::ffi::*;
+    let key = match data {
+        "\r" => GHOSTTY_KEY_ENTER,
+        "\t" => GHOSTTY_KEY_TAB,
+        "\x1b" => GHOSTTY_KEY_ESCAPE,
+        "\x7f" => GHOSTTY_KEY_BACKSPACE,
+        "\x1b[D" | "\x1bOD" => GHOSTTY_KEY_ARROW_LEFT,
+        "\x1b[C" | "\x1bOC" => GHOSTTY_KEY_ARROW_RIGHT,
+        "\x1b[A" | "\x1bOA" => GHOSTTY_KEY_ARROW_UP,
+        "\x1b[B" | "\x1bOB" => GHOSTTY_KEY_ARROW_DOWN,
+        _ => {
+            if ctrl && let Some(bytes) = apply_sticky_ctrl(data) {
+                return bytes;
+            }
+            let mut bytes = data.as_bytes().to_vec();
+            if let Some(first) = bytes.first_mut() {
+                first.make_ascii_uppercase();
+            }
+            return bytes;
+        }
+    };
+    let mods = GHOSTTY_MODS_SHIFT | if ctrl { GHOSTTY_MODS_CTRL } else { 0 };
+    model.key(key, mods as GhosttyMods, None)
+}
+
 /// Minimum and maximum font size (in points) allowed by pinch-to-zoom on mobile terminals.
 pub const MIN_TERMINAL_FONT_PT: f32 = 9.0;
 pub const MAX_TERMINAL_FONT_PT: f32 = 28.0;
@@ -148,15 +190,63 @@ fn accessory_button(
         })
 }
 
+fn modifier_button(
+    name: &'static str,
+    label: &'static str,
+    active: Signal<bool>,
+    read_only: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    view()
+        .focusable(false)
+        .cursor_pointer()
+        .h(px(36.))
+        .min_w(px(46.))
+        .px(px(11.))
+        .rounded(px(8.))
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(move || {
+            if active.get() {
+                bar_color(0x4c9eff, 0.95)
+            } else {
+                bar_color(0xffffff, 0.16)
+            }
+        })
+        .bg(move || {
+            if active.get() {
+                bar_color(0x2d68c4, 0.95)
+            } else {
+                bar_color(0x2c2f38, 0.94)
+            }
+        })
+        .active(|s| s.opacity(0.65))
+        .opacity(move || if read_only() { 0.4_f32 } else { 1.0_f32 })
+        .label(label)
+        .child(
+            text(name)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(bar_color(0xf5f7fa, 1.0)),
+        )
+        .on_press(move |_: &PressEvent| {
+            if read_only() {
+                return;
+            }
+            maybe_haptic();
+            active.update(|v| *v = !*v);
+        })
+}
+
 const KEYBOARD_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg>"#;
 const CHEVRON_DOWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
 
 /// Renders a docked accessory strip for mobile terminals with a pinned left keyboard toggle
 /// (`Show Keyboard` when collapsed / `Hide Keyboard` when open) and a horizontally scrollable
-/// key row (`Esc`, `Tab`, sticky `Ctrl`, `↵`, arrows, `^C`, `Paste`, and optional `⤢` fullscreen).
+/// key row with one-shot modifiers. Enter stays beside the keyboard toggle.
 #[allow(clippy::too_many_arguments)]
 pub fn accessory_bar(
-    ctrl_sticky: Signal<bool>,
+    modifiers: MobileModifiers,
     read_only: impl Fn() -> bool + Copy + 'static,
     keyboard_open: impl Fn() -> bool + Copy + 'static,
     on_key: impl Fn(AccessoryKey) + Clone + 'static,
@@ -219,47 +309,6 @@ pub fn accessory_bar(
             on_keyboard(!open);
         });
 
-    let ctrl_btn = view()
-        .focusable(false)
-        .cursor_pointer()
-        .h(px(36.))
-        .min_w(px(46.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(move || {
-            if ctrl_sticky.get() {
-                bar_color(0x4c9eff, 0.95)
-            } else {
-                bar_color(0xffffff, 0.16)
-            }
-        })
-        .bg(move || {
-            if ctrl_sticky.get() {
-                bar_color(0x2d68c4, 0.95)
-            } else {
-                bar_color(0x2c2f38, 0.94)
-            }
-        })
-        .active(|s| s.opacity(0.65))
-        .opacity(move || if read_only() { 0.4_f32 } else { 1.0_f32 })
-        .label("Control modifier")
-        .child(
-            text("Ctrl")
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(bar_color(0xf5f7fa, 1.0)),
-        )
-        .on_press(move |_: &PressEvent| {
-            if read_only() {
-                return;
-            }
-            maybe_haptic();
-            ctrl_sticky.update(|v| *v = !*v);
-        });
-
     let paste_btn = view()
         .focusable(false)
         .cursor_pointer()
@@ -294,10 +343,20 @@ pub fn accessory_bar(
         .gap(px(7.))
         .px(px(8.))
         .h_full()
+        .child(modifier_button(
+            "Shift",
+            "Shift modifier",
+            modifiers.shift,
+            read_only,
+        ))
         .child(key_btn("Esc", "Escape", AccessoryKey::Esc))
         .child(key_btn("Tab", "Tab", AccessoryKey::Tab))
-        .child(ctrl_btn)
-        .child(key_btn("↵", "Enter", AccessoryKey::Enter))
+        .child(modifier_button(
+            "Ctrl",
+            "Control modifier",
+            modifiers.ctrl,
+            read_only,
+        ))
         .child(key_btn("↑", "Up Arrow", AccessoryKey::ArrowUp))
         .child(key_btn("↓", "Down Arrow", AccessoryKey::ArrowDown))
         .child(key_btn("←", "Left Arrow", AccessoryKey::ArrowLeft))
@@ -352,10 +411,13 @@ pub fn accessory_bar(
                 .items_center()
                 .border_r_1()
                 .border_color(bar_color(0xffffff, 0.10))
-                .child(keyboard_btn),
+                .gap(px(5.))
+                .child(keyboard_btn)
+                .child(key_btn("Enter", "Enter", AccessoryKey::Enter)),
         )
         .child(
             scroll()
+                .keyboard_taps(KeyboardTaps::Always)
                 .horizontal()
                 .scrollbar(false)
                 .flex_1()

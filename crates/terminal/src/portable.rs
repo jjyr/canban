@@ -561,7 +561,11 @@ impl ControllerSlot {
             .then_some(cur.col.min(self.view_size.cols.saturating_sub(1)))
     }
 
-    pub(crate) fn send_user_input(&self, data: &str, ctrl_sticky: Signal<bool>) {
+    pub(crate) fn send_user_input(
+        &self,
+        data: &str,
+        modifiers: crate::mobile_bar::MobileModifiers,
+    ) {
         if self.is_preview || self.read_only || data.is_empty() {
             return;
         }
@@ -577,10 +581,21 @@ impl ControllerSlot {
             }
         };
         if can_send {
-            if ctrl_sticky.get_untracked()
+            if modifiers.shift.get_untracked() {
+                let bytes = crate::mobile_bar::shifted_input(
+                    &mut self.state.lock().unwrap().model,
+                    data,
+                    modifiers.ctrl.get_untracked(),
+                );
+                modifiers.shift.set(false);
+                modifiers.ctrl.set(false);
+                self.send_bytes(bytes);
+                return;
+            }
+            if modifiers.ctrl.get_untracked()
                 && let Some(ctrl_bytes) = crate::mobile_bar::apply_sticky_ctrl(data)
             {
-                ctrl_sticky.set(false);
+                modifiers.ctrl.set(false);
                 self.send_bytes(ctrl_bytes);
                 return;
             }
@@ -755,7 +770,7 @@ fn mount_terminal_surface(
 
     view().relative().overflow_hidden().child(dynamic(move || {
         let slot = Rc::new(RefCell::new(ControllerSlot::new(is_preview)));
-        let ctrl_sticky = signal(false);
+        let modifiers = crate::mobile_bar::MobileModifiers::default();
         let zoom_size = signal(Option::<f32>::None);
         if let Some(ref content) = initial_preview {
             let state_arc = slot.borrow().state.clone();
@@ -1029,7 +1044,7 @@ fn mount_terminal_surface(
                 mobile_rev,
                 mobile_sink_ref,
                 mobile_rows_ref,
-                ctrl_sticky,
+                modifiers,
                 font_memo,
                 theme_memo,
             )
@@ -1047,9 +1062,7 @@ fn mount_terminal_surface(
                 })
                 .accessibility_label(Some(SharedString::from("Terminal")))
                 .on_data(move |data: &SharedString| {
-                    slot_data
-                        .borrow()
-                        .send_user_input(data.as_str(), ctrl_sticky);
+                    slot_data.borrow().send_user_input(data.as_str(), modifiers);
                 })
                 .size_full()
                 .into_element()
@@ -1206,7 +1219,7 @@ fn mount_terminal_surface(
         });
 
         let bar = crate::mobile_bar::accessory_bar(
-            ctrl_sticky,
+            modifiers,
             move || ro_bar.get(),
             move || keyboard_height().0 > 1.0,
             move |key| {
@@ -1214,25 +1227,12 @@ fn mount_terminal_surface(
                 if guard.is_preview || guard.read_only {
                     return;
                 }
-                let (can_send, bytes) = {
-                    let mut s = guard.state.lock().unwrap();
-                    if !session::accepts_pty_input(&s, guard.read_only) {
-                        (false, Vec::new())
-                    } else {
-                        s.clear_attach_settle();
-                        s.model.clear_selection();
-                        s.model.scroll_to_bottom();
-                        let modes = s.model.terminal_modes();
-                        (
-                            true,
-                            crate::mobile_bar::encode_accessory_key(key, modes).to_vec(),
-                        )
-                    }
-                };
-                if can_send {
-                    guard.send_bytes(bytes);
-                    mobile_rows_ref.scroll_to_end(false);
-                }
+                let bytes = crate::mobile_bar::encode_accessory_key(key, guard.terminal_modes());
+                guard.send_user_input(
+                    std::str::from_utf8(bytes).expect("ASCII accessory key"),
+                    modifiers,
+                );
+                mobile_rows_ref.scroll_to_end(false);
             },
             move |show| {
                 if show {

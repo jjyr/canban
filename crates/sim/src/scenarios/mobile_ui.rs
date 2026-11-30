@@ -477,6 +477,8 @@ fn verify_mounted_terminal_sink(
         mounted.blur_requests == 0,
         "mobile Terminal Enter must not blur/dismiss soft keyboard"
     );
+    mounted.press(core, clock, "Shift modifier")?;
+    mounted.press(core, clock, "Left Arrow")?;
     mounted.press(core, clock, "Enter")?;
 
     // When the soft keyboard opens, the pinned left button toggles to "Hide Keyboard" and blurs on tap;
@@ -511,6 +513,10 @@ fn verify_mobile_keyboard_sink() -> Result<()> {
         encode_accessory_key(AccessoryKey::Enter, TerminalModes::default()) == b"\r",
         "AccessoryKey::Enter must emit CR"
     );
+    let mut model = canban_terminal::model::Model::new(80, 24);
+    for seq in ["\x1b[D", "\x1bOD"] {
+        ensure!(canban_terminal::mobile_bar::shifted_input(&mut model, seq, false) == b"\x1b[1;2D");
+    }
     let mut sink = MobileTerminalSink::default();
     ensure!(sink.changed("echo hi") == "echo hi");
     // Android IMEs report key("Enter") alongside onEditorAction/submit: only submitted() emits CR.

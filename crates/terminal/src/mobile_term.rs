@@ -422,7 +422,7 @@ pub(crate) fn mount_mobile_terminal(
     rev: Signal<u64>,
     sink_ref: ElementRef,
     rows_ref: ElementRef,
-    ctrl_sticky: Signal<bool>,
+    modifiers: crate::mobile_bar::MobileModifiers,
     font_memo: Memo<FontSpec>,
     theme_memo: Memo<Value>,
 ) -> View {
@@ -462,7 +462,7 @@ pub(crate) fn mount_mobile_terminal(
                     move |_| {
                         let modes = slot_k.borrow().terminal_modes();
                         let encoded = bytes.encode(modes);
-                        slot_k.borrow().send_user_input(&encoded, ctrl_sticky);
+                        slot_k.borrow().send_user_input(&encoded, modifiers);
                     },
                 );
             }
@@ -679,7 +679,7 @@ pub(crate) fn mount_mobile_terminal(
         .on_change(move |text: &str| {
             let out = st_change.borrow_mut().changed(text);
             if !out.is_empty() {
-                slot_change.borrow().send_user_input(&out, ctrl_sticky);
+                slot_change.borrow().send_user_input(&out, modifiers);
                 rows_ref.scroll_to_end(false);
             }
         })
@@ -687,20 +687,20 @@ pub(crate) fn mount_mobile_terminal(
             composition.set(c.composing.then(|| c.text.clone()));
             let out = st_comp.borrow_mut().composed(c.composing);
             if !out.is_empty() {
-                slot_comp.borrow().send_user_input(&out, ctrl_sticky);
+                slot_comp.borrow().send_user_input(&out, modifiers);
                 rows_ref.scroll_to_end(false);
             }
         })
         .on_submit(move |_: &str| {
             let out = st_submit.borrow_mut().submitted();
             if !out.is_empty() {
-                slot_submit.borrow().send_user_input(&out, ctrl_sticky);
+                slot_submit.borrow().send_user_input(&out, modifiers);
                 rows_ref.scroll_to_end(false);
             }
         })
         .on_key_press(move |key: &str| {
             if let Some(bytes) = st_key.borrow_mut().key_press(key) {
-                slot_key.borrow().send_user_input(bytes, ctrl_sticky);
+                slot_key.borrow().send_user_input(bytes, modifiers);
                 rows_ref.scroll_to_end(false);
             }
         })
