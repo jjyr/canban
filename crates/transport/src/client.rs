@@ -137,15 +137,55 @@ impl UnixRpcConn {
     }
 }
 
+/// Structured JSON-RPC error returned by a Canban AppServer over a healthy transport.
+///
+/// Carries the numeric JSON-RPC error code so callers (especially `MultiHostClient`) can
+/// distinguish server-level authentication rejections (`code == -32001`) from normal
+/// application-level RPC errors without fragile substring heuristics on arbitrary error text
+/// (e.g., `git push` hook output containing words like `"revoked"`, `"closed"`, or `"timed out"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcError {
+    pub const AUTH_FAILED_CODE: i64 = -32001;
+
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_auth_failed(&self) -> bool {
+        self.code == Self::AUTH_FAILED_CODE
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_auth_failed() {
+            write!(f, "auth_failed: {}", self.message)
+        } else {
+            f.write_str(&self.message)
+        }
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+pub fn rpc_error_from_value(err: &Value, default_msg: &str) -> RpcError {
+    let code = err["code"].as_i64().unwrap_or(-32000);
+    let msg = err["message"].as_str().unwrap_or(default_msg);
+    RpcError::new(code, msg)
+}
+
 fn decode_rpc_reply(line: &str) -> Result<Value> {
     let mut reply: Value = serde_json::from_str(line)?;
     if let Some(err) = reply.get("error") {
-        let code = err["code"].as_i64().unwrap_or(-32000);
-        let msg = err["message"].as_str().unwrap_or("Canban RPC error");
-        if code == -32001 {
-            bail!("auth_failed: {msg}");
-        }
-        bail!("{msg}");
+        return Err(rpc_error_from_value(err, "Canban RPC error").into());
     }
     reply
         .get_mut("result")
@@ -449,12 +489,7 @@ where
     let reply: Value =
         serde_json::from_str(&line).context("Invalid JSON reply during transport.mux handshake")?;
     if let Some(err) = reply.get("error") {
-        let code = err["code"].as_i64().unwrap_or(-32000);
-        let msg = err["message"].as_str().unwrap_or("Canban RPC error");
-        if code == -32001 {
-            bail!("auth_failed: {msg}");
-        }
-        bail!("{msg}");
+        return Err(rpc_error_from_value(err, "Canban RPC error").into());
     }
     let result = &reply["result"];
     ensure!(
@@ -767,7 +802,7 @@ impl ClientTransport {
             }
             Err(err)
                 if reused
-                    && !err.to_string().starts_with("auth_failed:")
+                    && err.downcast_ref::<RpcError>().is_none()
                     && (err.downcast_ref::<io::Error>().is_some()
                         || err.to_string().contains("closed")) =>
             {

@@ -15,7 +15,8 @@ pub use auth::{
 };
 pub use client::{
     ClientEndpoint, ClientTransport, DAEMON_UPDATE_RPC_READ_TIMEOUT, DEFAULT_RPC_READ_TIMEOUT,
-    SyncStream, TcpAuthMode, open_mux_bridge, rpc_once, rpc_read_timeout,
+    RpcError, SyncStream, TcpAuthMode, open_mux_bridge, rpc_error_from_value, rpc_once,
+    rpc_read_timeout,
 };
 pub use framing::{
     AsyncIo, MAX_FRAME_BYTES, PrefixedStream, TransportStream, read_bounded_line, write_json_line,

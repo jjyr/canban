@@ -704,6 +704,57 @@ pub fn run(seed: u64) -> Result<u64> {
             healthy_card["revision"].as_u64().unwrap_or(1),
         );
         world.hit("auth.client_revoked_auth_failed");
+
+        // Regression: application-level JSON-RPC errors (`code != -32001`) whose text contains
+        // auth/connection keywords (e.g. `git push` hook output containing `retRevoked`,
+        // `authentication failed`, `connection closed`, `timed out`, or `-32001`) must NEVER
+        // disconnect or AuthFailed-halt a healthy remote host.
+        let reconnects_before_app_err = world
+            .client_host_summaries()
+            .into_iter()
+            .find(|s| s.id == "remote-a")
+            .context("remote-a summary missing")?
+            .reconnect_count;
+        let auth_trap_err = world
+            .client_call(
+                "unknown.op_retRevoked_authentication_failed_unauthorized_-32001",
+                json!({ "host_id": "remote-a" }),
+                None,
+            )
+            .expect_err("unknown RPC with auth-trap text must return application error");
+        ensure!(
+            format!("{auth_trap_err:#}").contains("retRevoked"),
+            "Expected echoed unknown RPC error, got: {auth_trap_err:#}"
+        );
+        let conn_trap_err = world
+            .client_call(
+                "unknown.op_connection_closed_timed_out_connection_reset_broken_pipe",
+                json!({ "host_id": "remote-a" }),
+                None,
+            )
+            .expect_err("unknown RPC with connection-trap text must return application error");
+        ensure!(
+            format!("{conn_trap_err:#}").contains("connection_closed"),
+            "Expected echoed unknown RPC error, got: {conn_trap_err:#}"
+        );
+        let summary_a_after_app_err = world
+            .client_host_summaries()
+            .into_iter()
+            .find(|s| s.id == "remote-a")
+            .context("remote-a summary missing after app error")?;
+        ensure!(
+            summary_a_after_app_err.is_connected()
+                && summary_a_after_app_err.reconnect_count == reconnects_before_app_err,
+            "Application-level JSON-RPC errors disconnected remote-a! state={:?}, reconnects {} -> {}",
+            summary_a_after_app_err.connection,
+            reconnects_before_app_err,
+            summary_a_after_app_err.reconnect_count
+        );
+        world
+            .client_call("project.list", json!({ "host_id": "remote-a" }), None)
+            .context("remote-a must remain usable immediately after trap-word RPC errors")?;
+        world.hit("auth.rpc_app_error_preserves_connection");
+
         oracle.check_step_invariants(world)?;
 
         // -------------------------------------------------------------------------

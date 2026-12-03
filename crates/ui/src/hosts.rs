@@ -951,13 +951,16 @@ pub fn popover(ui: Ui) -> impl IntoElement {
 
                                 if let Some(err) = err_opt {
                                     row = row.child(
-                                        muted(err)
-                                            .text_color(if h.needs_attention() {
-                                                DANGER
-                                            } else {
-                                                ATTENTION
-                                            })
-                                            .text_size(px(11.5)),
+                                        scroll().max_h(px(120.)).min_w(px(0.)).child(
+                                            muted(err)
+                                                .text_color(if h.needs_attention() {
+                                                    DANGER
+                                                } else {
+                                                    ATTENTION
+                                                })
+                                                .text_size(px(11.5))
+                                                .select_text(),
+                                        ),
                                     );
                                 }
                                 if idx + 1 < list.len() {

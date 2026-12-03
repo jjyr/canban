@@ -26,7 +26,7 @@ use canban_sync::{
 };
 use canban_terminal::{RemotePtyTransport, session::PtyTransport};
 use canban_transport::{
-    ClientTransport, HostKeyMismatchError, pubkey_b64_fingerprint, system_noise_rng,
+    ClientTransport, HostKeyMismatchError, RpcError, pubkey_b64_fingerprint, system_noise_rng,
 };
 use canban_types::{
     AppEvent, Clock, Config, DiscoveredCanbanHost, EnvEntryMeta, Failpoints,
@@ -345,6 +345,12 @@ impl Drop for MultiHostClient {
 }
 
 fn is_connection_error(err: &anyhow::Error) -> bool {
+    if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<RpcError>().is_some())
+    {
+        return false;
+    }
     if err.chain().any(|cause| {
         cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
             matches!(
@@ -376,6 +382,12 @@ fn is_connection_error(err: &anyhow::Error) -> bool {
 }
 
 fn is_auth_error(err: &anyhow::Error) -> bool {
+    if let Some(rpc) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RpcError>())
+    {
+        return rpc.is_auth_failed();
+    }
     let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("auth_failed")
         || msg.contains("authentication failed")
@@ -2690,6 +2702,7 @@ impl MultiHostClient {
                             &host_id,
                             Some(client_gen),
                             err.to_string(),
+                            true,
                             false,
                         );
                         return Err(err);
@@ -2699,6 +2712,7 @@ impl MultiHostClient {
                             &host_id,
                             Some(client_gen),
                             err.to_string(),
+                            false,
                             true,
                         );
                         if let Some(mut val) = self.projected_card_get(&host_id, &params) {
@@ -2765,6 +2779,7 @@ impl MultiHostClient {
                             &host_id,
                             Some(client_gen),
                             err.to_string(),
+                            true,
                             false,
                         );
                         return Err(err);
@@ -2774,6 +2789,7 @@ impl MultiHostClient {
                             &host_id,
                             Some(client_gen),
                             err.to_string(),
+                            false,
                             true,
                         );
                         let mut fallback = self.offline_fallback(&host_id, method, params, err)?;
@@ -2829,6 +2845,7 @@ impl MultiHostClient {
                                 &host_id,
                                 Some(client_gen),
                                 err.to_string(),
+                                true,
                                 false,
                             );
                             return Err(err);
@@ -2838,6 +2855,7 @@ impl MultiHostClient {
                                 &host_id,
                                 Some(client_gen),
                                 err.to_string(),
+                                false,
                                 true,
                             );
                             bail!("{msg} ({host_name})");
@@ -2857,6 +2875,7 @@ impl MultiHostClient {
                             &host_id,
                             Some(client_gen),
                             err.to_string(),
+                            true,
                             false,
                         );
                         return Err(err);
@@ -2866,6 +2885,7 @@ impl MultiHostClient {
                             &host_id,
                             Some(client_gen),
                             err.to_string(),
+                            false,
                             true,
                         );
                         return Err(err);
@@ -2917,6 +2937,7 @@ impl MultiHostClient {
                                     &host_id,
                                     Some(client_gen),
                                     err.to_string(),
+                                    true,
                                     false,
                                 );
                                 return Err(err);
@@ -2926,6 +2947,7 @@ impl MultiHostClient {
                                     &host_id,
                                     Some(client_gen),
                                     err.to_string(),
+                                    false,
                                     true,
                                 );
                                 (None, true)
@@ -3199,12 +3221,24 @@ impl MultiHostClient {
             match client.call_async("card.resolve.preview", params).await {
                 Ok(v) => return Ok(v),
                 Err(err) if is_auth_error(&err) => {
-                    self.mark_slot_disconnected(host_id, Some(client_gen), err.to_string(), false);
+                    self.mark_slot_disconnected(
+                        host_id,
+                        Some(client_gen),
+                        err.to_string(),
+                        true,
+                        false,
+                    );
                     return Err(err);
                 }
                 Err(err) if !is_connection_error(&err) => return Err(err),
                 Err(err) => {
-                    self.mark_slot_disconnected(host_id, Some(client_gen), err.to_string(), true);
+                    self.mark_slot_disconnected(
+                        host_id,
+                        Some(client_gen),
+                        err.to_string(),
+                        false,
+                        true,
+                    );
                 }
             }
         }
@@ -3359,6 +3393,7 @@ impl MultiHostClient {
         host_id: &str,
         expected_gen: Option<u64>,
         err_msg: String,
+        auth_failed: bool,
         wake_supervisor: bool,
     ) {
         let changed = {
@@ -3370,13 +3405,12 @@ impl MultiHostClient {
                 return;
             }
             let cached_at = slot.cached_at();
-            let auth = is_auth_error(&anyhow!("{err_msg}"));
             let next_state = if !slot.saved.enabled {
                 HostConnectionState::Offline {
                     error: "Disabled".to_owned(),
                     cached_at,
                 }
-            } else if auth {
+            } else if auth_failed {
                 HostConnectionState::AuthFailed { error: err_msg }
             } else {
                 HostConnectionState::Offline {
@@ -4805,6 +4839,7 @@ impl MultiHostClient {
                         host_id,
                         Some(client_gen),
                         "Connection lost during outbox replay".to_owned(),
+                        false,
                         true,
                     );
                     break;
@@ -4956,6 +4991,7 @@ impl MultiHostClient {
                             host_id,
                             Some(client_gen),
                             err.to_string(),
+                            false,
                             true,
                         );
                         self.connect_slot_async(host_id).await?.0
@@ -5210,7 +5246,13 @@ async fn run_legacy_poll_loop(
                 let _ = rc.drain_outbox_async(host_id).await;
             }
             Err(err) if is_connection_error(&err) || is_auth_error(&err) => {
-                rc.mark_slot_disconnected(host_id, Some(conn_gen), err.to_string(), false);
+                rc.mark_slot_disconnected(
+                    host_id,
+                    Some(conn_gen),
+                    err.to_string(),
+                    is_auth_error(&err),
+                    false,
+                );
                 break;
             }
             Err(_) => {}
@@ -5377,12 +5419,19 @@ async fn host_supervisor_task(
                 continue;
             }
             Err(err) => {
+                let auth = is_auth_error(&err);
                 if let Some(rc) = weak_client.upgrade() {
-                    rc.mark_slot_disconnected(&host_id, Some(conn_gen), err.to_string(), false);
+                    rc.mark_slot_disconnected(
+                        &host_id,
+                        Some(conn_gen),
+                        err.to_string(),
+                        auth,
+                        false,
+                    );
                 } else {
                     return;
                 }
-                if is_auth_error(&err) {
+                if auth {
                     tokio::select! {
                         biased;
                         _ = shutdown_rx.changed() => { return; }
@@ -5411,7 +5460,13 @@ async fn host_supervisor_task(
                     .await
                 {
                     if is_connection_error(&err) || is_auth_error(&err) {
-                        rc.mark_slot_disconnected(&host_id, Some(conn_gen), err.to_string(), false);
+                        rc.mark_slot_disconnected(
+                            &host_id,
+                            Some(conn_gen),
+                            err.to_string(),
+                            is_auth_error(&err),
+                            false,
+                        );
                         continue;
                     }
                     pending = PendingRefresh::seed_retry(
@@ -5485,6 +5540,7 @@ async fn host_supervisor_task(
                                 &host_id,
                                 Some(conn_gen),
                                 err.to_string(),
+                                is_auth_error(&err),
                                 false,
                             );
                             break;
@@ -5568,6 +5624,7 @@ async fn host_supervisor_task(
                                 &host_id,
                                 Some(conn_gen),
                                 err.to_string(),
+                                is_auth_error(&err),
                                 false,
                             );
                             break;
@@ -5631,6 +5688,7 @@ async fn host_supervisor_task(
                                 Some(conn_gen),
                                 "Server closed push subscription".into(),
                                 false,
+                                false,
                             );
                             break;
                         }
@@ -5643,7 +5701,13 @@ async fn host_supervisor_task(
                             {
                                 slot.heartbeat_timeouts += 1;
                             }
-                            rc.mark_slot_disconnected(&host_id, Some(conn_gen), err.to_string(), false);
+                            rc.mark_slot_disconnected(
+                                &host_id,
+                                Some(conn_gen),
+                                err.to_string(),
+                                is_auth_error(&err),
+                                false,
+                            );
                             break;
                         }
                     }

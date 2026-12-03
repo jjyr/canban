@@ -570,6 +570,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .bottom(px(44.))
                         .right(px(16.))
                         .max_w(px(520.))
+                        .max_h(px(240.))
+                        .overflow_hidden()
                         .px_3()
                         .py_2()
                         .bg(canban_ui_kit::tokens::ATTENTION_SURFACE)
@@ -577,7 +579,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .border_color(canban_ui_kit::tokens::ATTENTION)
                         .rounded(px(8.))
                         .flex_row()
-                        .items_center()
+                        .items_start()
                         .gap_2()
                         .pointer_events(move || {
                             if err_open.get() {
@@ -587,11 +589,17 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                             }
                         })
                         .child(
-                            canban_ui_kit::label(move || err_text.get())
-                                .text_color(canban_ui_kit::tokens::ATTENTION)
-                                .select_text()
+                            scroll()
                                 .flex_1()
-                                .min_w(px(0.)),
+                                .min_w(px(0.))
+                                .min_h(px(0.))
+                                .max_h(px(220.))
+                                .child(
+                                    canban_ui_kit::label(move || err_text.get())
+                                        .text_color(canban_ui_kit::tokens::ATTENTION)
+                                        .select_text()
+                                        .min_w(px(0.)),
+                                ),
                         )
                         .child(
                             view()

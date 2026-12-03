@@ -1,5 +1,5 @@
 //! Pure asynchronous Tokio push subscription stream (`app.subscribe`) over `canban-transport`.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use canban_transport::{
     ClientTransport, MAX_FRAME_BYTES, TransportStream, read_bounded_line, write_json_line_async,
 };
@@ -197,12 +197,7 @@ pub async fn open_async_subscribe(
     };
     let reply: Value = serde_json::from_str(&line)?;
     if let Some(err) = reply.get("error") {
-        let code = err["code"].as_i64().unwrap_or(-32000);
-        let msg = err["message"].as_str().unwrap_or("app.subscribe failed");
-        if code == -32001 {
-            bail!("auth_failed: {msg}");
-        }
-        bail!("{msg}");
+        return Err(canban_transport::rpc_error_from_value(err, "app.subscribe failed").into());
     }
     let result = reply
         .get("result")
