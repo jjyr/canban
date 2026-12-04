@@ -25,6 +25,21 @@ enum LocalSync {
 }
 
 const COMMON_DEFAULT_BRANCHES: [&str; 4] = ["main", "master", "trunk", "develop"];
+
+/// Sanitizes Git/hook failure output (stripping ANSI escape sequences, falling back to stdout when
+/// stderr is empty, and preserving the opening context + trailing failure lines of huge logs).
+pub(crate) fn format_git_failure_detail(stderr: &[u8], stdout: &[u8]) -> String {
+    let err_raw = String::from_utf8_lossy(stderr);
+    let cleaned_err =
+        canban_types::sanitize_error_message(&err_raw, canban_types::MAX_ERROR_MESSAGE_BYTES);
+    if !cleaned_err.is_empty() {
+        cleaned_err
+    } else {
+        let out_raw = String::from_utf8_lossy(stdout);
+        canban_types::sanitize_error_message(&out_raw, canban_types::MAX_ERROR_MESSAGE_BYTES)
+    }
+}
+
 impl Ops {
     pub fn local() -> Self {
         Self {
@@ -47,7 +62,12 @@ impl Ops {
         argv.extend(args);
         self.host.run_env(
             Path::new("/"),
-            &[("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")],
+            &[
+                ("GIT_EDITOR", "true"),
+                ("GIT_SEQUENCE_EDITOR", "true"),
+                ("NO_COLOR", "1"),
+                ("CLICOLOR", "0"),
+            ],
             &argv,
             None,
         )
@@ -58,7 +78,7 @@ impl Ops {
             out.status.success(),
             "git {}: {}",
             args[0],
-            String::from_utf8_lossy(&out.stderr).trim()
+            format_git_failure_detail(&out.stderr, &out.stdout)
         );
         Ok(String::from_utf8(out.stdout)?.trim_end_matches('\n').into())
     }

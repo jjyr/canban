@@ -3685,6 +3685,58 @@ pub fn run(seed: u64) -> Result<u64> {
             Some(&pid_git),
         )?;
         ensure!(sync_replay_after_bounce == sync_root);
+
+        // Verbose ANSI pre-push hook failure on `git.sync`: error must strip ANSI escapes,
+        // stay bounded at the RPC layer, preserve the opening context line, and surface the
+        // actual failure at the tail of the hook output.
+        exec.write_worktree_file(&sync_wt_path, "hook_check.txt", "trigger push\n")?;
+        let _ = world.client_call(
+            "git.stage",
+            json!({ "project_id": pid_git, "cwd": sync_wt_path, "paths": ["hook_check.txt"] }),
+            Some(&pid_git),
+        )?;
+        let _ = world.client_call(
+            "git.commit",
+            json!({ "project_id": pid_git, "cwd": sync_wt_path, "message": "chore: trigger hook" }),
+            Some(&pid_git),
+        )?;
+        let mut noisy_hook = String::from("\x1b[0;34mpre-push hook: running checks\x1b[0m\n");
+        for i in 0..300 {
+            noisy_hook.push_str(&format!(
+                "\x1b[33mwarning[lint-{i}]: verbose warning line {i} padding padding padding\x1b[0m\n"
+            ));
+        }
+        noisy_hook.push_str("\x1b[31merror: pre-push parity check failed at tail\x1b[0m\n");
+        exec.inject_push_error(&git_dir, noisy_hook);
+        let hook_err = world
+            .client_call(
+                "git.sync",
+                json!({
+                    "project_id": pid_git,
+                    "cwd": sync_wt_path,
+                    "request_key": format!("git-sync-hook-err-{seed}"),
+                }),
+                Some(&pid_git),
+            )
+            .expect_err("injected verbose pre-push hook failure must fail git.sync");
+        let hook_err_msg = format!("{hook_err:#}");
+        ensure!(
+            !hook_err_msg.contains('\x1b'),
+            "git.sync error must strip ANSI escape codes: {hook_err_msg}"
+        );
+        ensure!(
+            hook_err_msg.len() <= canban_types::MAX_ERROR_MESSAGE_BYTES + 256,
+            "git.sync error must remain bounded, got {} bytes",
+            hook_err_msg.len()
+        );
+        ensure!(
+            hook_err_msg.contains("earlier output omitted"),
+            "git.sync error must indicate omitted middle output: {hook_err_msg}"
+        );
+        ensure!(
+            hook_err_msg.contains("error: pre-push parity check failed at tail"),
+            "git.sync error must preserve the tail failure message: {hook_err_msg}"
+        );
         world.hit("review_events.git_client_rpcs");
 
         // Final global quiesce, oracle verification, and zero-OS-spawn check.

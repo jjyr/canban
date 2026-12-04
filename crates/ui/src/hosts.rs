@@ -950,16 +950,22 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                     });
 
                                 if let Some(err) = err_opt {
+                                    let display_err = canban_types::sanitize_error_message(
+                                        &err,
+                                        canban_types::MAX_ERROR_MESSAGE_BYTES,
+                                    );
                                     row = row.child(
                                         scroll().max_h(px(120.)).min_w(px(0.)).child(
-                                            muted(err)
+                                            muted(display_err)
                                                 .text_color(if h.needs_attention() {
                                                     DANGER
                                                 } else {
                                                     ATTENTION
                                                 })
                                                 .text_size(px(11.5))
-                                                .select_text(),
+                                                .select_text()
+                                                .w_full()
+                                                .min_w(px(0.)),
                                         ),
                                     );
                                 }

@@ -553,11 +553,17 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         .child({
             let err_open = computed(move || !ui.operation_error.get().is_empty());
             let err_presence = canban_ui_kit::motion::Presence::new(err_open);
-            let err_text = signal(ui.operation_error.get_untracked());
+            let err_text = signal(canban_types::sanitize_error_message(
+                &ui.operation_error.get_untracked(),
+                canban_types::MAX_ERROR_MESSAGE_BYTES,
+            ));
             effect(move || {
                 let next = ui.operation_error.get();
                 if !next.is_empty() {
-                    err_text.set(next);
+                    err_text.set(canban_types::sanitize_error_message(
+                        &next,
+                        canban_types::MAX_ERROR_MESSAGE_BYTES,
+                    ));
                 }
             });
             when(
@@ -569,8 +575,9 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .absolute()
                         .bottom(px(44.))
                         .right(px(16.))
-                        .max_w(px(520.))
-                        .max_h(px(240.))
+                        .w(px(560.))
+                        .max_w(Percentage(0.92))
+                        .max_h(px(320.))
                         .overflow_hidden()
                         .px_3()
                         .py_2()
@@ -589,17 +596,13 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                             }
                         })
                         .child(
-                            scroll()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .min_h(px(0.))
-                                .max_h(px(220.))
-                                .child(
-                                    canban_ui_kit::label(move || err_text.get())
-                                        .text_color(canban_ui_kit::tokens::ATTENTION)
-                                        .select_text()
-                                        .min_w(px(0.)),
-                                ),
+                            scroll().flex_1().min_w(px(0.)).max_h(px(300.)).child(
+                                canban_ui_kit::label(move || err_text.get())
+                                    .text_color(canban_ui_kit::tokens::ATTENTION)
+                                    .select_text()
+                                    .w_full()
+                                    .min_w(px(0.)),
+                            ),
                         )
                         .child(
                             view()

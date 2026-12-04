@@ -120,6 +120,8 @@ pub struct SimGitRepo {
     inject_conflicts: VecDeque<Vec<String>>,
     /// Targeted injected conflict file lists keyed by commit SHA or ref name.
     inject_conflicts_by_ref: BTreeMap<String, Vec<String>>,
+    /// FIFO queue of injected `git push` stderr failures (e.g. verbose pre-push hook logs).
+    inject_push_errors: VecDeque<String>,
     user_name: String,
     user_email: String,
 }
@@ -175,6 +177,7 @@ impl Default for SimGitRepo {
             conflict_files: Vec::new(),
             inject_conflicts: VecDeque::new(),
             inject_conflicts_by_ref: BTreeMap::new(),
+            inject_push_errors: VecDeque::new(),
             user_name: "Sim".into(),
             user_email: "sim@canban.local".into(),
         }
@@ -754,6 +757,16 @@ impl SimExec {
             repo.dirty = dirty;
         }
         Ok(())
+    }
+
+    /// Queues a `git push` failure with custom stderr (e.g. a verbose ANSI pre-push hook log).
+    pub fn inject_push_error(&self, repo_dir: impl AsRef<Path>, stderr: impl Into<String>) {
+        let mut st = self.state.lock().unwrap();
+        if let Some((root, _)) = Self::resolve_repo_and_worktree(&st, Some(repo_dir.as_ref()))
+            && let Some(repo) = st.git_repos.get_mut(&root)
+        {
+            repo.inject_push_errors.push_back(stderr.into());
+        }
     }
 
     /// Queues a merge/cherry-pick/rebase conflict for the next integration operation on `repo_dir`.
@@ -2605,6 +2618,9 @@ impl SimExec {
                 }
             }
             "push" => {
+                if let Some(stderr) = repo.inject_push_errors.pop_front() {
+                    return err_out(1, &stderr);
+                }
                 let set_upstream = sub_args.iter().any(|a| a == "--set-upstream" || a == "-u");
                 let pos: Vec<&str> = sub_args[1..]
                     .iter()

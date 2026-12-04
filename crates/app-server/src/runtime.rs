@@ -506,7 +506,17 @@ async fn serve_stream(
                 DeferredStopGuard(pending_stop.then(|| server.clone())),
             ),
             Err(e) => (
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":format!("{e:#}")}}),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32000,
+                        "message": canban_types::sanitize_error_message(
+                            &format!("{e:#}"),
+                            canban_types::MAX_ERROR_MESSAGE_BYTES,
+                        ),
+                    }
+                }),
                 DeferredStopGuard(None),
             ),
         };

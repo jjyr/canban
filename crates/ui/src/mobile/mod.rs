@@ -1142,21 +1142,30 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .child(
                         view()
                             .w_full()
+                            .max_h(px(260.))
+                            .overflow_hidden()
                             .rounded(px(12.))
                             .p_3()
                             .bg(DANGER_SURFACE)
                             .flex_row()
-                            .items_center()
+                            .items_start()
                             .justify_between()
                             .gap_2p5()
                             .child(
-                                text(move || ui.operation_error.get())
+                                scroll().flex_1().min_w(px(0.)).max_h(px(236.)).child(
+                                    text(move || {
+                                        canban_types::sanitize_error_message(
+                                            &ui.operation_error.get(),
+                                            canban_types::MAX_ERROR_MESSAGE_BYTES,
+                                        )
+                                    })
                                     .text_size(px(13.5))
                                     .line_height(px(18.))
                                     .text_color(DANGER)
                                     .select_text()
-                                    .flex_1()
+                                    .w_full()
                                     .min_w(px(0.)),
+                                ),
                             )
                             .child(
                                 view()

@@ -668,9 +668,7 @@ impl Ops {
             &["pull", "--ff-only", "--", &remote_name, &remote_branch],
         )?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            let detail = crate::format_git_failure_detail(&out.stderr, &out.stdout);
             bail!("Fast-forward pull from {remote_name}/{remote_branch} failed: {detail}");
         }
         if remote_branch.starts_with("refs/pull/") {
@@ -866,9 +864,7 @@ impl Ops {
                 ],
             )?;
             if !ls_out.status.success() {
-                let stderr = String::from_utf8_lossy(&ls_out.stderr).trim().to_owned();
-                let stdout = String::from_utf8_lossy(&ls_out.stdout).trim().to_owned();
-                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                let detail = crate::format_git_failure_detail(&ls_out.stderr, &ls_out.stdout);
                 bail!(
                     "Failed to inspect remote branch {remote_name}/{target_remote_branch}: {detail}"
                 );
@@ -889,9 +885,7 @@ impl Ops {
                 ],
             )?;
             if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                let detail = crate::format_git_failure_detail(&out.stderr, &out.stdout);
                 bail!("Fast-forward pull from {remote_name}/{pull_branch} failed: {detail}");
             }
             if is_fork_pr_ref {
