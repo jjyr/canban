@@ -9,15 +9,16 @@
 //! `github.review.publish` authorization, and Kanban intake suppression / remote-closure edges.
 use crate::{
     exec::{SimGitRepo, SimShellOutcome},
-    github::{SimCheckRun, SimComment, SimIssue, SimReview},
+    github::{GitHubFault, SimCheckRun, SimComment, SimGitHub, SimIssue, SimReview},
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     world::{SimWorldConfig, run_with_world},
 };
 use anyhow::{Context, Result, ensure};
-use canban_types::{Card, CardContent, Event, EventSubscription};
+use canban_types::{Card, CardContent, Clock, Event, EventSubscription};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 const CI_WATCHER_YAML: &str = r#"schema: 12
@@ -108,7 +109,7 @@ pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "github_sync");
     cfg.remote_hosts = vec!["remote-a".into()];
 
-    run_with_world(cfg, |world| {
+    let main_digest = run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
 
         let repo = "acme/canban-sim";
@@ -225,6 +226,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ensure!(proj_gh.error.is_some());
         }
         world.hit("github.rate_limit_primary");
+        // Advance past the 60s primary rate-limit reset window before testing secondary 429.
+        world.advance(Duration::from_secs(61))?;
 
         world.github.inject_secondary_rate_limit(429, 30);
         let err_429 = world.client_call("github.sync", json!({ "project_id": pid }), Some(&pid));
@@ -234,6 +237,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         ensure!(world.server("remote-a").unwrap().snapshot()?.cards.len() == 3);
         world.hit("github.rate_limit_secondary");
+        // Advance past the 30s secondary rate-limit Retry-After window before Phase 4.
+        world.advance(Duration::from_secs(31))?;
 
         // 4. Stale response injection (`inject_stale_response_once`):
         //    Add issue #40 on GitHub, inject a stale empty issues response once, sync ->
@@ -1855,6 +1860,869 @@ pub fn run(seed: u64) -> Result<u64> {
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
 
+        Ok(finalize_digest(world))
+    })?;
+
+    let polling_digest = run_issue3_polling_efficiency(seed)?;
+    Ok(main_digest ^ polling_digest.rotate_left(17))
+}
+
+/// Phase 10 (Issue #3 regression suite):
+/// Isolated verification of `cli::Service` `/user` identity caching, closed unmerged PR skip,
+/// ETag 304 sub-resource skip + notification-driven targeted refresh, tiered focus/idle budgets,
+/// Primary 403 / Secondary 429 rate-limit backoff, and post-tick deadline overrun protection.
+fn run_issue3_polling_efficiency(seed: u64) -> Result<u64> {
+    let mut cfg = SimWorldConfig::mobile_default(seed ^ 0x1553_0003, "github_sync_issue3");
+    cfg.remote_hosts = vec!["remote-a".into()];
+
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+
+        // -------------------------------------------------------------------------
+        // Assertion 1: `cli::Service` `/user` identity caching + HTTP 401 re-identify
+        // -------------------------------------------------------------------------
+        {
+            let cli_dir = tempfile::tempdir()?;
+            let cli_clock = Arc::clone(&world.servers["remote-a"].clock);
+            let cli_gh = SimGitHub::with_clock(cli_clock.clone());
+            cli_gh.set_login("alice");
+            cli_gh.add_repo("acme/cli-cache", 9001, "main");
+            cli_gh.upsert_issue(
+                "acme/cli-cache",
+                make_issue(1, "CLI cached PR", "alice", true),
+            );
+            cli_gh.push_pr_notification(
+                "cli-n1",
+                "acme/cli-cache",
+                1,
+                "CLI cached PR",
+                "2026-06-01T01:00:00Z",
+            );
+
+            let svc = Arc::new(
+                canban_github::cli::Service::new_with_clock(
+                    cli_dir.path().to_path_buf(),
+                    cli_clock.clone(),
+                )
+                .with_transport(cli_gh.clone())
+                .with_rate_limit(canban_github::RateLimitState::new()),
+            );
+
+            for _ in 0..6 {
+                let pr_resp = svc.response("/repos/acme/cli-cache/pulls/1", true)?;
+                ensure!(pr_resp.data["number"] == 1);
+                let notif_resp =
+                    svc.response("/notifications?all=false&per_page=30&page=1", true)?;
+                ensure!(notif_resp.data.is_array());
+            }
+            let stats = cli_gh.stats();
+            ensure!(
+                stats.requests_for_path("/user") == 1,
+                "cli::Service must cache /user identity across response() refreshes, got {} /user calls",
+                stats.requests_for_path("/user")
+            );
+            ensure!(
+                stats.responses_304 >= 10,
+                "Expected ETag 304 reuse across repeated cli::Service refreshes, got {}",
+                stats.responses_304
+            );
+
+            // HTTP 401 must trigger re-identify exactly once and retry cleanly.
+            cli_gh.inject_fault_on(
+                "GET",
+                "/pulls/1",
+                GitHubFault::Http {
+                    status: 401,
+                    headers: vec![],
+                    body: None,
+                },
+            );
+            let retry_resp = svc.response("/repos/acme/cli-cache/pulls/1", true)?;
+            ensure!(retry_resp.data["number"] == 1);
+            let after_401 = cli_gh.stats();
+            ensure!(
+                after_401.requests_for_path("/user") == 2,
+                "Expected HTTP 401 to re-identify /user exactly once (total 2), got {}",
+                after_401.requests_for_path("/user")
+            );
+
+            // Explicit `Client::seed()` ETag preservation test on BOTH `Client::from_cli`
+            // and normal `Client`: seeding an HTTP-fetched path must preserve `etag` so the next
+            // `refreshing().response(...)` sends `If-None-Match` and receives HTTP 304!
+            {
+                let cli_client = canban_github::Client::from_cli(svc.clone(), false)?;
+                let seed_data = cli_client
+                    .cached::<serde_json::Value>("/repos/acme/cli-cache/pulls/1")
+                    .context("expected cached PR #1 in cli_client")?;
+                cli_client.seed("/repos/acme/cli-cache/pulls/1", seed_data);
+                let before_304 = cli_gh.stats().responses_304;
+                let refreshed = cli_client
+                    .refreshing()
+                    .response("/repos/acme/cli-cache/pulls/1")?;
+                ensure!(
+                    refreshed.not_modified && cli_gh.stats().responses_304 == before_304 + 1,
+                    "Client::from_cli::seed() must preserve ETag and receive 304 on next refresh"
+                );
+
+                let norm_dir = tempfile::tempdir()?;
+                let norm_cache = canban_github::cache::Cache::new_with_clock(
+                    norm_dir.path().to_path_buf(),
+                    cli_clock.clone(),
+                );
+                let norm_rl = canban_github::RateLimitState::new();
+                let norm_client = canban_github::Client::new("sim-token-seed".into())
+                    .with_clock(cli_clock.clone())
+                    .with_transport(cli_gh.clone())
+                    .with_cache(norm_cache, "norm-seed".into())
+                    .with_rate_limit(norm_rl);
+                let first = norm_client
+                    .clone()
+                    .refreshing()
+                    .response("/repos/acme/cli-cache/pulls/1")?;
+                ensure!(!first.not_modified && first.etag.is_some());
+                norm_client.seed("/repos/acme/cli-cache/pulls/1", first.data.clone());
+                let before_norm_304 = cli_gh.stats().responses_304;
+                let second = norm_client
+                    .clone()
+                    .refreshing()
+                    .response("/repos/acme/cli-cache/pulls/1")?;
+                ensure!(
+                    second.not_modified && cli_gh.stats().responses_304 == before_norm_304 + 1,
+                    "Client::seed() must preserve ETag and receive 304 on next refresh"
+                );
+
+                // Secondary 403 + Retry-After must NOT wipe the ETag cache on `Client`!
+                cli_gh.inject_secondary_rate_limit(403, 60);
+                let err_403_ra = norm_client
+                    .clone()
+                    .refreshing()
+                    .response("/repos/acme/cli-cache/pulls/1");
+                ensure!(err_403_ra.is_err(), "Expected error on 403 + Retry-After");
+                cli_clock.jump_ms(61_000);
+                let before_post_403_304 = cli_gh.stats().responses_304;
+                let after_403_ra = norm_client
+                    .refreshing()
+                    .response("/repos/acme/cli-cache/pulls/1")?;
+                ensure!(
+                    after_403_ra.not_modified
+                        && cli_gh.stats().responses_304 == before_post_403_304 + 1,
+                    "403 + Retry-After secondary rate limit must NOT wipe ETag cache"
+                );
+            }
+
+            // `cli::Service` `RateLimitState` backoff: Primary 403 and Secondary 429 must block
+            // subsequent `svc.response(...)` calls with `RateLimitError` and 0 transport requests,
+            // then recover cleanly once `cli_clock` advances past reset.
+            {
+                let reset_secs = (cli_clock.now_ms() / 1000) + 120;
+                cli_gh.inject_primary_rate_limit(reset_secs);
+                let first_err = svc.response("/repos/acme/cli-cache/pulls/1", true);
+                ensure!(
+                    first_err.is_err(),
+                    "Expected Primary 403 error on cli::Service"
+                );
+                let reqs_after_403 = cli_gh.stats().total_requests;
+                let blocked_err = svc
+                    .response("/repos/acme/cli-cache/pulls/1", true)
+                    .expect_err("Expected RateLimitError while Primary 403 backoff active");
+                ensure!(
+                    blocked_err
+                        .downcast_ref::<canban_github::RateLimitError>()
+                        .is_some(),
+                    "Expected RateLimitError from cli::Service, got: {blocked_err:#}"
+                );
+                ensure!(
+                    cli_gh.stats().total_requests == reqs_after_403,
+                    "cli::Service must send 0 requests to transport while Primary 403 blocked"
+                );
+                cli_clock.jump_ms(121_000);
+                let recovered = svc.response("/repos/acme/cli-cache/pulls/1", true)?;
+                ensure!(recovered.data["number"] == 1);
+
+                cli_gh.inject_secondary_rate_limit(429, 90);
+                let first_429 = svc.response("/repos/acme/cli-cache/pulls/1", true);
+                ensure!(
+                    first_429.is_err(),
+                    "Expected Secondary 429 error on cli::Service"
+                );
+                let reqs_after_429 = cli_gh.stats().total_requests;
+                let blocked_429 = svc
+                    .response("/repos/acme/cli-cache/pulls/1", true)
+                    .expect_err("Expected RateLimitError while Secondary 429 backoff active");
+                ensure!(
+                    blocked_429
+                        .downcast_ref::<canban_github::RateLimitError>()
+                        .is_some(),
+                    "Expected RateLimitError from cli::Service on 429, got: {blocked_429:#}"
+                );
+                ensure!(
+                    cli_gh.stats().total_requests == reqs_after_429,
+                    "cli::Service must send 0 requests to transport while Secondary 429 blocked"
+                );
+                cli_clock.jump_ms(91_000);
+                let recovered_429 = svc.response("/repos/acme/cli-cache/pulls/1", true)?;
+                ensure!(recovered_429.data["number"] == 1);
+                cli_clock.reset_adjustments();
+            }
+            world.hit("github.cli.cached_identity");
+        }
+
+        // Configure authenticated login on `remote-a` so `AppServer::github_client` works.
+        {
+            let srv_home = world.server("remote-a").unwrap().home.clone();
+            let cred_dir = srv_home.join("credentials");
+            std::fs::create_dir_all(&cred_dir)?;
+            let cred_bytes = serde_json::to_vec(&json!({
+                "client_id": canban_github::auth::CLIENT_ID,
+                "token": "sim-token-issue3",
+                "user": { "id": crate::github::user_id_for_login("alice"), "login": "alice" },
+                "generation": 1
+            }))?;
+            std::fs::write(cred_dir.join("github.json"), cred_bytes)?;
+            world.bounce_server("remote-a")?;
+            world.heal_and_quiesce(15_000)?;
+        }
+
+        let repo_a = "acme/poll-a";
+        world.github.add_repo(repo_a, 7001, "main");
+        world.github.set_collaborators(repo_a, vec!["alice".into()]);
+        let mut open_pr1 = make_issue(1, "Open PR #1", "alice", true);
+        open_pr1.head_sha = "sha-a-open-1".into();
+        open_pr1.check_conclusion = Some("success".into());
+        world.github.upsert_issue(repo_a, open_pr1);
+
+        let mut closed_pr2 = make_issue(2, "Closed Unmerged PR #2", "alice", true);
+        closed_pr2.head_sha = "sha-a-closed-2".into();
+        closed_pr2.check_conclusion = Some("success".into());
+        world.github.upsert_issue(repo_a, closed_pr2);
+
+        let dir_a = world.project_dir("poll-a")?;
+        if let Some(exec) = world.exec_runner("remote-a") {
+            let mut repo_git = SimGitRepo::default();
+            repo_git
+                .remotes
+                .insert("origin".into(), format!("https://github.com/{repo_a}.git"));
+            exec.register_git_repo(&dir_a, repo_git);
+        }
+        let proj_a = world.client_call(
+            "project.create",
+            json!({ "host_id": "remote-a", "name": "Poll A", "directory": dir_a }),
+            None,
+        )?;
+        let pid_a = proj_a["id"].as_str().unwrap().to_owned();
+        let raw_pid_a = canban_types::split_qualified_host_id(&pid_a)
+            .map(|(_, r)| r.to_owned())
+            .unwrap_or_else(|| pid_a.clone());
+
+        let _ = world.client_call(
+            "project.github",
+            json!({
+                "project_id": pid_a,
+                "repository": repo_a,
+                "intake": "all",
+                "pr_intake": "all",
+                "include_drafts": true,
+            }),
+            Some(&pid_a),
+        )?;
+        world.wait_until(15_000, |w| {
+            let snap = w.server("remote-a").unwrap().snapshot()?;
+            let count = snap
+                .cards
+                .iter()
+                .filter(|c| c.project_id == raw_pid_a)
+                .count();
+            Ok(count == 2)
+        })?;
+
+        let snap_a = world.server("remote-a").unwrap().snapshot()?;
+        let card_pr1 = snap_a
+            .cards
+            .iter()
+            .find(|c| c.project_id == raw_pid_a && c.github_issue().is_some_and(|s| s.number == 1))
+            .unwrap()
+            .id
+            .clone();
+        let card_pr2 = snap_a
+            .cards
+            .iter()
+            .find(|c| c.project_id == raw_pid_a && c.github_issue().is_some_and(|s| s.number == 2))
+            .unwrap()
+            .id
+            .clone();
+        let q_card_pr1 = canban_types::qualify_host_id("remote-a", &card_pr1);
+        let q_card_pr2 = canban_types::qualify_host_id("remote-a", &card_pr2);
+
+        // Also create a **delivery PR** Card (`card.pull_request.is_some()`) linked to PR #3,
+        // then close PR #3 WITHOUT merging so both external-PR and delivery-PR closed paths are verified!
+        let wt_deliv = world.client_call(
+            "worktree.create",
+            json!({
+                "project_id": pid_a,
+                "branch": "feat/delivery-closed-3",
+                "launch": "none",
+            }),
+            Some(&pid_a),
+        )?;
+        let wt_deliv_id = wt_deliv["worktree"]["id"].as_str().unwrap().to_owned();
+        let deliv_card_val = world.client_call(
+            "worktree.promote",
+            json!({
+                "worktree_id": wt_deliv_id,
+                "title": "Delivery PR #3 Card",
+                "body": "Verify closed unmerged delivery PR stops polling",
+            }),
+            Some(&pid_a),
+        )?;
+        let q_card_pr3 = deliv_card_val["id"].as_str().unwrap().to_owned();
+        let card_pr3 = canban_types::split_qualified_host_id(&q_card_pr3)
+            .map(|(_, r)| r.to_owned())
+            .unwrap_or_else(|| q_card_pr3.clone());
+        let deliv_branch = world
+            .server("remote-a")
+            .unwrap()
+            .snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == card_pr3)
+            .and_then(|c| c.branch)
+            .context("worktree.promote did not assign branch for delivery PR #3")?;
+        let mut deliv_pr3 = make_issue(3, "Closed Unmerged Delivery PR #3", "alice", true);
+        deliv_pr3.head_ref = deliv_branch;
+        deliv_pr3.head_sha = "sha-a-delivery-3".into();
+        deliv_pr3.check_conclusion = Some("success".into());
+        world.github.upsert_issue(repo_a, deliv_pr3);
+        let _ = world.client_call(
+            "github.pr.refresh",
+            json!({ "card_id": q_card_pr3 }),
+            Some(&pid_a),
+        )?;
+        ensure!(world.github.close_pr_unmerged(repo_a, 3));
+        let _ = world.client_call(
+            "github.pr.refresh",
+            json!({ "card_id": q_card_pr3 }),
+            Some(&pid_a),
+        )?;
+        {
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            let c3 = snap.cards.iter().find(|c| c.id == card_pr3).unwrap();
+            let pr3 = c3
+                .pull_request
+                .as_ref()
+                .context("Delivery PR #3 card must have card.pull_request bound")?;
+            ensure!(
+                c3.active() && !c3.resolved() && pr3.state == "closed" && !pr3.merged,
+                "Delivery PR #3 must be active, unresolved, closed, and unmerged: {pr3:?}"
+            );
+        }
+
+        // Baseline refresh for open PR #1 (populates `canban-summary` + `pr-activity`).
+        let _ = world.client_call(
+            "github.pr.refresh",
+            json!({ "card_id": q_card_pr1 }),
+            Some(&pid_a),
+        )?;
+
+        // Close external PR #2 WITHOUT merging and observe closure once.
+        ensure!(world.github.close_pr_unmerged(repo_a, 2));
+        let _ = world.client_call(
+            "github.pr.refresh",
+            json!({ "card_id": q_card_pr2 }),
+            Some(&pid_a),
+        )?;
+        // Confirm Card #2 is still active and unresolved.
+        {
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            let c2 = snap.cards.iter().find(|c| c.id == card_pr2).unwrap();
+            ensure!(
+                c2.active() && !c2.resolved(),
+                "Closed PR card must remain active and unresolved for this regression check"
+            );
+        }
+
+        // Seed an initial pre-existing PR #1 notification BEFORE the first background poll
+        // to verify first-boot `/notifications` baseline does NOT trigger a startup PR refresh storm.
+        world.github.push_pr_notification(
+            "notif-pr-1-baseline",
+            repo_a,
+            1,
+            "Open PR #1",
+            "2026-06-01T01:00:00Z",
+        );
+
+        // Register notifications query so `github_refresh_queries` watches `/notifications`.
+        let _ = world.client_call(
+            "github.browse",
+            json!({ "kind": "notifications", "state": "inbox", "relation": "all", "page": 1 }),
+            Some(&pid_a),
+        )?;
+
+        // Focus Project A and align all background deadlines cleanly.
+        let _ = world.client_call(
+            "app.focus",
+            json!({ "project_id": pid_a, "focused": true }),
+            Some(&pid_a),
+        )?;
+        world.server("remote-a").unwrap().trigger_github_sync();
+        world.advance(Duration::from_secs(2))?;
+
+        // -------------------------------------------------------------------------
+        // Assertion 2 (Closed unmerged external + delivery PR zero continuous polling)
+        // & Assertion 3a (ETag 304 hit, sub-resource skip, and first-boot notification baseline)
+        // -------------------------------------------------------------------------
+        world.github.reset_stats();
+        oracle.record_closed_pr(world, repo_a, 2);
+        oracle.record_closed_pr(world, repo_a, 3);
+        for step in 0..22 {
+            world.advance(Duration::from_secs(30))?;
+            if step % 10 == 9 {
+                oracle.check_step_invariants(world)?;
+            }
+        }
+        let steady_stats = world.github.stats();
+        ensure!(
+            steady_stats.total_requests <= 20 && steady_stats.non_304_requests() == 0,
+            "Steady-state 11m focused foreground budget (0 non-304) exceeded: total={}, non_304={}, {:?}",
+            steady_stats.total_requests,
+            steady_stats.non_304_requests(),
+            steady_stats.requests_by_prefix
+        );
+        ensure!(
+            steady_stats.requests_for_path("/repos/acme/poll-a/pulls/2") == 0
+                && steady_stats.requests_for_path("/repos/acme/poll-a/pulls/2/reviews") == 0
+                && steady_stats.requests_for_path("/repos/acme/poll-a/issues/2/comments") == 0
+                && steady_stats.requests_for_path("/repos/acme/poll-a/pulls/2/comments") == 0
+                && steady_stats
+                    .requests_for_path("/repos/acme/poll-a/commits/sha-a-closed-2/check-runs")
+                    == 0
+                && steady_stats
+                    .requests_for_path("/repos/acme/poll-a/commits/sha-a-closed-2/status")
+                    == 0,
+            "Closed unmerged external PR #2 must receive ZERO polling after closure: {:?}",
+            steady_stats.requests_by_prefix
+        );
+        ensure!(
+            steady_stats.requests_for_path("/repos/acme/poll-a/pulls/3") == 0
+                && steady_stats.requests_for_path("/repos/acme/poll-a/pulls/3/reviews") == 0
+                && steady_stats.requests_for_path("/repos/acme/poll-a/issues/3/comments") == 0
+                && steady_stats.requests_for_path("/repos/acme/poll-a/pulls/3/comments") == 0
+                && steady_stats
+                    .requests_for_path("/repos/acme/poll-a/commits/sha-a-delivery-3/check-runs")
+                    == 0
+                && steady_stats
+                    .requests_for_path("/repos/acme/poll-a/commits/sha-a-delivery-3/status")
+                    == 0,
+            "Closed unmerged delivery PR #3 must receive ZERO polling after closure: {:?}",
+            steady_stats.requests_by_prefix
+        );
+        world.hit("github.pr.closed_skip");
+
+        ensure!(
+            steady_stats.requests_for_path("/repos/acme/poll-a/pulls/1") >= 2,
+            "Expected open PR #1 to be conditionally polled across 10m window: {:?}",
+            steady_stats.requests_by_prefix
+        );
+        ensure!(
+            steady_stats.responses_304 > 0,
+            "Expected ETag 304 responses for unchanged open PR #1"
+        );
+        ensure!(
+            steady_stats.requests_for_path("/repos/acme/poll-a/pulls/1/reviews") == 0
+                && steady_stats.requests_for_path("/repos/acme/poll-a/issues/1/comments") == 0
+                && steady_stats.requests_for_path("/repos/acme/poll-a/pulls/1/comments") == 0,
+            "Unchanged open PR #1 (with baseline notification only) must NOT re-fetch reviews/comments: {:?}",
+            steady_stats.requests_by_prefix
+        );
+        world.hit("github.pr.304_skip_subresources");
+
+        // -------------------------------------------------------------------------
+        // Assertion 3b (Notification-driven targeted PR refresh)
+        // -------------------------------------------------------------------------
+        let _ = world.github.add_pr_review(
+            repo_a,
+            1,
+            SimReview {
+                id: 0,
+                author: "alice".into(),
+                state: "COMMENTED".into(),
+                body: "Looks good after notification".into(),
+                commit_id: "sha-a-open-1".into(),
+                submitted_at: "2026-06-01T05:00:00Z".into(),
+            },
+        );
+        world.github.push_pr_notification(
+            "notif-pr-1-new",
+            repo_a,
+            1,
+            "Open PR #1",
+            "2026-06-01T05:00:00Z",
+        );
+        world.github.reset_stats();
+        for _ in 0..13 {
+            world.advance(Duration::from_secs(15))?;
+        }
+        let notif_stats = world.github.stats();
+        ensure!(
+            notif_stats.requests_for_path("/notifications") >= 1,
+            "Expected background /notifications poll: {:?}",
+            notif_stats.requests_by_prefix
+        );
+        ensure!(
+            notif_stats.requests_for_path("/repos/acme/poll-a/pulls/1/reviews") >= 1,
+            "Expected PR notification with newer updated_at to trigger targeted PR review refresh: {:?}",
+            notif_stats.requests_by_prefix
+        );
+        world.hit("github.notification.targeted_pr_refresh");
+
+        // -------------------------------------------------------------------------
+        // Assertion 4 (Tiered foreground / general / background / idle budgets)
+        // -------------------------------------------------------------------------
+        // Set PR #1 on Project A to pending checks so fast 30s CI polling activates.
+        world.github.set_check_runs(
+            repo_a,
+            "sha-a-open-1",
+            vec![SimCheckRun {
+                id: 101,
+                name: "ci-a".into(),
+                status: "in_progress".into(),
+                conclusion: None,
+            }],
+        );
+        let _ = world.client_call(
+            "github.pr.refresh",
+            json!({ "card_id": q_card_pr1 }),
+            Some(&pid_a),
+        )?;
+
+        // Create Project B with open PR #10 (also pending checks).
+        let repo_b = "acme/poll-b";
+        world.github.add_repo(repo_b, 7002, "main");
+        world.github.set_collaborators(repo_b, vec!["alice".into()]);
+        let mut open_pr10 = make_issue(10, "Open PR #10", "alice", true);
+        open_pr10.head_sha = "sha-b-open-10".into();
+        open_pr10.check_conclusion = Some("pending".into());
+        world.github.upsert_issue(repo_b, open_pr10);
+        world.github.set_check_runs(
+            repo_b,
+            "sha-b-open-10",
+            vec![SimCheckRun {
+                id: 201,
+                name: "ci-b".into(),
+                status: "in_progress".into(),
+                conclusion: None,
+            }],
+        );
+        let dir_b = world.project_dir("poll-b")?;
+        let proj_b = world.client_call(
+            "project.create",
+            json!({ "host_id": "remote-a", "name": "Poll B", "directory": dir_b }),
+            None,
+        )?;
+        let pid_b = proj_b["id"].as_str().unwrap().to_owned();
+        let raw_pid_b = canban_types::split_qualified_host_id(&pid_b)
+            .map(|(_, r)| r.to_owned())
+            .unwrap_or_else(|| pid_b.clone());
+        let _ = world.client_call(
+            "project.github",
+            json!({
+                "project_id": pid_b,
+                "repository": repo_b,
+                "intake": "all",
+                "pr_intake": "all",
+                "include_drafts": true,
+            }),
+            Some(&pid_b),
+        )?;
+        world.wait_until(15_000, |w| {
+            let snap = w.server("remote-a").unwrap().snapshot()?;
+            Ok(snap.cards.iter().any(|c| c.project_id == raw_pid_b))
+        })?;
+        let card_pr10 = world
+            .server("remote-a")
+            .unwrap()
+            .snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.project_id == raw_pid_b)
+            .unwrap()
+            .id;
+        let q_card_pr10 = canban_types::qualify_host_id("remote-a", &card_pr10);
+        let _ = world.client_call(
+            "github.pr.refresh",
+            json!({ "card_id": q_card_pr10 }),
+            Some(&pid_b),
+        )?;
+
+        // 4a. Focus Project A and align all loop timers (fg/bg/notif/fast_ci) cleanly.
+        let _ = world.client_call(
+            "app.focus",
+            json!({ "project_id": pid_a, "focused": true }),
+            Some(&pid_a),
+        )?;
+        world.server("remote-a").unwrap().trigger_github_sync();
+        world.advance(Duration::from_secs(2))?;
+
+        // Advance 250s (< 5m fast CI window, < 10m fg sync): Project A gets 60s checks-only fast polls,
+        // ZERO reviews/comments, and Project B gets ZERO requests.
+        world.github.reset_stats();
+        for _ in 0..10 {
+            world.advance(Duration::from_secs(25))?;
+        }
+        let fast_stats = world.github.stats();
+        ensure!(
+            fast_stats.requests_for_path("/repos/acme/poll-a/commits/sha-a-open-1/check-runs") >= 3
+                && fast_stats.requests_for_path("/repos/acme/poll-a/commits/sha-a-open-1/status")
+                    >= 3,
+            "Focused Project A must run 60s fast CI checks-only polls: {:?}",
+            fast_stats.requests_by_prefix
+        );
+        ensure!(
+            fast_stats.requests_for_path("/repos/acme/poll-a/pulls/1/reviews") == 0
+                && fast_stats.requests_for_path("/repos/acme/poll-a/issues/1/comments") == 0
+                && fast_stats.requests_for_path("/repos/acme/poll-a/pulls/1/comments") == 0,
+            "Fast CI ticks must NOT fetch reviews or comments: {:?}",
+            fast_stats.requests_by_prefix
+        );
+        ensure!(
+            fast_stats.requests_matching("acme/poll-b") == 0,
+            "Unfocused background Project B must get 0 fast polls: {:?}",
+            fast_stats.requests_by_prefix
+        );
+        world.hit("github.pr.fast_ci_only");
+
+        // Advance another 300s (total ~9m < 30m bg cadence): Project A strictly > Project B (0).
+        for _ in 0..10 {
+            world.advance(Duration::from_secs(30))?;
+        }
+        let nine_min_stats = world.github.stats();
+        let proj_a_reqs = nine_min_stats.requests_matching("acme/poll-a");
+        let proj_b_reqs = nine_min_stats.requests_matching("acme/poll-b");
+        ensure!(
+            proj_b_reqs == 0 && proj_a_reqs > proj_b_reqs,
+            "Expected Project A ({proj_a_reqs}) > Project B ({proj_b_reqs} == 0) over 9m focused window"
+        );
+
+        // Progressive CI backoff: after 15m on the same pending SHA, fast CI polling stops.
+        // We are at ~9m; advance 7m to ~16m (past 15m backoff & 15m fg/bg sync), then observe 3m
+        // strictly between 15m and 20m fg syncs -> ZERO check-runs/status fast polls!
+        for _ in 0..14 {
+            world.advance(Duration::from_secs(30))?;
+        }
+        world.github.reset_stats();
+        for _ in 0..6 {
+            world.advance(Duration::from_secs(30))?;
+        }
+        let post_backoff_stats = world.github.stats();
+        ensure!(
+            post_backoff_stats.requests_matching("check-runs") == 0
+                && post_backoff_stats.requests_matching("/status") == 0,
+            "After >15m on same pending SHA, progressive backoff must stop fast CI polling: {:?}",
+            post_backoff_stats.requests_by_prefix
+        );
+
+        // 4b. Unfocused (`focused: false`, e.g. Inbox view): 0 fast CI polls and 0 5m fg syncs over 6m!
+        let _ = world.client_call(
+            "app.focus",
+            json!({ "project_id": pid_a, "focused": false }),
+            Some(&pid_a),
+        )?;
+        world.server("remote-a").unwrap().trigger_github_sync();
+        world.advance(Duration::from_secs(2))?;
+        world.github.reset_stats();
+        for _ in 0..12 {
+            world.advance(Duration::from_secs(30))?;
+        }
+        let unfocused_stats = world.github.stats();
+        ensure!(
+            unfocused_stats.requests_matching("check-runs") == 0
+                && unfocused_stats.requests_matching("/status") == 0
+                && unfocused_stats.requests_matching("acme/poll-a") == 0,
+            "Unfocused view (focused=false) must emit 0 fast CI polls and 0 5m project syncs over 6m: {:?}",
+            unfocused_stats.requests_by_prefix
+        );
+
+        // 4c. Idle (`receiver_count == 0`, all clients disconnected): 0 fast CI & 0 project syncs over 12m,
+        //     and /notifications still polls on 10m idle cadence.
+        world.crash_client()?;
+        world.wait_until(15_000, |w| {
+            Ok(!w.server("remote-a").unwrap().has_active_clients())
+        })?;
+        // Let any pre-disconnect background deadline (<= 30m) settle so the loop enters
+        // steady-state Tier 4 idle (60m project sync / 10m notifications-only).
+        for _ in 0..31 {
+            world.advance(Duration::from_secs(60))?;
+        }
+        world.github.reset_stats();
+        for _ in 0..12 {
+            world.advance(Duration::from_secs(60))?;
+        }
+        let idle_stats = world.github.stats();
+        ensure!(
+            idle_stats.requests_matching("check-runs") == 0
+                && idle_stats.requests_matching("/status") == 0
+                && idle_stats.requests_matching("acme/poll-a") == 0
+                && idle_stats.requests_matching("acme/poll-b") == 0,
+            "Idle server (no clients) must emit 0 fast CI polls and 0 project syncs over 12m: {:?}",
+            idle_stats.requests_by_prefix
+        );
+        ensure!(
+            idle_stats.requests_for_path("/notifications") >= 1,
+            "Idle server must still poll /notifications on 10m cadence: {:?}",
+            idle_stats.requests_by_prefix
+        );
+        world.bounce_client()?;
+        world.heal_and_quiesce(15_000)?;
+        world.hit("github.focus.tiered");
+
+        // -------------------------------------------------------------------------
+        // Assertion 5 (Primary 403 & Secondary 429 rate-limit backoff)
+        // -------------------------------------------------------------------------
+        let _ = world.client_call(
+            "app.focus",
+            json!({ "project_id": pid_a, "focused": true }),
+            Some(&pid_a),
+        )?;
+        world.server("remote-a").unwrap().trigger_github_sync();
+        world.advance(Duration::from_secs(2))?;
+
+        // 5a. Primary 403 with x-ratelimit-remaining: 0 and x-ratelimit-reset: now + 300s.
+        let reset_secs = (world.server("remote-a").unwrap().now_ms() / 1000) + 300;
+        world.github.inject_primary_rate_limit(reset_secs);
+        // Wait until the next 60s fast CI tick hits the 403 and arms `RateLimitState`.
+        world.wait_until(70_000, |w| {
+            let srv = w.server("remote-a").unwrap();
+            Ok(srv.github_rate_limit_blocked_until(srv.now_ms()).is_some())
+        })?;
+        world.github.reset_stats();
+        oracle.check_step_invariants(world)?;
+        for step in 0..20 {
+            world.advance(Duration::from_secs(10))?;
+            if step % 5 == 4 {
+                oracle.check_step_invariants(world)?;
+            }
+        }
+        ensure!(
+            world.github.stats().total_requests == 0,
+            "Expected ZERO background GitHub requests during Primary 403 backoff window, got {:?}",
+            world.github.stats()
+        );
+        // Advance past reset (+180s) -> polling must resume cleanly.
+        for _ in 0..12 {
+            world.advance(Duration::from_secs(15))?;
+        }
+        ensure!(
+            world.github.stats().total_requests > 0,
+            "Expected background GitHub polling to resume after Primary 403 reset"
+        );
+
+        // 5b. Secondary 429 with retry-after: 120s.
+        world.github.inject_secondary_rate_limit(429, 120);
+        world.wait_until(70_000, |w| {
+            let srv = w.server("remote-a").unwrap();
+            Ok(srv.github_rate_limit_blocked_until(srv.now_ms()).is_some())
+        })?;
+        world.github.reset_stats();
+        oracle.check_step_invariants(world)?;
+        for step in 0..10 {
+            world.advance(Duration::from_secs(10))?;
+            if step % 5 == 4 {
+                oracle.check_step_invariants(world)?;
+            }
+        }
+        ensure!(
+            world.github.stats().total_requests == 0,
+            "Expected ZERO background GitHub requests during Secondary 429 backoff window, got {:?}",
+            world.github.stats()
+        );
+        for _ in 0..8 {
+            world.advance(Duration::from_secs(15))?;
+        }
+        ensure!(
+            world.github.stats().total_requests > 0,
+            "Expected background GitHub polling to resume after Secondary 429 Retry-After"
+        );
+
+        // 5c. Low-budget (`x-ratelimit-remaining < 500`): suppresses fast 30s CI polls
+        //     and doubles background sync intervals (3m -> 6m).
+        {
+            let low_reset_secs = (world.server("remote-a").unwrap().now_ms() / 1000) + 600;
+            world
+                .github
+                .set_rate_limit_budget(Some(100), low_reset_secs);
+            let _ = world.client_call(
+                "github.sync.request",
+                json!({ "project_id": pid_a }),
+                Some(&pid_a),
+            )?;
+            world.advance(Duration::from_secs(2))?;
+            {
+                let srv = world.server("remote-a").unwrap();
+                ensure!(
+                    srv.github_rate_limit_low_budget(srv.now_ms()),
+                    "Expected remaining=100 (<500) to activate low_budget mode"
+                );
+            }
+            world.github.reset_stats();
+            // Advance 90s: fast 30s CI polls MUST be suppressed while low_budget is active.
+            for _ in 0..6 {
+                world.advance(Duration::from_secs(15))?;
+            }
+            ensure!(
+                world.github.stats().requests_matching("check-runs") == 0
+                    && world.github.stats().requests_matching("/status") == 0,
+                "Low-budget mode (<500 remaining) must suppress 30s fast CI polls: {:?}",
+                world.github.stats().requests_by_prefix
+            );
+            // Restore normal budget cleanly.
+            world.github.set_rate_limit_budget(None, 0);
+            let srv_now = world.server("remote-a").unwrap().now_ms();
+            world
+                .server("remote-a")
+                .unwrap()
+                .github_rate_limit()
+                .record_response(
+                    200,
+                    Some(4900),
+                    Some((srv_now / 1000) + 3600),
+                    None,
+                    srv_now,
+                );
+        }
+        world.hit("github.ratelimit.backoff");
+
+        // -------------------------------------------------------------------------
+        // Assertion 6 (No 1ms tight-loop overrun when work duration exceeds 60s)
+        // -------------------------------------------------------------------------
+        world.server("remote-a").unwrap().trigger_github_sync();
+        world.advance(Duration::from_secs(2))?;
+        let host_clock = Arc::clone(&world.servers["remote-a"].clock);
+        let jump_clock = Arc::clone(&host_clock);
+        world.github.set_on_request_once(
+            "check-runs",
+            Arc::new(move || {
+                jump_clock.jump_ms(75_000);
+            }),
+        );
+        world.github.reset_stats();
+        // Wait right until the 60s fast CI tick fires and jumps the host clock by +75s mid-tick.
+        world.wait_until(70_000, |w| {
+            Ok(w.github.stats().requests_matching("check-runs") >= 1)
+        })?;
+        world.github.reset_stats();
+        // Advance 35s (< 60s post-completion fast-CI sleep and < 180s notif deadline):
+        // must have 0 requests (no 1ms tight loop!).
+        for _ in 0..7 {
+            world.advance(Duration::from_secs(5))?;
+        }
+        ensure!(
+            world.github.stats().total_requests == 0,
+            "Expected 0 requests for 35s after >60s tick overrun (no 1ms tight loop), got {:?}",
+            world.github.stats()
+        );
+        host_clock.reset_adjustments();
+
+        world.heal_and_quiesce(15_000)?;
+        oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })
 }

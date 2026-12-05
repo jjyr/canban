@@ -957,6 +957,15 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "assignee.workflow_override_preserved",
     "assignee.adopt_backfill",
     "assignee.offline_sync_converged",
+    // GitHub Issue #3: API polling efficiency, identity caching, tiered focus & rate-limit backoff
+    "oracle.github_polling_checked",
+    "github.cli.cached_identity",
+    "github.pr.closed_skip",
+    "github.pr.304_skip_subresources",
+    "github.pr.fast_ci_only",
+    "github.focus.tiered",
+    "github.ratelimit.backoff",
+    "github.notification.targeted_pr_refresh",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1020,6 +1029,8 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.ui_quick_merge_checked",
     "oracle.column_ranks_ordered_checked",
     "oracle.no_zombie_replaced_schedules_checked",
+    "oracle.github_polling_checked",
+    "chaos.app_focus",
     "transport.local_framed_rpc",
     "world.quiesce_natural",
     "chaos.profile.desktop",

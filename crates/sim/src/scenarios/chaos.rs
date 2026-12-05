@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SECONDARY_CLIENT: &str = "ui-client-2";
-const NUM_CHAOS_OP_KINDS: usize = 42;
+const NUM_CHAOS_OP_KINDS: usize = 44;
 const RPC_READ_TIMEOUT_MS: u64 = canban_transport::DEFAULT_RPC_READ_TIMEOUT.as_millis() as u64;
 
 const CHAOS_WORKFLOW_YAML: &str = r#"schema: 12
@@ -552,6 +552,7 @@ impl ChaosProfile {
                 weights[30] += 4; // StorageFault
                 weights[33] += 8; // WorkflowHotUpdate (workflow.apply)
                 weights[39] += 2; // ResolveReopenCard
+                weights[43] += 5; // GitHubPollingOp (when github faults enabled)
             }
             ChaosSubProfile::AuthMultiClientBlackhole => {
                 weights[0] += 4; // CreateCard
@@ -599,6 +600,8 @@ impl ChaosProfile {
                 weights[37] += 8; // ProjectBundleOp (project.export / project.import)
                 weights[38] += 4; // DualWriteFailpoint (FP#3/FP#5)
                 weights[39] += 3; // ResolveReopenCard
+                weights[42] += 6; // AppFocus
+                weights[43] += 12; // GitHubPollingOp (close unmerged PR / 403 / 429 / PR notif)
             }
             ChaosSubProfile::FullMix => {
                 weights[0] += 3; // CreateCard
@@ -626,6 +629,8 @@ impl ChaosProfile {
                 weights[37] += 2; // ProjectBundleOp
                 weights[38] += 3; // DualWriteFailpoint
                 weights[39] += 3; // ResolveReopenCard
+                weights[42] += 3; // AppFocus
+                weights[43] += 6; // GitHubPollingOp
             }
         }
 
@@ -641,6 +646,7 @@ impl ChaosProfile {
         }
         if !enable_github_faults {
             weights[17] = 0;
+            weights[43] = 0;
         }
         if !enable_herdr_faults {
             weights[18] = 0;
@@ -986,6 +992,18 @@ pub enum ChaosOp {
     UnassignCard {
         card_pick: usize,
     },
+    /// Switch active project focus (`app.focus`) between focused, unfocused, and idle/none.
+    AppFocus {
+        project_pick: u8,
+        focused: bool,
+    },
+    /// GitHub Issue #3 polling chaos: close PR without merging, inject primary 403 / secondary 429
+    /// rate limits, or push a PR notification on `SimGitHub`.
+    GitHubPollingOp {
+        kind: u8,
+        pr_num: u64,
+        tag: u32,
+    },
 }
 
 /// Result of deterministic shrinking for a failing Chaos seed.
@@ -1231,8 +1249,17 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                 card_pick: rng.random_range(0..64),
                 profile_idx: rng.random_range(0..3),
             },
-            _ => ChaosOp::UnassignCard {
+            41 => ChaosOp::UnassignCard {
                 card_pick: rng.random_range(0..64),
+            },
+            42 => ChaosOp::AppFocus {
+                project_pick: rng.random_range(0..4),
+                focused: rng.random_bool(0.55),
+            },
+            _ => ChaosOp::GitHubPollingOp {
+                kind: rng.random_range(0..4),
+                pr_num: rng.random_range(1..=6),
+                tag,
             },
         };
         let editor = match ui_rng.random_range(0..12) {
@@ -2520,11 +2547,15 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                         let gh_clock_ready = gh_srv_now >= gh_clock_high_water_ms;
                         gh_clock_high_water_ms = gh_clock_high_water_ms.max(gh_srv_now);
 
+                        let gh_rate_limited = world.server(&gh_host).is_some_and(|s| {
+                            s.github_rate_limit_blocked_until(s.now_ms()).is_some()
+                        });
                         let can_drive_sync = world.server(&gh_host).is_some()
                             && !partitioned_remotes.contains(&gh_host)
                             && !(auth_revoked && gh_host == auth_host)
                             && host_is_connected(world, PRIMARY_CLIENT, &gh_host)
-                            && gh_clock_ready;
+                            && gh_clock_ready
+                            && !gh_rate_limited;
 
                         let mut armed_fault: Option<(&'static str, bool)> = None;
                         // (fault_name, expects_error_or_stat_err)
@@ -6310,6 +6341,109 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                 &host,
                                 &res,
                             );
+                        }
+                    }
+                }
+                ChaosOp::AppFocus {
+                    project_pick,
+                    focused,
+                } => {
+                    let target_pid = if *project_pick == 0 {
+                        Some(gh_pid.clone())
+                    } else if *project_pick == 1 {
+                        host_projects
+                            .get(*project_pick as usize % host_projects.len())
+                            .map(|(_, p)| p.clone())
+                    } else {
+                        None
+                    };
+                    let route_pid = target_pid.as_deref().unwrap_or(&gh_pid);
+                    let _ = check_expected_chaos_err(
+                        "app.focus",
+                        world.client_call(
+                            "app.focus",
+                            json!({
+                                "project_id": target_pid,
+                                "focused": *focused,
+                            }),
+                            Some(route_pid),
+                        ),
+                    )?;
+                    world.hit("chaos.app_focus");
+                }
+                ChaosOp::GitHubPollingOp { kind, pr_num, tag } => {
+                    if profile.enable_github_faults {
+                        let srv_blocked = world.server(&gh_host).is_some_and(|s| {
+                            s.github_rate_limit_blocked_until(s.now_ms()).is_some()
+                        });
+                        let can_drive = world.server(&gh_host).is_some()
+                            && !partitioned_remotes.contains(&gh_host)
+                            && !(auth_revoked && gh_host == auth_host)
+                            && host_is_connected(world, PRIMARY_CLIENT, &gh_host);
+                        match kind {
+                            0 => {
+                                if world.github.close_pr_unmerged(gh_repo, *pr_num) {
+                                    if can_drive && !srv_blocked {
+                                        let _ = check_expected_chaos_err(
+                                            "github.sync",
+                                            world.client_call(
+                                                "github.sync",
+                                                json!({ "project_id": gh_pid }),
+                                                Some(&gh_pid),
+                                            ),
+                                        )?;
+                                    }
+                                    oracle.record_closed_pr(world, gh_repo, *pr_num);
+                                    world.hit("chaos.github_close_pr_unmerged");
+                                }
+                            }
+                            1 if step_idx % 2 == 0 => {
+                                if can_drive && !srv_blocked {
+                                    let reset_secs = world
+                                        .server(&gh_host)
+                                        .map(|s| s.now_ms() / 1000)
+                                        .unwrap_or_else(|| world.now_ms() / 1000)
+                                        .saturating_add(60);
+                                    world.github.inject_primary_rate_limit(reset_secs);
+                                    let _ = check_expected_chaos_err(
+                                        "github.sync",
+                                        world.client_call(
+                                            "github.sync",
+                                            json!({ "project_id": gh_pid }),
+                                            Some(&gh_pid),
+                                        ),
+                                    )?;
+                                    world.hit("chaos.github_primary_rate_limit");
+                                }
+                            }
+                            1 | 2 => {
+                                if can_drive && !srv_blocked {
+                                    world.github.inject_secondary_rate_limit(429, 30);
+                                    let _ = check_expected_chaos_err(
+                                        "github.sync",
+                                        world.client_call(
+                                            "github.sync",
+                                            json!({ "project_id": gh_pid }),
+                                            Some(&gh_pid),
+                                        ),
+                                    )?;
+                                    world.hit("chaos.github_secondary_rate_limit");
+                                }
+                            }
+                            _ => {
+                                world.github.push_pr_notification(
+                                    format!("chaos-notif-{tag}"),
+                                    gh_repo,
+                                    *pr_num,
+                                    format!("Chaos PR #{pr_num}"),
+                                    format!(
+                                        "2026-06-01T04:{:02}:{:02}Z",
+                                        (step_idx / 60) % 60,
+                                        step_idx % 60
+                                    ),
+                                );
+                                world.hit("chaos.github_push_pr_notification");
+                            }
                         }
                     }
                 }

@@ -742,13 +742,116 @@ where
     }
 }
 
+const GITHUB_FAST_CI_INTERVAL_MS: u64 = 60_000;
+const GITHUB_FAST_CI_MID_INTERVAL_MS: u64 = 180_000;
+const GITHUB_FAST_CI_FAST_WINDOW_MS: u64 = 300_000;
+const GITHUB_FAST_CI_MAX_WINDOW_MS: u64 = 900_000;
+const GITHUB_FG_NOTIF_INTERVAL_MS: u64 = 180_000;
+const GITHUB_FG_SYNC_INTERVAL_MS: u64 = 300_000;
+const GITHUB_BG_SYNC_INTERVAL_MS: u64 = 900_000;
+const GITHUB_IDLE_SYNC_INTERVAL_MS: u64 = 3_600_000;
+const GITHUB_IDLE_NOTIF_INTERVAL_MS: u64 = 600_000;
+
+fn is_pollable_open_pr_card(card: &Card, cached_client: Option<&canban_github::Client>) -> bool {
+    if !card.active() || card.resolved() {
+        return false;
+    }
+    if let Some(pr) = &card.pull_request {
+        if pr.merged || pr.state != "open" {
+            return false;
+        }
+        if let Some(client) = cached_client
+            && pr.number > 0
+            && client
+                .cached::<Value>(&format!("/repos/{}/pulls/{}", pr.repository, pr.number))
+                .is_some_and(|p| p["merged"] == true || p["state"].as_str() != Some("open"))
+        {
+            return false;
+        }
+        return true;
+    }
+    if card.is_github_pr()
+        && let Some(src) = card.github_issue()
+    {
+        if let Some(client) = cached_client
+            && client
+                .cached::<Value>(&format!("/repos/{}/pulls/{}", src.repository, src.number))
+                .is_some_and(|p| p["merged"] == true || p["state"].as_str() != Some("open"))
+        {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+fn fast_ci_head_sha(card: &Card, cached_client: Option<&canban_github::Client>) -> Option<String> {
+    if !is_pollable_open_pr_card(card, cached_client) {
+        return None;
+    }
+    if let Some(pr) = &card.pull_request {
+        if pr.number == 0 {
+            return None;
+        }
+        let cached_state = cached_client.and_then(|client| {
+            client
+                .cached::<Value>(&format!(
+                    "/repos/{}/pulls/{}/canban-summary",
+                    pr.repository, pr.number
+                ))
+                .and_then(|s| s["checks"].as_str().map(str::to_owned))
+        });
+        let state = cached_state.as_deref().unwrap_or(pr.checks.as_str());
+        if !matches!(state, "pending" | "running") {
+            return None;
+        }
+        let sha = cached_client
+            .and_then(|client| {
+                client
+                    .cached::<Value>(&format!("/repos/{}/pulls/{}", pr.repository, pr.number))
+                    .and_then(|p| p["head"]["sha"].as_str().map(str::to_owned))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| pr.head.clone());
+        return (!sha.is_empty()).then_some(sha);
+    }
+    if card.is_github_pr()
+        && let Some(src) = card.github_issue()
+        && let Some(client) = cached_client
+    {
+        let cached_pr =
+            client.cached::<Value>(&format!("/repos/{}/pulls/{}", src.repository, src.number))?;
+        let is_open = cached_pr["merged"] != true && cached_pr["state"].as_str() == Some("open");
+        if !is_open {
+            return None;
+        }
+        let is_running = client
+            .cached::<Value>(&format!(
+                "/repos/{}/pulls/{}/canban-summary",
+                src.repository, src.number
+            ))
+            .and_then(|s| s["checks_summary"]["state"].as_str().map(str::to_owned))
+            .is_some_and(|st| matches!(st.as_str(), "running" | "pending"));
+        if !is_running {
+            return None;
+        }
+        let sha = cached_pr["head"]["sha"].as_str().unwrap_or("").to_owned();
+        return (!sha.is_empty()).then_some(sha);
+    }
+    None
+}
+
 async fn github_sync_loop(
     weak: std::sync::Weak<AppServer>,
     notify: Arc<tokio::sync::Notify>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut next_sync_ms: u64 = 0;
+    let mut next_fg_sync_ms: u64 = 0;
+    let mut next_bg_sync_ms: u64 = 0;
+    let mut next_notif_ms: u64 = 0;
     let mut next_fast_pr_ms: Option<u64> = None;
+    let mut fast_ci_state: std::collections::BTreeMap<String, (String, u64, u64)> =
+        std::collections::BTreeMap::new();
     let mut prev_auth_state = String::new();
     while !*stop_rx.borrow() {
         let Some(server) = weak.upgrade() else {
@@ -788,11 +891,45 @@ async fn github_sync_loop(
                 }
             }
             let now_ms = server.now_ms();
-            let mut next_fast_pr_ms =
-                next_fast_pr_ms.unwrap_or_else(|| now_ms.saturating_add(25_000));
-            if now_ms >= next_sync_ms || server.github_sync_due.swap(false, Ordering::SeqCst) {
-                next_sync_ms = now_ms.saturating_add(120_000);
-                next_fast_pr_ms = now_ms.saturating_add(25_000);
+            let authorizing = prev_auth_state == "authorizing";
+            let mut next_fast_pr_ms = next_fast_pr_ms
+                .unwrap_or_else(|| now_ms.saturating_add(GITHUB_FAST_CI_INTERVAL_MS));
+
+            if let Some(blocked_until) = server.github_rate_limit_blocked_until(now_ms) {
+                let after_ms = server.now_ms();
+                let mut deadline_ms = blocked_until;
+                if authorizing {
+                    deadline_ms = deadline_ms.min(after_ms.saturating_add(1_000));
+                }
+                return Some((
+                    next_fg_sync_ms,
+                    next_bg_sync_ms,
+                    next_notif_ms,
+                    next_fast_pr_ms,
+                    fast_ci_state,
+                    prev_auth_state,
+                    deadline_ms,
+                    after_ms,
+                ));
+            }
+
+            let low_budget = server.github_rate_limit_low_budget(now_ms);
+            let mult: u64 = if low_budget { 2 } else { 1 };
+            let has_clients = server.has_active_clients();
+            let focus = server.active_focus();
+            let manual_due = server.github_sync_due.swap(false, Ordering::SeqCst);
+
+            let mut ran_fg_sync = false;
+            let mut ran_bg_sync = false;
+            let mut ran_notif = false;
+            let mut ran_fast_pr = false;
+
+            if manual_due {
+                ran_fg_sync = true;
+                ran_bg_sync = true;
+                ran_notif = true;
+                ran_fast_pr = true;
+                fast_ci_state.clear();
                 server.reconcile_project_github_bindings();
                 let projects = server
                     .store
@@ -812,72 +949,284 @@ async fn github_sync_loop(
                     .db()
                     .list::<Card>()
                     .unwrap_or_default();
-                for c in cards.into_iter().filter(|c| {
-                    c.active()
-                        && !c.resolved()
-                        && (c.pull_request.as_ref().is_some_and(|pr| !pr.merged)
-                            || c.is_github_pr())
-                }) {
-                    let _ = server.github_pr_refresh(json!({"card_id":c.id}));
-                }
-            } else if now_ms >= next_fast_pr_ms {
-                next_fast_pr_ms = now_ms.saturating_add(25_000);
-                let cards = server
-                    .store
-                    .lock()
-                    .unwrap()
-                    .db()
-                    .list::<Card>()
-                    .unwrap_or_default();
-                let client = server.github_cached_client().ok();
-                for c in cards.into_iter().filter(|c| {
-                    if !c.active() || c.resolved() {
-                        return false;
-                    }
-                    if let Some(pr) = &c.pull_request {
-                        return !pr.merged
-                            && matches!(
-                                pr.checks.as_str(),
-                                "" | "unknown" | "pending" | "running"
-                            );
-                    }
-                    if c.is_github_pr()
-                        && let Some(src) = c.github_issue()
-                        && let Some(client) = client.as_ref()
+                let cached_client = server.github_cached_client().ok();
+                for c in cards
+                    .into_iter()
+                    .filter(|c| is_pollable_open_pr_card(c, cached_client.as_ref()))
+                {
+                    if server.stopped()
+                        || server
+                            .github_rate_limit_blocked_until(server.now_ms())
+                            .is_some()
                     {
-                        let is_open = client
-                            .cached::<Value>(&format!(
-                                "/repos/{}/pulls/{}",
-                                src.repository, src.number
-                            ))
-                            .is_some_and(|p| {
-                                p["merged"] != true && p["state"].as_str() == Some("open")
-                            });
-                        if !is_open {
-                            return false;
-                        }
-                        return client
-                            .cached::<Value>(&format!(
-                                "/repos/{}/pulls/{}/canban-summary",
-                                src.repository, src.number
-                            ))
-                            .and_then(|s| s["checks_summary"]["state"].as_str().map(str::to_owned))
-                            .is_some_and(|st| {
-                                matches!(st.as_str(), "running" | "pending" | "unknown")
-                            });
+                        break;
                     }
-                    false
-                }) {
-                    let _ = server.github_pr_refresh(json!({"card_id":c.id}));
+                    let _ = server.github_pr_refresh(json!({"card_id": c.id, "_background": true}));
+                }
+            } else if !has_clients {
+                // Tier 4 — Idle / no connected clients.
+                if now_ms >= next_bg_sync_ms {
+                    ran_bg_sync = true;
+                    ran_notif = true;
+                    server.reconcile_project_github_bindings();
+                    let projects = server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .list::<Project>()
+                        .unwrap_or_default();
+                    for project in projects.into_iter().filter(|p| p.github.is_some()) {
+                        let _ = server.queue_github_sync(&project.id, false);
+                    }
+                    server.github_refresh_notification_queries();
+                    let cards = server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .list::<Card>()
+                        .unwrap_or_default();
+                    let cached_client = server.github_cached_client().ok();
+                    for c in cards
+                        .into_iter()
+                        .filter(|c| is_pollable_open_pr_card(c, cached_client.as_ref()))
+                    {
+                        if server.stopped()
+                            || server
+                                .github_rate_limit_blocked_until(server.now_ms())
+                                .is_some()
+                        {
+                            break;
+                        }
+                        let _ =
+                            server.github_pr_refresh(json!({"card_id": c.id, "_background": true}));
+                    }
+                } else if now_ms >= next_notif_ms {
+                    ran_notif = true;
+                    server.github_refresh_notification_queries();
+                }
+            } else {
+                // Active clients connected (3-tier schedule):
+                // - Notifications: 3m (1 call covers all repos; triggers targeted PR refresh on deltas).
+                // - Tier 1 (focused project): 5m regular sync + progressive fast CI (60s -> 3m -> off after 15m).
+                // - Tier 2 (all non-focused projects, incl. when on Inbox/Settings): 15m regular sync, no fast CI.
+                // - Tier 3 (idle / no clients): 60m fallback + 10m notifications (handled above).
+                let focused_pid = focus
+                    .as_ref()
+                    .and_then(|(pid, focused)| focused.then_some(pid.as_str()));
+
+                if now_ms >= next_notif_ms {
+                    ran_notif = true;
+                    server.github_refresh_queries();
+                }
+
+                if let Some(pid) = focused_pid
+                    && now_ms >= next_fg_sync_ms
+                    && server
+                        .github_rate_limit_blocked_until(server.now_ms())
+                        .is_none()
+                {
+                    ran_fg_sync = true;
+                    ran_fast_pr = true;
+                    let project = server.store.lock().unwrap().db().get::<Project>(pid).ok();
+                    if project.as_ref().is_some_and(|p| p.github.is_some()) {
+                        let _ = server.queue_github_sync(pid, false);
+                    }
+                    if !ran_notif {
+                        ran_notif = true;
+                        server.github_refresh_queries();
+                    }
+                    let cards = server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .list::<Card>()
+                        .unwrap_or_default();
+                    let cached_client = server.github_cached_client().ok();
+                    for c in cards.into_iter().filter(|c| {
+                        c.project_id == pid && is_pollable_open_pr_card(c, cached_client.as_ref())
+                    }) {
+                        if server.stopped()
+                            || server
+                                .github_rate_limit_blocked_until(server.now_ms())
+                                .is_some()
+                        {
+                            break;
+                        }
+                        let _ =
+                            server.github_pr_refresh(json!({"card_id": c.id, "_background": true}));
+                    }
+                }
+
+                if now_ms >= next_bg_sync_ms
+                    && server
+                        .github_rate_limit_blocked_until(server.now_ms())
+                        .is_none()
+                {
+                    ran_bg_sync = true;
+                    ran_fast_pr = true;
+                    server.reconcile_project_github_bindings();
+                    let projects = server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .list::<Project>()
+                        .unwrap_or_default();
+                    for project in projects.into_iter().filter(|p| {
+                        p.github.is_some()
+                            && focused_pid.is_none_or(|pid| !ran_fg_sync || p.id != pid)
+                    }) {
+                        let _ = server.queue_github_sync(&project.id, false);
+                    }
+                    if !ran_notif {
+                        ran_notif = true;
+                        server.github_refresh_queries();
+                    }
+                    let cards = server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .list::<Card>()
+                        .unwrap_or_default();
+                    let cached_client = server.github_cached_client().ok();
+                    for c in cards.into_iter().filter(|c| {
+                        focused_pid.is_none_or(|pid| !ran_fg_sync || c.project_id != pid)
+                            && is_pollable_open_pr_card(c, cached_client.as_ref())
+                    }) {
+                        if server.stopped()
+                            || server
+                                .github_rate_limit_blocked_until(server.now_ms())
+                                .is_some()
+                        {
+                            break;
+                        }
+                        let _ =
+                            server.github_pr_refresh(json!({"card_id": c.id, "_background": true}));
+                    }
+                } else if !low_budget
+                    && !ran_fast_pr
+                    && now_ms >= next_fast_pr_ms
+                    && let Some(pid) = focused_pid
+                    && server
+                        .github_rate_limit_blocked_until(server.now_ms())
+                        .is_none()
+                {
+                    ran_fast_pr = true;
+                    let cards = server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .list::<Card>()
+                        .unwrap_or_default();
+                    let cached_client = server.github_cached_client().ok();
+                    let mut active_fast_ids = std::collections::BTreeSet::new();
+                    for c in cards.iter().filter(|c| c.project_id == pid) {
+                        let Some(head_sha) = fast_ci_head_sha(c, cached_client.as_ref()) else {
+                            continue;
+                        };
+                        active_fast_ids.insert(c.id.clone());
+                        let check_now = server.now_ms();
+                        let entry = fast_ci_state
+                            .entry(c.id.clone())
+                            .or_insert_with(|| (head_sha.clone(), check_now, check_now));
+                        if entry.0 != head_sha {
+                            *entry = (head_sha, check_now, check_now);
+                        }
+                        let elapsed = check_now.saturating_sub(entry.1);
+                        if elapsed >= GITHUB_FAST_CI_MAX_WINDOW_MS {
+                            continue;
+                        }
+                        if check_now < entry.2 {
+                            continue;
+                        }
+                        if server.stopped()
+                            || server
+                                .github_rate_limit_blocked_until(server.now_ms())
+                                .is_some()
+                        {
+                            break;
+                        }
+                        let _ = server.github_pr_checks_fast_refresh(&c.id);
+                        let after_card = server.now_ms();
+                        let step =
+                            if after_card.saturating_sub(entry.1) < GITHUB_FAST_CI_FAST_WINDOW_MS {
+                                GITHUB_FAST_CI_INTERVAL_MS
+                            } else {
+                                GITHUB_FAST_CI_MID_INTERVAL_MS
+                            };
+                        entry.2 = after_card.saturating_add(step);
+                    }
+                    fast_ci_state.retain(|id, _| active_fast_ids.contains(id));
                 }
             }
-            let authorizing = prev_auth_state == "authorizing";
+
+            // Compute all next deadlines AFTER work completes to prevent tight 1ms overrun loops.
             let after_ms = server.now_ms();
+            let fg_interval = GITHUB_FG_SYNC_INTERVAL_MS.saturating_mul(mult);
+            let bg_interval = if has_clients {
+                GITHUB_BG_SYNC_INTERVAL_MS.saturating_mul(mult)
+            } else {
+                GITHUB_IDLE_SYNC_INTERVAL_MS.saturating_mul(mult)
+            };
+            let notif_interval = if has_clients {
+                GITHUB_FG_NOTIF_INTERVAL_MS.saturating_mul(mult)
+            } else {
+                GITHUB_IDLE_NOTIF_INTERVAL_MS.saturating_mul(mult)
+            };
+
+            if ran_fg_sync {
+                next_fg_sync_ms = after_ms.saturating_add(fg_interval);
+            }
+            if ran_bg_sync {
+                next_bg_sync_ms = after_ms.saturating_add(bg_interval);
+            }
+            if ran_notif {
+                next_notif_ms = after_ms.saturating_add(notif_interval);
+            }
+            if ran_fast_pr {
+                let earliest_due = fast_ci_state
+                    .values()
+                    .filter(|(_, started, _)| {
+                        after_ms.saturating_sub(*started) < GITHUB_FAST_CI_MAX_WINDOW_MS
+                    })
+                    .map(|(_, _, next_at)| *next_at)
+                    .min();
+                next_fast_pr_ms = earliest_due
+                    .unwrap_or_else(|| after_ms.saturating_add(GITHUB_FAST_CI_INTERVAL_MS))
+                    .max(after_ms.saturating_add(GITHUB_FAST_CI_INTERVAL_MS));
+            }
+
+            let mut deadline_ms =
+                if let Some(blocked_until) = server.github_rate_limit_blocked_until(after_ms) {
+                    blocked_until
+                } else if !has_clients {
+                    next_bg_sync_ms.min(next_notif_ms)
+                } else {
+                    let mut d = next_bg_sync_ms.min(next_notif_ms);
+                    if focus.as_ref().is_some_and(|(_, is_focused)| *is_focused) {
+                        d = d.min(next_fg_sync_ms);
+                        if !low_budget {
+                            d = d.min(next_fast_pr_ms);
+                        }
+                    }
+                    d
+                };
+            if authorizing {
+                deadline_ms = deadline_ms.min(after_ms.saturating_add(1_000));
+            }
             Some((
-                next_sync_ms,
+                next_fg_sync_ms,
+                next_bg_sync_ms,
+                next_notif_ms,
                 next_fast_pr_ms,
+                fast_ci_state,
                 prev_auth_state,
-                authorizing,
+                deadline_ms,
                 after_ms,
             ))
         };
@@ -888,16 +1237,15 @@ async fn github_sync_loop(
         } else {
             tokio::task::spawn_blocking(work).await
         };
-        let Ok(Some((ns, nfp, pas, authorizing, after_ms))) = outcome else {
+        let Ok(Some((nfg, nbg, nnot, nfp, fcs, pas, deadline_ms, after_ms))) = outcome else {
             break;
         };
-        next_sync_ms = ns;
+        next_fg_sync_ms = nfg;
+        next_bg_sync_ms = nbg;
+        next_notif_ms = nnot;
         next_fast_pr_ms = Some(nfp);
+        fast_ci_state = fcs;
         prev_auth_state = pas;
-        let mut deadline_ms = next_sync_ms.min(nfp);
-        if authorizing {
-            deadline_ms = deadline_ms.min(after_ms.saturating_add(1_000));
-        }
         let delay = Duration::from_millis(deadline_ms.saturating_sub(after_ms).max(1));
         if !AppServer::wait_or_stop(&notify, &mut stop_rx, Some(delay)).await {
             break;

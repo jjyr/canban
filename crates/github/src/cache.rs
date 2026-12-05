@@ -27,6 +27,8 @@ pub struct Response {
     pub fetched_at: u64,
     #[serde(default)]
     pub cached: bool,
+    #[serde(default)]
+    pub not_modified: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -171,6 +173,7 @@ impl Cache {
             *used = tick;
             let mut v = value.clone();
             v.cached = true;
+            v.not_modified = false;
             return Some(v);
         }
         let path = self.path(key);
@@ -199,6 +202,7 @@ impl Cache {
         Self::remember(&mut state, key, entry.response.clone(), bytes.len());
         let mut v = entry.response;
         v.cached = true;
+        v.not_modified = false;
         Some(v)
     }
     fn remember(state: &mut State, key: &str, value: Response, bytes: usize) {
@@ -391,6 +395,7 @@ mod tests {
             validated_at: 1,
             fetched_at: 1,
             cached: false,
+            not_modified: false,
         }
     }
     #[test]
@@ -433,6 +438,7 @@ mod pagination_tests {
             validated_at: 1,
             fetched_at: 1,
             cached: false,
+            not_modified: false,
         };
         for key in [first, second, other] {
             c.put(key, &response, generation).unwrap();
@@ -474,6 +480,7 @@ mod pagination_tests {
             validated_at: ts,
             fetched_at: ts,
             cached: false,
+            not_modified: false,
         };
 
         // Measure one serialized entry on disk, then set `disk_limit` to fit exactly two entries.

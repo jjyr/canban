@@ -11,11 +11,16 @@ pub fn fetch(client: &Client, project: &Project, cards: &[Card], login: &str) ->
         .context("Project has no GitHub source")?;
     let mut numbers: std::collections::BTreeSet<u64> = cards
         .iter()
-        .filter(|c| c.project_id == project.id && c.removed_at.is_none() && c.is_github_pr())
+        .filter(|c| c.project_id == project.id && c.active() && !c.resolved() && c.is_github_pr())
         .filter_map(|c| {
             c.github_issue()
                 .filter(|s| s.repository_id == source.repository_id)
                 .map(|s| s.number)
+        })
+        .filter(|number| {
+            !client
+                .cached::<Value>(&format!("/repos/{}/pulls/{number}", source.repository))
+                .is_some_and(|p| p["merged"] == true || p["state"].as_str() != Some("open"))
         })
         .collect();
     if source.pr_intake != GitHubPrIntake::Off {

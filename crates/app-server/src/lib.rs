@@ -147,6 +147,8 @@ pub struct AppServer {
     push_tx: tokio::sync::broadcast::Sender<state::PushEvent>,
     github_cli: Arc<canban_github::cli::Service>,
     github_queries: Mutex<std::collections::BTreeMap<String, Value>>,
+    github_notif_pr_updated: Mutex<Option<std::collections::BTreeMap<(String, u64), String>>>,
+    focused_project: Mutex<Option<(String, bool, u64)>>,
     branch_pr_probes: Mutex<std::collections::BTreeMap<(String, String), u64>>,
     identity: String,
     server_keypair: Arc<canban_transport::NoiseKeypair>,
@@ -977,6 +979,8 @@ impl AppServer {
                     .and_then(|b| serde_json::from_slice(&b).ok())
                     .unwrap_or_default(),
             ),
+            github_notif_pr_updated: Mutex::new(None),
+            focused_project: Mutex::new(None),
             branch_pr_probes: Mutex::new(std::collections::BTreeMap::new()),
             github_cli: Arc::new(canban_github::cli::Service::new_with_clock(
                 home.join("cache/github/gh"),

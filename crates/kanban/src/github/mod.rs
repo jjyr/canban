@@ -63,7 +63,7 @@ pub fn fetch(
         .collect();
     for card in cards
         .iter()
-        .filter(|c| c.project_id == project.id && c.removed_at.is_none())
+        .filter(|c| c.project_id == project.id && c.active() && !c.resolved() && !c.is_github_pr())
     {
         if let Some(r) = card.github_issue()
             && r.repository_id == source.repository_id

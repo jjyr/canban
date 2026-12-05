@@ -252,6 +252,14 @@ impl AppServer {
             )
         };
         let response = self.github_read(&path, refresh, kind == "notifications")?;
+        if kind == "notifications" {
+            let needs_baseline = self.github_notif_pr_updated.lock().unwrap().is_none();
+            if needs_baseline
+                || (p["_background"] == true && !response.cached && !response.not_modified)
+            {
+                self.handle_notification_pr_updates(&response.data);
+            }
+        }
         let snapshot = self.snapshot()?;
         let values = if kind == "notifications" {
             response.data.as_array()
@@ -503,6 +511,13 @@ impl AppServer {
                     && !c.resolved()
                     && c.is_github_pr()
                     && c.pull_request.is_none()
+                    && c.github_issue().is_some_and(|s| {
+                        !client
+                            .cached::<Value>(&format!("/repos/{}/pulls/{}", s.repository, s.number))
+                            .is_some_and(|p| {
+                                p["merged"] == true || p["state"].as_str() != Some("open")
+                            })
+                    })
             }) {
                 let is_newly_added = card
                     .github_issue()
@@ -1012,7 +1027,101 @@ impl AppServer {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
     }
+    fn handle_notification_pr_updates(&self, data: &Value) {
+        let Some(items) = data.as_array() else {
+            return;
+        };
+        let mut changed_prs: Vec<(String, u64)> = Vec::new();
+        {
+            let mut slot = self.github_notif_pr_updated.lock().unwrap();
+            let is_baseline = slot.is_none();
+            let seen = slot.get_or_insert_with(std::collections::BTreeMap::new);
+            for item in items {
+                if item["subject"]["type"].as_str() != Some("PullRequest") {
+                    continue;
+                }
+                let Some(updated_at) = item["updated_at"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(reference) = item_reference(item) else {
+                    continue;
+                };
+                if reference.kind != "pr" {
+                    continue;
+                }
+                let Some(number) = reference.number else {
+                    continue;
+                };
+                let key = (reference.repository.to_ascii_lowercase(), number);
+                if seen.get(&key).is_none_or(|prev| updated_at > prev.as_str()) {
+                    seen.insert(key, updated_at.to_owned());
+                    if !is_baseline {
+                        changed_prs.push((reference.repository, number));
+                    }
+                }
+            }
+        }
+        if changed_prs.is_empty() {
+            return;
+        }
+        let cards = self
+            .store
+            .lock()
+            .unwrap()
+            .db()
+            .list::<Card>()
+            .unwrap_or_default();
+        let cached_client = self.github_cached_client().ok();
+        let mut target_card_ids: Vec<String> = Vec::new();
+        for (repo, number) in changed_prs {
+            for card in cards.iter().filter(|c| c.active() && !c.resolved()) {
+                let matches_delivery = card.pull_request.as_ref().is_some_and(|pr| {
+                    pr.repository.eq_ignore_ascii_case(&repo)
+                        && pr.number == number
+                        && pr.state == "open"
+                        && !pr.merged
+                });
+                let matches_external = card.pull_request.is_none()
+                    && card.is_github_pr()
+                    && card.github_issue().is_some_and(|s| {
+                        s.repository.eq_ignore_ascii_case(&repo) && s.number == number
+                    })
+                    && !cached_client.as_ref().is_some_and(|client| {
+                        client
+                            .cached::<Value>(&format!("/repos/{repo}/pulls/{number}"))
+                            .is_some_and(|p| {
+                                p["merged"] == true || p["state"].as_str() != Some("open")
+                            })
+                    });
+                if (matches_delivery || matches_external) && !target_card_ids.contains(&card.id) {
+                    target_card_ids.push(card.id.clone());
+                }
+            }
+        }
+        for card_id in target_card_ids {
+            if self.stopped()
+                || self
+                    .github_rate_limit_blocked_until(self.now_ms())
+                    .is_some()
+            {
+                break;
+            }
+            let _ = self.github_pr_refresh(json!({"card_id": card_id}));
+        }
+    }
     pub(crate) fn github_refresh_queries(&self) {
+        self.github_refresh_queries_filtered(false);
+    }
+    pub(crate) fn github_refresh_notification_queries(&self) {
+        self.github_refresh_queries_filtered(true);
+    }
+    fn github_refresh_queries_filtered(&self, notifications_only: bool) {
+        if self
+            .github_rate_limit_blocked_until(self.now_ms())
+            .is_some()
+        {
+            return;
+        }
         let mut queries: Vec<_> = self
             .github_queries
             .lock()
@@ -1027,6 +1136,18 @@ impl AppServer {
             queries.push(json!({"kind":"notifications","state":"inbox","relation":"all","page":1}));
         }
         for mut p in queries {
+            if self.stopped()
+                || self
+                    .github_rate_limit_blocked_until(self.now_ms())
+                    .is_some()
+            {
+                break;
+            }
+            if notifications_only
+                && (p["_operation"] == "detail" || p["kind"].as_str() != Some("notifications"))
+            {
+                continue;
+            }
             p["refresh"] = json!(true);
             p["_background"] = json!(true);
             if p["_operation"] == "detail" {

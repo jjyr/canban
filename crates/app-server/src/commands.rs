@@ -141,6 +141,7 @@ impl AppServer {
                     | "project.detect_github"
                     | "workflow.default.get"
                     | "viewer.presence"
+                    | "app.focus"
             )
         {
             bail!("Canban is upgrading; retry after the service handoff");
@@ -287,6 +288,7 @@ impl AppServer {
             "terminal.preview" => self.preview_terminal(p),
             "terminal.send" => self.send_terminal_input(p),
             "viewer.presence" => self.viewer_presence(p),
+            "app.focus" => self.app_focus(p),
             "runtime.observation" => {
                 let (core, generation, connected, terminals) = {
                     let inv = self.inventory.lock().unwrap();

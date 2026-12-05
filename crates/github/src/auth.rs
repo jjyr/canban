@@ -55,6 +55,7 @@ struct State {
 pub struct Service {
     generation: AtomicU64,
     pub cache: std::sync::Arc<crate::cache::Cache>,
+    rate_limit: Arc<crate::RateLimitState>,
     installation_url: Option<String>,
     home: std::path::PathBuf,
     client_id: String,
@@ -86,12 +87,16 @@ impl Service {
                 home.join("cache/github/app"),
                 clock.clone(),
             ),
+            rate_limit: crate::RateLimitState::new(),
             installation_url,
             home,
             client_id,
             state: Mutex::new(State::default()),
             clock,
         }
+    }
+    pub fn rate_limit(&self) -> &Arc<crate::RateLimitState> {
+        &self.rate_limit
     }
     pub fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
@@ -248,6 +253,7 @@ impl Service {
         let c = s.credential.as_ref().unwrap();
         Ok(Client::new(c.access_token.clone())
             .with_clock(self.clock.clone())
+            .with_rate_limit(self.rate_limit.clone())
             .with_cache(
                 self.cache.clone(),
                 format!("github.com:{}:{}", c.client_id, c.login),
@@ -260,6 +266,7 @@ impl Service {
         let c = s.credential.as_ref().context("GitHub is disconnected")?;
         Ok(Client::new(c.access_token.clone())
             .with_clock(self.clock.clone())
+            .with_rate_limit(self.rate_limit.clone())
             .with_cache(
                 self.cache.clone(),
                 format!("github.com:{}:{}", c.client_id, c.login),

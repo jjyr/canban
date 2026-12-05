@@ -214,9 +214,10 @@ impl AppServer {
         Ok(value)
     }
     pub(crate) fn github_pr_refresh(&self, p: Value) -> Result<Value> {
+        let manual = !p["_background"].as_bool().unwrap_or(false);
         let mut card: Card = self.store.lock().unwrap().db().get(strp(&p, "card_id")?)?;
         if card.pull_request.is_none() && card.is_github_pr() {
-            return self.refresh_external_pr_checks(&card, false);
+            return self.refresh_external_pr_checks_with_mode(&card, false, manual);
         }
         if card.pull_request.is_none()
             && card.branch.as_deref().is_some_and(|b| !b.trim().is_empty())
@@ -230,10 +231,12 @@ impl AppServer {
             .context("Card has no delivery PR")?;
         let account_generation = self.github.generation();
         let client = self.github_client()?.refreshing();
-        ensure!(
-            client.repo(&old.repository)?.id == old.repository_id,
-            "Delivery repository identity changed"
-        );
+        verify_repo_id(
+            &client,
+            &old.repository,
+            old.repository_id,
+            "Delivery repository identity changed",
+        )?;
         let number = if old.number > 0 {
             old.number
         } else {
@@ -296,60 +299,207 @@ impl AppServer {
             );
             values[0]["number"].as_u64().context("Invalid PR")?
         };
-        let remote: Value = client.get(&format!("/repos/{}/pulls/{number}", old.repository))?;
-        client.seed(
-            &format!("/repos/{}/pulls/{number}", old.repository),
-            remote.clone(),
-        );
+        let pr_response = client.response(&format!("/repos/{}/pulls/{number}", old.repository))?;
+        let pr_not_modified = pr_response.not_modified;
+        let remote = pr_response.data;
         let mut next = policy::project(&remote, old)?;
-        let checks_summary =
-            fetch_pr_checks_summary(&client, &old.repository, &next.url, &next.head)?;
-        next.checks = checks_summary.state.clone();
-        next.checks_summary = Some(checks_summary.clone());
-        let reviews: Vec<Value> =
-            client.pages(&format!("/repos/{}/pulls/{number}/reviews", old.repository))?;
+        let pr_open = next.state == "open";
+        if next.merged || !pr_open {
+            let mut newly_merged = false;
+            self.store.lock().unwrap().write(|db| {
+                ensure!(
+                    self.github.generation() == account_generation,
+                    "GitHub account changed; discarded stale PR refresh"
+                );
+                let mut current: Card = db.get(&card.id)?;
+                ensure!(
+                    current.pull_request.as_ref() == Some(old),
+                    "PR binding changed during refresh; refresh again"
+                );
+                let before = current.clone();
+                if old.number == 0 {
+                    let mut binding = old.clone();
+                    binding.number = next.number;
+                    binding.url = next.url.clone();
+                    binding.state = "closed".into();
+                    current.pull_request = Some(binding);
+                    if matches!(old.state.as_str(), "unknown" | "publishing") {
+                        current.attention = None;
+                        if current
+                            .human_gate
+                            .as_ref()
+                            .is_some_and(|g| g.terminal_id.is_none() && g.next_stage.is_none())
+                        {
+                            current.human_gate = None;
+                        }
+                    }
+                }
+                if let Some(pr) = &mut current.pull_request {
+                    pr.state = "closed".into();
+                    if next.merged {
+                        pr.merged = true;
+                    }
+                }
+                let now_ms = self.now_ms();
+                if next.merged
+                    && current.delivery.as_ref().is_none_or(|d| {
+                        d.request_key != format!("github:{}:{}", next.repository_id, next.number)
+                    })
+                {
+                    newly_merged = true;
+                    let resolved_at =
+                        parse_github_timestamp_ms(remote["merged_at"].as_str()).unwrap_or(now_ms);
+                    current.delivery = Some(Delivery {
+                        target_branch: next.base_branch.clone(),
+                        commit: remote["merge_commit_sha"]
+                            .as_str()
+                            .unwrap_or(&next.head)
+                            .into(),
+                        request_key: format!("github:{}:{}", next.repository_id, next.number),
+                        merged_at: resolved_at,
+                    });
+                    if current.resolution.is_none() {
+                        current.resolution = Some(CardResolution {
+                            resolved_at,
+                            kind: "merged".into(),
+                            reason: None,
+                            actor: "github".into(),
+                        });
+                    }
+                    current.attention = None;
+                    if let Some(gate) = current.human_gate.clone() {
+                        if let Some(id) = gate.terminal_id {
+                            let att: TerminalEntry = db.get(&id)?;
+                            if att.agent.as_ref().is_some_and(|a| a.state == "completed") {
+                                current.human_gate = None;
+                                crate::workflow::advance(
+                                    db,
+                                    &self.config(),
+                                    &mut current,
+                                    Some(&att),
+                                    resolved_at,
+                                )?;
+                            }
+                        } else if gate.next_stage.is_none() {
+                            current.human_gate = None;
+                        }
+                    }
+                    log(
+                        db,
+                        &current,
+                        "github.pr_delivered",
+                        "github",
+                        "Delivery PR merged",
+                        None,
+                        json!({"number": next.number, "commit": current.delivery.as_ref().map(|d| &d.commit)}),
+                        resolved_at,
+                    )?;
+                } else if !next.merged && next.state == "closed" {
+                    current.attention = Some("Delivery PR was closed without merging".into());
+                }
+                if current != before {
+                    current.revision += 1;
+                    db.save(&current)?;
+                }
+                Ok(())
+            })?;
+            if newly_merged {
+                self.sync_merged_target(&card, Some(&next.base_branch));
+            }
+            if next.merged {
+                let _ = self.try_auto_archive_resolved(&card.id);
+            }
+            self.emit("github", Some(card.id));
+            return Ok(serde_json::to_value(next)?);
+        }
 
-        let mut latest = std::collections::HashMap::new();
-        for r in &reviews {
-            if matches!(
-                r["state"].as_str(),
-                Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")
-            ) {
-                latest.insert(
-                    r["user"]["id"].to_string(),
-                    r["state"].as_str().unwrap_or(""),
+        let summary_path = format!(
+            "/repos/{}/pulls/{}/canban-summary",
+            next.repository, next.number
+        );
+        let cached_summary = client.cached::<Value>(&summary_path);
+        let has_activity_obs = self.has_pr_activity_observation(next.repository_id, next.number);
+        let skip_activity =
+            !manual && pr_not_modified && cached_summary.is_some() && has_activity_obs;
+        let skip_checks = skip_activity
+            && cached_summary
+                .as_ref()
+                .is_some_and(|s| checks_already_settled(s, &next.head));
+
+        let checks_summary = if skip_checks {
+            if let Some(summary) = cached_summary.as_ref() {
+                next.checks = summary["checks"].as_str().unwrap_or("").into();
+                next.checks_summary =
+                    serde_json::from_value(summary["checks_summary"].clone()).ok();
+            }
+            None
+        } else {
+            let summary = fetch_pr_checks_summary(&client, &old.repository, &next.url, &next.head)?;
+            next.checks = summary.state.clone();
+            next.checks_summary = Some(summary.clone());
+            Some(summary)
+        };
+
+        let activity_payload = if skip_activity {
+            if let Some(summary) = cached_summary.as_ref() {
+                next.review_summary = summary["reviews"].as_str().unwrap_or("").into();
+            }
+            if let Some(checks) = checks_summary.as_ref() {
+                client.seed(
+                    &summary_path,
+                    json!({
+                        "checks": next.checks,
+                        "checks_summary": checks,
+                        "reviews": next.review_summary
+                    }),
                 );
             }
-        }
-        next.review_summary = format!(
-            "{} approvals · {} changes requested",
-            latest.values().filter(|s| **s == "APPROVED").count(),
-            latest
-                .values()
-                .filter(|s| **s == "CHANGES_REQUESTED")
-                .count()
-        );
-        client.seed(
-            &format!(
-                "/repos/{}/pulls/{}/canban-summary",
-                next.repository, next.number
-            ),
-            json!({
-                "checks": next.checks,
-                "checks_summary": checks_summary,
-                "reviews": next.review_summary
-            }),
-        );
-        let prev_activity_sha = self.previous_pr_activity_sha(next.repository_id, next.number);
-        let activity_payload = fetch_pr_activity(
-            &client,
-            &next.repository,
-            next.number,
-            &next.head,
-            prev_activity_sha.as_deref(),
-            Some(&reviews),
-        );
-        seed_pr_activity_cache(&client, &next.repository, next.number, &activity_payload);
+            None
+        } else {
+            let reviews: Vec<Value> =
+                client.pages(&format!("/repos/{}/pulls/{number}/reviews", old.repository))?;
+            let mut latest = std::collections::HashMap::new();
+            for r in &reviews {
+                if matches!(
+                    r["state"].as_str(),
+                    Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")
+                ) {
+                    latest.insert(
+                        r["user"]["id"].to_string(),
+                        r["state"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+            next.review_summary = format!(
+                "{} approvals · {} changes requested",
+                latest.values().filter(|s| **s == "APPROVED").count(),
+                latest
+                    .values()
+                    .filter(|s| **s == "CHANGES_REQUESTED")
+                    .count()
+            );
+            if let Some(checks) = checks_summary.as_ref() {
+                client.seed(
+                    &summary_path,
+                    json!({
+                        "checks": next.checks,
+                        "checks_summary": checks,
+                        "reviews": next.review_summary
+                    }),
+                );
+            }
+            let prev_activity_sha = self.previous_pr_activity_sha(next.repository_id, next.number);
+            let payload = fetch_pr_activity(
+                &client,
+                &next.repository,
+                next.number,
+                &next.head,
+                prev_activity_sha.as_deref(),
+                Some(&reviews),
+            );
+            seed_pr_activity_cache(&client, &next.repository, next.number, &payload);
+            Some(payload)
+        };
         let current_login = if self.github_transport.is_some() {
             self.github.status().login
         } else {
@@ -359,10 +509,8 @@ impl AppServer {
                 .or_else(|| self.github_cli.login())
         };
         let pr_draft = remote["draft"].as_bool().unwrap_or(false);
-        let mut newly_merged = false;
         let mut ci_event_emitted = false;
         let mut activity_emitted = false;
-        let pr_open = next.state == "open";
         self.store.lock().unwrap().write(|db| {
             ensure!(
                 self.github.generation() == account_generation,
@@ -378,7 +526,7 @@ impl AppServer {
                 let mut binding = old.clone();
                 binding.number = next.number;
                 binding.url = next.url.clone();
-                binding.state = "published".into();
+                binding.state = "open".into();
                 current.pull_request = Some(binding);
                 if matches!(old.state.as_str(), "unknown" | "publishing") {
                     current.attention = None;
@@ -391,10 +539,8 @@ impl AppServer {
                     }
                 }
             }
-            if old.state == "merge_unknown"
-                && !next.merged
-                && matches!(next.state.as_str(), "open" | "closed")
-                && let Some(pr) = &mut current.pull_request
+            if let Some(pr) = &mut current.pull_request
+                && matches!(pr.state.as_str(), "merge_unknown" | "published" | "closed")
             {
                 pr.state = next.state.clone();
             }
@@ -404,68 +550,8 @@ impl AppServer {
                 pr.head = next.head.clone();
                 pr.base_branch = next.base_branch.clone();
             }
-            if next.merged
-                && let Some(pr) = &mut current.pull_request
-            {
-                pr.merged = true;
-                pr.state = "closed".into();
-            }
             let now_ms = self.now_ms();
-            if next.merged
-                && current
-                    .delivery
-                    .as_ref()
-                    .is_none_or(|d| d.request_key != format!("github:{}:{}", next.repository_id, next.number))
-            {
-                newly_merged = true;
-                let resolved_at =
-                    parse_github_timestamp_ms(remote["merged_at"].as_str()).unwrap_or(now_ms);
-                current.delivery = Some(Delivery {
-                    target_branch: next.base_branch.clone(),
-                    commit: remote["merge_commit_sha"]
-                        .as_str()
-                        .unwrap_or(&next.head)
-                        .into(),
-                    request_key: format!("github:{}:{}", next.repository_id, next.number),
-                    merged_at: resolved_at,
-                });
-                if current.resolution.is_none() {
-                    current.resolution = Some(CardResolution {
-                        resolved_at,
-                        kind: "merged".into(),
-                        reason: None,
-                        actor: "github".into(),
-                    });
-                }
-                current.attention = None;
-                if let Some(gate) = current.human_gate.clone() {
-                    if let Some(id) = gate.terminal_id {
-                        let att: TerminalEntry = db.get(&id)?;
-                        if att.agent.as_ref().is_some_and(|a| a.state == "completed") {
-                            current.human_gate = None;
-                            crate::workflow::advance(
-                                db,
-                                &self.config(),
-                                &mut current,
-                                Some(&att),
-                                resolved_at,
-                            )?;
-                        }
-                    } else if gate.next_stage.is_none() {
-                        current.human_gate = None;
-                    }
-                }
-                log(
-                    db,
-                    &current,
-                    "github.pr_delivered",
-                    "github",
-                    "Delivery PR merged",
-                    None,
-                    json!({"number": next.number, "commit": current.delivery.as_ref().map(|d| &d.commit)}),
-                    resolved_at,
-                )?;
-            } else {
+            if let Some(checks) = checks_summary.as_ref() {
                 ci_event_emitted = record_pr_ci_observation(
                     db,
                     &mut current,
@@ -475,10 +561,12 @@ impl AppServer {
                     &next.url,
                     pr_open,
                     next.merged,
-                    &checks_summary,
+                    checks,
                     false,
                     now_ms,
                 )?;
+            }
+            if let Some(payload) = activity_payload.as_ref() {
                 activity_emitted = record_pr_activity_updates(
                     db,
                     &mut current,
@@ -490,24 +578,22 @@ impl AppServer {
                     pr_draft,
                     next.merged,
                     &next.head,
-                    &activity_payload,
+                    payload,
                     current_login.as_deref(),
                     now_ms,
                 )?;
-                if next.state == "closed" && !next.merged {
-                    current.attention = Some("Delivery PR was closed without merging".into());
-                } else if current.delivery_mode == Some(DeliveryMode::GitHubPr)
-                    && next.head != old.head
-                    && old.number > 0
-                    && next.checks != "failure"
-                    && !current
-                        .attention
-                        .as_deref()
-                        .is_some_and(is_review_attention_message)
-                {
-                    current.attention =
-                        Some("GitHub PR head changed; review the latest commits".into());
-                }
+            }
+            if current.delivery_mode == Some(DeliveryMode::GitHubPr)
+                && next.head != old.head
+                && old.number > 0
+                && next.checks != "failure"
+                && !current
+                    .attention
+                    .as_deref()
+                    .is_some_and(is_review_attention_message)
+            {
+                current.attention =
+                    Some("GitHub PR head changed; review the latest commits".into());
             }
             if current != before {
                 current.revision += 1;
@@ -523,12 +609,6 @@ impl AppServer {
             }
             Ok(())
         })?;
-        if newly_merged {
-            self.sync_merged_target(&card, Some(&next.base_branch));
-        }
-        if next.merged {
-            let _ = self.try_auto_archive_resolved(&card.id);
-        }
         if ci_event_emitted || activity_emitted {
             self.wake_runtime();
             self.request_scripts();
@@ -538,10 +618,147 @@ impl AppServer {
         Ok(serde_json::to_value(next)?)
     }
 
+    pub(crate) fn github_pr_checks_fast_refresh(&self, card_id: &str) -> Result<()> {
+        let card: Card = self.store.lock().unwrap().db().get(card_id)?;
+        if !card.active() || card.resolved() {
+            return Ok(());
+        }
+        let account_generation = self.github.generation();
+        let client = self.github_client()?.refreshing();
+        let (repository, repository_id, pr_number, pr_url, head_sha) =
+            if let Some(pr) = &card.pull_request {
+                if pr.state != "open" || pr.merged || pr.number == 0 {
+                    return Ok(());
+                }
+                let cached_pr = client
+                    .cached::<Value>(&format!("/repos/{}/pulls/{}", pr.repository, pr.number));
+                if cached_pr
+                    .as_ref()
+                    .is_some_and(|p| p["merged"] == true || p["state"].as_str() != Some("open"))
+                {
+                    return Ok(());
+                }
+                let head_sha = cached_pr
+                    .as_ref()
+                    .and_then(|p| p["head"]["sha"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| pr.head.clone());
+                if head_sha.is_empty() {
+                    return Ok(());
+                }
+                (
+                    pr.repository.clone(),
+                    pr.repository_id,
+                    pr.number,
+                    pr.url.clone(),
+                    head_sha,
+                )
+            } else if card.is_github_pr()
+                && let Some(source) = card.github_issue()
+            {
+                let Some(cached_pr) = client.cached::<Value>(&format!(
+                    "/repos/{}/pulls/{}",
+                    source.repository, source.number
+                )) else {
+                    return Ok(());
+                };
+                if cached_pr["merged"] == true || cached_pr["state"].as_str() != Some("open") {
+                    return Ok(());
+                }
+                let Some(head_sha) = cached_pr["head"]["sha"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return Ok(());
+                };
+                let pr_url = cached_pr["html_url"]
+                    .as_str()
+                    .unwrap_or(&source.url)
+                    .to_owned();
+                (
+                    source.repository.clone(),
+                    source.repository_id,
+                    source.number,
+                    pr_url,
+                    head_sha,
+                )
+            } else {
+                return Ok(());
+            };
+        let checks_summary = fetch_pr_checks_summary(&client, &repository, &pr_url, &head_sha)?;
+        let summary_path = format!("/repos/{repository}/pulls/{pr_number}/canban-summary");
+        let existing_reviews = client
+            .cached::<Value>(&summary_path)
+            .and_then(|v| v["reviews"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        client.seed(
+            &summary_path,
+            json!({
+                "checks": checks_summary.state,
+                "checks_summary": checks_summary,
+                "reviews": existing_reviews,
+            }),
+        );
+        let mut ci_event_emitted = false;
+        self.store.lock().unwrap().write(|db| {
+            ensure!(
+                self.github.generation() == account_generation,
+                "GitHub account changed; discarded stale PR check refresh"
+            );
+            let mut current: Card = db.get(&card.id)?;
+            let before = current.clone();
+            let now_ms = self.now_ms();
+            ci_event_emitted = record_pr_ci_observation(
+                db,
+                &mut current,
+                &repository,
+                repository_id,
+                pr_number,
+                &pr_url,
+                true,
+                false,
+                &checks_summary,
+                false,
+                now_ms,
+            )?;
+            if current != before {
+                current.revision += 1;
+                db.save(&current)?;
+            }
+            if ci_event_emitted {
+                crate::events::pump_at_with_prune_state(
+                    db,
+                    &self.config(),
+                    self.now_ms(),
+                    Some(&self.last_cardless_prune_at),
+                )?;
+            }
+            Ok(())
+        })?;
+        if ci_event_emitted {
+            self.wake_runtime();
+            self.request_scripts();
+            self.emit("application", Some(card.id.clone()));
+        }
+        self.emit("github", Some(card.id));
+        Ok(())
+    }
+
     pub(crate) fn refresh_external_pr_checks(
         &self,
         card: &Card,
         baseline_if_unseen: bool,
+    ) -> Result<Value> {
+        self.refresh_external_pr_checks_with_mode(card, baseline_if_unseen, false)
+    }
+
+    fn refresh_external_pr_checks_with_mode(
+        &self,
+        card: &Card,
+        baseline_if_unseen: bool,
+        manual: bool,
     ) -> Result<Value> {
         let source = card
             .github_issue()
@@ -549,18 +766,18 @@ impl AppServer {
             .context("Card is not an external GitHub PR")?;
         let account_generation = self.github.generation();
         let client = self.github_client()?.refreshing();
-        ensure!(
-            client.repo(&source.repository)?.id == source.repository_id,
-            "GitHub repository identity changed"
-        );
-        let remote: Value = client.get(&format!(
+        verify_repo_id(
+            &client,
+            &source.repository,
+            source.repository_id,
+            "GitHub repository identity changed",
+        )?;
+        let pr_response = client.response(&format!(
             "/repos/{}/pulls/{}",
             source.repository, source.number
         ))?;
-        client.seed(
-            &format!("/repos/{}/pulls/{}", source.repository, source.number),
-            remote.clone(),
-        );
+        let pr_not_modified = pr_response.not_modified;
+        let remote = pr_response.data;
         let head_sha = remote["head"]["sha"]
             .as_str()
             .context("Invalid PR head")?
@@ -574,34 +791,62 @@ impl AppServer {
         let pr_open = pr_state == "open";
         let pr_merged =
             remote["merged"].as_bool().unwrap_or(false) || remote["merged_at"].is_string();
-        let checks_summary =
-            fetch_pr_checks_summary(&client, &source.repository, &pr_url, &head_sha)?;
-        client.seed(
-            &format!(
-                "/repos/{}/pulls/{}/canban-summary",
-                source.repository, source.number
-            ),
-            json!({
-                "checks": checks_summary.state,
-                "checks_summary": checks_summary,
-                "reviews": "",
-            }),
+        if pr_merged || !pr_open {
+            if pr_merged {
+                let _ = self.reconcile_remote_pr_merge(&source.repository, source.number, &remote);
+            }
+            self.emit("github", Some(card.id.clone()));
+            return Ok(json!({
+                "state": if pr_merged { "merged" } else { "closed" },
+                "head_sha": head_sha,
+            }));
+        }
+        let summary_path = format!(
+            "/repos/{}/pulls/{}/canban-summary",
+            source.repository, source.number
         );
-        let prev_activity_sha = self.previous_pr_activity_sha(source.repository_id, source.number);
-        let activity_payload = fetch_pr_activity(
-            &client,
-            &source.repository,
-            source.number,
-            &head_sha,
-            prev_activity_sha.as_deref(),
-            None,
-        );
-        seed_pr_activity_cache(
-            &client,
-            &source.repository,
-            source.number,
-            &activity_payload,
-        );
+        let cached_summary = client.cached::<Value>(&summary_path);
+        let has_activity_obs =
+            self.has_pr_activity_observation(source.repository_id, source.number);
+        let skip_activity =
+            !manual && pr_not_modified && cached_summary.is_some() && has_activity_obs;
+        let skip_checks = skip_activity
+            && cached_summary
+                .as_ref()
+                .is_some_and(|s| checks_already_settled(s, &head_sha));
+
+        let checks_summary = if skip_checks {
+            cached_summary.as_ref().and_then(|s| {
+                serde_json::from_value::<GitHubPrChecks>(s["checks_summary"].clone()).ok()
+            })
+        } else {
+            let summary = fetch_pr_checks_summary(&client, &source.repository, &pr_url, &head_sha)?;
+            client.seed(
+                &summary_path,
+                json!({
+                    "checks": summary.state,
+                    "checks_summary": summary,
+                    "reviews": "",
+                }),
+            );
+            Some(summary)
+        };
+        let activity_payload = if skip_activity {
+            None
+        } else {
+            let prev_activity_sha =
+                self.previous_pr_activity_sha(source.repository_id, source.number);
+            let payload = fetch_pr_activity(
+                &client,
+                &source.repository,
+                source.number,
+                &head_sha,
+                prev_activity_sha.as_deref(),
+                None,
+            );
+            seed_pr_activity_cache(&client, &source.repository, source.number, &payload);
+            Some(payload)
+        };
         let current_login = if self.github_transport.is_some() {
             self.github.status().login
         } else {
@@ -610,68 +855,92 @@ impl AppServer {
                 .login
                 .or_else(|| self.github_cli.login())
         };
-        if pr_merged {
-            let _ = self.reconcile_remote_pr_merge(&source.repository, source.number, &remote);
-        }
         let mut ci_event_emitted = false;
         let mut activity_emitted = false;
-        self.store.lock().unwrap().write(|db| {
-            ensure!(
-                self.github.generation() == account_generation,
-                "GitHub account changed; discarded stale PR refresh"
-            );
-            let mut current: Card = db.get(&card.id)?;
-            let before = current.clone();
-            let now_ms = self.now_ms();
-            ci_event_emitted = record_pr_ci_observation(
-                db,
-                &mut current,
-                &source.repository,
-                source.repository_id,
-                source.number,
-                &pr_url,
-                pr_open,
-                pr_merged,
-                &checks_summary,
-                baseline_if_unseen,
-                now_ms,
-            )?;
-            activity_emitted = record_pr_activity_updates(
-                db,
-                &mut current,
-                &source.repository,
-                source.repository_id,
-                source.number,
-                &pr_url,
-                &pr_state,
-                pr_draft,
-                pr_merged,
-                &head_sha,
-                &activity_payload,
-                current_login.as_deref(),
-                now_ms,
-            )?;
-            if current != before {
-                current.revision += 1;
-                db.save(&current)?;
-            }
-            if ci_event_emitted || activity_emitted {
-                crate::events::pump_at_with_prune_state(
-                    db,
-                    &self.config(),
-                    self.now_ms(),
-                    Some(&self.last_cardless_prune_at),
-                )?;
-            }
-            Ok(())
-        })?;
+        if !skip_checks || !skip_activity {
+            self.store.lock().unwrap().write(|db| {
+                ensure!(
+                    self.github.generation() == account_generation,
+                    "GitHub account changed; discarded stale PR refresh"
+                );
+                let mut current: Card = db.get(&card.id)?;
+                let before = current.clone();
+                let now_ms = self.now_ms();
+                if !skip_checks && let Some(summary) = checks_summary.as_ref() {
+                    ci_event_emitted = record_pr_ci_observation(
+                        db,
+                        &mut current,
+                        &source.repository,
+                        source.repository_id,
+                        source.number,
+                        &pr_url,
+                        pr_open,
+                        pr_merged,
+                        summary,
+                        baseline_if_unseen,
+                        now_ms,
+                    )?;
+                }
+                if let Some(payload) = activity_payload.as_ref() {
+                    activity_emitted = record_pr_activity_updates(
+                        db,
+                        &mut current,
+                        &source.repository,
+                        source.repository_id,
+                        source.number,
+                        &pr_url,
+                        &pr_state,
+                        pr_draft,
+                        pr_merged,
+                        &head_sha,
+                        payload,
+                        current_login.as_deref(),
+                        now_ms,
+                    )?;
+                }
+                if current != before {
+                    current.revision += 1;
+                    db.save(&current)?;
+                }
+                if ci_event_emitted || activity_emitted {
+                    crate::events::pump_at_with_prune_state(
+                        db,
+                        &self.config(),
+                        self.now_ms(),
+                        Some(&self.last_cardless_prune_at),
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
         if ci_event_emitted || activity_emitted {
             self.wake_runtime();
             self.request_scripts();
             self.emit("application", Some(card.id.clone()));
         }
         self.emit("github", Some(card.id.clone()));
-        Ok(serde_json::to_value(checks_summary)?)
+        Ok(match checks_summary {
+            Some(summary) => serde_json::to_value(summary)?,
+            None => json!({"state": "unchanged", "head_sha": head_sha}),
+        })
+    }
+
+    fn has_pr_activity_observation(&self, repository_id: u64, pr_number: u64) -> bool {
+        let obs_id = format!("pr-activity:{repository_id}:{pr_number}");
+        self.store
+            .lock()
+            .unwrap()
+            .db()
+            .conn
+            .query_row(
+                "SELECT 1 FROM source_observations WHERE id=?1",
+                [&obs_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     fn previous_pr_activity_sha(&self, repository_id: u64, pr_number: u64) -> Option<String> {
@@ -780,10 +1049,6 @@ impl AppServer {
             };
             let full_pr: Value =
                 client.get(&format!("/repos/{}/pulls/{number}", source.repository))?;
-            client.seed(
-                &format!("/repos/{}/pulls/{number}", source.repository),
-                full_pr.clone(),
-            );
             let Some(linked) = integration::pull_requests::build_linked_pr(
                 project,
                 &card,
@@ -903,10 +1168,6 @@ impl AppServer {
             return Ok(false);
         };
         let full_pr: Value = client.get(&format!("/repos/{}/pulls/{number}", source.repository))?;
-        client.seed(
-            &format!("/repos/{}/pulls/{number}", source.repository),
-            full_pr.clone(),
-        );
         let Some(linked) = integration::pull_requests::build_linked_pr(
             &project,
             card,
@@ -1263,6 +1524,27 @@ impl AppServer {
         self.emit("github", Some(strp(&p, "card_id")?.into()));
         Ok(value)
     }
+}
+
+fn verify_repo_id(
+    client: &canban_github::Client,
+    repository: &str,
+    expected_id: u64,
+    err_msg: &str,
+) -> Result<()> {
+    let repo_info: canban_github::models::Repository =
+        match client.cached(&format!("/repos/{repository}")) {
+            Some(info) => info,
+            None => client.repo(repository)?,
+        };
+    ensure!(repo_info.id == expected_id, "{err_msg}");
+    Ok(())
+}
+
+fn checks_already_settled(summary: &Value, expected_head: &str) -> bool {
+    let head_matches = summary["checks_summary"]["head_sha"].as_str() == Some(expected_head);
+    let settled = matches!(summary["checks"].as_str(), Some("success" | "failure"));
+    head_matches && settled
 }
 
 pub(crate) fn is_ci_attention_message(msg: &str) -> bool {

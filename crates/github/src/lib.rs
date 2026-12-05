@@ -12,7 +12,11 @@ mod credentials;
 #[cfg(feature = "client")]
 pub mod models;
 #[cfg(feature = "client")]
+pub mod rate_limit;
+#[cfg(feature = "client")]
 pub use client::{Client, HttpRequest, HttpResponse, HttpTransport, remote_repository, segment};
+#[cfg(feature = "client")]
+pub use rate_limit::{RateLimitError, RateLimitSnapshot, RateLimitState};
 
 pub fn repository(value: &str) -> anyhow::Result<String> {
     let parts: Vec<_> = value.trim().split('/').collect();

@@ -149,6 +149,64 @@ fn flush_presence_sync(heartbeat: bool) {
     *last_sent_slot().lock().unwrap_or_else(|e| e.into_inner()) = desired;
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FocusTarget {
+    host_id: String,
+    project_id: Option<String>,
+    focused: bool,
+}
+
+fn is_project_focused_page(page: &str) -> bool {
+    matches!(
+        page,
+        "board"
+            | "card"
+            | "new-card"
+            | "review"
+            | "github-repository"
+            | "overview"
+            | "terminals"
+            | "terminal"
+    )
+}
+
+fn last_focus_slot() -> &'static Mutex<Option<FocusTarget>> {
+    static FOCUS: OnceLock<Mutex<Option<FocusTarget>>> = OnceLock::new();
+    FOCUS.get_or_init(Default::default)
+}
+
+fn send_focus(host_id: &str, project_id: Option<&str>, focused: bool) {
+    if !crate::backend::is_connected() {
+        return;
+    }
+    let payload = json!({
+        "host_id": host_id,
+        "project_id": project_id,
+        "focused": focused,
+    });
+    let _ = crate::routed_call("app.focus", payload, None);
+}
+
+fn flush_focus_sync(next: FocusTarget) {
+    if !crate::backend::is_connected() {
+        return;
+    }
+    let prev = {
+        let mut slot = last_focus_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref() == Some(&next) {
+            return;
+        }
+        slot.replace(next.clone())
+    };
+    if let Some(prev) = prev
+        && prev.host_id != next.host_id
+        && prev.focused
+    {
+        send_focus(&prev.host_id, None, false);
+    }
+    send_focus(&next.host_id, next.project_id.as_deref(), next.focused);
+}
+
 pub fn init(ui: Ui) {
     if !crate::backend::is_connected() {
         return;
@@ -169,6 +227,35 @@ pub fn init(ui: Ui) {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = next;
     });
+    let current_focus = computed(move || {
+        let ready = ui.snapshot_ready.get();
+        let page = ui.page.get();
+        let raw_project = ui.project.get();
+        let pid = raw_project.trim();
+        let active = ready && lifecycle() == Lifecycle::Active;
+        let project_id = (!pid.is_empty()).then(|| pid.to_owned());
+        let host_id = project_id
+            .as_deref()
+            .filter(|_| ready)
+            .map(|id| {
+                ui.snapshot
+                    .with_untracked(|s| s.project_host(id).to_owned())
+            })
+            .unwrap_or_else(|| "local".to_owned());
+        let focused = active && project_id.is_some() && is_project_focused_page(&page);
+        FocusTarget {
+            host_id,
+            project_id,
+            focused,
+        }
+    });
+    effect(move || {
+        let next = current_focus.get();
+        ui.spawn(async move {
+            let _ = blocking(move || flush_focus_sync(next)).await;
+        });
+    });
+
     let current_target = computed(move || {
         if !ui.snapshot_ready.get() || lifecycle() != Lifecycle::Active {
             return [None, None];

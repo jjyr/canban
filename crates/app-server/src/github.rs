@@ -11,10 +11,13 @@ impl AppServer {
             return Ok(canban_github::Client::new("sim-token".into())
                 .with_cache(self.github.cache.clone(), "github.com:sim:bot".into())
                 .with_transport(transport.clone())
+                .with_rate_limit(self.github.rate_limit().clone())
                 .with_clock(self.clock.clone()));
         }
         if self.github.status().state == "connected" {
             Ok(self.github.client()?.with_clock(self.clock.clone()))
+        } else if let Ok(client) = canban_github::Client::from_cli(self.github_cli.clone(), false) {
+            Ok(client.with_clock(self.clock.clone()))
         } else {
             Ok(
                 canban_github::Client::from_cli(self.github_cli.clone(), true)?
@@ -27,6 +30,7 @@ impl AppServer {
             return Ok(canban_github::Client::new("sim-token".into())
                 .with_cache(self.github.cache.clone(), "github.com:sim:bot".into())
                 .with_transport(transport.clone())
+                .with_rate_limit(self.github.rate_limit().clone())
                 .with_clock(self.clock.clone()));
         }
         if self.github.status().state == "connected" {
@@ -37,6 +41,59 @@ impl AppServer {
                     .with_clock(self.clock.clone()),
             )
         }
+    }
+    pub fn has_active_clients(&self) -> bool {
+        self.push_tx.receiver_count() > 0
+    }
+    pub fn active_focus(&self) -> Option<(String, bool)> {
+        if !self.has_active_clients() {
+            return None;
+        }
+        self.focused_project
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(pid, focused, _)| (pid.clone(), *focused))
+    }
+    pub(crate) fn app_focus(&self, p: Value) -> Result<Value> {
+        let focused = p["focused"].as_bool().unwrap_or(false);
+        let project_id = p["project_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let next = project_id.map(|pid| (pid, focused, self.now_ms()));
+        let changed = {
+            let mut slot = self.focused_project.lock().unwrap();
+            let prev_key = slot.as_ref().map(|(p, f, _)| (p.clone(), *f));
+            let next_key = next.as_ref().map(|(p, f, _)| (p.clone(), *f));
+            *slot = next;
+            prev_key != next_key
+        };
+        if changed {
+            self.github_sync_notify.notify_one();
+        }
+        Ok(json!({ "ok": true }))
+    }
+    pub fn github_rate_limit(&self) -> Arc<canban_github::RateLimitState> {
+        self.github.rate_limit().clone()
+    }
+    pub fn github_cli_service(&self) -> &Arc<canban_github::cli::Service> {
+        &self.github_cli
+    }
+    pub fn github_rate_limit_blocked_until(&self, now_ms: u64) -> Option<u64> {
+        let app = self.github.rate_limit().blocked_until_ms(now_ms);
+        let cli = self.github_cli.rate_limit().blocked_until_ms(now_ms);
+        match (app, cli) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+    pub fn github_rate_limit_low_budget(&self, now_ms: u64) -> bool {
+        self.github.rate_limit().is_low_budget(now_ms)
+            || self.github_cli.rate_limit().is_low_budget(now_ms)
     }
     pub(super) fn detect_project_github(
         &self,
@@ -621,12 +678,24 @@ impl AppServer {
             return Ok(());
         }
         let account_generation = self.github.generation();
+        let cached_client = self.github_cached_client().ok();
         let fetched = self
             .github_client()
             .map(|c| c.refreshing())
             .and_then(|client| {
+                let repo_id = cached_client
+                    .as_ref()
+                    .and_then(|c| {
+                        c.cached::<canban_github::models::Repository>(&format!(
+                            "/repos/{}",
+                            source.repository
+                        ))
+                    })
+                    .map(|r| r.id)
+                    .map(Ok)
+                    .unwrap_or_else(|| client.repo(&source.repository).map(|r| r.id))?;
                 ensure!(
-                    client.repo(&source.repository)?.id == source.repository_id,
+                    repo_id == source.repository_id,
                     "Repository identity changed; reconnect source"
                 );
                 integration::fetch(&client, project, &cards, &cache)
@@ -751,9 +820,10 @@ impl AppServer {
             self.poll_repo_issues_and_comments(&source.repository, current_login.as_deref())?;
         }
 
+        let cached_client = self.github_cached_client().ok();
         for card in cards
             .iter()
-            .filter(|c| c.project_id == project.id && c.active())
+            .filter(|c| c.project_id == project.id && c.active() && !c.resolved())
         {
             let Some(source) = card.github_issue() else {
                 continue;
@@ -768,29 +838,61 @@ impl AppServer {
                 },
                 source.number
             );
-            self.github_read(&overview, true, false)?;
-            let mut sections = vec![format!(
-                "/repos/{}/issues/{}/comments",
-                source.repository, source.number
-            )];
-            if card.is_github_pr() {
-                sections.push(format!(
-                    "/repos/{}/pulls/{}/reviews",
-                    source.repository, source.number
-                ));
-                sections.push(format!(
-                    "/repos/{}/pulls/{}/comments",
-                    source.repository, source.number
-                ));
+            if card.is_github_pr()
+                && cached_client.as_ref().is_some_and(|client| {
+                    client
+                        .cached::<Value>(&overview)
+                        .is_some_and(|p| p["merged"] == true || p["state"].as_str() != Some("open"))
+                })
+            {
+                continue;
             }
-            let overview_value = self.github_read(&overview, false, false)?.data;
+            let overview_resp = self.github_read(&overview, true, false)?;
+            let overview_value = overview_resp.data;
+            if card.is_github_pr()
+                && (overview_value["merged"] == true
+                    || overview_value["state"].as_str() != Some("open"))
+            {
+                continue;
+            }
+            let mut sections = Vec::new();
+            if !overview_resp.not_modified {
+                sections.push(format!(
+                    "/repos/{}/issues/{}/comments",
+                    source.repository, source.number
+                ));
+                if card.is_github_pr() {
+                    sections.push(format!(
+                        "/repos/{}/pulls/{}/reviews",
+                        source.repository, source.number
+                    ));
+                    sections.push(format!(
+                        "/repos/{}/pulls/{}/comments",
+                        source.repository, source.number
+                    ));
+                }
+            }
             if card.is_github_pr()
                 && let Some(sha) = overview_value["head"]["sha"].as_str()
             {
-                sections.push(format!(
-                    "/repos/{}/commits/{sha}/check-runs",
-                    source.repository
-                ));
+                let checks_settled = overview_resp.not_modified
+                    && cached_client.as_ref().is_some_and(|client| {
+                        client
+                            .cached::<Value>(&format!(
+                                "/repos/{}/pulls/{}/canban-summary",
+                                source.repository, source.number
+                            ))
+                            .is_some_and(|s| {
+                                s["checks_summary"]["head_sha"].as_str() == Some(sha)
+                                    && matches!(s["checks"].as_str(), Some("success" | "failure"))
+                            })
+                    });
+                if !checks_settled {
+                    sections.push(format!(
+                        "/repos/{}/commits/{sha}/check-runs",
+                        source.repository
+                    ));
+                }
             }
             for root in sections {
                 let section = if root.contains("/check-runs") {

@@ -140,6 +140,12 @@ pub struct InvariantOracle {
     pub shadow_ui_hosts: BTreeMap<String, (Vec<HostSummary>, BTreeMap<String, u64>)>,
     /// Total real acknowledged write receipts fed into `shadow_ui_writes`.
     pub shadow_ui_receipt_count: u64,
+    /// Observed `(blocked_until_ms, host_request_count)` per server host while GitHub
+    /// `RateLimitState` is actively backing off, verifying zero requests during backoff.
+    pub gh_blocked_baseline: BTreeMap<String, (u64, u64)>,
+    /// Observed `(repo, pr_number) -> baseline reviews+comments request count` after a PR
+    /// is observed closed, verifying closed PRs are never repeatedly polled for reviews/comments.
+    pub gh_closed_pr_baselines: BTreeMap<(String, u64), u64>,
 }
 
 impl InvariantOracle {
@@ -1128,8 +1134,101 @@ impl InvariantOracle {
         Ok(())
     }
 
+    /// Snapshots the baseline PR + `reviews` + `comments` request count for a closed PR so
+    /// `check_github_polling_invariants` can assert zero repeated background polling.
+    pub fn record_closed_pr(&mut self, world: &SimWorld, repo: &str, number: u64) {
+        let stats = world.github.stats();
+        let baseline = stats.requests_for_path(&format!("/repos/{repo}/pulls/{number}"))
+            + stats.requests_for_path(&format!("/repos/{repo}/pulls/{number}/reviews"))
+            + stats.requests_for_path(&format!("/repos/{repo}/issues/{number}/comments"))
+            + stats.requests_for_path(&format!("/repos/{repo}/pulls/{number}/comments"));
+        self.gh_closed_pr_baselines
+            .insert((repo.to_owned(), number), baseline);
+    }
+
+    /// Universal GitHub polling efficiency & rate-limit backoff oracle:
+    /// 1. Zero GitHub requests from a host while its `RateLimitState` is actively backing off.
+    /// 2. Bounded non-304 and total GitHub requests per simulated minute (catches tight-loop overruns).
+    /// 3. Zero repeated `/pulls/{n}` / `reviews` / `comments` polling on tracked closed PRs.
+    pub fn check_github_polling_invariants(&mut self, world: &SimWorld) -> Result<()> {
+        world.hit("oracle.github_polling_checked");
+        let stats = world.github.stats();
+
+        // 1. Rate-limit backoff invariant.
+        for (host_name, handle) in &world.servers {
+            let Some(server) = handle.server() else {
+                self.gh_blocked_baseline.remove(host_name);
+                continue;
+            };
+            let now_ms = server.now_ms();
+            if let Some(until) = server.github_rate_limit_blocked_until(now_ms) {
+                let cur_reqs = stats.requests_for_host(host_name);
+                if let Some(&(prev_until, prev_reqs)) = self.gh_blocked_baseline.get(host_name) {
+                    if cur_reqs < prev_reqs {
+                        // `reset_stats()` was called; re-anchor baseline cleanly.
+                        self.gh_blocked_baseline
+                            .insert(host_name.clone(), (until, cur_reqs));
+                    } else if now_ms < prev_until {
+                        // Still inside the previously observed backoff window: ZERO requests allowed,
+                        // even if `until` would have been extended by another 429/403!
+                        ensure!(
+                            cur_reqs == prev_reqs,
+                            "[{host_name}] GITHUB RATE-LIMIT BACKOFF VIOLATION: sent {} request(s) while blocked (now_ms={now_ms} < prev_until={prev_until}, cur_until={until})",
+                            cur_reqs - prev_reqs
+                        );
+                        if until > prev_until {
+                            self.gh_blocked_baseline
+                                .insert(host_name.clone(), (until, cur_reqs));
+                        }
+                    } else {
+                        self.gh_blocked_baseline
+                            .insert(host_name.clone(), (until, cur_reqs));
+                    }
+                } else {
+                    self.gh_blocked_baseline
+                        .insert(host_name.clone(), (until, cur_reqs));
+                }
+            } else {
+                self.gh_blocked_baseline.remove(host_name);
+            }
+        }
+
+        // 2. Request budget / efficiency invariant (catches both non-304 and 304 tight-loop storms).
+        let elapsed_mins = world.elapsed_ms() / 60_000;
+        let non_304 = stats.non_304_requests();
+        let max_non_304 = 150_u64.saturating_add(elapsed_mins.saturating_mul(30));
+        ensure!(
+            non_304 <= max_non_304,
+            "GITHUB REQUEST BUDGET VIOLATION: non-304 requests ({non_304}) exceeded budget ({max_non_304}) over {elapsed_mins} simulated min(s): {:?}",
+            stats.requests_by_prefix
+        );
+        let max_total = 350_u64.saturating_add(elapsed_mins.saturating_mul(30));
+        ensure!(
+            stats.total_requests <= max_total,
+            "GITHUB TOTAL REQUEST BUDGET VIOLATION: total requests ({}) exceeded budget ({max_total}) over {elapsed_mins} simulated min(s): {:?}",
+            stats.total_requests,
+            stats.requests_by_prefix
+        );
+
+        // 3. Closed-PR polling invariant (PR endpoint + reviews/comments).
+        for ((repo, number), &baseline) in &self.gh_closed_pr_baselines {
+            let cur = stats.requests_for_path(&format!("/repos/{repo}/pulls/{number}"))
+                + stats.requests_for_path(&format!("/repos/{repo}/pulls/{number}/reviews"))
+                + stats.requests_for_path(&format!("/repos/{repo}/issues/{number}/comments"))
+                + stats.requests_for_path(&format!("/repos/{repo}/pulls/{number}/comments"));
+            ensure!(
+                cur <= baseline,
+                "CLOSED PR POLLING VIOLATION: closed PR {repo}#{number} fetched {} extra PR/reviews/comments request(s) after closure (baseline={baseline}, cur={cur})",
+                cur - baseline
+            );
+        }
+
+        Ok(())
+    }
+
     /// Runs invariants that MUST hold at every step (even mid-partition or mid-chaos).
     pub fn check_step_invariants(&mut self, world: &SimWorld) -> Result<()> {
+        self.check_github_polling_invariants(world)?;
         self.check_server_monotonicity_and_notifications(world)?;
         self.check_no_plaintext_secrets_in_outbox(world)?;
         self.check_client_merged_view_invariants(world)?;

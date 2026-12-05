@@ -16,6 +16,29 @@ pub struct GitHubStats {
     pub responses_304: u64,
     pub responses_error: u64,
     pub requests_by_prefix: BTreeMap<String, u64>,
+    pub requests_by_host: BTreeMap<String, u64>,
+}
+
+impl GitHubStats {
+    pub fn requests_for_path(&self, path: &str) -> u64 {
+        self.requests_by_prefix.get(path).copied().unwrap_or(0)
+    }
+
+    pub fn requests_for_host(&self, host_id: &str) -> u64 {
+        self.requests_by_host.get(host_id).copied().unwrap_or(0)
+    }
+
+    pub fn requests_matching(&self, needle: &str) -> u64 {
+        self.requests_by_prefix
+            .iter()
+            .filter(|(k, _)| k.contains(needle))
+            .map(|(_, &v)| v)
+            .sum()
+    }
+
+    pub fn non_304_requests(&self) -> u64 {
+        self.total_requests.saturating_sub(self.responses_304)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -156,14 +179,20 @@ struct HostFaultState {
     rate_limit_reset_secs: u64,
 }
 
+type RequestHook = Arc<dyn Fn() + Send + Sync>;
+
 struct State {
     login: String,
+    user_version: u64,
     repos: BTreeMap<String, RepoState>,
     notifications: Vec<Value>,
+    notifications_version: u64,
     stats: GitHubStats,
     injected_faults: VecDeque<GitHubFault>,
     /// One-shot faults matched by `(HTTP method, path substring)`.
     targeted_faults: Vec<(String, String, GitHubFault)>,
+    /// One-shot callbacks fired when a request path contains the given substring.
+    on_request_hooks: Vec<(String, RequestHook)>,
     rate_limit_remaining: Option<u64>,
     rate_limit_reset_secs: u64,
     /// One-shot stale responses keyed by path substring.
@@ -241,11 +270,14 @@ impl SimGitHub {
             clock,
             state: Mutex::new(State {
                 login: "bot".into(),
+                user_version: 1,
                 repos: BTreeMap::new(),
                 notifications: Vec::new(),
+                notifications_version: 1,
                 stats: GitHubStats::default(),
                 injected_faults: VecDeque::new(),
                 targeted_faults: Vec::new(),
+                on_request_hooks: Vec::new(),
                 rate_limit_remaining: None,
                 rate_limit_reset_secs: 1_700_003_600,
                 stale_overrides: BTreeMap::new(),
@@ -271,7 +303,9 @@ impl SimGitHub {
 
     /// Updates the simulated authenticated GitHub login (default: `"bot"`).
     pub fn set_login(&self, login: impl Into<String>) {
-        self.state.lock().unwrap().login = login.into();
+        let mut st = self.state.lock().unwrap();
+        st.login = login.into();
+        st.user_version += 1;
     }
 
     pub fn add_repo(
@@ -371,7 +405,68 @@ impl SimGitHub {
     }
 
     pub fn set_notifications(&self, notifications: Vec<Value>) {
-        self.state.lock().unwrap().notifications = notifications;
+        let mut st = self.state.lock().unwrap();
+        st.notifications = notifications;
+        st.notifications_version += 1;
+    }
+
+    pub fn push_notification(&self, notification: Value) {
+        let mut st = self.state.lock().unwrap();
+        st.notifications.insert(0, notification);
+        st.notifications_version += 1;
+    }
+
+    pub fn push_pr_notification(
+        &self,
+        id: impl Into<String>,
+        repo: &str,
+        number: u64,
+        title: impl Into<String>,
+        updated_at: impl Into<String>,
+    ) {
+        self.push_notification(json!({
+            "id": id.into(),
+            "unread": true,
+            "updated_at": updated_at.into(),
+            "repository": { "full_name": repo },
+            "subject": {
+                "type": "PullRequest",
+                "title": title.into(),
+                "url": format!("https://api.github.com/repos/{repo}/pulls/{number}"),
+            }
+        }));
+    }
+
+    /// Closes an existing open PR without merging it (`state = "closed"`, `merged = false`).
+    pub fn close_pr_unmerged(&self, repo: &str, number: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(r) = st.repos.get_mut(repo) else {
+            return false;
+        };
+        let next_ver = r.version + 1;
+        let Some(pr) = r.issues.get_mut(&number).filter(|i| i.is_pr) else {
+            return false;
+        };
+        pr.merged = false;
+        pr.state = "closed".into();
+        pr.updated_at = format!("2026-06-01T03:{:02}:00Z", next_ver % 60);
+        let pr_key = format!("pr:{number}");
+        let issue_key = format!("issue:{number}");
+        r.bump_resource(&["pulls", &pr_key, "issues", &issue_key]);
+        true
+    }
+
+    /// Registers a one-shot deterministic hook fired when a request path contains `path_contains`.
+    pub fn set_on_request_once(
+        &self,
+        path_contains: impl Into<String>,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .on_request_hooks
+            .push((path_contains.into(), hook));
     }
 
     pub fn set_pr_files(&self, repo: &str, number: u64, files: Vec<Value>) {
@@ -654,6 +749,7 @@ impl SimGitHub {
         let mut st = self.state.lock().unwrap();
         st.injected_faults.clear();
         st.targeted_faults.clear();
+        st.on_request_hooks.clear();
         st.rate_limit_remaining = None;
         st.stale_overrides.clear();
         st.read_after_write_lag = 0;
@@ -1040,8 +1136,21 @@ impl SimGitHub {
 
     fn send_for_host(&self, host_id: Option<&str>, req: HttpRequest) -> Result<HttpResponse> {
         crate::trace::record_coverage_hit("github.request");
+        let matched_hook = {
+            let mut st = self.state.lock().unwrap();
+            st.on_request_hooks
+                .iter()
+                .position(|(pat, _)| req.path.contains(pat.as_str()))
+                .map(|pos| st.on_request_hooks.remove(pos).1)
+        };
+        if let Some(hook) = matched_hook {
+            hook();
+        }
         let mut st = self.state.lock().unwrap();
         st.stats.total_requests += 1;
+        if let Some(hid) = host_id {
+            *st.stats.requests_by_host.entry(hid.to_owned()).or_default() += 1;
+        }
         let base_path = Self::path_without_query(&req.path).to_owned();
         *st.stats
             .requests_by_prefix
@@ -1049,6 +1158,7 @@ impl SimGitHub {
             .or_default() += 1;
 
         let now_secs = self.clock.as_ref().map(|c| c.now_ms() / 1000);
+        let mut budget_headers: Vec<(String, String)> = Vec::new();
 
         // 1. Per-host offline / fault / rate-limit budget checks.
         if let Some(hid) = host_id
@@ -1078,7 +1188,13 @@ impl SimGitHub {
                         },
                     );
                 } else {
-                    hf.rate_limit_remaining = Some(rem - 1);
+                    let next_rem = rem - 1;
+                    hf.rate_limit_remaining = Some(next_rem);
+                    budget_headers.push(("x-ratelimit-remaining".into(), next_rem.to_string()));
+                    budget_headers.push((
+                        "x-ratelimit-reset".into(),
+                        hf.rate_limit_reset_secs.to_string(),
+                    ));
                 }
             }
         }
@@ -1106,9 +1222,23 @@ impl SimGitHub {
                     },
                 );
             } else {
-                st.rate_limit_remaining = Some(rem - 1);
+                let next_rem = rem - 1;
+                st.rate_limit_remaining = Some(next_rem);
+                if budget_headers.is_empty() {
+                    budget_headers.push(("x-ratelimit-remaining".into(), next_rem.to_string()));
+                    budget_headers.push((
+                        "x-ratelimit-reset".into(),
+                        st.rate_limit_reset_secs.to_string(),
+                    ));
+                }
             }
         }
+
+        let if_none_match_header = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+            .map(|(_, v)| v.as_str());
 
         // 3. One-shot stale response overrides (GET only).
         if req.method == "GET"
@@ -1132,21 +1262,51 @@ impl SimGitHub {
 
         // 4. Non-repo endpoints.
         if req.method == "GET" && base_path == "/user" {
-            st.stats.responses_200 += 1;
             let login = st.login.clone();
+            let etag = format!("\"user:{login}:v{}\"", st.user_version);
+            if if_none_match_header == Some(etag.as_str()) {
+                st.stats.responses_304 += 1;
+                crate::trace::record_coverage_hit("github.304");
+                let mut headers = vec![("etag".into(), etag)];
+                headers.extend(budget_headers);
+                return Ok(HttpResponse {
+                    status: 304,
+                    headers,
+                    body: Vec::new(),
+                });
+            }
+            st.stats.responses_200 += 1;
+            let mut headers = vec![("etag".into(), etag)];
+            headers.extend(budget_headers);
             return Ok(HttpResponse {
                 status: 200,
-                headers: vec![("etag".into(), format!("\"user:{login}\""))],
+                headers,
                 body: serde_json::to_vec(&Self::user_json(&login))?,
             });
         }
         if req.method == "GET" && base_path == "/notifications" {
+            let etag = format!(
+                "\"notifications:v{}:{}\"",
+                st.notifications_version, req.path
+            );
+            if if_none_match_header == Some(etag.as_str()) {
+                st.stats.responses_304 += 1;
+                crate::trace::record_coverage_hit("github.304");
+                let mut headers = vec![("etag".into(), etag)];
+                headers.extend(budget_headers);
+                return Ok(HttpResponse {
+                    status: 304,
+                    headers,
+                    body: Vec::new(),
+                });
+            }
             let (payload, link) = Self::paginate(st.notifications.clone(), &base_path, &query);
             st.stats.responses_200 += 1;
-            let mut headers = vec![("etag".into(), "\"notifications:v1\"".into())];
+            let mut headers = vec![("etag".into(), etag)];
             if let Some(l) = link {
                 headers.push(("link".into(), l));
             }
+            headers.extend(budget_headers);
             return Ok(HttpResponse {
                 status: 200,
                 headers,
@@ -1304,12 +1464,14 @@ impl SimGitHub {
         {
             st.stats.responses_304 += 1;
             crate::trace::record_coverage_hit("github.304");
+            let mut headers = vec![
+                ("etag".into(), etag),
+                ("last-modified".into(), last_modified),
+            ];
+            headers.extend(budget_headers);
             return Ok(HttpResponse {
                 status: 304,
-                headers: vec![
-                    ("etag".into(), etag),
-                    ("last-modified".into(), last_modified),
-                ],
+                headers,
                 body: Vec::new(),
             });
         }
@@ -1552,6 +1714,7 @@ impl SimGitHub {
         if let Some(l) = link {
             headers.push(("link".into(), l));
         }
+        headers.extend(budget_headers);
         Ok(HttpResponse {
             status: 200,
             headers,

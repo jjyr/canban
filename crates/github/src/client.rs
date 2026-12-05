@@ -51,6 +51,7 @@ pub struct Client {
     cli: Option<(std::sync::Arc<crate::cli::Service>, u64, u64)>,
     transport: Option<Arc<dyn HttpTransport>>,
     clock: Arc<dyn Clock>,
+    rate_limit: Arc<crate::RateLimitState>,
 }
 pub use crate::repository;
 pub fn segment(value: &str) -> String {
@@ -141,6 +142,7 @@ impl Client {
             cli: None,
             transport: None,
             clock: system_clock(),
+            rate_limit: crate::RateLimitState::new(),
         }
     }
     pub fn with_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
@@ -150,6 +152,13 @@ impl Client {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+    pub fn with_rate_limit(mut self, rate_limit: Arc<crate::RateLimitState>) -> Self {
+        self.rate_limit = rate_limit;
+        self
+    }
+    pub fn rate_limit(&self) -> &Arc<crate::RateLimitState> {
+        &self.rate_limit
     }
     pub fn from_cli(service: std::sync::Arc<crate::cli::Service>, validate: bool) -> Result<Self> {
         let user = if validate {
@@ -161,7 +170,10 @@ impl Client {
         };
         let generation = service.cache.generation();
         let clock = service.clock().clone();
-        let mut client = Self::new(SecretString::from("gh-owned-credential")).with_clock(clock);
+        let rate_limit = service.rate_limit().clone();
+        let mut client = Self::new(SecretString::from("gh-owned-credential"))
+            .with_clock(clock)
+            .with_rate_limit(rate_limit);
         client.cli = Some((service, user.id, generation));
         Ok(client)
     }
@@ -173,20 +185,28 @@ impl Client {
     pub fn seed(&self, path: &str, data: Value) {
         if let Some((cli, user, generation)) = &self.cli {
             if cli.identity().is_some_and(|u| u.id == *user) {
+                let path_key = format!("github.com:gh:{user}:{path}");
+                let gate = cli.cache.gate(&path_key);
+                let _guard = gate.lock().unwrap();
+                let old = cli.cache.get(&path_key);
                 let now = self.clock.now_ms();
+                let preserved_fetched_at = old
+                    .as_ref()
+                    .map(|o| o.fetched_at)
+                    .filter(|&ts| ts == u64::MAX)
+                    .unwrap_or(0);
                 let value = crate::cache::Response {
                     data,
                     link: None,
-                    etag: None,
-                    modified: None,
-                    poll_interval: None,
+                    etag: old.as_ref().and_then(|o| o.etag.clone()),
+                    modified: old.as_ref().and_then(|o| o.modified.clone()),
+                    poll_interval: old.as_ref().and_then(|o| o.poll_interval),
                     validated_at: now,
-                    fetched_at: 0,
+                    fetched_at: preserved_fetched_at,
                     cached: false,
+                    not_modified: false,
                 };
-                let _ = cli
-                    .cache
-                    .put(&format!("github.com:gh:{user}:{path}"), &value, *generation);
+                let _ = cli.cache.put(&path_key, &value, *generation);
             }
             return;
         }
@@ -194,7 +214,8 @@ impl Client {
             let path_key = format!("{scope}:{path}");
             let gate = cache.gate(&path_key);
             let _guard = gate.lock().unwrap();
-            if cache.get(&path_key).is_some_and(|old| {
+            let old = cache.get(&path_key);
+            if old.as_ref().is_some_and(|old| {
                 old.data["updated_at"]
                     .as_str()
                     .zip(data["updated_at"].as_str())
@@ -203,22 +224,23 @@ impl Client {
                 return;
             }
             let now = self.clock.now_ms();
-            let preserved_fetched_at = cache
-                .get(&path_key)
+            let preserved_fetched_at = old
+                .as_ref()
                 .map(|old| old.fetched_at)
                 .filter(|&ts| ts == u64::MAX)
                 .unwrap_or(0);
             let value = crate::cache::Response {
                 data,
                 link: None,
-                etag: None,
-                modified: None,
-                poll_interval: None,
+                etag: old.as_ref().and_then(|o| o.etag.clone()),
+                modified: old.as_ref().and_then(|o| o.modified.clone()),
+                poll_interval: old.as_ref().and_then(|o| o.poll_interval),
                 validated_at: now,
                 fetched_at: preserved_fetched_at,
                 cached: false,
+                not_modified: false,
             };
-            let _ = cache.put(&format!("{scope}:{path}"), &value, self.cache_generation);
+            let _ = cache.put(&path_key, &value, self.cache_generation);
         }
     }
     pub fn cached_response(&self, path: &str) -> Option<crate::cache::Response> {
@@ -309,6 +331,7 @@ impl Client {
             .map(|(cache, _)| cache.next_fetch_seq())
             .unwrap_or(0);
         let fetched_at = self.clock.now_ms();
+        self.rate_limit.check_blocked(fetched_at)?;
         let generation = self
             .cache
             .as_ref()
@@ -340,17 +363,34 @@ impl Client {
                 body: None,
             })?;
             let status = response.status;
-            if (status == 401
-                || (status == 403 && response.header("x-ratelimit-remaining") != Some("0")))
+            let now_ms = self.clock.now_ms();
+            let remaining = response
+                .header("x-ratelimit-remaining")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let reset = response
+                .header("x-ratelimit-reset")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let retry_after =
+                crate::rate_limit::parse_retry_after_secs(response.header("retry-after"));
+            self.rate_limit
+                .record_response(status, remaining, reset, retry_after, now_ms);
+            if (status == 401 || (status == 403 && remaining != Some(0) && retry_after.is_none()))
                 && let Some((cache, _)) = &self.cache
             {
                 let _ = cache.clear();
             }
             if status == 304 {
                 let mut old = old.context("GitHub returned 304 without a cached response")?;
-                old.validated_at = self.clock.now_ms();
+                old.validated_at = now_ms;
                 old.fetched_at = fetched_at;
                 old.cached = false;
+                old.not_modified = true;
+                if let Some(poll) = response
+                    .header("x-poll-interval")
+                    .and_then(|v| v.parse().ok())
+                {
+                    old.poll_interval = Some(poll);
+                }
                 old
             } else {
                 if !(200..300).contains(&status) {
@@ -368,9 +408,10 @@ impl Client {
                     poll_interval: response
                         .header("x-poll-interval")
                         .and_then(|v| v.parse().ok()),
-                    validated_at: self.clock.now_ms(),
+                    validated_at: now_ms,
                     fetched_at,
                     cached: false,
+                    not_modified: false,
                 }
             }
         } else {
@@ -389,17 +430,6 @@ impl Client {
             }
             let mut response = request.call()?;
             let status = response.status().as_u16();
-            if (status == 401
-                || (status == 403
-                    && response
-                        .headers()
-                        .get("x-ratelimit-remaining")
-                        .and_then(|v| v.to_str().ok())
-                        != Some("0")))
-                && let Some((cache, _)) = &self.cache
-            {
-                let _ = cache.clear();
-            }
             let header = |name: &str| {
                 response
                     .headers()
@@ -407,11 +437,27 @@ impl Client {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned)
             };
+            let now_ms = self.clock.now_ms();
+            let remaining = header("x-ratelimit-remaining").and_then(|v| v.parse::<u64>().ok());
+            let reset = header("x-ratelimit-reset").and_then(|v| v.parse::<u64>().ok());
+            let retry_after =
+                crate::rate_limit::parse_retry_after_secs(header("retry-after").as_deref());
+            self.rate_limit
+                .record_response(status, remaining, reset, retry_after, now_ms);
+            if (status == 401 || (status == 403 && remaining != Some(0) && retry_after.is_none()))
+                && let Some((cache, _)) = &self.cache
+            {
+                let _ = cache.clear();
+            }
             if status == 304 {
                 let mut old = old.context("GitHub returned 304 without a cached response")?;
-                old.validated_at = self.clock.now_ms();
+                old.validated_at = now_ms;
                 old.fetched_at = fetched_at;
                 old.cached = false;
+                old.not_modified = true;
+                if let Some(poll) = header("x-poll-interval").and_then(|v| v.parse().ok()) {
+                    old.poll_interval = Some(poll);
+                }
                 old
             } else {
                 if !(200..300).contains(&status) {
@@ -437,9 +483,10 @@ impl Client {
                     etag,
                     modified,
                     poll_interval,
-                    validated_at: self.clock.now_ms(),
+                    validated_at: now_ms,
                     fetched_at,
                     cached: false,
+                    not_modified: false,
                 }
             }
         };
@@ -457,7 +504,7 @@ impl Client {
     pub fn write(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
         if let Some((cli, user, _)) = &self.cli {
             ensure!(
-                cli.identify()?.id == *user,
+                cli.identity().is_some_and(|u| u.id == *user),
                 "GitHub CLI account changed; review the action again"
             );
             return cli.write(method, path, body);
@@ -491,6 +538,21 @@ impl Client {
                 ],
                 body: (method != "DELETE").then(|| body.clone()),
             })?;
+            let remaining = response
+                .header("x-ratelimit-remaining")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let reset = response
+                .header("x-ratelimit-reset")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let retry_after =
+                crate::rate_limit::parse_retry_after_secs(response.header("retry-after"));
+            self.rate_limit.record_response(
+                response.status,
+                remaining,
+                reset,
+                retry_after,
+                self.clock.now_ms(),
+            );
             if !(200..300).contains(&response.status) {
                 return Err(crate::HttpError(response.status).into());
             }
@@ -544,6 +606,27 @@ impl Client {
                 .call()?,
             _ => anyhow::bail!("Unsupported GitHub write"),
         };
+        let status = response.status().as_u16();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let retry_after = crate::rate_limit::parse_retry_after_secs(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+        );
+        self.rate_limit.record_response(
+            status,
+            header("x-ratelimit-remaining"),
+            header("x-ratelimit-reset"),
+            retry_after,
+            self.clock.now_ms(),
+        );
         decode(response)
     }
     pub fn pages<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
@@ -697,6 +780,7 @@ mod tests {
                 cli: None,
                 transport: None,
                 clock: system_clock(),
+                rate_limit: crate::RateLimitState::new(),
             },
             worker,
         )
@@ -1089,6 +1173,7 @@ mod cache_tests {
             cli: None,
             transport: None,
             clock: system_clock(),
+            rate_limit: crate::RateLimitState::new(),
         }
         .with_cache(cache.clone(), "account-a".into());
         assert_eq!(
@@ -1123,6 +1208,7 @@ mod cache_tests {
             cli: None,
             transport: None,
             clock: system_clock(),
+            rate_limit: crate::RateLimitState::new(),
         }
         .with_cache(
             crate::cache::Cache::new(dir.path().into()),
@@ -1167,6 +1253,7 @@ mod cache_tests {
             cli: None,
             transport: None,
             clock: system_clock(),
+            rate_limit: crate::RateLimitState::new(),
         }
         .with_cache(crate::cache::Cache::new(dir.path().into()), "a".into());
         let barrier = Arc::new(Barrier::new(8));
@@ -1219,6 +1306,7 @@ mod cache_tests {
             cli: None,
             transport: None,
             clock: system_clock(),
+            rate_limit: crate::RateLimitState::new(),
         };
         let value = client
             .write(
@@ -1381,6 +1469,7 @@ mod cache_tests {
                 validated_at: 1,
                 fetched_at: u64::MAX,
                 cached: false,
+                not_modified: false,
             },
         );
         let pinned = reloaded.clone().refreshing().response(pinned_path).unwrap();
