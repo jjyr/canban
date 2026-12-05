@@ -295,30 +295,29 @@ fn find_start_mode(
     (starts_with_script, None, None, String::new())
 }
 
-fn project_stages(ui: Ui, project_id: &str) -> Vec<(String, String)> {
+fn project_stages(snapshot: &Snapshot, project_id: &str) -> Vec<(String, String)> {
     if is_global_project_id(project_id) {
         return Vec::new();
     }
-    ui.snapshot.with(|s| {
-        s.projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| {
-                p.workflow
-                    .stages
-                    .iter()
-                    .map(|st| (st.id.clone(), st.name.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| {
-                vec![
-                    ("backlog".into(), "Backlog".into()),
-                    ("develop".into(), "Develop".into()),
-                    ("review".into(), "Review".into()),
-                ]
-            })
-    })
+    snapshot
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .map(|p| {
+            p.workflow
+                .stages
+                .iter()
+                .map(|st| (st.id.clone(), st.name.clone()))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                ("backlog".into(), "Backlog".into()),
+                ("develop".into(), "Develop".into()),
+                ("review".into(), "Review".into()),
+            ]
+        })
 }
 
 fn is_live_blocked_run(s: &Snapshot, r: &ScheduledRun) -> bool {
@@ -1342,7 +1341,9 @@ pub fn toggle_schedule_by_id(ui: Ui, schedule_id: &str) {
 pub(crate) fn offline_save_schedules(ui: Ui, project_id: &str) {
     let items = collect_schedules(ui, project_id);
     let now_ms = canban_types::now();
-    let stages = project_stages(ui, project_id);
+    let stages = ui
+        .snapshot
+        .with_untracked(|s| project_stages(s, project_id));
     ui.snapshot.update(|s| {
         s.schedule_states.retain(|st| st.project_id != project_id);
         for item in items {
@@ -1707,6 +1708,15 @@ pub fn render(ui: Ui) -> AnyElement {
             .find(|i| i.matches_selection(&cur))
     });
 
+    let detail_context = computed(move || {
+        selected_item.with(|item| {
+            item.as_ref().map(|item| {
+                ui.snapshot
+                    .with(|snapshot| ScheduleDetailContext::new(snapshot, item))
+            })
+        })
+    });
+
     let selected_dirty = computed(move || selected_item.get().is_some_and(|i| i.dirty));
 
     view()
@@ -1770,9 +1780,10 @@ pub fn render(ui: Ui) -> AnyElement {
                     .flex_row()
                     .child(master_list(ui, filtered_items))
                     .child(dynamic(move || {
-                        if let Some(item) = selected_item.get() {
-                            let stages = project_stages(ui, &item.project_id);
-                            detail_pane(ui, item, stages)
+                        if let (Some(item), Some(context)) =
+                            (selected_item.get(), detail_context.get())
+                        {
+                            detail_pane(ui, item, context)
                         } else {
                             view()
                                 .flex_1()
@@ -2095,35 +2106,72 @@ fn master_list(ui: Ui, items: Memo<Vec<ScheduleItem>>) -> impl IntoElement {
         ))))
 }
 
-fn detail_pane(ui: Ui, item: ScheduleItem, stages: Vec<(String, String)>) -> AnyElement {
+#[derive(Clone, PartialEq)]
+struct ScheduleDetailContext {
+    stages: Vec<(String, String)>,
+    host_offline: bool,
+    host_display: String,
+    active_terminal_id: Option<String>,
+    blocked_run: Option<ScheduledRun>,
+    retry_terminal_id: Option<String>,
+}
+
+impl ScheduleDetailContext {
+    fn new(snapshot: &Snapshot, item: &ScheduleItem) -> Self {
+        let active_terminal_id = snapshot
+            .scheduled_runs
+            .iter()
+            .find(|run| run.schedule_id == item.schedule_id && run.active())
+            .and_then(|run| run.terminal_id.clone());
+        let blocked_run = snapshot
+            .scheduled_runs
+            .iter()
+            .filter(|run| run.schedule_id == item.schedule_id && is_live_blocked_run(snapshot, run))
+            .max_by_key(|run| (run.scheduled_at, run.number))
+            .cloned();
+        let retry_terminal_id = blocked_run
+            .as_ref()
+            .filter(|run| run.creates_card)
+            .and_then(|run| run.terminal_id.as_deref())
+            .and_then(|tid| {
+                snapshot
+                    .terminals
+                    .iter()
+                    .find(|term| term.id == tid)
+                    .and_then(|term| {
+                        let agent = term.agent.as_ref()?;
+                        (agent.connection_state == "replaced"
+                            || matches!(
+                                agent.state.as_str(),
+                                "failed" | "blocked" | "needs_report" | "missing"
+                            ))
+                        .then(|| tid.to_owned())
+                    })
+            });
+
+        Self {
+            stages: project_stages(snapshot, &item.project_id),
+            host_offline: snapshot.is_host_offline(&item.host_id),
+            host_display: snapshot.host_display_name(&item.host_id).to_owned(),
+            active_terminal_id,
+            blocked_run,
+            retry_terminal_id,
+        }
+    }
+}
+
+fn detail_pane(ui: Ui, item: ScheduleItem, context: ScheduleDetailContext) -> AnyElement {
     let filename = item.filename.clone();
     let rule_id = item.rule_id.clone();
     let schedule_id = item.schedule_id.clone();
-    let item_for_toggle = item.clone();
-    let item_for_run = item.clone();
-    let item_for_del = item.clone();
 
     let cron_validation = parse_schedule(item.cron_str(), item.rule.timezone.as_deref());
     let cron_error = cron_validation.as_ref().err().cloned();
     let cron_desc = describe_cron(item.cron_str());
     let next_preview = cron_validation
         .ok()
-        .and_then(|(s, tz)| s.next_after_ms(canban_types::now(), tz))
+        .and_then(|(s, tz)| s.next_after_ms(ui.now_ms(), tz))
         .map(|ts| format_run_ts(ts, item.rule.timezone.as_deref()));
-
-    let active_terminal_id = ui.snapshot.with(|s| {
-        s.scheduled_runs
-            .iter()
-            .find(|r| r.schedule_id == schedule_id && r.active())
-            .and_then(|r| r.terminal_id.clone())
-    });
-    let blocked_run = ui.snapshot.with(|s| {
-        s.scheduled_runs
-            .iter()
-            .filter(|r| r.schedule_id == schedule_id && is_live_blocked_run(s, r))
-            .max_by_key(|r| (r.scheduled_at, r.number))
-            .cloned()
-    });
 
     let runs = computed({
         let sid = schedule_id.clone();
@@ -2175,14 +2223,11 @@ fn detail_pane(ui: Ui, item: ScheduleItem, stages: Vec<(String, String)>) -> Any
                     .child(detail_header_card(
                         ui,
                         &item,
-                        item_for_toggle,
-                        item_for_run,
-                        item_for_del,
-                        active_terminal_id,
+                        &context,
                         &cron_desc,
                         next_preview.as_deref(),
                     ))
-                    .child(if let Some(br) = blocked_run {
+                    .child(if let Some(br) = context.blocked_run {
                         let msg = br
                             .error
                             .clone()
@@ -2191,20 +2236,7 @@ fn detail_pane(ui: Ui, item: ScheduleItem, stages: Vec<(String, String)>) -> Any
                         let mut banner_actions =
                             view().flex_row().flex_wrap().items_center().gap_1p5();
                         if br.creates_card {
-                            let agent_retry_tid = br.terminal_id.as_deref().and_then(|tid| {
-                                ui.snapshot.with_untracked(|s| {
-                                    s.terminals.iter().find(|t| t.id == tid).and_then(|t| {
-                                        let a = t.agent.as_ref()?;
-                                        (a.connection_state == "replaced"
-                                            || matches!(
-                                                a.state.as_str(),
-                                                "failed" | "blocked" | "needs_report" | "missing"
-                                            ))
-                                        .then(|| tid.to_owned())
-                                    })
-                                })
-                            });
-                            if let Some(tid) = agent_retry_tid {
+                            if let Some(tid) = context.retry_terminal_id {
                                 banner_actions = banner_actions.child(compact_action_with_icon(
                                     Icon::Refresh,
                                     "Retry",
@@ -2293,7 +2325,7 @@ fn detail_pane(ui: Ui, item: ScheduleItem, stages: Vec<(String, String)>) -> Any
                     } else {
                         view().into_element()
                     })
-                    .child(history_panel_section(ui, &item, runs))
+                    .child(history_panel_section(ui, &item, runs, context.host_offline))
                     .child(
                         view()
                             .gap_3()
@@ -2319,7 +2351,7 @@ fn detail_pane(ui: Ui, item: ScheduleItem, stages: Vec<(String, String)>) -> Any
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
-                                            .child(
+                                            .child(dynamic(move || {
                                                 icon_tinted(
                                                     if ui.schedules.config_expanded.get() {
                                                         Icon::ChevronDown
@@ -2329,8 +2361,8 @@ fn detail_pane(ui: Ui, item: ScheduleItem, stages: Vec<(String, String)>) -> Any
                                                     MUTED,
                                                 )
                                                 .w(px(12.))
-                                                .h(px(12.)),
-                                            )
+                                                .h(px(12.))
+                                            }))
                                             .child(
                                                 label("Configuration")
                                                     .text_size(px(13.))
@@ -2355,7 +2387,7 @@ fn detail_pane(ui: Ui, item: ScheduleItem, stages: Vec<(String, String)>) -> Any
                             )
                             .child(when(move || ui.schedules.config_expanded.get(), {
                                 let item_inner = item_cfg.clone();
-                                let stages_inner = stages.clone();
+                                let stages_inner = context.stages;
                                 let err_inner = cron_error.clone();
                                 let desc_inner = cfg_desc.clone();
                                 let next_inner = cfg_next.clone();
@@ -2376,14 +2408,10 @@ fn detail_pane(ui: Ui, item: ScheduleItem, stages: Vec<(String, String)>) -> Any
         .into_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn detail_header_card(
     ui: Ui,
     item: &ScheduleItem,
-    item_for_toggle: ScheduleItem,
-    item_for_run: ScheduleItem,
-    item_for_del: ScheduleItem,
-    active_terminal_id: Option<String>,
+    context: &ScheduleDetailContext,
     cron_desc: &str,
     next_preview: Option<&str>,
 ) -> impl IntoElement {
@@ -2393,10 +2421,12 @@ fn detail_header_card(
     let scope_id_yaml = encode_scope_key(&item.project_id, &item.host_id);
     let scope_id_studio = item.project_id.clone();
     let is_global = item.is_global();
-    let host_offline = ui.snapshot.with(|s| s.is_host_offline(&item.host_id));
-    let host_display = ui
-        .snapshot
-        .with(|s| s.host_display_name(&item.host_id).to_owned());
+    let host_offline = context.host_offline;
+    let host_display = context.host_display.clone();
+    let active_terminal_id = context.active_terminal_id.clone();
+    let item_for_toggle = item.clone();
+    let item_for_run = item.clone();
+    let item_for_del = item.clone();
     let enabled = item.effective_enabled;
     let wf_name = item.workflow_name.clone();
     let rule_id = item.rule_id.clone();
@@ -3197,10 +3227,10 @@ fn history_panel_section(
     ui: Ui,
     item: &ScheduleItem,
     runs: Memo<Vec<ScheduledRun>>,
+    host_offline: bool,
 ) -> impl IntoElement {
     let tz_raw = item.rule.timezone.clone();
     let item_for_rows = item.clone();
-    let host_offline = ui.snapshot.with(|s| s.is_host_offline(&item.host_id));
     let dirty = item.dirty;
     let published = item.published;
     view()

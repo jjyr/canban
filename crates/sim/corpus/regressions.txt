@@ -27,3 +27,4 @@ chaos 9150498337681296725 60 # Project placement distinguishes a failed shell la
 chaos 90106031610159508 60 # Outbox truncation probe must preserve pending Global Env sync
 chaos 3991732681359397417 60 # Ranked moves must exclude host-qualified aliases of the moved Card
 chaos 9629898903262644374 60 # Conflict resolution must become visible to other clients before strict convergence
+ui_hover_stability 2026 # Desktop Inbox, utility chips, and schedule controls survive unrelated updates
