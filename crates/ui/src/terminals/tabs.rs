@@ -207,12 +207,19 @@ fn anchored(ui: Ui, id: String, anchor: ElementRef) {
         }
     });
 }
-fn tab(ui: Ui, e: Entry, max_tab_w: Memo<f32>, show_card_number: bool) -> impl IntoElement {
-    let id = e.saved.id.clone();
+fn tab(
+    ui: Ui,
+    entry: ReadSignal<Entry>,
+    max_tab_w: Memo<f32>,
+    show_card_number: Memo<bool>,
+) -> impl IntoElement {
+    let id = entry.get_untracked().saved.id;
     let id_sel = id.clone();
     let is_selected = computed(move || ui.terminal_selection.get() == id_sel);
-    let base_width = super::labels::tab_width(&e, show_card_number);
     dynamic(move || {
+        let e = entry.get();
+        let show_card_number = show_card_number.get();
+        let base_width = super::labels::tab_width(&e, show_card_number);
         let selected = is_selected.get();
         let id = id.clone();
         let close = id.clone();
@@ -309,6 +316,23 @@ fn tab(ui: Ui, e: Entry, max_tab_w: Memo<f32>, show_card_number: bool) -> impl I
         cell
     })
 }
+#[derive(Clone, PartialEq)]
+struct ContextBar {
+    id: String,
+    card: Option<(String, u64, String)>,
+    inferred_card: bool,
+    project: Option<(String, String)>,
+    cwd: Option<String>,
+    host_id: String,
+    host_name: String,
+    has_remote: bool,
+    branch: Option<String>,
+    git: super::worktrees::ScopeGitSummary,
+    target: Option<super::worktrees::CompareTarget>,
+    sync: Option<(super::worktrees::GitSyncTarget, bool)>,
+    narrow: bool,
+}
+
 pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
     let active_scope = computed(move || {
         let cur = current(ui)?;
@@ -320,83 +344,39 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
             Some(super::worktrees::WorktreeScope::CardWorktree(_))
         )
     });
-    let inventory = computed(move || {
-        let Some(target_scope) = active_scope.get() else {
-            return Vec::new();
-        };
-        let show_num = show_card_number.get();
-        ui.snapshot.with(|s| {
-            ui.closing_terminals.with(|closing| {
-                ui.terminal_entries.with(|rows| {
-                    rows.iter()
-                        .filter(|e| {
-                            e.listed()
-                                && !closing.contains(&e.saved.id)
-                                && !ui.terminal_in_other_pane(&e.saved.id)
-                                && super::worktrees::entry_scope(s, e) == target_scope
-                        })
-                        .map(|e| {
-                            let idle_minutes = ui.idle_minutes.get();
-                            (
-                                e.saved.id.clone(),
-                                super::labels::tab_label_text(e, show_num),
-                                e.hint_with_policy(idle_minutes),
-                                e.ended(),
-                                e.inactive(),
-                                e.herdr_status(),
-                                e.attention_reason(),
-                                e.provider(),
-                                e.is_managed(),
-                                e.reclaim.clone(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
+    let tabs = computed(move || super::scope_tabs(ui));
+    let context = computed(move || {
+        let current = current(ui)?;
+        let scope = active_scope.get()?;
+        let narrow = ui.narrow.get();
+        ui.snapshot.with(|snapshot| {
+            let location = current.location.as_ref();
+            let sync = super::worktrees::git_sync_target(snapshot, &current).map(|target| {
+                let offline = snapshot.is_host_offline(&target.host_id);
+                (target, offline)
+            });
+            Some(ContextBar {
+                id: current.saved.id.clone(),
+                card: current
+                    .card
+                    .as_ref()
+                    .map(|c| (c.id.clone(), c.number, c.title.clone())),
+                inferred_card: current.inferred_card,
+                project: current
+                    .project_id
+                    .as_ref()
+                    .map(|id| (id.clone(), snapshot.project_display_name(id))),
+                cwd: current.cwd(),
+                host_id: current.host_id.clone(),
+                host_name: snapshot.host_display_name(&current.host_id).to_owned(),
+                has_remote: snapshot.has_remote_hosts(),
+                branch: location.and_then(|loc| loc.branch.clone()),
+                git: tabs.with(|rows| super::worktrees::scope_git_summary(snapshot, &scope, rows)),
+                target: super::worktrees::compare_target(snapshot, &current),
+                sync,
+                narrow,
             })
         })
-    });
-    let context = computed(move || {
-        let cur = current(ui);
-        let cur_host = cur.as_ref().map(|e| e.host_id.clone());
-        (
-            ui.project.get(),
-            active_scope.get(),
-            ui.snapshot.with(|s| {
-                (
-                    s.projects.len(),
-                    s.worktrees.len(),
-                    cur_host
-                        .as_deref()
-                        .is_some_and(|hid| s.is_host_offline(hid)),
-                    s.projects
-                        .iter()
-                        .map(|p| (p.id.clone(), p.name.clone(), p.target_branch.clone()))
-                        .collect::<Vec<_>>(),
-                    s.terminal_contexts
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.terminal_id.clone(),
-                                c.branch.clone(),
-                                c.dirty,
-                                c.additions,
-                                c.deletions,
-                                c.ahead,
-                                c.behind,
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            }),
-            cur.map(|e| {
-                (
-                    e.saved.id.clone(),
-                    e.card.clone(),
-                    e.project_id.clone(),
-                    e.location.clone(),
-                )
-            }),
-        )
     });
     let width = signal(1000f32);
     let max_tab_w = computed(move || (width.get() * 0.5).max(80.));
@@ -404,10 +384,9 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
     let active = computed(move || ui.terminal_selection.get());
     effect(move || {
         let selected = active.get();
-        let tabs = super::scope_tabs(ui);
+        let tabs = tabs.get();
         let cap = max_tab_w.get();
         let show_num = show_card_number.get();
-        let _ = inventory.get();
         let mut offset = 0.;
         for e in &tabs {
             if e.saved.id == selected {
@@ -482,17 +461,20 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
                                 .flex_shrink(1.)
                                 .min_w(px(0.))
                                 .h_full()
-                                .child(dynamic(move || {
-                                    let _ = inventory.get();
-                                    let show_num = show_card_number.get_untracked();
-                                    let tabs = untracked(|| super::scope_tabs(ui));
-                                    let mut strip =
-                                        view().h_full().flex_row().items_center().window_drag(true);
-                                    for e in tabs {
-                                        strip = strip.child(tab(ui, e, max_tab_w, show_num));
-                                    }
-                                    strip
-                                })),
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .window_drag(true)
+                                        .child(each(
+                                            move || tabs.get(),
+                                            |entry| entry.saved.id.clone(),
+                                            move |entry, _| {
+                                                tab(ui, entry, max_tab_w, show_card_number)
+                                            },
+                                        )),
+                                ),
                         )
                         .child(chrome_button_disabled(
                             Icon::Plus,
@@ -519,10 +501,24 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
                         .child(view().flex_1().min_w(px(0.)).h_full().window_drag(true)),
                 )
                 .child(dynamic(move || {
-                    let _ = context.get();
-                    let s = ui.snapshot.get_untracked();
-                    let cur = untracked(|| current(ui));
-                    let scope_tabs_now = untracked(|| super::scope_tabs(ui));
+                    let Some(ContextBar {
+                        id,
+                        card,
+                        inferred_card,
+                        project,
+                        cwd,
+                        host_id,
+                        host_name,
+                        has_remote,
+                        branch,
+                        git,
+                        target,
+                        sync,
+                        narrow,
+                    }) = context.get()
+                    else {
+                        return view();
+                    };
                     let more_anchor = element_ref();
 
                     let mut context_bar = view()
@@ -536,122 +532,106 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
                         .overflow_hidden()
                         .flex_shrink(1.);
 
-                    if let Some(ref e) = cur {
-                        if let Some(card) = e.card.clone() {
-                            let terminal = e.saved.id.clone();
-                            context_bar = context_bar.child(
-                                view()
-                                    .flex_shrink(1.5)
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .tooltip(
-                                        hint_tooltip(format!(
-                                            "#{} {}\n{}",
-                                            card.number,
-                                            card.title,
-                                            if e.inferred_card {
-                                                "Card inferred from directory or branch"
-                                            } else {
-                                                "Open task Card"
-                                            }
-                                        ))
-                                        .placement(Placement::Bottom),
-                                    )
-                                    .child(
-                                        canban_ui_kit::press_target()
-                                            .w_full()
-                                            .min_w(px(0.))
-                                            .h(px(30.))
-                                            .justify_center()
-                                            .px_2()
-                                            .rounded(px(5.))
-                                            .bg(CLEAR)
-                                            .hover(|st| st.bg(SURFACE))
-                                            .focus(|st| st.border_1().border_color(ACCENT))
-                                            .child(
-                                                label(format!("#{} {}", card.number, card.title))
-                                                    .text_color(if e.inferred_card {
-                                                        MUTED
-                                                    } else {
-                                                        TEXT
-                                                    })
-                                                    .w_full()
-                                                    .truncate(),
+                    if let Some((card_id, number, title)) = card {
+                        let terminal = id.clone();
+                        context_bar = context_bar.child(
+                            view()
+                                .flex_shrink(1.5)
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .tooltip(
+                                    hint_tooltip(format!(
+                                        "#{} {}\n{}",
+                                        number,
+                                        title,
+                                        if inferred_card {
+                                            "Card inferred from directory or branch"
+                                        } else {
+                                            "Open task Card"
+                                        }
+                                    ))
+                                    .placement(Placement::Bottom),
+                                )
+                                .child(
+                                    canban_ui_kit::press_target()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .h(px(30.))
+                                        .justify_center()
+                                        .px_2()
+                                        .rounded(px(5.))
+                                        .bg(CLEAR)
+                                        .hover(|st| st.bg(SURFACE))
+                                        .focus(|st| st.border_1().border_color(ACCENT))
+                                        .child(
+                                            label(format!("#{} {}", number, title))
+                                                .text_color(if inferred_card {
+                                                    MUTED
+                                                } else {
+                                                    TEXT
+                                                })
+                                                .w_full()
+                                                .truncate(),
+                                        )
+                                        .accessibility_label(move || {
+                                            Some("Open current Card".into())
+                                        })
+                                        .on_press(move |_: &()| {
+                                            ui.terminal_card(
+                                                card_id.clone(),
+                                                Some(terminal.clone()),
                                             )
-                                            .accessibility_label(move || {
-                                                Some("Open current Card".into())
-                                            })
-                                            .on_press(move |_: &()| {
-                                                ui.terminal_card(
-                                                    card.id.clone(),
-                                                    Some(terminal.clone()),
-                                                )
-                                            }),
-                                    ),
-                            );
-                        } else if let Some(project) = e.project_id.clone() {
-                            let proj_label = s.project_display_name(&project);
-                            context_bar = context_bar.child(
-                                canban_ui_kit::press_target()
-                                    .flex_shrink(1.5)
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .h(px(30.))
-                                    .justify_center()
-                                    .px_2()
-                                    .rounded(px(5.))
-                                    .bg(CLEAR)
-                                    .hover(|st| st.bg(SURFACE))
-                                    .focus(|st| st.border_1().border_color(ACCENT))
-                                    .child(label(proj_label).w_full().truncate())
-                                    .accessibility_label(move || {
-                                        Some("Open current Project".into())
-                                    })
-                                    .on_press(move |_: &()| ui.select_project(project.clone())),
-                            );
-                        } else if let Some(cwd) = e.cwd() {
-                            let title = super::worktrees::display_directory_path(&cwd, &e.host_id);
-                            let host_suffix = if s.has_remote_hosts() {
-                                format!(" · {}", s.host_display_name(&e.host_id))
-                            } else {
-                                String::new()
-                            };
-                            let display = format!(
-                                "{}{host_suffix}",
-                                compact(&title, if ui.narrow.get() { 14 } else { 32 })
-                            );
-                            context_bar = context_bar.child(
-                                view()
-                                    .flex_shrink(1.5)
-                                    .min_w(px(0.))
-                                    .h(px(30.))
-                                    .justify_center()
-                                    .px_2()
-                                    .overflow_hidden()
-                                    .tooltip(
-                                        hint_tooltip(format!(
-                                            "{}\nHost: {}",
-                                            e.cwd().unwrap_or_default(),
-                                            s.host_display_name(&e.host_id)
-                                        ))
+                                        }),
+                                ),
+                        );
+                    } else if let Some((project, proj_label)) = project {
+                        context_bar = context_bar.child(
+                            canban_ui_kit::press_target()
+                                .flex_shrink(1.5)
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .h(px(30.))
+                                .justify_center()
+                                .px_2()
+                                .rounded(px(5.))
+                                .bg(CLEAR)
+                                .hover(|st| st.bg(SURFACE))
+                                .focus(|st| st.border_1().border_color(ACCENT))
+                                .child(label(proj_label).w_full().truncate())
+                                .accessibility_label(move || Some("Open current Project".into()))
+                                .on_press(move |_: &()| ui.select_project(project.clone())),
+                        );
+                    } else if let Some(cwd) = &cwd {
+                        let title = super::worktrees::display_directory_path(cwd, &host_id);
+                        let host_suffix = if has_remote {
+                            format!(" · {}", host_name)
+                        } else {
+                            String::new()
+                        };
+                        let display = format!(
+                            "{}{host_suffix}",
+                            compact(&title, if narrow { 14 } else { 32 })
+                        );
+                        context_bar = context_bar.child(
+                            view()
+                                .flex_shrink(1.5)
+                                .min_w(px(0.))
+                                .h(px(30.))
+                                .justify_center()
+                                .px_2()
+                                .overflow_hidden()
+                                .tooltip(
+                                    hint_tooltip(format!("{}\nHost: {}", cwd, host_name))
                                         .placement(Placement::Bottom),
-                                    )
-                                    .child(muted(display).w_full().truncate()),
-                            );
-                        }
+                                )
+                                .child(muted(display).w_full().truncate()),
+                        );
                     }
-
-                    // Compare the observed directory; workspace selection belongs to the tree.
-                    if let Some(ref e) = cur {
-                        let scope = super::worktrees::entry_scope(&s, e);
-                        let git = super::worktrees::scope_git_summary(&s, &scope, &scope_tabs_now);
-                        let branch = e.location.as_ref().and_then(|l| l.branch.clone());
-                        let target = super::worktrees::compare_target(&s, e);
-                        let hint = match &target {
+                    let hint = match &target {
                     Some(_) => format!(
                         "View changes in Git\nBranch: {}\nDirectory: {}\nWorking tree: {}",
                         branch.as_deref().unwrap_or("Detached HEAD"),
-                        e.cwd().unwrap_or_default(),
+                        cwd.as_deref().unwrap_or_default(),
                         git.tooltip_indicators().join(" · "),
                     ),
                     None => {
@@ -659,119 +639,110 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
                             .into()
                     }
                 };
-                        let limit = if ui.narrow.get() { 10 } else { 18 };
-                        let mut pill = canban_ui_kit::press_target()
-                            .h(px(30.))
-                            .max_w(move || px(if ui.narrow.get() { 160. } else { 250. }))
+                    let limit = if narrow { 10 } else { 18 };
+                    let mut pill = canban_ui_kit::press_target()
+                        .h(px(30.))
+                        .max_w(move || px(if ui.narrow.get() { 160. } else { 250. }))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .px_2()
+                        .rounded(px(5.))
+                        .flex_row()
+                        .gap_1()
+                        .items_center()
+                        .bg(CLEAR)
+                        .hover(|st| st.bg(SURFACE))
+                        .focus(|st| st.border_1().border_color(ACCENT))
+                        .disabled(target.is_none())
+                        .accessibility_label(|| Some("View terminal changes in Git".into()))
+                        .child(icon(Icon::Branch).w(px(13.)).h(px(13.)).flex_shrink_0())
+                        .child(
+                            muted(compact(
+                                branch.as_deref().unwrap_or(if target.is_some() {
+                                    "Detached HEAD"
+                                } else {
+                                    "No Git checkout"
+                                }),
+                                limit,
+                            ))
+                            .flex_shrink(1.)
                             .min_w(px(0.))
-                            .overflow_hidden()
-                            .px_2()
-                            .rounded(px(5.))
-                            .flex_row()
-                            .gap_1()
-                            .items_center()
-                            .bg(CLEAR)
-                            .hover(|st| st.bg(SURFACE))
-                            .focus(|st| st.border_1().border_color(ACCENT))
-                            .disabled(target.is_none())
-                            .accessibility_label(|| Some("View terminal changes in Git".into()))
-                            .child(icon(Icon::Branch).w(px(13.)).h(px(13.)).flex_shrink_0())
+                            .truncate(),
+                        );
+                    if git.dirty {
+                        pill = pill
                             .child(
-                                muted(compact(
-                                    branch.as_deref().unwrap_or(if target.is_some() {
-                                        "Detached HEAD"
-                                    } else {
-                                        "No Git checkout"
-                                    }),
-                                    limit,
-                                ))
-                                .flex_shrink(1.)
-                                .min_w(px(0.))
-                                .truncate(),
+                                label(format!("+{}", git.additions))
+                                    .text_size(px(11.))
+                                    .font_family(MONO_FONT)
+                                    .text_color(SUCCESS)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                label(format!("−{}", git.deletions))
+                                    .text_size(px(11.))
+                                    .font_family(MONO_FONT)
+                                    .text_color(DANGER)
+                                    .flex_shrink_0(),
                             );
-                        if git.dirty {
-                            pill = pill
-                                .child(
-                                    label(format!("+{}", git.additions))
-                                        .text_size(px(11.))
-                                        .font_family(MONO_FONT)
-                                        .text_color(SUCCESS)
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    label(format!("−{}", git.deletions))
-                                        .text_size(px(11.))
-                                        .font_family(MONO_FONT)
-                                        .text_color(DANGER)
-                                        .flex_shrink_0(),
-                                );
+                    }
+                    for (count, arrow) in [(git.ahead, "↑"), (git.behind, "↓")] {
+                        if count > 0 {
+                            pill = pill.child(
+                                muted(format!("{arrow}{count}"))
+                                    .text_size(px(11.))
+                                    .flex_shrink_0(),
+                            );
                         }
-                        for (count, arrow) in [(git.ahead, "↑"), (git.behind, "↓")] {
-                            if count > 0 {
-                                pill = pill.child(
-                                    muted(format!("{arrow}{count}"))
-                                        .text_size(px(11.))
-                                        .flex_shrink_0(),
-                                );
-                            }
+                    }
+                    pill = pill.on_press(move |_: &()| {
+                        if let Some(target) = &target {
+                            super::worktrees::open_compare_target(ui, target);
                         }
-                        pill = pill.on_press(move |_: &()| {
-                            if let Some(target) = &target {
-                                super::worktrees::open_compare_target(ui, target);
-                            }
-                        });
-                        context_bar = context_bar.child(
-                            view()
-                                .flex_shrink(1.)
-                                .min_w(px(0.))
-                                .tooltip(hint_tooltip(hint).placement(Placement::Bottom))
-                                .child(pill),
-                        );
-                        if let Some(sync_target) = super::worktrees::git_sync_target(&s, e) {
-                            let host_offline = s.is_host_offline(&sync_target.host_id);
-                            let sync_key = sync_target.sync_key();
-                            let sync_branch = sync_target.branch.clone();
-                            let ahead = git.ahead;
-                            let behind = git.behind;
-                            context_bar = context_bar.child(dynamic(move || {
-                                let syncing =
-                                    ui.terminal_git_syncing.with(|set| set.contains(&sync_key));
-                                let unavailable = sync_target.unavailable_reason();
-                                let title = unavailable.map(str::to_owned).unwrap_or_else(|| {
-                                    super::worktrees::sync_git_button_hint(
-                                        &sync_branch,
-                                        ahead,
-                                        behind,
-                                        syncing,
-                                        host_offline,
-                                    )
-                                });
-                                let target_for_press = sync_target.clone();
-                                canban_ui_kit::chrome::sync_action(
-                                    Icon::Refresh,
-                                    title,
-                                    syncing || host_offline || unavailable.is_some(),
+                    });
+                    context_bar = context_bar.child(
+                        view()
+                            .flex_shrink(1.)
+                            .min_w(px(0.))
+                            .tooltip(hint_tooltip(hint).placement(Placement::Bottom))
+                            .child(pill),
+                    );
+                    if let Some((sync_target, host_offline)) = sync {
+                        let sync_key = sync_target.sync_key();
+                        let sync_branch = sync_target.branch.clone();
+                        let ahead = git.ahead;
+                        let behind = git.behind;
+                        context_bar = context_bar.child(dynamic(move || {
+                            let syncing =
+                                ui.terminal_git_syncing.with(|set| set.contains(&sync_key));
+                            let unavailable = sync_target.unavailable_reason();
+                            let title = unavailable.map(str::to_owned).unwrap_or_else(|| {
+                                super::worktrees::sync_git_button_hint(
+                                    &sync_branch,
+                                    ahead,
+                                    behind,
                                     syncing,
-                                    move |_| {
-                                        super::worktrees::sync_git_target(
-                                            ui,
-                                            target_for_press.clone(),
-                                        )
-                                    },
+                                    host_offline,
                                 )
-                            }));
-                        }
+                            });
+                            let target_for_press = sync_target.clone();
+                            canban_ui_kit::chrome::sync_action(
+                                Icon::Refresh,
+                                title,
+                                syncing || host_offline || unavailable.is_some(),
+                                syncing,
+                                move |_| {
+                                    super::worktrees::sync_git_target(ui, target_for_press.clone())
+                                },
+                            )
+                        }));
                     }
-
-                    if let Some(e) = cur {
-                        let id = e.saved.id.clone();
-                        context_bar = context_bar.child(
-                            chrome_button(Icon::More, "Terminal actions", move |_| {
-                                anchored(ui, id.clone(), more_anchor)
-                            })
-                            .element_ref(&more_anchor),
-                        );
-                    }
+                    context_bar = context_bar.child(
+                        chrome_button(Icon::More, "Terminal actions", move |_| {
+                            anchored(ui, id.clone(), more_anchor)
+                        })
+                        .element_ref(&more_anchor),
+                    );
                     context_bar
                 })),
         )

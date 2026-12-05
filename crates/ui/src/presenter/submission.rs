@@ -253,6 +253,28 @@ impl CommittedWrites {
         }
     }
 
+    pub(crate) fn overlay_inbox_entries(&self, snapshot: &mut Snapshot) {
+        for (id, (entry_opt, ts)) in &self.inbox_entries {
+            match entry_opt {
+                Some(entry) => {
+                    if let Some(existing) = snapshot.inbox_entries.iter_mut().find(|e| e.id == *id)
+                    {
+                        if existing.updated_at <= entry.updated_at {
+                            *existing = entry.clone();
+                        }
+                    } else {
+                        snapshot.inbox_entries.push(entry.clone());
+                    }
+                }
+                None => {
+                    snapshot
+                        .inbox_entries
+                        .retain(|e| !(e.id == *id && e.updated_at <= *ts));
+                }
+            }
+        }
+    }
+
     fn record_card(&mut self, card: Card) {
         self.card_revisions
             .entry(card.id.clone())
@@ -564,25 +586,7 @@ impl CommittedWrites {
                 snapshot.card_reads.push(read.clone());
             }
         }
-        for (id, (entry_opt, ts)) in &self.inbox_entries {
-            match entry_opt {
-                Some(entry) => {
-                    if let Some(existing) = snapshot.inbox_entries.iter_mut().find(|e| e.id == *id)
-                    {
-                        if existing.updated_at <= entry.updated_at {
-                            *existing = entry.clone();
-                        }
-                    } else {
-                        snapshot.inbox_entries.push(entry.clone());
-                    }
-                }
-                None => {
-                    snapshot
-                        .inbox_entries
-                        .retain(|e| !(e.id == *id && e.updated_at <= *ts));
-                }
-            }
-        }
+        self.overlay_inbox_entries(snapshot);
         for st in self.schedule_states.values() {
             if let Some(existing) = snapshot.schedule_states.iter_mut().find(|s| s.id == st.id) {
                 if st.updated_at >= existing.updated_at {

@@ -182,6 +182,7 @@ pub struct Ui {
     pub link_lookup: Memo<Rc<crate::index::LinkLookup>>,
     pub known_tags: Memo<Rc<crate::index::KnownTagsIndex>>,
     pub overview_rows: Memo<Rc<Vec<canban_notifications::OverviewRow>>>,
+    pub(crate) inbox_offset: Stored<fn(u64) -> i64>,
     pub daily_inbox: Memo<Rc<canban_notifications::DailyInbox>>,
     pub reminders: Memo<Vec<canban_notifications::Reminder>>,
     pub sound_items: Memo<Vec<String>>,
@@ -249,6 +250,8 @@ pub struct Ui {
     pub output: Signal<String>,
     pub output_observed_at: Signal<Option<u64>>,
     pub output_request: Signal<u64>,
+    pub(crate) saved_outputs: Signal<BTreeMap<(String, String), (u64, SavedOutput)>>,
+    pub(crate) saved_output_generation: Stored<u64>,
     pub review: Signal<Option<ReviewPreview>>,
     pub review_request: Signal<u64>,
     /// Card header quick merge awaiting confirmation of a preview warning.
@@ -341,7 +344,7 @@ pub fn workspace_dismiss_action(page: &str, blocked: bool) -> Option<WorkspaceDi
 impl Ui {
     /// Apply a server snapshot without losing writes acknowledged since it was
     /// read (including remote hosts whose cached state has not caught up yet).
-    pub(crate) fn accept_snapshot(self, mut snapshot: Snapshot) {
+    pub fn accept_snapshot(self, mut snapshot: Snapshot) {
         if self
             .committed_writes
             .try_with(|writes| writes.reconcile(&mut snapshot))
@@ -370,7 +373,7 @@ impl Ui {
                     self.hosts.try_set(summaries);
                 }
                 if different {
-                    self.runtime_clock.try_set(now());
+                    self.runtime_clock.try_set(self.now_ms());
                     self.snapshot.try_set(next);
                 }
             });
@@ -578,6 +581,10 @@ impl Ui {
         Self::with_clock_and_offset(now, crate::inbox::state::local_tz_offset_secs_at)
     }
 
+    pub(crate) fn inbox_timezone(self, now_ms: u64) -> i32 {
+        self.inbox_offset.with(|offset| offset(now_ms) as i32)
+    }
+
     pub(crate) fn now_ms(self) -> u64 {
         self.clock.with(|now| now())
     }
@@ -616,6 +623,21 @@ impl Ui {
             (rpc.dispatch)(method, crate::with_ui_projection(method, params), project).await
         } else {
             blocking(move || crate::routed_call(method, params, Some(&project))).await?
+        }
+    }
+
+    pub(crate) async fn call_local_in_window(
+        self,
+        method: &'static str,
+        params: Value,
+    ) -> anyhow::Result<Value> {
+        let dispatcher = self.rpc_dispatcher.with(|rpc| rpc.clone());
+        if let Some(rpc) = dispatcher {
+            (rpc.dispatch)(method, params, String::new()).await
+        } else {
+            let backend =
+                crate::backend::get().ok_or_else(|| anyhow::anyhow!("AppServer unavailable"))?;
+            blocking(move || backend.call_local(method, params)).await?
         }
     }
 
@@ -697,9 +719,19 @@ impl Ui {
             let tz = inbox_offset_secs(now_ms);
             snapshot.with(|s| {
                 inbox.github_notifications.with(|gh| {
-                    Rc::new(canban_notifications::build_daily_inbox(
-                        s, gh, now_ms, tz, cutoff,
-                    ))
+                    inbox.pending_triage.with(|pending| {
+                        let mut projected;
+                        let entries = if pending.is_empty() {
+                            &s.inbox_entries
+                        } else {
+                            projected = s.inbox_entries.clone();
+                            crate::inbox::state::project_triage(&mut projected, pending);
+                            &projected
+                        };
+                        Rc::new(canban_notifications::build_daily_inbox_with_entries(
+                            s, entries, gh, now_ms, tz, cutoff,
+                        ))
+                    })
                 })
             })
         });
@@ -765,6 +797,7 @@ impl Ui {
             link_lookup,
             known_tags,
             overview_rows,
+            inbox_offset: stored(inbox_offset_secs),
             daily_inbox,
             reminders,
             sound_items,
@@ -847,6 +880,8 @@ impl Ui {
             output: signal(String::new()),
             output_observed_at: signal(None),
             output_request: signal(0),
+            saved_outputs: signal(BTreeMap::new()),
+            saved_output_generation: stored(0),
             review: signal(None),
             review_request: signal(0),
             quick_merge: signal(None),
@@ -944,6 +979,8 @@ impl Ui {
             output: signal(String::new()),
             output_observed_at: signal(None),
             output_request: signal(0),
+            saved_outputs: signal(BTreeMap::new()),
+            saved_output_generation: stored(0),
             review: signal(None),
             review_request: signal(0),
             quick_merge: signal(None),
@@ -2499,6 +2536,52 @@ pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
         },
     );
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SavedOutput {
+    Loading,
+    Ready(String),
+    Error(String),
+}
+
+pub(crate) fn load_saved_output(ui: Ui, key: (String, String)) {
+    const MAX_SAVED_OUTPUTS: usize = 16;
+    if !ui.has_rpc_dispatcher() {
+        return;
+    }
+    // A read can outlive eviction or close, so generations must survive key removal.
+    let generation = ui.saved_output_generation.get().wrapping_add(1);
+    ui.saved_output_generation.replace(generation);
+    ui.saved_outputs.update(|outputs| {
+        outputs.insert(key.clone(), (generation, SavedOutput::Loading));
+        if outputs.len() > MAX_SAVED_OUTPUTS
+            && let Some((oldest, _)) = outputs.values().min_by_key(|(generation, _)| *generation)
+        {
+            let oldest = *oldest;
+            outputs.retain(|_, (generation, _)| *generation != oldest);
+        }
+    });
+    let params = json!({"host_id": key.0, "terminal_id": key.1});
+    ui.spawn(async move {
+        let result = ui.call_pane_rpc("execution.output", params).await;
+        let output = match result {
+            Ok(value) => SavedOutput::Ready(
+                value["body"]
+                    .as_str()
+                    .or_else(|| value["text"].as_str())
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            ),
+            Err(error) => SavedOutput::Error(format!("Unable to load: {error:#}")),
+        };
+        ui.saved_outputs.update(|outputs| {
+            if let Some((current, state)) = outputs.get_mut(&key)
+                && *current == generation
+            {
+                *state = output;
+            }
+        });
+    });
+}
+
 pub fn load_text(ui: Ui, method: &'static str, params: Value) {
     let generation = ui.output_request.get_untracked() + 1;
     ui.output_request.set(generation);

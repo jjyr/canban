@@ -994,10 +994,47 @@ const TRANSPORT_AUTH_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.auth_failed_zero_dials_checked",
 ];
 
+const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
+    "ui_perf_async.board_fixture_1x",
+    "ui_perf_async.board_fixture_5x",
+    "ui_perf_async.terminals_fixture_1x",
+    "ui_perf_async.terminals_fixture_5x",
+    "ui_perf_async.review_fixture_1x",
+    "ui_perf_async.review_fixture_5x",
+    "ui_perf_async.inbox_fixture_1x",
+    "ui_perf_async.inbox_fixture_5x",
+    "ui_perf_async.board_drag_metadata_and_rejection",
+    "ui_perf_async.inbox_scoped_triage_rollback",
+    "ui_perf_async.inbox_reply_and_projection_identity",
+    "ui_perf_async.review_refs_identity",
+    "ui_perf_async.review_stage_pending_and_outcomes",
+    "ui_perf_async.review_warm_loading",
+    "ui_perf_async.review_stale_checkout",
+    "ui_perf_async.terminal_context_and_tab_identity",
+    "ui_perf_async.terminal_close_pending_and_rejection",
+    "ui_perf_async.terminal_saved_output_identity",
+    "ui_perf_async.board_startup",
+    "ui_perf_async.terminals_startup",
+    "ui_perf_async.inbox_startup",
+    "ui_perf_async.inbox_github_hydration",
+    "ui_perf_async.inbox_undo_after_acknowledgment",
+    "ui_perf_async.inbox_zero_counts",
+    "ui_perf_async.surface_switch_retention",
+];
+
+fn full_suite_required_coverage() -> Vec<&'static str> {
+    [
+        FULL_SUITE_REQUIRED_COVERAGE,
+        UI_PERF_ASYNC_REQUIRED_COVERAGE,
+    ]
+    .concat()
+}
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
         Scenario::TransportAuth => TRANSPORT_AUTH_REQUIRED_COVERAGE,
+        Scenario::UiPerfAsync => UI_PERF_ASYNC_REQUIRED_COVERAGE,
         _ => &[],
     }
 }
@@ -1552,12 +1589,12 @@ fn run_suite(
     } else {
         "all".to_owned()
     };
-    let suite_req: &'static [&'static str] = if is_full_suite {
-        FULL_SUITE_REQUIRED_COVERAGE
+    let suite_req = if is_full_suite {
+        full_suite_required_coverage()
     } else if let Some(sc) = single_scenario {
-        required_coverage_for_scenario(sc)
+        required_coverage_for_scenario(sc).to_vec()
     } else {
-        &[]
+        Vec::new()
     };
     let plan: Vec<ReplayEntry> = if let Some(path) = replay_file {
         load_replay_file(&path, ops)?
@@ -1596,6 +1633,7 @@ fn run_suite(
         let cov_ref = Arc::clone(&total_coverage);
         let report_scenario = report_scenario.clone();
         let req_cov = require_coverage.clone();
+        let suite_req = suite_req.clone();
         Arc::new(
             move |item: &ActiveSeed, _elapsed: Duration, err: &anyhow::Error| {
                 let passed = passed_ref.load(Ordering::Relaxed);
@@ -1615,14 +1653,14 @@ fn run_suite(
                 let coverage = cov_ref
                     .try_lock()
                     .map(|guard| {
-                        build_coverage_report(&guard, assert_coverage, &req_cov, suite_req)
+                        build_coverage_report(&guard, assert_coverage, &req_cov, &suite_req)
                     })
                     .unwrap_or_else(|_| {
                         build_coverage_report(
                             &CoverageTracker::new(),
                             assert_coverage,
                             &req_cov,
-                            suite_req,
+                            &suite_req,
                         )
                     });
                 let report = SimReport {
@@ -1737,7 +1775,7 @@ fn run_suite(
             failed,
             timed_out: 0,
             total: passed + failed,
-            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &suite_req),
             successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
@@ -1773,7 +1811,7 @@ fn run_suite(
             failed,
             timed_out: 0,
             total: passed + failed,
-            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &suite_req),
             successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
@@ -1795,7 +1833,7 @@ fn run_suite(
         print_fault_telemetry_table(&cov);
         print_cold_properties_table(&cov, COLD_PROPERTIES_TOP_N);
     }
-    let cov_res = verify_coverage(&cov, assert_coverage, &require_coverage, suite_req);
+    let cov_res = verify_coverage(&cov, assert_coverage, &require_coverage, &suite_req);
     let report = SimReport {
         command: "run",
         scenario: report_scenario,
@@ -1807,7 +1845,7 @@ fn run_suite(
         failed: 0,
         timed_out: 0,
         total: passed,
-        coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+        coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &suite_req),
         successful_seeds: digests.report(),
         failures: Vec::new(),
     };
@@ -2353,16 +2391,17 @@ mod tests {
     fn full_suite_coverage_gate_requires_unique_properties() {
         use std::collections::BTreeSet;
 
+        let full_suite = full_suite_required_coverage();
         let all: Vec<&str> = BASE_REQUIRED_COVERAGE
             .iter()
-            .chain(FULL_SUITE_REQUIRED_COVERAGE.iter())
+            .chain(&full_suite)
             .copied()
             .collect();
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            141,
-            "full suite coverage gate must require 141 properties"
+            167,
+            "full suite coverage gate must require 167 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2374,17 +2413,19 @@ mod tests {
         for key in &all {
             tracker.hit(key);
         }
-        verify_coverage(&tracker, true, &[], FULL_SUITE_REQUIRED_COVERAGE).unwrap();
+        verify_coverage(&tracker, true, &[], &full_suite).unwrap();
 
         let mut incomplete = CoverageTracker::new();
         for key in all.iter().skip(1) {
             incomplete.hit(key);
         }
-        assert!(verify_coverage(&incomplete, true, &[], FULL_SUITE_REQUIRED_COVERAGE).is_err());
+        assert!(verify_coverage(&incomplete, true, &[], &full_suite).is_err());
 
-        // Per-scenario required coverage for Scenario 18 and transport_auth must have no duplicates
-        // and be subsets of Gate A.
-        for sc in [Scenario::SchedulerCrossContention, Scenario::TransportAuth] {
+        for sc in [
+            Scenario::SchedulerCrossContention,
+            Scenario::TransportAuth,
+            Scenario::UiPerfAsync,
+        ] {
             let per_sc = required_coverage_for_scenario(sc);
             assert!(
                 !per_sc.is_empty(),

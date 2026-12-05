@@ -6,10 +6,11 @@ use super::{
     transitions::{self, ColumnMetric, EntryKind, ExitSpec, FlightSpec},
 };
 use crate::{components::card_tile, presenter::*};
-use canban_types::{BoardFilter, Card, Project};
+use canban_types::{BoardFilter, Card, Stage};
 use canban_ui_kit::{motion, tokens::*};
+use nsh_core::time::now;
 use nsh_core::{keymap::When, prelude::*};
-use std::{collections::BTreeMap, time::Instant};
+use std::collections::BTreeMap;
 #[derive(Clone, Copy, Default)]
 struct Rect {
     x: f32,
@@ -83,7 +84,8 @@ pub(super) struct BoardDrag {
     pub y: AnimatedValue,
     pub root: ElementRef,
     pub horizontal: ElementRef,
-    project: Stored<Project>,
+    project_id: Stored<String>,
+    stages: Stored<Vec<String>>,
     metrics: Stored<Metrics>,
     session: Stored<Option<Session>>,
     pointer: Stored<Point<Points>>,
@@ -120,11 +122,11 @@ pub(super) fn should_abort_unmounted_row(
     lifted_id == Some(unmounted_id) && matches!(phase, Some(1 | 2))
 }
 impl BoardDrag {
-    pub fn new(ui: Ui, project: Project, compact: Memo<bool>) -> Self {
+    pub fn new(ui: Ui, project_id: String, stages: &[Stage], compact: Memo<bool>) -> Self {
         let initial_filter = ui
             .github
             .filters
-            .with_untracked(|m| m.get(&project.id).cloned().unwrap_or_default());
+            .with_untracked(|m| m.get(&project_id).cloned().unwrap_or_default());
         let this = Self {
             owner: Owner::current(),
             ui,
@@ -152,7 +154,8 @@ impl BoardDrag {
             y: animated_value(0.),
             root: element_ref(),
             horizontal: element_ref(),
-            project: stored(project),
+            project_id: stored(project_id),
+            stages: stored(stages.iter().map(|stage| stage.id.clone()).collect()),
             metrics: stored(Metrics::default()),
             session: stored(None),
             pointer: stored(Point::default()),
@@ -342,13 +345,13 @@ impl BoardDrag {
         self.sync_internal(animate, None);
     }
     fn sync_internal(self, animate: bool, release: Option<ReleaseOrigin>) {
-        let project = self.project.with(|p| p.id.clone());
+        let project = self.project_id.get();
         let current_filter = self
             .ui
             .github
             .filters
             .with_untracked(|m| m.get(&project).cloned().unwrap_or_default());
-        let started = Instant::now();
+        let started = now();
         let changed = self.ui.snapshot.with_untracked(|s| {
             if let Some(pending) = self.pending_move.get() {
                 let clear_pending = match s.cards.iter().find(|c| c.id == pending.card_id) {
@@ -386,13 +389,7 @@ impl BoardDrag {
                 && self.board_visible()
                 && !untracked(motion::reduced);
             let new_order = model::order(&new_cards);
-            let stages = self.project.with(|p| {
-                p.workflow
-                    .stages
-                    .iter()
-                    .map(|s| s.id.clone())
-                    .collect::<Vec<_>>()
-            });
+            let stages = self.stages.get();
             let session = self.session.get();
             let new_layout = self.metrics.with(|m| {
                 model::layout_ordered(
@@ -514,7 +511,7 @@ impl BoardDrag {
             eprintln!(
                 "BOARD_SYNC cards={} changed={changed} micros={}",
                 self.cards.with_untracked(Vec::len),
-                started.elapsed().as_micros()
+                now().saturating_duration_since(started).as_micros()
             );
         }
     }
@@ -618,12 +615,9 @@ impl BoardDrag {
     }
     pub fn register(self, stage: &str, reference: ElementRef, scroll: ElementRef) {
         let position = self.ui.scrolls.with(|m| {
-            m.get(&format!(
-                "board:{}:{stage}",
-                self.project.with(|p| p.id.clone())
-            ))
-            .copied()
-            .unwrap_or_default()
+            m.get(&format!("board:{}:{stage}", self.project_id.get()))
+                .copied()
+                .unwrap_or_default()
         });
         self.viewports.update(|v| {
             v.insert(stage.into(), (position.y.0, 720.));
@@ -681,14 +675,8 @@ impl BoardDrag {
         self.dirty();
     }
     fn reflow(self) {
-        let started = Instant::now();
-        let stages = self.project.with(|p| {
-            p.workflow
-                .stages
-                .iter()
-                .map(|s| s.id.clone())
-                .collect::<Vec<_>>()
-        });
+        let started = now();
+        let stages = self.stages.get();
         let session = self.session.get();
         let layout = self.metrics.with(|m| {
             self.cards.with_untracked(|cards| {
@@ -708,7 +696,10 @@ impl BoardDrag {
             self.metrics.with(|m| m.layouts += 1);
             self.layout.set(layout);
             if self.trace {
-                eprintln!("BOARD_REFLOW micros={}", started.elapsed().as_micros());
+                eprintln!(
+                    "BOARD_REFLOW micros={}",
+                    now().saturating_duration_since(started).as_micros()
+                );
             }
         }
     }
@@ -866,7 +857,7 @@ impl BoardDrag {
                 self.end(end);
                 return;
             }
-            let mut last = Instant::now();
+            let mut last = now();
             while self.phase.try_get() == Some(2) {
                 next_frame().await;
                 if self.phase.try_get() != Some(2) {
@@ -882,8 +873,11 @@ impl BoardDrag {
                 if self.metrics.with(|m| m.dirty) {
                     self.measure().await;
                 }
-                let dt = last.elapsed().as_secs_f32().min(0.04);
-                last = Instant::now();
+                let dt = now()
+                    .saturating_duration_since(last)
+                    .as_secs_f32()
+                    .min(0.04);
+                last = now();
                 self.track(x, y, dt);
             }
         });
@@ -941,7 +935,7 @@ impl BoardDrag {
         })
     }
     fn track(self, x: f32, y: f32, dt: f32) {
-        let began = Instant::now();
+        let began = now();
         let Some(mut session) = self.session.get() else {
             return;
         };
@@ -969,7 +963,7 @@ impl BoardDrag {
         }
         self.metrics.with(|m| {
             m.frames += 1;
-            m.hit_micros += began.elapsed().as_micros();
+            m.hit_micros += now().saturating_duration_since(began).as_micros();
         });
     }
     pub fn end(self, event: PanEvent) {

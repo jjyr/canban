@@ -1545,10 +1545,15 @@ fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
         });
         return;
     }
-    if !same_request {
-        st.refresh_pending.set(false);
-        st.compare_request.replace(request);
-        batch(|| {
+    let ticket = st.compare_ticket.get_untracked() + 1;
+    batch(|| {
+        st.compare_ticket.set(ticket);
+        st.compare_loading.set(true);
+        st.error.set(String::new());
+        if !same_request {
+            st.refresh_pending.set(false);
+            st.compare_request.replace(request);
+
             st.compare_data.set(json!({}));
             st.prepared_lines.set(Default::default());
             st.prepared_hunks.set(Default::default());
@@ -1559,12 +1564,8 @@ fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
                 .with(std::collections::BTreeSet::clear);
             clear_context_expansion(st);
             st.anchor_targets.with(std::collections::BTreeMap::clear);
-        });
-    }
-    let ticket = st.compare_ticket.get_untracked() + 1;
-    st.compare_ticket.set(ticket);
-    st.compare_loading.set(true);
-    st.error.set(String::new());
+        }
+    });
     ui.spawn(async move {
         let result = cached_read(ui, method, params, project).await;
         if st.compare_ticket.try_get() != Some(ticket) {
@@ -1597,7 +1598,7 @@ fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
     });
 }
 
-pub(crate) fn select_git_pair(ui: Ui, base: impl Into<String>, compare: impl Into<String>) {
+pub fn select_git_pair(ui: Ui, base: impl Into<String>, compare: impl Into<String>) {
     let st = ui.review_state;
     batch(move || {
         ui.card.set(String::new());

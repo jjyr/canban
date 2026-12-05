@@ -1,6 +1,6 @@
 //! Selected conversation controls, retained context and one native attachment.
 use super::*;
-use serde_json::json;
+use crate::presenter::{SavedOutput, load_saved_output};
 #[derive(Clone, PartialEq, Eq)]
 struct ViewerContextModel {
     id: String,
@@ -10,6 +10,7 @@ struct ViewerContextModel {
     run_number: u32,
     state: String,
     terminal: Option<String>,
+    host_id: String,
     host_name: String,
     cwd: String,
     outcome: Option<(String, String)>,
@@ -19,7 +20,7 @@ fn context(ui: Ui) -> impl IntoElement {
     let model = computed(move || {
         let row = selected(ui)?;
         let att = row.agent()?;
-        let host_id = ui.snapshot.with(|s| s.card_host(&row.card.id).to_owned());
+        let host_id = current(ui)?.host_id;
         let outcome = ui.snapshot.with(|snapshot| {
             snapshot
                 .reports
@@ -37,6 +38,7 @@ fn context(ui: Ui) -> impl IntoElement {
             state: att.state.clone(),
             terminal: att.terminal.clone(),
             host_name: crate::hosts::host_name(ui, &host_id),
+            host_id,
             cwd: att.cwd.clone(),
             outcome,
         })
@@ -55,7 +57,8 @@ fn context(ui: Ui) -> impl IntoElement {
                 Tone::Info,
             ));
         }
-        let id = m.id;
+        let output_key = (m.host_id, m.id);
+        let load_key = output_key.clone();
         body = body
             .child(label("Assignment"))
             .child(read_text(m.instruction))
@@ -67,20 +70,22 @@ fn context(ui: Ui) -> impl IntoElement {
             )))
             .child(muted(format!("{} · {}", m.host_name, m.cwd)))
             .child(action("Read saved output", Variant::Quiet, move |_| {
-                load_text(ui, "execution.output", json!({"terminal_id":id}))
+                load_saved_output(ui, load_key.clone())
             }));
         if let Some((state, message)) = m.outcome {
             body = body
                 .child(label("Saved outcome"))
                 .child(read_text(format!("{state} · {message}")));
         }
-        body.child(dynamic(move || {
-            let output = ui.output.get();
-            if output.is_empty() {
-                view()
-            } else {
-                view().child(read_text(output))
-            }
+        let output = computed(move || {
+            ui.saved_outputs
+                .with(|outputs| outputs.get(&output_key).map(|(_, output)| output.clone()))
+        });
+        body.child(dynamic(move || match output.get() {
+            Some(SavedOutput::Loading) => view().child(muted("Loading…")),
+            Some(SavedOutput::Ready(text)) => view().child(read_text(text)),
+            Some(SavedOutput::Error(error)) => view().child(muted(error)),
+            None => view(),
         }))
     })
 }
@@ -172,6 +177,8 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
                                 .unwrap_or_else(|| "Connecting…".into())
                         })
                     }))
+                } else if !ui.snapshot_ready.get() {
+                    view().child(muted("Connecting…"))
                 } else {
                     let has_remote = ui.snapshot.with(|s| s.has_remote_hosts());
                     let mut row = view().flex_row().items_center().gap_2().child(

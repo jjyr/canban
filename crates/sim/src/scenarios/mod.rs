@@ -19,6 +19,7 @@ pub mod sessions_and_adoption;
 mod standalone_git;
 mod terminal_reading;
 pub mod transport_auth;
+pub mod ui_perf_async;
 pub mod workflow_faults;
 pub mod workspaces_delivery;
 
@@ -53,6 +54,7 @@ pub enum Scenario {
     SessionsAndAdoption,
     ReviewAndEvents,
     SchedulerCrossContention,
+    UiPerfAsync,
     Chaos,
 }
 
@@ -75,6 +77,7 @@ impl Scenario {
         Scenario::SessionsAndAdoption,
         Scenario::ReviewAndEvents,
         Scenario::SchedulerCrossContention,
+        Scenario::UiPerfAsync,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -96,6 +99,7 @@ impl Scenario {
             Scenario::SessionsAndAdoption => "sessions_and_adoption",
             Scenario::ReviewAndEvents => "review_and_events",
             Scenario::SchedulerCrossContention => "scheduler_cross_contention",
+            Scenario::UiPerfAsync => "ui_perf_async",
             Scenario::Chaos => "chaos",
         }
     }
@@ -123,9 +127,10 @@ impl Scenario {
             "scheduler_cross_contention" | "sched_contention" | "contention" => {
                 Ok(Scenario::SchedulerCrossContention)
             }
+            "ui_perf_async" | "ui_perf" => Ok(Scenario::UiPerfAsync),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => bail!(
-                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, chaos"
+                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_perf_async, chaos"
             ),
         }
     }
@@ -150,6 +155,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::SessionsAndAdoption => sessions_and_adoption::run(seed),
         Scenario::ReviewAndEvents => review_and_events::run(seed),
         Scenario::SchedulerCrossContention => scheduler_cross_contention::run(seed),
+        Scenario::UiPerfAsync => ui_perf_async::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

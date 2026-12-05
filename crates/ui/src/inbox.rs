@@ -72,8 +72,13 @@ fn shorten_path(path: &str) -> String {
     compact_home(path, &home)
 }
 
-fn format_today_date_long() -> String {
-    chrono::Local::now().format("%A, %B %-d").to_string()
+fn format_today_date_long(ui: Ui, now_ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(now_ms as i64)
+        .and_then(|time| {
+            chrono::FixedOffset::east_opt(ui.inbox_timezone(now_ms))
+                .map(|zone| time.with_timezone(&zone).format("%A, %B %-d").to_string())
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn format_duration_short(since_ms: u64, now_ms: u64) -> String {
@@ -380,13 +385,11 @@ fn chapter_header(
 }
 
 fn inline_reply_box(ui: Ui, target: ReplyTarget) -> impl IntoElement {
-    let target_check = target.clone();
+    let active = computed(move || ui.inbox.reply_target.with(|t| t.as_ref() == Some(&target)));
     dynamic(move || {
-        let active = ui.inbox.reply_target.get().as_ref() == Some(&target_check);
-        if !active {
+        if !active.get() {
             return view().into_element();
         }
-        let sending = ui.inbox.reply_sending.get();
         let placeholder = match ui.inbox.reply_target.get_untracked() {
             Some(ReplyTarget::Terminal { label, .. }) => format!("Send to {label}…"),
             Some(ReplyTarget::GitHub { label, .. }) => format!("Comment on {label}…"),
@@ -394,6 +397,7 @@ fn inline_reply_box(ui: Ui, target: ReplyTarget) -> impl IntoElement {
             None => "Reply…".into(),
         };
         let input = field(ui.inbox.reply_draft, &placeholder)
+            .on_change(move |text: &str| set_inline_reply_draft(ui, text.to_owned()))
             .flex_1()
             .min_w(px(0.))
             .on_submit(move |_: &str| submit_inline_reply(ui));
@@ -410,19 +414,21 @@ fn inline_reply_box(ui: Ui, target: ReplyTarget) -> impl IntoElement {
             .items_center()
             .gap_2()
             .child(input)
-            .child(if sending {
-                status("Sending…", Tone::Info).into_element()
-            } else {
-                compact_action_with_icon(Icon::MessageSquare, "Send", Variant::Primary, move |_| {
-                    submit_inline_reply(ui)
-                })
-                .into_element()
-            })
+            .child(dynamic(move || {
+                if ui.inbox.reply_sending.get() {
+                    status("Sending…", Tone::Info).into_element()
+                } else {
+                    compact_action_with_icon(
+                        Icon::MessageSquare,
+                        "Send",
+                        Variant::Primary,
+                        move |_| submit_inline_reply(ui),
+                    )
+                    .into_element()
+                }
+            }))
             .child(chrome_button(Icon::Close, "Cancel", move |_| {
-                batch(|| {
-                    ui.inbox.reply_target.set(None);
-                    ui.inbox.reply_draft.set(String::new());
-                });
+                cancel_inline_reply(ui)
             }))
             .into_element()
     })
@@ -585,6 +591,7 @@ fn render_environment_pulse(ui: Ui) -> View {
     col
 }
 
+#[derive(Clone, PartialEq)]
 pub(crate) struct ReadyMergeSummary {
     pub needs_you_items: Vec<NeedsYouItem>,
     pub open_cards: Vec<InboxCardWork>,
@@ -713,15 +720,33 @@ pub(crate) fn collect_ready_to_merge(
 
 /// Editorial Masthead + clickable 4-column decision KPI strip
 /// (`WAITING ON YOU | READY TO MERGE | AGENTS | SHIPPED TODAY`).
-fn render_editorial_masthead(
+#[derive(Clone, PartialEq)]
+struct InboxKpi {
+    value: String,
+    color: ThemeColor,
+    subtitle: String,
+    extra: Option<(String, ThemeColor)>,
+}
+
+#[derive(Clone, PartialEq)]
+struct InboxMasthead {
+    date: String,
+    cutoff: String,
+    deferred: usize,
+    has_remaining: bool,
+    has_shipped: bool,
+    waiting: InboxKpi,
+    ready: InboxKpi,
+    agents: InboxKpi,
+    shipped: InboxKpi,
+}
+
+fn inbox_masthead(
     ui: Ui,
     inbox: &DailyInbox,
     ready: &ReadyMergeSummary,
-    active_focus: &str,
     now_ms: u64,
-) -> View {
-    let rem = inbox.remaining_today;
-
+) -> InboxMasthead {
     // KPI #1: Waiting On You (1:1 with `needs_you` + oldest waiting age)
     let mut card_n = 0usize;
     let mut term_n = 0usize;
@@ -758,34 +783,19 @@ fn render_editorial_masthead(
     } else {
         k1_parts.join(" · ")
     };
-    let k1_extra = if inbox.actionable_count > 0 && oldest_wait_ts < now_ms {
-        let dur = format_duration_short(oldest_wait_ts, now_ms);
-        if !dur.is_empty() {
+    let k1_extra = (inbox.actionable_count > 0 && oldest_wait_ts < now_ms)
+        .then(|| format_duration_short(oldest_wait_ts, now_ms))
+        .filter(|duration| !duration.is_empty())
+        .map(|duration| {
             let stale = now_ms.saturating_sub(oldest_wait_ts) >= 3_600_000;
-            Some(
-                label(format!("oldest {dur}"))
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.))
-                    .text_color(if stale { ATTENTION } else { MUTED })
-                    .into_element(),
+            (
+                format!("oldest {duration}"),
+                if stale { ATTENTION } else { MUTED },
             )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+        });
 
     // KPI #2: Ready to Merge (CI green PRs & quick-merge Cards)
     let ready_n = ready.total();
-    let k2_val = ready_n.to_string();
-    let k2_extra = (ready_n > 0).then(|| {
-        label("CI green")
-            .font_family(MONO_FONT)
-            .text_size(px(11.))
-            .text_color(SUCCESS)
-            .into_element()
-    });
     let k2_sub = if ready.refs.is_empty() {
         "—".to_owned()
     } else if ready.refs.len() <= 3 {
@@ -836,29 +846,11 @@ fn render_editorial_masthead(
         ("0".to_owned(), MUTED)
     };
     let k3_extra = if running_n > 0 && waiting_n > 0 {
-        Some(
-            label(format!("{waiting_n} wait"))
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .text_color(ATTENTION)
-                .into_element(),
-        )
+        Some((format!("{waiting_n} wait"), ATTENTION))
     } else if error_n > 0 && (running_n > 0 || waiting_n > 0) {
-        Some(
-            label(format!("{error_n} err"))
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .text_color(DANGER)
-                .into_element(),
-        )
+        Some((format!("{error_n} err"), DANGER))
     } else if running_n > 0 && idle_n > 0 {
-        Some(
-            label(format!("{idle_n} idle"))
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .text_color(MUTED)
-                .into_element(),
-        )
+        Some((format!("{idle_n} idle"), MUTED))
     } else {
         None
     };
@@ -890,15 +882,6 @@ fn render_editorial_masthead(
     let shipped_prs = inbox.shipped_today.iter().filter(|s| s.is_pr).count();
     let shipped_cards = inbox.shipped_today.iter().filter(|s| !s.is_pr).count();
     let shipped_total = inbox.shipped_today.len();
-    let k4_val = shipped_total.to_string();
-    let k4_extra = (inbox.shipped_prev_7d_total > 0).then(|| {
-        let avg = inbox.shipped_prev_7d_total as f64 / 7.0;
-        label(format!("avg {avg:.1}/d"))
-            .font_family(MONO_FONT)
-            .text_size(px(11.))
-            .text_color(MUTED)
-            .into_element()
-    });
     let mut k4_parts = Vec::new();
     if shipped_prs > 0 {
         k4_parts.push(format!(
@@ -918,20 +901,61 @@ fn render_editorial_masthead(
         k4_parts.join(" · ")
     };
 
-    let cutoff_str = format_cutoff(inbox.cutoff_minutes);
-    let deferred_n = inbox.deferred_items.len();
+    InboxMasthead {
+        date: format_today_date_long(ui, now_ms),
+        cutoff: format_cutoff(inbox.cutoff_minutes),
+        deferred: inbox.deferred_items.len(),
+        has_remaining: inbox.remaining_today > 0,
+        has_shipped: shipped_total > 0,
+        waiting: InboxKpi {
+            value: inbox.actionable_count.to_string(),
+            color: if inbox.actionable_count > 0 {
+                ATTENTION
+            } else {
+                SUCCESS
+            },
+            subtitle: k1_sub,
+            extra: k1_extra,
+        },
+        ready: InboxKpi {
+            value: ready_n.to_string(),
+            color: if ready_n > 0 { SUCCESS } else { TEXT },
+            subtitle: k2_sub,
+            extra: (ready_n > 0).then(|| ("CI green".to_owned(), SUCCESS)),
+        },
+        agents: InboxKpi {
+            value: k3_val,
+            color: k3_color,
+            subtitle: k3_sub,
+            extra: k3_extra,
+        },
+        shipped: InboxKpi {
+            value: shipped_total.to_string(),
+            color: if shipped_total > 0 { SUCCESS } else { TEXT },
+            subtitle: k4_sub,
+            extra: (inbox.shipped_prev_7d_total > 0).then(|| {
+                let avg = inbox.shipped_prev_7d_total as f64 / 7.0;
+                (format!("avg {avg:.1}/d"), MUTED)
+            }),
+        },
+    }
+}
 
+fn render_editorial_masthead(ui: Ui, inbox: InboxMasthead, active_focus: &str) -> View {
+    let cutoff = inbox.cutoff;
+    let deferred = inbox.deferred;
+    let has_shipped = inbox.has_shipped;
     let mut meta_line = view()
         .flex_row()
         .items_center()
         .gap_1p5()
         .child(compact_action(
-            format!("Since {cutoff_str} ▾"),
+            format!("Since {cutoff} ▾"),
             Variant::Quiet,
             move |_| open_cutoff_menu(ui),
         ));
-    if deferred_n > 0 {
-        meta_line = meta_line.child(muted(format!("· {deferred_n} deferred")).text_size(px(12.)));
+    if deferred > 0 {
+        meta_line = meta_line.child(muted(format!("· {deferred} deferred")).text_size(px(12.)));
     }
     if !active_focus.is_empty() {
         meta_line = meta_line.child(compact_action("Show all", Variant::Quiet, move |_| {
@@ -943,8 +967,8 @@ fn render_editorial_masthead(
         .flex_row()
         .items_center()
         .gap_3()
-        .child(render_environment_pulse(ui));
-    if rem > 0 {
+        .child(dynamic(move || render_environment_pulse(ui)));
+    if inbox.has_remaining {
         right_bar = right_bar.child(compact_action_with_icon(
             Icon::Clock,
             "Defer rest ▾",
@@ -962,7 +986,7 @@ fn render_editorial_masthead(
             view()
                 .gap_0p5()
                 .child(
-                    label(format_today_date_long())
+                    label(inbox.date)
                         .text_size(px(22.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT),
@@ -973,53 +997,53 @@ fn render_editorial_masthead(
 
     let v_sep = || view().w(px(1.)).my_1p5().bg(BORDER).flex_shrink_0();
 
-    let kpi_cell = |heading_lbl: &'static str,
-                    value: String,
-                    val_color: ThemeColor,
-                    sub: String,
-                    inline_extra: Option<AnyElement>,
-                    selected: bool,
-                    on_click: Box<dyn Fn()>| {
-        let mut val_row = view().flex_row().items_baseline().gap_2().child(
-            label(value)
-                .font_family(MONO_FONT)
-                .text_size(px(21.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(val_color),
-        );
-        if let Some(el) = inline_extra {
-            val_row = val_row.child(el);
-        }
-        press_target()
-            .flex_1()
-            .min_w(px(0.))
-            .px_2p5()
-            .py_2()
-            .rounded(px(7.))
-            .bg(if selected { SELECTED } else { CLEAR })
-            .hover(|s| s.bg(CARD_HOVER))
-            .accessibility_label(heading_lbl)
-            .on_press(move |_: &()| on_click())
-            .child(
-                view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .gap_0p5()
-                    .child(
-                        label(heading_lbl)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if selected { ACCENT } else { MUTED }),
-                    )
-                    .child(val_row)
-                    .child(
-                        muted(sub)
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.))
-                            .truncate(),
-                    ),
-            )
-    };
+    let kpi_cell =
+        |heading_lbl: &'static str, kpi: InboxKpi, selected: bool, on_click: Box<dyn Fn()>| {
+            let mut val_row = view().flex_row().items_baseline().gap_2().child(
+                label(kpi.value)
+                    .font_family(MONO_FONT)
+                    .text_size(px(21.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(kpi.color),
+            );
+            if let Some((text, color)) = kpi.extra {
+                val_row = val_row.child(
+                    label(text)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(color),
+                );
+            }
+            press_target()
+                .flex_1()
+                .min_w(px(0.))
+                .px_2p5()
+                .py_2()
+                .rounded(px(7.))
+                .bg(if selected { SELECTED } else { CLEAR })
+                .hover(|s| s.bg(CARD_HOVER))
+                .accessibility_label(heading_lbl)
+                .on_press(move |_: &()| on_click())
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .gap_0p5()
+                        .child(
+                            label(heading_lbl)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if selected { ACCENT } else { MUTED }),
+                        )
+                        .child(val_row)
+                        .child(
+                            muted(kpi.subtitle)
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.))
+                                .truncate(),
+                        ),
+                )
+        };
 
     let kpi_strip = view()
         .flex_row()
@@ -1031,47 +1055,31 @@ fn render_editorial_masthead(
         .border_color(BORDER)
         .child(kpi_cell(
             "WAITING ON YOU",
-            inbox.actionable_count.to_string(),
-            if inbox.actionable_count > 0 {
-                ATTENTION
-            } else {
-                SUCCESS
-            },
-            k1_sub,
-            k1_extra,
+            inbox.waiting,
             active_focus == "waiting",
             Box::new(move || toggle_focus_filter(ui, "waiting")),
         ))
         .child(v_sep())
         .child(kpi_cell(
             "READY TO MERGE",
-            k2_val,
-            if ready_n > 0 { SUCCESS } else { TEXT },
-            k2_sub,
-            k2_extra,
+            inbox.ready,
             active_focus == "merge",
             Box::new(move || toggle_focus_filter(ui, "merge")),
         ))
         .child(v_sep())
         .child(kpi_cell(
             "AGENTS",
-            k3_val,
-            k3_color,
-            k3_sub,
-            k3_extra,
+            inbox.agents,
             active_focus == "agents",
             Box::new(move || toggle_focus_filter(ui, "agents")),
         ))
         .child(v_sep())
         .child(kpi_cell(
             "SHIPPED TODAY",
-            k4_val,
-            if shipped_total > 0 { SUCCESS } else { TEXT },
-            k4_sub,
-            k4_extra,
+            inbox.shipped,
             active_focus == "shipped",
             Box::new(move || {
-                if shipped_total > 0 {
+                if has_shipped {
                     toggle_focus_filter(ui, "shipped");
                 } else {
                     ui.navigate("insights");
@@ -1204,12 +1212,15 @@ fn render_floating_undo_toast(ui: Ui) -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .child(compact_action_with_icon(
-                                Icon::Undo,
-                                "Undo",
-                                Variant::Primary,
-                                move |_| undo_last(ui),
-                            ))
+                            .child(
+                                compact_action_with_icon(
+                                    Icon::Undo,
+                                    "Undo",
+                                    Variant::Primary,
+                                    move |_| undo_last(ui),
+                                )
+                                .disabled(move || ui.is_method_pending("inbox.triage")),
+                            )
                             .child(chrome_button(Icon::Close, "Dismiss", move |_| {
                                 ui.inbox.undo_banner.set(None);
                             })),
@@ -1254,43 +1265,64 @@ fn render_terminal_git_telemetry(term: &InboxTerminalWork) -> View {
     row
 }
 
-fn render_terminal_diff_strip(term: &InboxTerminalWork) -> View {
+#[derive(Clone, Copy, PartialEq)]
+struct TerminalDiff {
+    dirty: bool,
+    additions: u32,
+    deletions: u32,
+    ahead: u32,
+    has_branch: bool,
+}
+
+impl TerminalDiff {
+    fn from_terminal(term: &InboxTerminalWork) -> Self {
+        Self {
+            dirty: term.dirty,
+            additions: term.additions,
+            deletions: term.deletions,
+            ahead: term.ahead,
+            has_branch: term.branch.is_some(),
+        }
+    }
+}
+
+fn render_terminal_diff_strip(diff: TerminalDiff) -> View {
     let mut row = view()
         .flex_row()
         .items_center()
         .gap_2()
         .min_w(px(0.))
         .overflow_hidden();
-    if term.dirty || term.additions > 0 || term.deletions > 0 {
+    if diff.dirty || diff.additions > 0 || diff.deletions > 0 {
         let mut diff_row = view().flex_row().items_center().gap_1().flex_shrink_0();
-        if term.additions > 0 {
+        if diff.additions > 0 {
             diff_row = diff_row.child(
-                label(format!("+{}", term.additions))
+                label(format!("+{}", diff.additions))
                     .font_family(MONO_FONT)
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(SUCCESS),
             );
         }
-        if term.deletions > 0 {
+        if diff.deletions > 0 {
             diff_row = diff_row.child(
-                label(format!("-{}", term.deletions))
+                label(format!("-{}", diff.deletions))
                     .font_family(MONO_FONT)
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(DANGER),
             );
         }
-        if term.additions == 0 && term.deletions == 0 {
+        if diff.additions == 0 && diff.deletions == 0 {
             diff_row = diff_row.child(muted("uncommitted").text_size(px(11.5)));
         }
         row = row.child(diff_row);
-    } else if term.branch.is_some() {
+    } else if diff.has_branch {
         row = row.child(muted("clean").text_size(px(11.5)).flex_shrink_0());
     }
-    if term.ahead > 0 {
+    if diff.ahead > 0 {
         row = row.child(
-            label(format!("↑{}", term.ahead))
+            label(format!("↑{}", diff.ahead))
                 .font_family(MONO_FONT)
                 .text_size(px(11.5))
                 .text_color(ACCENT)
@@ -1316,19 +1348,29 @@ fn render_expanded_github_detail(ui: Ui, item: &GitHubStackItem) -> AnyElement {
     let cid_open = item.card_id.clone();
     let is_pr = item.kind == "pr";
 
-    dynamic(move || {
-        let open = ui
-            .inbox
+    let expanded_key = key_body.clone();
+    let loading_key = key_body.clone();
+    let open = computed(move || {
+        ui.inbox
             .expanded_github_items
-            .with(|s| s.contains(&key_body));
-        if !open {
+            .with(|items| items.contains(&expanded_key))
+    });
+    let detail = computed(move || {
+        ui.inbox
+            .github_item_details
+            .with(|items| items.get(&key_body).cloned())
+    });
+    let loading = computed(move || {
+        ui.inbox
+            .github_item_loading
+            .with(|items| items.contains(&loading_key))
+    });
+    dynamic(move || {
+        if !open.get() {
             return view().into_element();
         }
-        let detail = ui
-            .inbox
-            .github_item_details
-            .with(|m| m.get(&key_body).cloned());
-        let loading = ui.inbox.github_item_loading.with(|s| s.contains(&key_body));
+        let detail = detail.get();
+        let loading = loading.get();
 
         let author = detail
             .as_ref()
@@ -1943,7 +1985,9 @@ fn render_needs_you_row(ui: Ui, item: NeedsYouItem, now_ms: u64) -> View {
                         .items_center()
                         .gap_3()
                         .child(render_terminal_git_telemetry(&term))
-                        .child(render_terminal_diff_strip(&term)),
+                        .child(render_terminal_diff_strip(TerminalDiff::from_terminal(
+                            &term,
+                        ))),
                 );
 
             if let Some(detail) = &term.status_detail {
@@ -2937,15 +2981,20 @@ fn render_github_row(
     let static_labels = item.labels.clone();
     let static_comments = item.comments_count;
 
-    let left_dynamic = dynamic(move || {
-        let expanded = ui
-            .inbox
+    let detail_key = key_row.clone();
+    let expanded = computed(move || {
+        ui.inbox
             .expanded_github_items
-            .with(|s| s.contains(&key_row));
-        let detail = ui
-            .inbox
+            .with(|items| items.contains(&key_row))
+    });
+    let detail = computed(move || {
+        ui.inbox
             .github_item_details
-            .with(|m| m.get(&key_row).cloned());
+            .with(|items| items.get(&detail_key).cloned())
+    });
+    let left_dynamic = dynamic(move || {
+        let expanded = expanded.get();
+        let detail = detail.get();
 
         let author = detail
             .as_ref()
@@ -3245,80 +3294,96 @@ fn render_github_activity(
         for stack in watching_stacks {
             let sid = stack.stack_id.clone();
             let sid_toggle = sid.clone();
-            let expanded = ui.inbox.expanded_stacks.with(|s| s.contains(&sid));
+            let expanded = computed(move || ui.inbox.expanded_stacks.with(|s| s.contains(&sid)));
             let count = stack.items.len();
             let age = format_age_compact(stack.latest_at, now_ms);
             let stack_dismiss = stack.clone();
 
             watch_list = watch_list.child(
                 view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .child(
-                        press_target()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .bg(CLEAR)
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(CARD_HOVER))
-                            .on_press(move |_: &()| toggle_stack(ui, sid_toggle.clone()))
+                    .child(dynamic(move || {
+                        let sid_toggle = sid_toggle.clone();
+                        let stack_dismiss = stack_dismiss.clone();
+                        let repository = stack_dismiss.repository.clone();
+                        let age = age.clone();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(BORDER)
                             .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
+                                press_target()
+                                    .flex_1()
                                     .min_w(px(0.))
+                                    .bg(CLEAR)
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(CARD_HOVER))
+                                    .on_press(move |_: &()| toggle_stack(ui, sid_toggle.clone()))
                                     .child(
-                                        icon_tinted(
-                                            if expanded {
-                                                Icon::ChevronDown
-                                            } else {
-                                                Icon::Forward
-                                            },
-                                            MUTED,
-                                        )
-                                        .w(px(12.))
-                                        .h(px(12.)),
-                                    )
-                                    .child(muted("Watching").text_size(px(11.5)))
-                                    .child(
-                                        label(stack.repository.clone())
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(TEXT)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        muted(format!("{count}"))
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.))
-                                            .flex_1(),
-                                    )
-                                    .child(
-                                        muted(age)
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.))
-                                            .flex_shrink_0(),
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w(px(0.))
+                                            .child(
+                                                icon_tinted(
+                                                    if expanded.get() {
+                                                        Icon::ChevronDown
+                                                    } else {
+                                                        Icon::Forward
+                                                    },
+                                                    MUTED,
+                                                )
+                                                .w(px(12.))
+                                                .h(px(12.)),
+                                            )
+                                            .child(muted("Watching").text_size(px(11.5)))
+                                            .child(
+                                                label(repository)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(TEXT)
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                muted(format!("{count}"))
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(11.))
+                                                    .flex_1(),
+                                            )
+                                            .child(
+                                                muted(age)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(11.))
+                                                    .flex_shrink_0(),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .child(compact_action("Mark read", Variant::Quiet, move |_| {
-                        dismiss_github_stack(ui, stack_dismiss.clone())
-                    })),
+                            )
+                            .child(compact_action("Mark read", Variant::Quiet, move |_| {
+                                dismiss_github_stack(ui, stack_dismiss.clone())
+                            }))
+                    }))
+                    .child(when(
+                        move || expanded.get(),
+                        move || {
+                            view().children(
+                                stack
+                                    .items
+                                    .iter()
+                                    .take(20)
+                                    .cloned()
+                                    .map(|item| {
+                                        render_github_row(ui, item, now_ms, false, 18., None)
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                        },
+                    )),
             );
-
-            if expanded {
-                for item in stack.items.into_iter().take(20) {
-                    watch_list =
-                        watch_list.child(render_github_row(ui, item, now_ms, false, 18., None));
-                }
-            }
         }
         sec = sec.child(watch_list);
     }
@@ -3329,46 +3394,186 @@ fn render_github_activity(
 /// Single-layer borderless `SURFACE` card for a live Agent Terminal (no bare `Close` button; `⋯` menu only).
 fn render_agent_session_card(
     ui: Ui,
-    term: InboxTerminalWork,
-    now_ms: u64,
+    term: ReadSignal<InboxTerminalWork>,
     in_project_group: bool,
 ) -> View {
-    let term_for_menu = term.clone();
-    let tid_open = term.terminal_id.clone();
-    let card_open = term.card_id.clone();
-    let age = format_age_compact(term.timestamp_ms, now_ms);
-    let (status_lbl, status_tone, is_live, status_color) = terminal_status_visual(term.status);
+    let context = computed(move || {
+        term.with(|term| {
+            (
+                term.project_name.clone(),
+                term.host_label.clone(),
+                term.branch.clone(),
+                term.cwd.clone(),
+            )
+        })
+    });
+    let state = computed(move || term.with(|term| (term.status, term.started_at, term.agent_turn)));
+    let glyph = computed(move || {
+        term.with(|term| {
+            (
+                term.agent_engine.clone(),
+                terminal_status_visual(term.status).3,
+            )
+        })
+    });
+    let title = computed(move || {
+        term.with(|term| {
+            term.card_number.zip(term.card_title.clone()).map_or_else(
+                || (None, term.title.clone()),
+                |(number, title)| (Some(number), title),
+            )
+        })
+    });
+    let activity = computed(move || term.with(agent_session_activity));
+    let diff = computed(move || term.with(TerminalDiff::from_terminal));
+    let age =
+        computed(move || term.with(|term| format_age_compact(term.timestamp_ms, ui.now_ms())));
+    let eyebrow = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .min_w(px(0.))
+        .child(dynamic(move || {
+            let (project, host, branch, cwd) = context.get();
+            render_agent_session_context(project, host, branch, cwd, in_project_group)
+        }))
+        .child(view().flex_shrink_0().child(dynamic(move || {
+            let (state, started_at, turn) = state.get();
+            render_agent_session_pill(state, started_at, turn, ui.now_ms())
+        })));
+
+    let content = view()
+        .flex_1()
+        .min_w(px(0.))
+        .gap_1()
+        .child(eyebrow)
+        .child(dynamic(move || {
+            let (number, title) = title.get();
+            render_agent_session_title(number, title)
+        }))
+        .child(dynamic(move || {
+            let (line, is_mono) = activity.get()?;
+            let mut lbl = muted(line)
+                .text_size(px(if is_mono { 11.5 } else { 12. }))
+                .truncate()
+                .min_w(px(0.));
+            if is_mono {
+                lbl = lbl.font_family(MONO_FONT);
+            }
+            Some(lbl)
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_w(px(0.))
+                .child(dynamic(move || render_terminal_diff_strip(diff.get())))
+                .child(
+                    muted(move || age.get())
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .flex_shrink_0(),
+                ),
+        );
+
+    let body = view()
+        .flex_row()
+        .items_start()
+        .gap_2p5()
+        .min_w(px(0.))
+        .child(dynamic(move || {
+            let (engine, color) = glyph.get();
+            agent_glyph_28(engine.as_deref(), Some(color))
+        }))
+        .child(content);
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .bg(SURFACE)
+        .rounded(px(10.))
+        .px_3p5()
+        .py_3()
+        .flex_row()
+        .items_start()
+        .gap_1p5()
+        .child(
+            press_target()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .bg(CLEAR)
+                .rounded(px(6.))
+                .hover(|s| s.bg(CARD_HOVER))
+                .on_press(move |_: &()| {
+                    let (tid, card) = term
+                        .with_untracked(|term| (term.terminal_id.clone(), term.card_id.clone()));
+                    if let Some(cid) = card {
+                        ui.open_card_with_terminal(cid, Some(tid));
+                    } else {
+                        ui.open_terminal(tid);
+                    }
+                })
+                .child(body),
+        )
+        .child(chrome_button(Icon::More, "Terminal options", move |_| {
+            open_terminal_menu(ui, term.get_untracked())
+        }))
+}
+
+fn render_agent_session_pill(
+    state: HerdrStatus,
+    started_at: Option<u64>,
+    agent_turn: Option<u64>,
+    now_ms: u64,
+) -> View {
+    let (status_lbl, status_tone, is_live, _) = terminal_status_visual(state);
 
     let state_pill_text = if is_live {
-        let elapsed = term
-            .started_at
+        let elapsed = started_at
             .map(|s| format_duration_short(s, now_ms))
             .filter(|s| !s.is_empty());
         match elapsed {
             Some(dur) => format!("{status_lbl} · {dur}"),
             None => status_lbl.to_owned(),
         }
-    } else if let Some(turn) = term.agent_turn.filter(|&t| t > 0) {
+    } else if let Some(turn) = agent_turn.filter(|&t| t > 0) {
         format!("{status_lbl} · T{turn}")
     } else {
         status_lbl.to_owned()
     };
 
-    let tile = agent_glyph_28(term.agent_engine.as_deref(), Some(status_color));
+    if is_live {
+        live_status(state_pill_text, status_tone)
+    } else {
+        status(state_pill_text, status_tone)
+    }
+}
 
+fn render_agent_session_context(
+    project_name: Option<String>,
+    host_label: String,
+    branch: Option<String>,
+    cwd: Option<String>,
+    in_project_group: bool,
+) -> View {
     // Row 1 (Eyebrow): When grouped under a named Project header, omit the redundant project name
     // and dedicate the eyebrow to branch/cwd so parallel terminals in one project are easy to tell apart.
     // Full project/branch/cwd is always disclosed on hover tooltip.
     let mut ctx_tip_parts = Vec::new();
-    if let Some(proj) = &term.project_name {
+    if let Some(proj) = &project_name {
         ctx_tip_parts.push(proj.clone());
     } else {
-        ctx_tip_parts.push(term.host_label.clone());
+        ctx_tip_parts.push(host_label.clone());
     }
-    if let Some(br) = &term.branch {
+    if let Some(br) = &branch {
         ctx_tip_parts.push(br.clone());
     }
-    if let Some(cwd) = &term.cwd {
+    if let Some(cwd) = &cwd {
         ctx_tip_parts.push(shorten_path(cwd));
     }
     let ctx_tooltip = ctx_tip_parts.join(" · ");
@@ -3382,7 +3587,7 @@ fn render_agent_session_card(
         .overflow_hidden()
         .tooltip(hint_tooltip(ctx_tooltip));
     if in_project_group {
-        if let Some(br) = &term.branch {
+        if let Some(br) = &branch {
             ctx_left = ctx_left.child(
                 view()
                     .flex_row()
@@ -3401,7 +3606,7 @@ fn render_agent_session_card(
                             .min_w(px(0.)),
                     ),
             );
-        } else if let Some(cwd) = &term.cwd {
+        } else if let Some(cwd) = &cwd {
             ctx_left = ctx_left.child(
                 view()
                     .flex_row()
@@ -3422,7 +3627,7 @@ fn render_agent_session_card(
             );
         } else {
             ctx_left = ctx_left.child(
-                muted(term.host_label.clone())
+                muted(host_label.clone())
                     .font_family(MONO_FONT)
                     .text_size(px(11.5))
                     .truncate()
@@ -3431,24 +3636,17 @@ fn render_agent_session_card(
             );
         }
     } else {
-        let scope_label = term
-            .project_name
-            .clone()
-            .unwrap_or_else(|| term.host_label.clone());
+        let scope_label = project_name.clone().unwrap_or_else(|| host_label.clone());
         ctx_left = ctx_left.child(
             label(scope_label)
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if term.project_name.is_some() {
-                    TEXT
-                } else {
-                    MUTED
-                })
+                .text_color(if project_name.is_some() { TEXT } else { MUTED })
                 .truncate()
                 .max_w(px(136.))
                 .flex_shrink_0(),
         );
-        if let Some(br) = &term.branch {
+        if let Some(br) = &branch {
             ctx_left = ctx_left.child(
                 view()
                     .flex_row()
@@ -3467,8 +3665,8 @@ fn render_agent_session_card(
                             .min_w(px(0.)),
                     ),
             );
-        } else if term.project_name.is_none()
-            && let Some(cwd) = &term.cwd
+        } else if project_name.is_none()
+            && let Some(cwd) = &cwd
         {
             ctx_left = ctx_left.child(
                 view()
@@ -3491,23 +3689,12 @@ fn render_agent_session_card(
         }
     }
 
-    let eyebrow = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .min_w(px(0.))
-        .child(ctx_left)
-        .child(view().flex_shrink_0().child(if is_live {
-            live_status(state_pill_text, status_tone)
-        } else {
-            status(state_pill_text, status_tone)
-        }));
+    ctx_left
+}
 
-    // Row 2 (Primary identity): Card `#N Title` when linked to a Card, else terminal/session title.
-    let has_card = term.card_number.is_some() && term.card_title.is_some();
-    let primary_row: AnyElement = match (term.card_number, &term.card_title) {
-        (Some(n), Some(ct)) => view()
+fn render_agent_session_title(number: Option<u64>, title: String) -> AnyElement {
+    match number {
+        Some(n) => view()
             .flex_row()
             .items_center()
             .gap_1p5()
@@ -3521,7 +3708,7 @@ fn render_agent_session_card(
                     .flex_shrink_0(),
             )
             .child(
-                label(ct.clone())
+                label(title)
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(TEXT)
@@ -3530,22 +3717,24 @@ fn render_agent_session_card(
                     .min_w(px(0.)),
             )
             .into_element(),
-        _ => label(term.title.clone())
+        None => label(title)
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(TEXT)
             .truncate()
             .min_w(px(0.))
             .into_element(),
-    };
+    }
+}
 
-    // Row 3 (Secondary activity line): agent tag + current command or status detail.
+fn agent_session_activity(term: &InboxTerminalWork) -> Option<(String, bool)> {
+    let has_card = term.card_number.is_some() && term.card_title.is_some();
     let agent_tag = term
         .agent_name
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!term.title.trim().is_empty()).then_some(term.title.as_str()));
-    let secondary_line: Option<(String, bool)> = if let Some(cmd) = &term.shell_command {
+    if let Some(cmd) = &term.shell_command {
         let suffix = term
             .shell_exit_code
             .map(|c| format!(" (exit {c})"))
@@ -3573,511 +3762,511 @@ fn render_agent_session_card(
         agent_tag.map(|a| (a.to_owned(), false))
     } else {
         None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ActiveWorkCounts {
+    agents: usize,
+    cards: usize,
+    shells: usize,
+}
+
+impl ActiveWorkCounts {
+    fn from_group(group: &ActiveWorkProjectGroup) -> Self {
+        Self {
+            agents: group.agent_terminals.len(),
+            cards: group.open_cards.len(),
+            shells: group.plain_shells.len(),
+        }
+    }
+
+    fn summary(self) -> String {
+        [
+            (self.agents, "agent", "agents"),
+            (self.cards, "card", "cards"),
+            (self.shells, "shell", "shells"),
+        ]
+        .into_iter()
+        .filter(|(count, _, _)| *count > 0)
+        .map(|(count, singular, plural)| {
+            format!("{count} {}", if count == 1 { singular } else { plural })
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+}
+
+fn render_active_work(ui: Ui) -> View {
+    let groups = computed(move || {
+        ui.daily_inbox
+            .with(|inbox| inbox.active_work_groups.clone())
+    });
+    let counts = computed(move || {
+        groups.with(|groups| ActiveWorkCounts {
+            agents: groups.iter().map(|g| g.agent_terminals.len()).sum(),
+            cards: groups.iter().map(|g| g.open_cards.len()).sum(),
+            shells: groups.iter().map(|g| g.plain_shells.len()).sum(),
+        })
+    });
+    let empty = computed(move || groups.with(Vec::is_empty));
+    view().child(when(
+        move || !empty.get(),
+        move || {
+            view()
+                .gap_4()
+                .child(dynamic(move || {
+                    chapter_header(
+                        Icon::Terminal,
+                        ACCENT,
+                        "Active Work",
+                        counts.get().summary(),
+                        None,
+                    )
+                }))
+                .child(each(
+                    groups,
+                    |group| group.group_id.clone(),
+                    move |group, _| render_active_work_group(ui, group),
+                ))
+        },
+    ))
+}
+
+fn render_active_work_group(ui: Ui, group: ReadSignal<ActiveWorkProjectGroup>) -> View {
+    let counts = computed(move || group.with(ActiveWorkCounts::from_group));
+    let project = computed(move || {
+        group.with(|g| {
+            (
+                g.project_id.clone(),
+                g.display_name.clone(),
+                g.host_label.clone(),
+            )
+        })
+    });
+    let named = group.with_untracked(|group| group.project_id.is_some());
+    let show_card_host = computed(move || project.with(|(_, _, host)| host.is_none()));
+    let dot_color = computed(move || {
+        group.with(|group| {
+            if group.live_agent_count > 0 {
+                ACCENT
+            } else if group
+                .agent_terminals
+                .iter()
+                .any(|term| term.status == HerdrStatus::Done)
+            {
+                SUCCESS
+            } else {
+                MUTED
+            }
+        })
+    });
+    let has_agents = computed(move || counts.with(|c| c.agents > 0));
+    let has_cards = computed(move || counts.with(|c| c.cards > 0));
+    let has_shells = computed(move || counts.with(|c| c.shells > 0));
+    view()
+        .gap_2p5()
+        .child(dynamic(move || {
+            let (id, name, host) = project.get();
+            render_active_work_header(ui, id, name, host, dot_color.get(), counts.get().summary())
+        }))
+        .child(when(
+            move || has_agents.get(),
+            move || {
+                view()
+                    .w_full()
+                    .grid()
+                    .grid_cols(move || if ui.narrow.get() { 1_u16 } else { 2 })
+                    .gap_3()
+                    .child(each(
+                        move || group.with(|g| g.agent_terminals.clone()),
+                        |term| term.terminal_id.clone(),
+                        move |term, _| render_agent_session_card(ui, term, named),
+                    ))
+            },
+        ))
+        .child(when(
+            move || has_cards.get(),
+            move || {
+                view()
+                    .border_t(move || px(if has_agents.get() { 1. } else { 0. }))
+                    .border_color(BORDER)
+                    .child(each(
+                        move || group.with(|g| g.open_cards.clone()),
+                        |card| card.card_id.clone(),
+                        move |card, _| {
+                            dynamic(move || {
+                                render_active_card(
+                                    ui,
+                                    card.get(),
+                                    ui.now_ms(),
+                                    show_card_host.get(),
+                                )
+                            })
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || has_shells.get(),
+            move || render_idle_shells(ui, group, has_agents, has_cards),
+        ))
+}
+
+fn render_active_work_header(
+    ui: Ui,
+    project_id: Option<String>,
+    display_name: String,
+    host_label: Option<String>,
+    dot_color: ThemeColor,
+    summary: String,
+) -> View {
+    let name_el: AnyElement = if let Some(pid) = project_id.clone() {
+        press_target()
+            .bg(CLEAR)
+            .rounded(px(4.))
+            .hover(|s| s.bg(CARD_HOVER))
+            .on_press(move |_: &()| {
+                ui.project.set(pid.clone());
+                ui.navigate("board");
+            })
+            .child(
+                label(display_name.clone())
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT),
+            )
+            .into_element()
+    } else {
+        label(display_name.clone())
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(MUTED)
+            .into_element()
     };
 
-    let mut content = view()
-        .flex_1()
-        .min_w(px(0.))
-        .gap_1()
-        .child(eyebrow)
-        .child(primary_row);
-    if let Some((line, is_mono)) = secondary_line {
-        let mut lbl = muted(line)
-            .text_size(px(if is_mono { 11.5 } else { 12. }))
-            .truncate()
-            .min_w(px(0.));
-        if is_mono {
-            lbl = lbl.font_family(MONO_FONT);
-        }
-        content = content.child(lbl);
-    }
-    content = content.child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .min_w(px(0.))
-            .child(render_terminal_diff_strip(&term))
-            .child(
-                muted(age)
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.))
-                    .flex_shrink_0(),
-            ),
-    );
-
-    let body = view()
+    let mut hdr_left = view()
         .flex_row()
-        .items_start()
+        .items_center()
+        .gap_2()
+        .min_w(px(0.))
+        .child(status_dot(dot_color))
+        .child(name_el);
+    if let Some(h) = host_label {
+        hdr_left = hdr_left.child(
+            muted(h)
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .flex_shrink_0(),
+        );
+    }
+    if !summary.is_empty() {
+        hdr_left = hdr_left.child(
+            muted(summary)
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .truncate()
+                .min_w(px(0.)),
+        );
+    }
+
+    let mut hdr = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .py_1()
+        .border_b_1()
+        .border_color(BORDER)
+        .child(hdr_left);
+    if let Some(pid) = project_id.clone() {
+        hdr = hdr.child(compact_action("Board →", Variant::Quiet, move |_| {
+            ui.project.set(pid.clone());
+            ui.navigate("board");
+        }));
+    }
+
+    hdr
+}
+
+fn render_active_card(ui: Ui, card: InboxCardWork, now_ms: u64, show_host: bool) -> View {
+    let age = format_age_compact(card.last_activity_at, now_ms);
+    let cid_open = card.card_id.clone();
+    let cid_resolve = card.card_id.clone();
+    let key_defer = card.key.clone();
+    let key_dismiss = card.key.clone();
+    let wm = card.watermark;
+    let label_title = format!("#{} {}", card.card_number, card.card_title);
+    let label_dismiss = label_title.clone();
+
+    let mut row_left = view()
+        .flex_row()
+        .items_center()
         .gap_2p5()
         .min_w(px(0.))
-        .child(tile)
-        .child(content);
+        .child(
+            muted(format!("#{}", card.card_number))
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .w(px(46.))
+                .flex_shrink_0(),
+        )
+        .child(
+            label(card.card_title.clone())
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .flex_1()
+                .min_w(px(0.)),
+        );
+    if let Some(br) = card.branch {
+        let full_br = br.clone();
+        row_left = row_left.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip(full_br))
+                .child(icon_tinted(Icon::Branch, MUTED).w(px(11.5)).h(px(11.5)))
+                .child(
+                    muted(br)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .max_w(px(148.))
+                        .truncate(),
+                ),
+        );
+    }
+    row_left = row_left.child(
+        muted(card.stage.clone())
+            .text_size(px(11.5))
+            .flex_shrink_0(),
+    );
+    if let Some(pr) = card.pr_summary {
+        let tone = match card.pr_ci_state.as_deref() {
+            Some("failure" | "error") => Tone::Danger,
+            Some("success") => Tone::Success,
+            _ => Tone::Neutral,
+        };
+        row_left = row_left.child(status(pr, tone));
+    }
+    if let Some(h) = card.host_label
+        && show_host
+    {
+        row_left = row_left.child(muted(h).font_family(MONO_FONT).text_size(px(11.)));
+    }
+    row_left = row_left.child(
+        muted(age)
+            .font_family(MONO_FONT)
+            .text_size(px(11.))
+            .flex_shrink_0(),
+    );
 
     view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .bg(SURFACE)
-        .rounded(px(10.))
-        .px_3p5()
-        .py_3()
         .flex_row()
-        .items_start()
-        .gap_1p5()
+        .items_center()
+        .gap_2()
+        .py_2()
+        .border_b_1()
+        .border_color(BORDER)
         .child(
             press_target()
                 .flex_1()
                 .min_w(px(0.))
-                .overflow_hidden()
-                .bg(CLEAR)
-                .rounded(px(6.))
-                .hover(|s| s.bg(CARD_HOVER))
-                .on_press(move |_: &()| {
-                    if let Some(cid) = &card_open {
-                        ui.open_card_with_terminal(cid.clone(), Some(tid_open.clone()));
-                    } else {
-                        ui.open_terminal(tid_open.clone());
-                    }
-                })
-                .child(body),
-        )
-        .child(chrome_button(Icon::More, "Terminal options", move |_| {
-            open_terminal_menu(ui, term_for_menu.clone())
-        }))
-}
-
-/// Active Work chapter: project-grouped editorial sections with 2-column borderless `SURFACE`
-/// Agent cards, hairline Today's Cards rows, and per-project collapsible Idle Shells.
-fn render_active_work(
-    ui: Ui,
-    groups: Vec<ActiveWorkProjectGroup>,
-    now_ms: u64,
-    narrow: bool,
-) -> Option<View> {
-    if groups.is_empty() {
-        return None;
-    }
-    let total_agents: usize = groups.iter().map(|g| g.agent_terminals.len()).sum();
-    let total_cards: usize = groups.iter().map(|g| g.open_cards.len()).sum();
-    let total_shells: usize = groups.iter().map(|g| g.plain_shells.len()).sum();
-    let mut sub_parts = Vec::new();
-    if total_agents > 0 {
-        sub_parts.push(format!(
-            "{total_agents} {}",
-            if total_agents == 1 { "agent" } else { "agents" }
-        ));
-    }
-    if total_cards > 0 {
-        sub_parts.push(format!(
-            "{total_cards} {}",
-            if total_cards == 1 { "card" } else { "cards" }
-        ));
-    }
-    if total_shells > 0 {
-        sub_parts.push(format!(
-            "{total_shells} {}",
-            if total_shells == 1 { "shell" } else { "shells" }
-        ));
-    }
-
-    let mut sec = view().gap_4().child(chapter_header(
-        Icon::Terminal,
-        ACCENT,
-        "Active Work",
-        sub_parts.join(" · "),
-        None,
-    ));
-
-    for group in groups {
-        let is_named_project = group.project_id.is_some();
-        let dot_color = if group.live_agent_count > 0 {
-            ACCENT
-        } else if group
-            .agent_terminals
-            .iter()
-            .any(|t| t.status == HerdrStatus::Done)
-        {
-            SUCCESS
-        } else {
-            MUTED
-        };
-
-        let mut grp_parts = Vec::new();
-        if !group.agent_terminals.is_empty() {
-            let n = group.agent_terminals.len();
-            grp_parts.push(format!("{n} {}", if n == 1 { "agent" } else { "agents" }));
-        }
-        if !group.open_cards.is_empty() {
-            let n = group.open_cards.len();
-            grp_parts.push(format!("{n} {}", if n == 1 { "card" } else { "cards" }));
-        }
-        if !group.plain_shells.is_empty() {
-            let n = group.plain_shells.len();
-            grp_parts.push(format!("{n} {}", if n == 1 { "shell" } else { "shells" }));
-        }
-
-        let name_el: AnyElement = if let Some(pid) = group.project_id.clone() {
-            press_target()
                 .bg(CLEAR)
                 .rounded(px(4.))
                 .hover(|s| s.bg(CARD_HOVER))
-                .on_press(move |_: &()| {
-                    ui.project.set(pid.clone());
-                    ui.navigate("board");
-                })
-                .child(
-                    label(group.display_name.clone())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT),
-                )
-                .into_element()
-        } else {
-            label(group.display_name.clone())
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(MUTED)
-                .into_element()
-        };
-
-        let mut hdr_left = view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .min_w(px(0.))
-            .child(status_dot(dot_color))
-            .child(name_el);
-        if let Some(h) = &group.host_label {
-            hdr_left = hdr_left.child(
-                muted(h.clone())
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.))
-                    .flex_shrink_0(),
-            );
-        }
-        if !grp_parts.is_empty() {
-            hdr_left = hdr_left.child(
-                muted(grp_parts.join(" · "))
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.))
-                    .truncate()
-                    .min_w(px(0.)),
-            );
-        }
-
-        let mut hdr = view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .py_1()
-            .border_b_1()
-            .border_color(BORDER)
-            .child(hdr_left);
-        if let Some(pid) = group.project_id.clone() {
-            hdr = hdr.child(compact_action("Board →", Variant::Quiet, move |_| {
-                ui.project.set(pid.clone());
-                ui.navigate("board");
-            }));
-        }
-
-        let has_agents = !group.agent_terminals.is_empty();
-        let has_cards = !group.open_cards.is_empty();
-        let mut group_block = view().gap_2p5().child(hdr);
-
-        // 1. Live Agent Sessions (strictly equal-width CSS Grid: `repeat(2, minmax(0, 1fr))` on desktop)
-        if has_agents {
-            let mut grid = view()
-                .w_full()
-                .grid()
-                .grid_cols(if narrow { 1 } else { 2 })
-                .gap_3();
-            for term in group.agent_terminals {
-                grid = grid.child(render_agent_session_card(
-                    ui,
-                    term,
-                    now_ms,
-                    is_named_project,
-                ));
-            }
-            group_block = group_block.child(grid);
-        }
-
-        // 2. Today's Cards for this project (hairline-ruled table)
-        if has_cards {
-            let mut table = view();
-            if has_agents {
-                table = table.border_t_1().border_color(BORDER);
-            }
-            for card in group.open_cards {
-                let age = format_age_compact(card.last_activity_at, now_ms);
-                let cid_open = card.card_id.clone();
-                let cid_resolve = card.card_id.clone();
-                let key_defer = card.key.clone();
-                let key_dismiss = card.key.clone();
-                let wm = card.watermark;
-                let label_title = format!("#{} {}", card.card_number, card.card_title);
-                let label_dismiss = label_title.clone();
-
-                let mut row_left = view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2p5()
-                    .min_w(px(0.))
-                    .child(
-                        muted(format!("#{}", card.card_number))
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.5))
-                            .w(px(46.))
-                            .flex_shrink_0(),
+                .on_press(move |_: &()| ui.open_card(cid_open.clone()))
+                .child(row_left),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(compact_action("Resolve", Variant::Quiet, move |_| {
+                    if let Some(c) = ui
+                        .snapshot
+                        .with_untracked(|s| s.cards.iter().find(|x| x.id == cid_resolve).cloned())
+                    {
+                        dispatch(
+                            ui,
+                            "card.resolve",
+                            json!({ "card_id": c.id, "revision": c.revision }),
+                        );
+                        ui.notify(format!("Resolved #{}", c.number));
+                    }
+                }))
+                .child(chrome_button(Icon::Clock, "Defer", move |_| {
+                    open_defer_menu(ui, vec![(key_defer.clone(), wm)], label_title.clone())
+                }))
+                .child(chrome_button(Icon::Close, "Hide", move |_| {
+                    dismiss_items(
+                        ui,
+                        vec![(key_dismiss.clone(), wm)],
+                        format!("Hidden · {label_dismiss}"),
                     )
-                    .child(
-                        label(card.card_title.clone())
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .flex_1()
-                            .min_w(px(0.)),
-                    );
-                if let Some(br) = card.branch {
-                    let full_br = br.clone();
-                    row_left = row_left.child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .tooltip(hint_tooltip(full_br))
-                            .child(icon_tinted(Icon::Branch, MUTED).w(px(11.5)).h(px(11.5)))
-                            .child(
-                                muted(br)
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.5))
-                                    .max_w(px(148.))
-                                    .truncate(),
-                            ),
-                    );
-                }
-                row_left = row_left.child(
-                    muted(card.stage.clone())
-                        .text_size(px(11.5))
-                        .flex_shrink_0(),
-                );
-                if let Some(pr) = card.pr_summary {
-                    let tone = match card.pr_ci_state.as_deref() {
-                        Some("failure" | "error") => Tone::Danger,
-                        Some("success") => Tone::Success,
-                        _ => Tone::Neutral,
-                    };
-                    row_left = row_left.child(status(pr, tone));
-                }
-                if let Some(h) = card.host_label
-                    && group.host_label.is_none()
-                {
-                    row_left = row_left.child(muted(h).font_family(MONO_FONT).text_size(px(11.)));
-                }
-                row_left = row_left.child(
-                    muted(age)
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.))
-                        .flex_shrink_0(),
-                );
+                })),
+        )
+}
 
-                table = table.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(BORDER)
-                        .child(
-                            press_target()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .bg(CLEAR)
-                                .rounded(px(4.))
-                                .hover(|s| s.bg(CARD_HOVER))
-                                .on_press(move |_: &()| ui.open_card(cid_open.clone()))
-                                .child(row_left),
-                        )
+fn render_idle_shells(
+    ui: Ui,
+    group: ReadSignal<ActiveWorkProjectGroup>,
+    has_agents: Memo<bool>,
+    has_cards: Memo<bool>,
+) -> View {
+    let stack_id = group.with_untracked(|group| format!("plain-shells-stack:{}", group.group_id));
+    let expanded_key = stack_id.clone();
+    let expanded = computed(move || ui.inbox.expanded_stacks.with(|s| s.contains(&expanded_key)));
+    let summary = computed(move || {
+        group.with(|g| {
+            let preview = g
+                .plain_shells
+                .iter()
+                .take(3)
+                .map(|shell| {
+                    shell
+                        .cwd
+                        .as_deref()
+                        .map(shorten_path)
+                        .unwrap_or_else(|| shell.host_label.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            (g.plain_shells.len(), preview)
+        })
+    });
+    view()
+        .border_t(move || {
+            px(if has_agents.get() && !has_cards.get() {
+                1.
+            } else {
+                0.
+            })
+        })
+        .border_color(BORDER)
+        .child(dynamic(move || {
+            let stack_id = stack_id.clone();
+            let (count, preview) = summary.get();
+            let expanded = expanded.get();
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .py_2()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(
+                    press_target()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .bg(CLEAR)
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(CARD_HOVER))
+                        .on_press(move |_: &()| toggle_stack(ui, stack_id.clone()))
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap_1()
-                                .flex_shrink_0()
-                                .child(compact_action("Resolve", Variant::Quiet, move |_| {
-                                    if let Some(c) = ui.snapshot.with_untracked(|s| {
-                                        s.cards.iter().find(|x| x.id == cid_resolve).cloned()
-                                    }) {
-                                        dispatch(
-                                            ui,
-                                            "card.resolve",
-                                            json!({ "card_id": c.id, "revision": c.revision }),
-                                        );
-                                        ui.notify(format!("Resolved #{}", c.number));
-                                    }
-                                }))
-                                .child(chrome_button(Icon::Clock, "Defer", move |_| {
-                                    open_defer_menu(
-                                        ui,
-                                        vec![(key_defer.clone(), wm)],
-                                        label_title.clone(),
+                                .gap_2()
+                                .min_w(px(0.))
+                                .child(
+                                    icon_tinted(
+                                        if expanded {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::Forward
+                                        },
+                                        MUTED,
                                     )
-                                }))
-                                .child(chrome_button(Icon::Close, "Hide", move |_| {
-                                    dismiss_items(
-                                        ui,
-                                        vec![(key_dismiss.clone(), wm)],
-                                        format!("Hidden · {label_dismiss}"),
-                                    )
-                                })),
+                                    .w(px(12.))
+                                    .h(px(12.)),
+                                )
+                                .child(
+                                    label(format!("Idle shells · {count}"))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(MUTED),
+                                )
+                                .child(
+                                    muted(preview)
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.5))
+                                        .truncate()
+                                        .flex_1(),
+                                ),
                         ),
-                );
-            }
-            group_block = group_block.child(table);
-        }
+                )
+        }))
+        .child(when(
+            move || expanded.get(),
+            move || {
+                each(
+                    move || group.with(|g| g.plain_shells.clone()),
+                    |shell| shell.terminal_id.clone(),
+                    move |shell, _| {
+                        dynamic(move || render_idle_shell(ui, shell.get(), ui.now_ms()))
+                    },
+                )
+            },
+        ))
+}
 
-        // 3. Per-project borderless Idle Shells collapsible row (no bare Close; `⋯` menu per shell)
-        if !group.plain_shells.is_empty() {
-            let stack_id = format!("plain-shells-stack:{}", group.group_id);
-            let expanded = ui.inbox.expanded_stacks.with(|s| s.contains(&stack_id));
-            let count = group.plain_shells.len();
-            let preview = group
-                .plain_shells
-                .iter()
-                .take(3)
-                .map(|s| {
-                    s.cwd
-                        .as_deref()
-                        .map(shorten_path)
-                        .unwrap_or_else(|| s.host_label.clone())
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            let mut band = view();
-            if has_agents && !has_cards {
-                band = band.border_t_1().border_color(BORDER);
-            }
-            band = band.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .child(
-                        press_target()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .bg(CLEAR)
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(CARD_HOVER))
-                            .on_press(move |_: &()| toggle_stack(ui, stack_id.clone()))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .min_w(px(0.))
-                                    .child(
-                                        icon_tinted(
-                                            if expanded {
-                                                Icon::ChevronDown
-                                            } else {
-                                                Icon::Forward
-                                            },
-                                            MUTED,
-                                        )
-                                        .w(px(12.))
-                                        .h(px(12.)),
-                                    )
-                                    .child(
-                                        label(format!("Idle shells · {count}"))
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(MUTED),
-                                    )
-                                    .child(
-                                        muted(preview)
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.5))
-                                            .truncate()
-                                            .flex_1(),
-                                    ),
-                            ),
-                    ),
-            );
-
-            if expanded {
-                for sh in group.plain_shells {
-                    let sh_menu = sh.clone();
-                    let tid_open = sh.terminal_id.clone();
-                    let age = format_age_compact(sh.timestamp_ms, now_ms);
-                    let cwd = sh
-                        .cwd
-                        .as_deref()
-                        .map(shorten_path)
-                        .unwrap_or_else(|| "—".into());
-                    band = band.child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .pl(px(20.))
-                            .py_1p5()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .child(
-                                press_target()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .bg(CLEAR)
-                                    .rounded(px(4.))
-                                    .hover(|s| s.bg(CARD_HOVER))
-                                    .on_press(move |_: &()| ui.open_terminal(tid_open.clone()))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .min_w(px(0.))
-                                            .child(label(sh.title.clone()).text_size(px(12.)))
-                                            .child(
-                                                muted(cwd)
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(11.5))
-                                                    .truncate()
-                                                    .flex_1(),
-                                            )
-                                            .child(
-                                                muted(age)
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(11.))
-                                                    .flex_shrink_0(),
-                                            ),
-                                    ),
-                            )
-                            .child(chrome_button(Icon::More, "Shell options", move |_| {
-                                open_terminal_menu(ui, sh_menu.clone())
-                            })),
-                    );
-                }
-            }
-            group_block = group_block.child(band);
-        }
-
-        sec = sec.child(group_block);
-    }
-
-    Some(sec)
+fn render_idle_shell(ui: Ui, sh: InboxTerminalWork, now_ms: u64) -> View {
+    let sh_menu = sh.clone();
+    let tid_open = sh.terminal_id.clone();
+    let age = format_age_compact(sh.timestamp_ms, now_ms);
+    let cwd = sh
+        .cwd
+        .as_deref()
+        .map(shorten_path)
+        .unwrap_or_else(|| "—".into());
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pl(px(20.))
+        .py_1p5()
+        .border_b_1()
+        .border_color(BORDER)
+        .child(
+            press_target()
+                .flex_1()
+                .min_w(px(0.))
+                .bg(CLEAR)
+                .rounded(px(4.))
+                .hover(|s| s.bg(CARD_HOVER))
+                .on_press(move |_: &()| ui.open_terminal(tid_open.clone()))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_w(px(0.))
+                        .child(label(sh.title.clone()).text_size(px(12.)))
+                        .child(
+                            muted(cwd)
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5))
+                                .truncate()
+                                .flex_1(),
+                        )
+                        .child(
+                            muted(age)
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.))
+                                .flex_shrink_0(),
+                        ),
+                ),
+        )
+        .child(chrome_button(Icon::More, "Shell options", move |_| {
+            open_terminal_menu(ui, sh_menu.clone())
+        }))
 }
 
 /// Shipped Today chapter: Merged PRs (purple `GitMerge` icon) & Resolved Cards today.
@@ -4525,12 +4714,12 @@ fn render_first_run(ui: Ui, gh_connected: bool) -> View {
                 .border_b_1()
                 .border_color(BORDER)
                 .child(
-                    label(format_today_date_long())
+                    label(format_today_date_long(ui, ui.now_ms()))
                         .text_size(px(22.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT),
                 )
-                .child(render_environment_pulse(ui)),
+                .child(dynamic(move || render_environment_pulse(ui))),
         )
         .child(
             view()
@@ -4582,9 +4771,7 @@ fn render_first_run(ui: Ui, gh_connected: bool) -> View {
         )
 }
 
-fn render_inbox_zero(ui: Ui, inbox: &DailyInbox) -> View {
-    let done = inbox.completed_today;
-    let deferred = inbox.deferred_items.len();
+fn render_inbox_zero(ui: Ui, done: usize, deferred: usize) -> View {
     let mut actions = view().flex_row().items_center().gap_2().pt_2();
     if deferred > 0 {
         actions = actions.child(action(
@@ -4729,11 +4916,266 @@ fn render_done_drawer(ui: Ui, items: Vec<DoneInboxItem>, now_ms: u64) -> View {
     list
 }
 
+fn inbox_section<T: Clone + PartialEq + 'static>(
+    ui: Ui,
+    select: impl Fn(&DailyInbox) -> T + 'static,
+    render: impl Fn(T) -> Option<View> + 'static,
+) -> AnyElement {
+    let section = computed(move || ui.daily_inbox.with(|inbox| select(inbox)));
+    dynamic(move || render(section.get()).map(IntoElement::into_element))
+}
+
+fn needs_action(
+    ui: Ui,
+    items: Memo<Vec<NeedsYouItem>>,
+    title: &'static str,
+    focused: bool,
+) -> View {
+    let count = computed(move || items.with(Vec::len));
+    view().gap_2().child(when(
+        move || count.get() > 0,
+        move || {
+            let header = dynamic(move || {
+                chapter_header(
+                    Icon::ShieldAlert,
+                    ATTENTION,
+                    title,
+                    count.get().to_string(),
+                    focused.then(|| {
+                        compact_action("Show all", Variant::Quiet, move |_| {
+                            ui.inbox.focus_filter.set(String::new())
+                        })
+                        .into_element()
+                    }),
+                )
+            });
+            view()
+                .gap_2()
+                .child(header)
+                .child(view().border_t_1().border_color(BORDER).child(each(
+                    move || items.get(),
+                    |item| item.key.clone(),
+                    move |item, _| {
+                        dynamic(move || render_needs_you_row(ui, item.get(), ui.now_ms()))
+                    },
+                )))
+        },
+    ))
+}
+
+fn today(ui: Ui, gh_connected: Memo<bool>) -> View {
+    let needs = computed(move || ui.daily_inbox.with(|inbox| inbox.needs_you.clone()));
+    let blocked = computed(move || {
+        needs.with(|items| {
+            items.iter().filter(|item| {
+        matches!(&item.kind, NeedsYouKind::Terminal { terminal } if terminal.is_agent)
+    }).cloned().collect::<Vec<_>>()
+        })
+    });
+    let ready = computed(move || {
+        ui.daily_inbox.with(|inbox| {
+            ui.inbox
+                .github_item_details
+                .with(|details| collect_ready_to_merge(inbox, details))
+        })
+    });
+    let all_active_empty = computed(move || {
+        ui.snapshot_ready.get()
+            && !ui.inbox.github_loading.get()
+            && ui.daily_inbox.with(|inbox| {
+                inbox.needs_you.is_empty()
+                    && inbox.github_stacks.is_empty()
+                    && inbox.github_watching.is_empty()
+                    && inbox.schedule_stacks.is_empty()
+                    && inbox.schedule_pulse.is_empty()
+                    && inbox.upcoming_schedules.is_empty()
+                    && inbox.open_cards.is_empty()
+                    && inbox.agent_terminals.is_empty()
+                    && inbox.plain_shells.is_empty()
+            })
+    });
+    let disconnected = computed(move || {
+        !gh_connected.get()
+            && ui.daily_inbox.with(|inbox| {
+                inbox.github_stacks.is_empty()
+                    && inbox.github_watching.is_empty()
+                    && inbox.earlier_github.is_empty()
+            })
+    });
+    let zero_counts = computed(move || {
+        ui.daily_inbox
+            .with(|inbox| (inbox.completed_today, inbox.deferred_items.len()))
+    });
+    let zero = move || {
+        dynamic(move || {
+            let (done, deferred) = zero_counts.get();
+            render_inbox_zero(ui, done, deferred)
+        })
+    };
+    let shipped = move || {
+        inbox_section(
+            ui,
+            |inbox| inbox.shipped_today.clone(),
+            move |items| render_shipped_today(ui, &items, ui.now_ms()),
+        )
+    };
+
+    let masthead = computed(move || {
+        ui.daily_inbox
+            .with(|inbox| ready.with(|ready| inbox_masthead(ui, inbox, ready, ui.now_ms())))
+    });
+
+    view()
+        .gap(px(26.))
+        .child(dynamic(move || {
+            render_editorial_masthead(ui, masthead.get(), &ui.inbox.focus_filter.get())
+        }))
+        .child(dynamic(move || {
+            match ui.inbox.focus_filter.get().as_str() {
+                "waiting" => view()
+                    .child(needs_action(ui, needs, "Waiting On You", true))
+                    .child(when(move || all_active_empty.get(), zero)),
+                "merge" => view().child(dynamic(move || {
+                    render_ready_to_merge_focus(ui, ready.get(), ui.now_ms())
+                })),
+                "agents" => {
+                    let empty = computed(move || {
+                        blocked.with(Vec::is_empty)
+                            && ui
+                                .daily_inbox
+                                .with(|inbox| inbox.active_work_groups.is_empty())
+                    });
+                    view()
+                        .gap(px(26.))
+                        .child(needs_action(ui, blocked, "Waiting Agents", true))
+                        .child(render_active_work(ui))
+                        .child(when(
+                            move || empty.get(),
+                            || {
+                                view()
+                                    .py_6()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(muted("No active agents"))
+                            },
+                        ))
+                }
+                "shipped" => {
+                    let empty = computed(move || {
+                        ui.daily_inbox.with(|inbox| inbox.shipped_today.is_empty())
+                    });
+                    view().child(shipped()).child(when(
+                        move || empty.get(),
+                        move || {
+                            view()
+                                .py_6()
+                                .items_center()
+                                .gap_2()
+                                .child(muted("Nothing shipped today"))
+                                .child(compact_action(
+                                    "Open Insights ↗",
+                                    Variant::Secondary,
+                                    move |_| ui.navigate("insights"),
+                                ))
+                        },
+                    ))
+                }
+                _ => view()
+                    .gap(px(26.))
+                    .child(inbox_section(
+                        ui,
+                        |inbox| inbox.project_pulses.clone(),
+                        move |pulses| render_project_pulses(ui, &pulses),
+                    ))
+                    .child(when(
+                        move || disconnected.get(),
+                        move || {
+                            view()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            icon_tinted(Icon::GitHub, MUTED).w(px(14.)).h(px(14.)),
+                                        )
+                                        .child(muted("GitHub disconnected").text_size(px(12.))),
+                                )
+                                .child(compact_action("Connect →", Variant::Quiet, move |_| {
+                                    ui.navigate("github-account")
+                                }))
+                        },
+                    ))
+                    .child(when(move || all_active_empty.get(), zero))
+                    .child(needs_action(ui, needs, "Needs Action", false))
+                    .child(render_active_work(ui))
+                    .child(inbox_section(
+                        ui,
+                        |inbox| (inbox.github_stacks.clone(), inbox.github_watching.clone()),
+                        move |(direct, watching)| {
+                            render_github_activity(ui, direct, watching, ui.now_ms())
+                        },
+                    ))
+                    .child(inbox_section(
+                        ui,
+                        |inbox| {
+                            (
+                                inbox.schedule_pulse.clone(),
+                                inbox.upcoming_schedules.clone(),
+                                inbox.schedule_stacks.clone(),
+                            )
+                        },
+                        move |(pulse, upcoming, stacks)| {
+                            render_schedules_report(ui, &pulse, &upcoming, stacks)
+                        },
+                    ))
+                    .child(shipped())
+                    .child(inbox_section(
+                        ui,
+                        |inbox| {
+                            (
+                                inbox.earlier_github.clone(),
+                                inbox.carryover_cards.clone(),
+                                inbox.day_start_ms,
+                            )
+                        },
+                        move |(github, cards, day_start)| {
+                            render_earlier_section(ui, github, cards, day_start, ui.now_ms())
+                        },
+                    )),
+            }
+        }))
+}
+
 pub fn screen(ui: Ui) -> impl IntoElement {
     let gh_connected = computed(move || {
         ui.github
             .gh_status
-            .with(|s| s["state"].as_str() == Some("connected"))
+            .with(|status| status["state"] == "connected")
+    });
+    let inbox_empty = computed(move || {
+        ui.daily_inbox.with(|inbox| {
+            !inbox.has_projects
+                && inbox.agent_terminals.is_empty()
+                && inbox.plain_shells.is_empty()
+                && inbox.needs_you.is_empty()
+                && inbox.github_stacks.is_empty()
+                && inbox.github_watching.is_empty()
+                && inbox.earlier_github.is_empty()
+                && inbox.shipped_today.is_empty()
+                && inbox.schedule_pulse.is_empty()
+                && inbox.upcoming_schedules.is_empty()
+        })
+    });
+    let first_run = computed(move || {
+        ui.snapshot_ready.get() && !ui.inbox.github_loading.get() && inbox_empty.get()
     });
 
     view()
@@ -4749,293 +5191,24 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .w_full()
                         .max_w(px(1060.))
                         .pb_10()
-                        .child(dynamic(move || {
-                            let inbox = ui.daily_inbox.get();
-                            let active_drawer = ui.inbox.drawer.get();
-                            let narrow = ui.narrow.get();
-                            let now_ms = canban_types::now();
-
-                            if active_drawer == "deferred" {
-                                return render_deferred_drawer(ui, inbox.deferred_items.clone())
-                                    .into_element();
-                            }
-                            if active_drawer == "done" {
-                                return render_done_drawer(
-                                    ui,
-                                    inbox.done_today_items.clone(),
-                                    now_ms,
-                                )
-                                .into_element();
-                            }
-
-                            let is_first_run = !inbox.has_projects
-                                && inbox.agent_terminals.is_empty()
-                                && inbox.plain_shells.is_empty()
-                                && inbox.needs_you.is_empty()
-                                && inbox.github_stacks.is_empty()
-                                && inbox.github_watching.is_empty()
-                                && inbox.shipped_today.is_empty()
-                                && inbox.schedule_pulse.is_empty()
-                                && inbox.upcoming_schedules.is_empty();
-
-                            if is_first_run {
-                                return render_first_run(ui, gh_connected.get()).into_element();
-                            }
-
-                            let focus = ui.inbox.focus_filter.get();
-                            let gh_details = ui.inbox.github_item_details.get();
-                            let ready = collect_ready_to_merge(&inbox, &gh_details);
-
-                            let mut col = view().gap(px(26.));
-
-                            // 1. Editorial Masthead + clickable 4-Column Decision KPI Strip
-                            col = col.child(render_editorial_masthead(
-                                ui, &inbox, &ready, &focus, now_ms,
-                            ));
-
-                            if !focus.is_empty() {
-                                match focus.as_str() {
-                                    "waiting" => {
-                                        if !inbox.needs_you.is_empty() {
-                                            let count = inbox.needs_you.len();
-                                            let mut sec = view().gap_2p5().child(chapter_header(
-                                                Icon::ShieldAlert,
-                                                ATTENTION,
-                                                "Waiting On You",
-                                                format!("{count}"),
-                                                Some(
-                                                    compact_action(
-                                                        "Show all",
-                                                        Variant::Quiet,
-                                                        move |_| {
-                                                            ui.inbox.focus_filter.set(String::new())
-                                                        },
-                                                    )
-                                                    .into_element(),
-                                                ),
-                                            ));
-                                            let mut list = view().gap_2();
-                                            for item in inbox.needs_you.iter().cloned() {
-                                                list = list.child(render_needs_you_row(
-                                                    ui, item, now_ms,
-                                                ));
-                                            }
-                                            sec = sec.child(list);
-                                            col = col.child(sec);
-                                        } else {
-                                            col = col.child(render_inbox_zero(ui, &inbox));
-                                        }
-                                    }
-                                    "merge" => {
-                                        col = col.child(render_ready_to_merge_focus(
-                                            ui, ready, now_ms,
-                                        ));
-                                    }
-                                    "agents" => {
-                                        let blocked_terms: Vec<NeedsYouItem> = inbox
-                                            .needs_you
-                                            .iter()
-                                            .filter(|i| {
-                                                matches!(
-                                                    &i.kind,
-                                                    NeedsYouKind::Terminal { terminal } if terminal.is_agent
-                                                )
-                                            })
-                                            .cloned()
-                                            .collect();
-                                        let has_blocked = !blocked_terms.is_empty();
-                                        if has_blocked {
-                                            let mut sec = view().gap_2p5().child(chapter_header(
-                                                Icon::ShieldAlert,
-                                                ATTENTION,
-                                                "Waiting Agents",
-                                                format!("{}", blocked_terms.len()),
-                                                Some(
-                                                    compact_action(
-                                                        "Show all",
-                                                        Variant::Quiet,
-                                                        move |_| {
-                                                            ui.inbox.focus_filter.set(String::new())
-                                                        },
-                                                    )
-                                                    .into_element(),
-                                                ),
-                                            ));
-                                            let mut list = view().gap_2();
-                                            for item in blocked_terms {
-                                                list = list.child(render_needs_you_row(
-                                                    ui, item, now_ms,
-                                                ));
-                                            }
-                                            sec = sec.child(list);
-                                            col = col.child(sec);
-                                        }
-                                        if let Some(work) = render_active_work(
-                                            ui,
-                                            inbox.active_work_groups.clone(),
-                                            now_ms,
-                                            narrow,
-                                        ) {
-                                            col = col.child(work);
-                                        } else if !has_blocked {
-                                            col = col.child(
-                                                view()
-                                                    .py_6()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(muted("No active agents")),
-                                            );
-                                        }
-                                    }
-                                    "shipped" => {
-                                        if let Some(shipped) =
-                                            render_shipped_today(ui, &inbox.shipped_today, now_ms)
-                                        {
-                                            col = col.child(shipped);
-                                        } else {
-                                            col = col.child(
-                                                view()
-                                                    .py_6()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(muted("Nothing shipped today"))
-                                                    .child(compact_action(
-                                                        "Open Insights ↗",
-                                                        Variant::Secondary,
-                                                        move |_| ui.navigate("insights"),
-                                                    )),
-                                            );
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                return col.into_element();
-                            }
-
-                            // 2. Active Projects quick-jump strip
-                            if let Some(proj_strip) =
-                                render_project_pulses(ui, &inbox.project_pulses)
-                            {
-                                col = col.child(proj_strip);
-                            }
-
-                            if !gh_connected.get()
-                                && inbox.github_stacks.is_empty()
-                                && inbox.github_watching.is_empty()
-                                && inbox.earlier_github.is_empty()
-                            {
-                                col = col.child(
-                                    view()
-                                        .py_2()
-                                        .border_b_1()
-                                        .border_color(BORDER)
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    icon_tinted(Icon::GitHub, MUTED)
-                                                        .w(px(14.))
-                                                        .h(px(14.)),
-                                                )
-                                                .child(
-                                                    muted("GitHub disconnected").text_size(px(12.)),
-                                                ),
-                                        )
-                                        .child(compact_action(
-                                            "Connect →",
-                                            Variant::Quiet,
-                                            move |_| ui.navigate("github-account"),
-                                        )),
-                                );
-                            }
-
-                            let all_active_empty = inbox.needs_you.is_empty()
-                                && inbox.github_stacks.is_empty()
-                                && inbox.github_watching.is_empty()
-                                && inbox.schedule_stacks.is_empty()
-                                && inbox.schedule_pulse.is_empty()
-                                && inbox.upcoming_schedules.is_empty()
-                                && inbox.open_cards.is_empty()
-                                && inbox.agent_terminals.is_empty()
-                                && inbox.plain_shells.is_empty();
-
-                            if all_active_empty {
-                                col = col.child(render_inbox_zero(ui, &inbox));
-                            } else {
-                                // 3. Needs Action (flat editorial hairline rows directly on canvas)
-                                if !inbox.needs_you.is_empty() {
-                                    let count = inbox.needs_you.len();
-                                    let mut sec = view().gap_2().child(chapter_header(
-                                        Icon::ShieldAlert,
-                                        ATTENTION,
-                                        "Needs Action",
-                                        format!("{count}"),
-                                        None,
-                                    ));
-                                    let mut list = view().border_t_1().border_color(BORDER);
-                                    for item in inbox.needs_you.iter().cloned() {
-                                        list = list.child(render_needs_you_row(ui, item, now_ms));
-                                    }
-                                    sec = sec.child(list);
-                                    col = col.child(sec);
-                                }
-
-                                // 4. Active Work (project-grouped 2-column borderless `SURFACE` Agent cards + Today's Cards + Idle Shells)
-                                if let Some(work) = render_active_work(
-                                    ui,
-                                    inbox.active_work_groups.clone(),
-                                    now_ms,
-                                    narrow,
-                                ) {
-                                    col = col.child(work);
-                                }
-
-                                // 5. GitHub & PRs (colored PR state, CI, comments, avatars, toggleable Markdown reader)
-                                if let Some(gh) = render_github_activity(
-                                    ui,
-                                    inbox.github_stacks.clone(),
-                                    inbox.github_watching.clone(),
-                                    now_ms,
-                                ) {
-                                    col = col.child(gh);
-                                }
-
-                                // 6. Scheduled Runs (past/live runs + upcoming ticks + created cards)
-                                if let Some(sched) = render_schedules_report(
-                                    ui,
-                                    &inbox.schedule_pulse,
-                                    &inbox.upcoming_schedules,
-                                    inbox.schedule_stacks.clone(),
-                                ) {
-                                    col = col.child(sched);
-                                }
-                            }
-
-                            // 7. Shipped Today (merged PRs & resolved cards today — shown even on Inbox Zero!)
-                            if let Some(shipped) =
-                                render_shipped_today(ui, &inbox.shipped_today, now_ms)
-                            {
-                                col = col.child(shipped);
-                            }
-
-                            // 8. Earlier fold
-                            if let Some(earlier) = render_earlier_section(
+                        .child(dynamic(move || match ui.inbox.drawer.get().as_str() {
+                            "deferred" => inbox_section(
                                 ui,
-                                inbox.earlier_github.clone(),
-                                inbox.carryover_cards.clone(),
-                                inbox.day_start_ms,
-                                now_ms,
-                            ) {
-                                col = col.child(earlier);
+                                |inbox| inbox.deferred_items.clone(),
+                                move |items| Some(render_deferred_drawer(ui, items)),
+                            ),
+                            "done" => inbox_section(
+                                ui,
+                                |inbox| inbox.done_today_items.clone(),
+                                move |items| Some(render_done_drawer(ui, items, ui.now_ms())),
+                            ),
+                            _ if !ui.snapshot_ready.get() && inbox_empty.get() => {
+                                muted("Connecting…").into_element()
                             }
-
-                            col.into_element()
+                            _ if first_run.get() => {
+                                dynamic(move || render_first_run(ui, gh_connected.get()))
+                            }
+                            _ => today(ui, gh_connected).into_element(),
                         })),
                 ),
             ),
