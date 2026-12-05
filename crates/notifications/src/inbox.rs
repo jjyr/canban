@@ -676,9 +676,19 @@ pub fn terminal_triage_watermark(entry: &TerminalEntry) -> u64 {
 /// Returns `true` when `key` is currently deferred (until after `now_ms`) or dismissed at a
 /// watermark `>= watermark` in `snapshot.inbox_entries`.
 pub fn is_triaged_out(snapshot: &Snapshot, key: &str, now_ms: u64, watermark: Option<u64>) -> bool {
-    let Some(entry) = snapshot.inbox_entries.iter().find(|e| e.id == key) else {
-        return false;
-    };
+    inbox_entry_is_triaged_out(
+        snapshot.inbox_entries.iter().find(|e| e.id == key),
+        now_ms,
+        watermark,
+    )
+}
+
+pub fn inbox_entry_is_triaged_out(
+    entry: Option<&InboxEntry>,
+    now_ms: u64,
+    watermark: Option<u64>,
+) -> bool {
+    let Some(entry) = entry else { return false };
     match entry.state.as_str() {
         "deferred" => entry.defer_until.is_some_and(|t| t > now_ms),
         "dismissed" => {
@@ -850,12 +860,27 @@ pub fn build_daily_inbox(
     tz_offset_secs: i64,
     cutoff_minutes: u16,
 ) -> DailyInbox {
+    build_daily_inbox_with_entries(
+        snapshot,
+        &snapshot.inbox_entries,
+        github_notifications,
+        now_ms,
+        tz_offset_secs,
+        cutoff_minutes,
+    )
+}
+
+pub fn build_daily_inbox_with_entries(
+    snapshot: &Snapshot,
+    entries: &[InboxEntry],
+    github_notifications: &[GitHubInboxNotification],
+    now_ms: u64,
+    tz_offset_secs: i64,
+    cutoff_minutes: u16,
+) -> DailyInbox {
     let (day_start_ms, next_cutoff_ms) = day_window_bounds(now_ms, tz_offset_secs, cutoff_minutes);
-    let triage_map: BTreeMap<&str, &InboxEntry> = snapshot
-        .inbox_entries
-        .iter()
-        .map(|e| (e.id.as_str(), e))
-        .collect();
+    let triage_map: BTreeMap<&str, &InboxEntry> =
+        entries.iter().map(|e| (e.id.as_str(), e)).collect();
     let project_names: BTreeMap<&str, String> = snapshot
         .projects
         .iter()

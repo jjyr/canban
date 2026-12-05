@@ -1010,11 +1010,48 @@ const TRANSPORT_AUTH_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.auth_failed_zero_dials_checked",
 ];
 
+const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
+    "ui_perf_async.board_fixture_1x",
+    "ui_perf_async.board_fixture_5x",
+    "ui_perf_async.terminals_fixture_1x",
+    "ui_perf_async.terminals_fixture_5x",
+    "ui_perf_async.review_fixture_1x",
+    "ui_perf_async.review_fixture_5x",
+    "ui_perf_async.inbox_fixture_1x",
+    "ui_perf_async.inbox_fixture_5x",
+    "ui_perf_async.board_drag_metadata_and_rejection",
+    "ui_perf_async.inbox_scoped_triage_rollback",
+    "ui_perf_async.inbox_reply_and_projection_identity",
+    "ui_perf_async.review_refs_identity",
+    "ui_perf_async.review_stage_pending_and_outcomes",
+    "ui_perf_async.review_warm_loading",
+    "ui_perf_async.review_stale_checkout",
+    "ui_perf_async.terminal_context_and_tab_identity",
+    "ui_perf_async.terminal_close_pending_and_rejection",
+    "ui_perf_async.terminal_saved_output_identity",
+    "ui_perf_async.board_startup",
+    "ui_perf_async.terminals_startup",
+    "ui_perf_async.inbox_startup",
+    "ui_perf_async.inbox_github_hydration",
+    "ui_perf_async.inbox_undo_after_acknowledgment",
+    "ui_perf_async.inbox_zero_counts",
+    "ui_perf_async.surface_switch_retention",
+];
+
+fn full_suite_required_coverage() -> Vec<&'static str> {
+    [
+        FULL_SUITE_REQUIRED_COVERAGE,
+        UI_PERF_ASYNC_REQUIRED_COVERAGE,
+    ]
+    .concat()
+}
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
         Scenario::TransportAuth => TRANSPORT_AUTH_REQUIRED_COVERAGE,
         Scenario::UiHoverStability => &[canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE],
+        Scenario::UiPerfAsync => UI_PERF_ASYNC_REQUIRED_COVERAGE,
         _ => &[],
     }
 }
@@ -1571,11 +1608,11 @@ fn run_suite(
         "all".to_owned()
     };
     let scenario_required = if is_full_suite {
-        FULL_SUITE_REQUIRED_COVERAGE
+        full_suite_required_coverage()
     } else if let Some(sc) = single_scenario {
-        required_coverage_for_scenario(sc)
+        required_coverage_for_scenario(sc).to_vec()
     } else {
-        &[]
+        Vec::new()
     };
     let plan: Vec<ReplayEntry> = if let Some(path) = replay_file {
         load_replay_file(&path, ops)?
@@ -1607,7 +1644,7 @@ fn run_suite(
     {
         UI_HOVER_REQUIRED_COVERAGE.to_vec()
     } else {
-        [BASE_REQUIRED_COVERAGE, scenario_required].concat()
+        [BASE_REQUIRED_COVERAGE, &scenario_required].concat()
     };
 
     let started = Instant::now();
@@ -2391,16 +2428,17 @@ mod tests {
     fn full_suite_coverage_gate_requires_unique_properties() {
         use std::collections::BTreeSet;
 
+        let full_suite = full_suite_required_coverage();
         let all: Vec<&str> = BASE_REQUIRED_COVERAGE
             .iter()
-            .chain(FULL_SUITE_REQUIRED_COVERAGE.iter())
+            .chain(&full_suite)
             .copied()
             .collect();
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            143,
-            "full suite coverage gate must require 143 properties"
+            176,
+            "full suite coverage gate must require 176 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2425,6 +2463,7 @@ mod tests {
             Scenario::SchedulerCrossContention,
             Scenario::TransportAuth,
             Scenario::UiHoverStability,
+            Scenario::UiPerfAsync,
         ] {
             let per_sc = required_coverage_for_scenario(sc);
             assert!(

@@ -91,11 +91,11 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
     };
     st.viewport.replace(Some(viewport));
     let data: Memo<Arc<Value>> = computed(move || {
-        let mut value = if !crate::backend::is_connected()
+        let value = if !ui.has_rpc_dispatcher()
             && let Some(p) = ui.review.get()
         {
             super::preview_to_compare_json(&p)
-        } else if !crate::backend::is_connected()
+        } else if !ui.has_rpc_dispatcher()
             && !ui.card.get().is_empty()
             && ui.current_card().is_some_and(|c| c.delivery.is_some())
         {
@@ -103,14 +103,25 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
         } else {
             st.compare_data.get()
         };
-        if value["status_files"].is_null() && working_tree_mode(ui) {
-            let status = st.refs_data.with(|v| v["status_files"].clone());
-            if !status.is_null() {
-                value["status_files"] = status;
-            }
-        }
         Arc::new(value)
     });
+    let refs_status_by_path: Memo<std::collections::BTreeMap<String, (bool, bool)>> =
+        computed(move || {
+            st.refs_data.with(|v| {
+                v["status_files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| {
+                        let p = s["path"].as_str()?.to_owned();
+                        let staged = s["staged"].as_bool().unwrap_or(false);
+                        let unstaged = s["unstaged"].as_bool().unwrap_or(false)
+                            || s["untracked"].as_bool().unwrap_or(false);
+                        Some((p, (staged, unstaged)))
+                    })
+                    .collect()
+            })
+        });
     let last_diff_scroll = stored(Option::<ScrollEvent>::None);
     watch_scroll(
         move || viewport.scroll.node(),
@@ -182,7 +193,12 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
                                     view()
                                         .element_ref(&viewport.content)
                                         .child(dynamic(move || {
-                                            code_content(ui, &data.get(), login)
+                                            code_content(
+                                                ui,
+                                                &data.get(),
+                                                refs_status_by_path,
+                                                login,
+                                            )
                                         }))
                                         .child(view().h(move || px(viewport.bottom_space.get()))),
                                 ),
@@ -588,6 +604,14 @@ pub(super) fn render_all_files_row(
 
 fn files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
     let st = ui.review_state;
+    let status_files = computed(move || {
+        data.with(|value| value["status_files"].as_array().cloned())
+            .or_else(|| {
+                st.refs_data
+                    .with(|value| value["status_files"].as_array().cloned())
+            })
+            .unwrap_or_default()
+    });
     let files_scroll = element_ref();
     view()
         .w(px(FILES_PANE_WIDTH))
@@ -613,7 +637,7 @@ fn files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
             scroll().label("Git files list").child(dynamic(move || {
                 let d = data.get();
                 if working_tree_mode(ui) {
-                    git_ops::render_working_tree_list(ui, &d)
+                    git_ops::render_working_tree_list(ui, &d, status_files.get())
                 } else {
                     standard_file_list(ui, &d)
                 }
@@ -717,7 +741,12 @@ impl PartialEq for FileCardItem {
     }
 }
 
-fn code_content(ui: Ui, data: &Value, login: Memo<Option<String>>) -> AnyElement {
+fn code_content(
+    ui: Ui,
+    data: &Value,
+    refs_status_by_path: Memo<std::collections::BTreeMap<String, (bool, bool)>>,
+    login: Memo<Option<String>>,
+) -> AnyElement {
     let st = ui.review_state;
     let files = data["files"].as_array().cloned().unwrap_or_default();
     let commits = data["commits"].as_array().cloned().unwrap_or_default();
@@ -784,20 +813,19 @@ fn code_content(ui: Ui, data: &Value, login: Memo<Option<String>>) -> AnyElement
         });
 
     let status_by_path: HashMap<String, (bool, bool)> = if is_workdir_mode {
-        data["status_files"]
-            .as_array()
-            .cloned()
-            .or_else(|| st.refs_data.with(|v| v["status_files"].as_array().cloned()))
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|s| {
-                let p = s["path"].as_str()?.to_owned();
-                let staged = s["staged"].as_bool().unwrap_or(false);
-                let unstaged = s["unstaged"].as_bool().unwrap_or(false)
-                    || s["untracked"].as_bool().unwrap_or(false);
-                Some((p, (staged, unstaged)))
-            })
-            .collect()
+        if let Some(arr) = data["status_files"].as_array() {
+            arr.iter()
+                .filter_map(|s| {
+                    let p = s["path"].as_str()?.to_owned();
+                    let staged = s["staged"].as_bool().unwrap_or(false);
+                    let unstaged = s["unstaged"].as_bool().unwrap_or(false)
+                        || s["untracked"].as_bool().unwrap_or(false);
+                    Some((p, (staged, unstaged)))
+                })
+                .collect()
+        } else {
+            refs_status_by_path.with(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        }
     } else {
         HashMap::new()
     };
@@ -1247,15 +1275,21 @@ fn render_file_card(
     if item.is_workdir_mode {
         if section != "staged" && (item.is_file_unstaged || !item.is_file_staged) {
             let p_stage = path.clone();
-            header = header.child(compact_action("+ Stage", Variant::Quiet, move |_| {
-                git_ops::run_stage(ui, vec![p_stage.clone()], false);
-            }));
+            header = header.child(
+                compact_action("+ Stage", Variant::Quiet, move |_| {
+                    git_ops::run_stage(ui, vec![p_stage.clone()], false);
+                })
+                .disabled(move || ui.is_method_pending("git.stage")),
+            );
         }
         if section != "unstaged" && item.is_file_staged {
             let p_unstage = path.clone();
-            header = header.child(compact_action("− Unstage", Variant::Quiet, move |_| {
-                git_ops::run_unstage(ui, vec![p_unstage.clone()], false);
-            }));
+            header = header.child(
+                compact_action("− Unstage", Variant::Quiet, move |_| {
+                    git_ops::run_unstage(ui, vec![p_unstage.clone()], false);
+                })
+                .disabled(move || ui.is_method_pending("git.unstage")),
+            );
         }
         let p_discard = path.clone();
         header = header.child(compact_action("Discard…", Variant::Quiet, move |_| {

@@ -1643,6 +1643,12 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
         ui.snapshot.with(|s| {
             ui.closing_terminals.with(|closing| {
                 ui.terminal_entries.with(|rows| {
+                    let has_listed = rows
+                        .iter()
+                        .any(|e| e.listed() && !closing.contains(&e.saved.id));
+                    if !ui.snapshot_ready.get() && !has_listed && s.projects.is_empty() {
+                        return Vec::new();
+                    }
                     ui.terminal_folds.with(|folds| {
                         visible_project_tree(
                             s,

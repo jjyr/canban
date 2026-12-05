@@ -219,7 +219,7 @@ fn live_pulse_summary(ui: Ui) -> (usize, usize, usize, usize) {
             for row in all_rows.iter().filter(|r| r.actionable()) {
                 let key = format!("card:{}", row.card.id);
                 let wm = Some(canban_notifications::card_triage_watermark(s, &row.card.id));
-                if !canban_notifications::is_triaged_out(s, &key, now_ms, wm) {
+                if !crate::inbox::state::is_triaged_out(ui, s, &key, now_ms, wm) {
                     urgent_cards.insert(row.card.id.as_str());
                 }
             }
@@ -227,7 +227,8 @@ fn live_pulse_summary(ui: Ui) -> (usize, usize, usize, usize) {
                 .iter()
                 .filter(|e| {
                     standalone_terminal_needs_you(s, e)
-                        && !canban_notifications::is_triaged_out(
+                        && !crate::inbox::state::is_triaged_out(
+                            ui,
                             s,
                             &format!("terminal:{}", e.saved.id),
                             now_ms,
@@ -391,7 +392,8 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                 .iter()
                 .filter(|r| {
                     r.actionable()
-                        && !canban_notifications::is_triaged_out(
+                        && !crate::inbox::state::is_triaged_out(
+                            ui,
                             s,
                             &format!("card:{}", r.card.id),
                             now_ms,
@@ -405,7 +407,8 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                 .iter()
                 .filter(|e| {
                     standalone_terminal_needs_you(s, e)
-                        && !canban_notifications::is_triaged_out(
+                        && !crate::inbox::state::is_triaged_out(
+                            ui,
                             s,
                             &format!("terminal:{}", e.saved.id),
                             now_ms,

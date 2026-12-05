@@ -1178,6 +1178,7 @@ fn mark_entry_finished_in_snapshot(s: &mut canban_types::Snapshot, id: &str) {
 #[derive(Clone, Debug)]
 pub(crate) struct OptimisticCloseContext {
     pub id: String,
+    host_id: String,
     pub prev_tab_index: Option<usize>,
     pub was_selected_tab: bool,
     pub fallback_tab: Option<String>,
@@ -1241,6 +1242,13 @@ pub(crate) fn begin_optimistic_close(ui: Ui, id: &str) -> Option<OptimisticClose
 
     Some(OptimisticCloseContext {
         id: id.to_owned(),
+        host_id: entry.map_or_else(
+            || {
+                ui.snapshot
+                    .with_untracked(|s| s.terminal_host(id).to_owned())
+            },
+            |entry| entry.host_id,
+        ),
         prev_tab_index,
         was_selected_tab,
         fallback_tab: fallback,
@@ -1256,6 +1264,9 @@ pub(crate) fn finish_optimistic_close(
     match outcome {
         Ok(value) if value["state"] == "closed" => {
             batch(|| {
+                ui.saved_outputs.update(|outputs| {
+                    outputs.remove(&(ctx.host_id.clone(), ctx.id.clone()));
+                });
                 ui.snapshot.update(|s| {
                     mark_entry_finished_in_snapshot(s, &ctx.id);
                 });
@@ -1310,7 +1321,7 @@ pub fn close_entry_confirmed(ui: Ui, id: &str) {
     if id.is_empty() {
         return;
     }
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         // A static Gallery has no runtime; simulate the same closed outcome.
         ui.terminal_close_confirm.set(None);
         let was_selected = ui.terminal_selection.get_untracked() == id;
@@ -1332,14 +1343,16 @@ pub fn close_entry_confirmed(ui: Ui, id: &str) {
         return;
     };
     let rpc_id = ctx.id.clone();
-    let request_key = canban_types::id();
+    let request_key = ui.next_request_key();
+    let params = json!({"terminal_id": rpc_id, "request_key": request_key});
     ui.spawn(async move {
+        if ui.rpc_dispatcher.with(|rpc| rpc.is_some()) {
+            let result = ui.call_pane_rpc("terminal.close", params).await;
+            finish_optimistic_close(ui, &ctx, result.map_err(|error| format!("{error:#}")));
+            return;
+        }
         let result = blocking(move || {
-            let value = crate::routed_call(
-                "terminal.close",
-                json!({"terminal_id": rpc_id, "request_key": request_key}),
-                None,
-            )?;
+            let value = crate::routed_call("terminal.close", params, None)?;
             let snapshot = crate::merged_snapshot().ok();
             Ok::<_, anyhow::Error>((value, snapshot))
         })

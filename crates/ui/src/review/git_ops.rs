@@ -563,7 +563,33 @@ fn change_status(ui: Ui, method: &'static str, params: Value) {
     let context = st.read_context.with(|v| v.clone());
     let (host, project) = super::git_scope(ui);
     let cwd = st.checkout_cwd.get_untracked();
-    dispatch_then(ui, method, params, move |_| {
+    let pending = match method {
+        "git.stage" => Some(st.pending_stage),
+        "git.unstage" => Some(st.pending_unstage),
+        _ => None,
+    };
+    if ui
+        .pending_methods
+        .with_untracked(|methods| methods.contains(method))
+    {
+        return;
+    }
+    if let Some(pending) = pending {
+        let paths = params["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.as_str().map(str::to_owned))
+            .collect();
+        pending.set(Some((context.clone(), paths, params["all"] == true)));
+    }
+    dispatch_complete(ui, method, params, move |result| {
+        if let Some(pending) = pending {
+            pending.set(None);
+        }
+        if result.is_err() {
+            return;
+        }
         st.read_cache
             .with(|cache| cache.invalidate_checkout(&host, &project, &cwd, None));
         if st.read_context.with(|v| *v == context) && ui.page.get_untracked() == "review" {
@@ -576,7 +602,7 @@ fn change_status(ui: Ui, method: &'static str, params: Value) {
 
 pub fn run_stage(ui: Ui, paths: Vec<String>, all: bool) {
     let st = ui.review_state;
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         let update_fn = |v: &mut Value| {
             let counts = v["status_files"].as_array_mut().map(|arr| {
                 for item in arr.iter_mut() {
@@ -626,7 +652,7 @@ pub fn run_stage(ui: Ui, paths: Vec<String>, all: bool) {
 
 pub fn run_unstage(ui: Ui, paths: Vec<String>, all: bool) {
     let st = ui.review_state;
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         let update_fn = |v: &mut Value| {
             let counts = v["status_files"].as_array_mut().map(|arr| {
                 for item in arr.iter_mut() {
@@ -1156,19 +1182,13 @@ pub(super) fn lookup_working_tree_stats(
 
 /// Renders the Working Tree file rows: Staged Changes, Unstaged/Untracked Changes,
 /// and per-file `+` / `−` / context menu actions.
-pub fn render_working_tree_list(ui: Ui, data: &Value) -> AnyElement {
+pub fn render_working_tree_list(ui: Ui, data: &Value, status_files: Vec<Value>) -> AnyElement {
     let st = ui.review_state;
     let files = data["files"].as_array().cloned().unwrap_or_default();
     let total_add = data["total_additions"].as_u64().unwrap_or(0);
     let total_del = data["total_deletions"].as_u64().unwrap_or(0);
     let stats_by_file = build_working_tree_stats(data);
     let compare_ref = st.compare_ref.get_untracked();
-
-    let status_files: Vec<Value> = data["status_files"]
-        .as_array()
-        .cloned()
-        .or_else(|| st.refs_data.with(|v| v["status_files"].as_array().cloned()))
-        .unwrap_or_default();
 
     let mut staged_items = Vec::<Value>::new();
     let mut unstaged_items = Vec::<Value>::new();
@@ -1221,6 +1241,7 @@ pub fn render_working_tree_list(ui: Ui, data: &Value) -> AnyElement {
                 compact_action("− Unstage All", Variant::Quiet, move |_| {
                     run_unstage(ui, Vec::new(), true);
                 })
+                .disabled(move || ui.is_method_pending("git.unstage"))
                 .into_element()
             } else {
                 view().into_element()
@@ -1266,6 +1287,7 @@ pub fn render_working_tree_list(ui: Ui, data: &Value) -> AnyElement {
                 compact_action("+ Stage All", Variant::Quiet, move |_| {
                     run_stage(ui, Vec::new(), true);
                 })
+                .disabled(move || ui.is_method_pending("git.stage"))
                 .into_element()
             } else {
                 view().into_element()
@@ -1344,6 +1366,21 @@ fn working_file_row(
         "{} file {fname}",
         if is_staged_row { "Unstage" } else { "Stage" }
     );
+    let action_pending = computed(move || {
+        let pending = if is_staged_row {
+            st.pending_unstage
+        } else {
+            st.pending_stage
+        };
+        pending.with(|pending| {
+            pending.as_ref().is_some_and(|(context, paths, all)| {
+                st.read_context.with(|active| active == context)
+                    && (*all || paths.contains(&action_path))
+            })
+        })
+    });
+    let action_path = fname.clone();
+    let pending_label_path = fname.clone();
     let trailing = view()
         .flex_shrink_0()
         .tooltip(hint_tooltip(action_title.clone()).placement(Placement::Bottom))
@@ -1357,7 +1394,28 @@ fn working_file_row(
                 .bg(CLEAR)
                 .hover(|s| s.bg(INSET))
                 .focus(|s| s.border_1().border_color(ACCENT))
-                .accessibility_label(move || Some(action_title.clone().into()))
+                .disabled(move || {
+                    ui.is_method_pending(if is_staged_row {
+                        "git.unstage"
+                    } else {
+                        "git.stage"
+                    })
+                })
+                .accessibility_label(move || {
+                    Some(if action_pending.get() {
+                        format!(
+                            "{} {pending_label_path}",
+                            if is_staged_row {
+                                "Unstaging"
+                            } else {
+                                "Staging"
+                            }
+                        )
+                        .into()
+                    } else {
+                        action_title.clone().into()
+                    })
+                })
                 .on_press(move |_: &()| {
                     if is_staged_row {
                         run_unstage(ui, vec![action_path.clone()], false);
@@ -1366,11 +1424,19 @@ fn working_file_row(
                     }
                 })
                 .child(
-                    text(if is_staged_row { "−" } else { "+" })
-                        .font_family(MONO_FONT)
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(MUTED),
+                    text(move || {
+                        if action_pending.get() {
+                            "…"
+                        } else if is_staged_row {
+                            "−"
+                        } else {
+                            "+"
+                        }
+                    })
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED),
                 ),
         )
         .into_element();
@@ -1410,13 +1476,17 @@ fn working_file_row(
             let p_copy = p.clone();
             let items = vec![
                 if is_staged_row {
-                    MenuItem::new("Unstage file").on_select(move || {
-                        run_unstage(ui, vec![p_stage.clone()], false);
-                    })
+                    MenuItem::new("Unstage file")
+                        .disabled(ui.is_method_pending("git.unstage"))
+                        .on_select(move || {
+                            run_unstage(ui, vec![p_stage.clone()], false);
+                        })
                 } else {
-                    MenuItem::new("Stage file").on_select(move || {
-                        run_stage(ui, vec![p_stage.clone()], false);
-                    })
+                    MenuItem::new("Stage file")
+                        .disabled(ui.is_method_pending("git.stage"))
+                        .on_select(move || {
+                            run_stage(ui, vec![p_stage.clone()], false);
+                        })
                 },
                 MenuItem::new("Discard changes…").on_select(move || {
                     request_discard(ui, vec![p_discard.clone()]);

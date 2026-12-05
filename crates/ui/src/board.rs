@@ -17,10 +17,7 @@ pub struct Drop {
     pub before_card_id: Option<String>,
 }
 pub fn chrome_bar(ui: Ui) -> impl IntoElement {
-    let project = computed(move || {
-        let _ = ui.project.get();
-        ui.current_project()
-    });
+    let project = computed(move || ui.current_project());
     let project_controls = when(
         move || project.get().is_some(),
         move || {
@@ -202,8 +199,8 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
 
 pub fn screen(ui: Ui) -> impl IntoElement {
     let project = computed(move || {
-        let _ = ui.project.get();
         ui.current_project()
+            .map(|project| (project.id, project.workflow.stages))
     });
     view()
         .flex_1()
@@ -213,7 +210,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         .gap_3()
         .child(crate::github::filters::toolbar(ui))
         .child(dynamic(move || {
-            let Some(project) = project.get() else {
+            let Some((project_id, stages)) = project.get() else {
                 if !ui.snapshot_ready.get() {
                     return canban_ui_kit::loading_panel(
                         "Loading workspace…",
@@ -237,10 +234,9 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 return create.into_element();
             };
             untracked(|| {
-                let stages = project.workflow.stages.clone();
                 let width = signal(0f32);
                 let compact = compact_mode(ui, width, stages.len());
-                let state = drag::BoardDrag::new(ui, project.clone(), compact);
+                let state = drag::BoardDrag::new(ui, project_id, &stages, compact);
                 let focus = focus_stage(ui, &stages);
                 view()
                     .flex_1()

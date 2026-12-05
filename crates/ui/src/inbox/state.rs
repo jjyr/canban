@@ -87,6 +87,8 @@ pub struct State {
     pub reply_target: Signal<Option<ReplyTarget>>,
     pub reply_draft: Signal<String>,
     pub reply_sending: Signal<bool>,
+    reply_generation: Signal<u64>,
+    pub(crate) pending_triage: Signal<BTreeMap<String, Option<InboxEntry>>>,
     pub undo_banner: Signal<Option<UndoBatch>>,
     pub undo_epoch: Signal<u64>,
     pub gh_epoch: Signal<u64>,
@@ -119,6 +121,8 @@ impl State {
             reply_target: signal(None),
             reply_draft: signal(String::new()),
             reply_sending: signal(false),
+            reply_generation: signal(0),
+            pending_triage: signal(BTreeMap::new()),
             undo_banner: signal(None),
             undo_epoch: signal(0),
             gh_epoch: signal(0),
@@ -165,7 +169,7 @@ pub fn init(ui: Ui) {
             .github
             .gh_status
             .with(|s| s["state"].as_str() == Some("connected"));
-        if crate::backend::is_connected() && (on_inbox || gh_connected) {
+        if ui.has_rpc_dispatcher() && (on_inbox || gh_connected) {
             untracked(|| {
                 let empty = ui.inbox.github_notifications.with_untracked(Vec::is_empty);
                 if on_inbox || empty {
@@ -287,43 +291,37 @@ pub fn parse_github_browse_notifications(payload: &Value) -> Vec<GitHubInboxNoti
 }
 
 pub fn refresh_github_notifications(ui: Ui, refresh: bool) {
-    let Some(backend) = crate::backend::get() else {
-        return;
-    };
-    if ui.inbox.github_loading.get_untracked() {
+    if !ui.has_rpc_dispatcher() || ui.inbox.github_loading.get_untracked() {
         return;
     }
-    ui.inbox.github_loading.set(true);
-    ui.inbox.github_error.set(String::new());
+    batch(|| {
+        ui.inbox.github_loading.set(true);
+        ui.inbox.github_error.set(String::new());
+    });
     ui.spawn(async move {
-        let res = blocking(move || {
-            backend.call_local(
+        let result = ui
+            .call_local_in_window(
                 "github.browse",
                 json!({
-                    "kind": "notifications",
-                    "state": "inbox",
-                    "relation": "all",
-                    "page": 1,
-                    "refresh": refresh,
+                    "kind": "notifications", "state": "inbox", "relation": "all",
+                    "page": 1, "refresh": refresh,
                 }),
             )
-        })
-        .await;
-        let _ = ui.inbox.github_loading.try_set(false);
-        match res {
-            Ok(Ok(val)) => {
-                let parsed = parse_github_browse_notifications(&val);
-                let _ = ui.inbox.github_notifications.try_set(parsed);
+            .await;
+        batch(|| {
+            match result {
+                Ok(value) => {
+                    let _ = ui
+                        .inbox
+                        .github_notifications
+                        .try_set(parse_github_browse_notifications(&value));
+                }
+                Err(error) => {
+                    let _ = ui.inbox.github_error.try_set(format!("{error:#}"));
+                }
             }
-            Ok(Err(e)) => {
-                let msg = format!("{e:#}");
-                // Keep quiet when gh CLI simply isn't configured yet; UI shows a gentle connect hint.
-                let _ = ui.inbox.github_error.try_set(msg);
-            }
-            Err(e) => {
-                let _ = ui.inbox.github_error.try_set(e.to_string());
-            }
-        }
+            let _ = ui.inbox.github_loading.try_set(false);
+        });
     });
 }
 
@@ -519,9 +517,9 @@ pub fn load_github_item_detail(ui: Ui, item: &GitHubStackItem) {
     let Some(number) = item.number else {
         return;
     };
-    let Some(backend) = crate::backend::get() else {
+    if !ui.has_rpc_dispatcher() {
         return;
-    };
+    }
     let key = item.key.clone();
     let is_pr = item.kind == "pr";
     let reference = GitHubReference {
@@ -535,50 +533,46 @@ pub fn load_github_item_detail(ui: Ui, item: &GitHubStackItem) {
         s.insert(key.clone());
     });
     ui.spawn(async move {
-        let res = blocking(move || {
-            let overview = backend.call_local(
+        let overview = ui
+            .call_local_in_window(
                 "github.detail",
                 json!({
-                    "reference": reference,
-                    "section": "overview",
-                    "refresh": false,
+                    "reference": reference, "section": "overview", "refresh": false,
                 }),
-            )?;
-            let checks = if is_pr
-                && let Some(sha) = overview["data"]["head"]["sha"].as_str()
-                && sha.len() == 40
-                && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                backend
-                    .call_local(
-                        "github.detail",
-                        json!({
-                            "reference": reference,
-                            "section": "checks",
-                            "head": sha,
-                            "refresh": false,
-                        }),
-                    )
-                    .ok()
-            } else {
-                None
-            };
-            Ok::<_, anyhow::Error>(parse_github_item_detail(&overview, checks.as_ref()))
-        })
-        .await;
-        ui.inbox.github_item_loading.update(|s| {
-            s.remove(&key);
-        });
-        if let Ok(Ok(detail)) = res {
-            ui.inbox.github_item_details.update(|m| {
-                if m.len() >= MAX_DETAIL_CACHE
-                    && let Some(first) = m.keys().next().cloned()
-                {
-                    m.remove(&first);
-                }
-                m.insert(key, detail);
+            )
+            .await;
+        let checks = if is_pr
+            && let Ok(overview) = &overview
+            && let Some(sha) = overview["data"]["head"]["sha"].as_str()
+            && sha.len() == 40
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            ui.call_local_in_window(
+                "github.detail",
+                json!({
+                    "reference": reference, "section": "checks", "head": sha, "refresh": false,
+                }),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        batch(|| {
+            ui.inbox.github_item_loading.update(|loading| {
+                loading.remove(&key);
             });
-        }
+            if let Ok(overview) = overview {
+                ui.inbox.github_item_details.update(|details| {
+                    if details.len() >= MAX_DETAIL_CACHE
+                        && let Some(first) = details.keys().next().cloned()
+                    {
+                        details.remove(&first);
+                    }
+                    details.insert(key, parse_github_item_detail(&overview, checks.as_ref()));
+                });
+            }
+        });
     });
 }
 
@@ -652,36 +646,31 @@ pub fn fetch_terminal_preview(ui: Ui, terminal_id: String, lines: u64) {
     });
 }
 
-fn apply_inbox_entries_local(ui: Ui, patches: &[Value]) -> Vec<InboxEntry> {
-    let mut prev = Vec::new();
-    let now_ms = ui.now_ms();
-    ui.snapshot.update(|s| {
-        prev = s.inbox_entries.clone();
-        for patch in patches {
-            let Some(id) = patch["id"].as_str() else {
-                continue;
-            };
-            let state = patch["state"].as_str().unwrap_or("");
-            s.inbox_entries.retain(|e| e.id != id);
-            if state != "active" {
-                s.inbox_entries.push(InboxEntry {
-                    id: id.to_owned(),
-                    state: state.to_owned(),
-                    defer_until: patch["defer_until"].as_u64(),
-                    day_start_ms: patch["day_start_ms"].as_u64(),
-                    watermark: patch["watermark"].as_u64(),
-                    updated_at: now_ms,
-                });
-            }
-        }
-    });
-    prev
+pub(crate) fn project_triage(
+    entries: &mut Vec<InboxEntry>,
+    changes: &BTreeMap<String, Option<InboxEntry>>,
+) {
+    entries.retain(|entry| !changes.contains_key(&entry.id));
+    entries.extend(changes.values().flatten().cloned());
 }
 
-fn show_undo_banner(ui: Ui, label: String, keys: Vec<String>) {
-    if keys.is_empty() {
-        return;
-    }
+pub(crate) fn is_triaged_out(
+    ui: Ui,
+    snapshot: &canban_types::Snapshot,
+    key: &str,
+    now_ms: u64,
+    watermark: Option<u64>,
+) -> bool {
+    ui.inbox.pending_triage.with(|pending| {
+        if let Some(entry) = pending.get(key) {
+            canban_notifications::inbox_entry_is_triaged_out(entry.as_ref(), now_ms, watermark)
+        } else {
+            canban_notifications::is_triaged_out(snapshot, key, now_ms, watermark)
+        }
+    })
+}
+
+fn show_undo_banner(ui: Ui, label: String, keys: Vec<String>) -> u64 {
     let epoch = ui.inbox.undo_epoch.get_untracked().wrapping_add(1);
     batch(|| {
         ui.inbox.undo_epoch.set(epoch);
@@ -689,8 +678,11 @@ fn show_undo_banner(ui: Ui, label: String, keys: Vec<String>) {
             .undo_banner
             .set(Some(UndoBatch { label, keys, epoch }));
     });
-    // Bind timeout to the root window Owner so removing the clicked row from `dynamic(...)`
-    // does NOT dispose and cancel the auto-dismiss timer.
+    epoch
+}
+
+fn expire_undo_banner(ui: Ui, epoch: u64) {
+    // The clicked row can be disposed as soon as triage is projected.
     ui.owner.run(|| {
         set_timeout(std::time::Duration::from_secs(4), move || {
             if ui.inbox.undo_epoch.try_get() == Some(epoch) {
@@ -700,53 +692,112 @@ fn show_undo_banner(ui: Ui, label: String, keys: Vec<String>) {
     });
 }
 
-pub fn triage_items(ui: Ui, patches: Vec<Value>, undo_label: Option<String>) {
-    if patches.is_empty() {
+fn triage_items(
+    ui: Ui,
+    patches: Vec<Value>,
+    undo_label: Option<String>,
+    success_notice: Option<&'static str>,
+) {
+    if ui
+        .pending_methods
+        .with_untracked(|methods| methods.contains("inbox.triage"))
+    {
         return;
     }
-    let keys: Vec<String> = patches
+    let now_ms = ui.now_ms();
+    let changes: BTreeMap<_, _> = patches
         .iter()
-        .filter_map(|p| p["id"].as_str().map(str::to_owned))
+        .filter_map(|patch| {
+            let id = patch["id"].as_str()?.to_owned();
+            let state = patch["state"].as_str()?;
+            let entry = (state != "active").then(|| InboxEntry {
+                id: id.clone(),
+                state: state.to_owned(),
+                defer_until: patch["defer_until"].as_u64(),
+                day_start_ms: patch["day_start_ms"].as_u64(),
+                watermark: patch["watermark"].as_u64(),
+                updated_at: now_ms,
+            });
+            Some((id, entry))
+        })
         .collect();
-    let removed_ids: Vec<String> = patches
-        .iter()
-        .filter(|p| p["state"].as_str() == Some("active"))
-        .filter_map(|p| p["id"].as_str().map(str::to_owned))
-        .collect();
-    let prev = apply_inbox_entries_local(ui, &patches);
-    if let Some(label) = undo_label {
-        show_undo_banner(ui, label, keys);
+    if changes.is_empty() {
+        return;
     }
-    if !ui.has_rpc_dispatcher() {
+    let connected = ui.has_rpc_dispatcher();
+    let undo_epoch = batch(|| {
+        if connected {
+            ui.inbox.pending_triage.set(changes.clone());
+        } else {
+            ui.snapshot
+                .update(|s| project_triage(&mut s.inbox_entries, &changes));
+        }
+        undo_label.map(|label| show_undo_banner(ui, label, changes.keys().cloned().collect()))
+    });
+    if !connected {
+        if let Some(epoch) = undo_epoch {
+            expire_undo_banner(ui, epoch);
+        }
+        if let Some(notice) = success_notice {
+            ui.notify(notice);
+        }
         return;
     }
     dispatch_complete(
         ui,
         "inbox.triage",
         json!({ "items": patches }),
-        move |res| match res {
-            Ok(val) => {
-                let saved: Vec<InboxEntry> = val["entries"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| serde_json::from_value::<InboxEntry>(v.clone()).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let removed_at = ui.now_ms();
-                let _ = ui
-                    .committed_writes
-                    .try_with(|w| w.record_inbox_entries(&saved, &removed_ids, removed_at));
-            }
-            Err(_) => {
-                ui.snapshot.update(|s| s.inbox_entries = prev);
-            }
+        move |res| {
+            batch(|| {
+                ui.inbox.pending_triage.set(BTreeMap::new());
+                match res {
+                    Ok(val) => {
+                        let saved: Vec<InboxEntry> = val["entries"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                            .collect();
+                        let removed_ids: Vec<_> = changes
+                            .into_iter()
+                            .filter_map(|(id, entry)| entry.is_none().then_some(id))
+                            .collect();
+                        let removed_at = ui.now_ms();
+                        let _ = ui.committed_writes.try_with(|writes| {
+                            writes.record_inbox_entries(&saved, &removed_ids, removed_at);
+                            ui.snapshot
+                                .update(|snapshot| writes.overlay_inbox_entries(snapshot));
+                        });
+                        if let Some(epoch) = undo_epoch {
+                            expire_undo_banner(ui, epoch);
+                        }
+                        if let Some(notice) = success_notice {
+                            ui.notify(notice);
+                        }
+                    }
+                    Err(_) => {
+                        ui.inbox.undo_banner.update(|banner| {
+                            if banner
+                                .as_ref()
+                                .is_some_and(|undo| Some(undo.epoch) == undo_epoch)
+                            {
+                                *banner = None;
+                            }
+                        });
+                    }
+                }
+            });
         },
     );
 }
 
 pub fn undo_last(ui: Ui) {
+    if ui
+        .pending_methods
+        .with_untracked(|methods| methods.contains("inbox.triage"))
+    {
+        return;
+    }
     let Some(batch_undo) = ui.inbox.undo_banner.get_untracked() else {
         return;
     };
@@ -756,13 +807,16 @@ pub fn undo_last(ui: Ui) {
         .into_iter()
         .map(|id| json!({ "id": id, "state": "active" }))
         .collect();
-    triage_items(ui, patches, None);
-    ui.notify("Undone");
+    triage_items(ui, patches, None, Some("Undone"));
 }
 
 pub fn restore_item(ui: Ui, key: String) {
-    triage_items(ui, vec![json!({ "id": key, "state": "active" })], None);
-    ui.notify("Restored to Today");
+    triage_items(
+        ui,
+        vec![json!({ "id": key, "state": "active" })],
+        None,
+        Some("Restored to Inbox"),
+    );
 }
 
 pub fn pin_to_today(ui: Ui, key: String, day_start_ms: u64, watermark: Option<u64>) {
@@ -775,6 +829,7 @@ pub fn pin_to_today(ui: Ui, key: String, day_start_ms: u64, watermark: Option<u6
             "watermark": watermark,
         })],
         Some("Added to Today".into()),
+        None,
     );
 }
 
@@ -791,7 +846,7 @@ pub fn dismiss_items(ui: Ui, items: Vec<(String, Option<u64>)>, label: String) {
             })
         })
         .collect();
-    triage_items(ui, patches, Some(label));
+    triage_items(ui, patches, Some(label), None);
 }
 
 pub const CUTOFF_OPTIONS: &[(u16, &str)] = &[
@@ -827,6 +882,7 @@ pub fn apply_defer(
         ui,
         patches,
         Some(format!("Deferred \"{subject}\" → {preset_label}")),
+        None,
     );
 }
 
@@ -1024,17 +1080,32 @@ pub fn toggle_stack(ui: Ui, id: String) {
     });
 }
 
-pub fn start_inline_reply(ui: Ui, target: ReplyTarget) {
-    let same = ui.inbox.reply_target.get_untracked().as_ref() == Some(&target);
+pub fn set_inline_reply_draft(ui: Ui, text: String) {
     batch(|| {
-        if same {
-            ui.inbox.reply_target.set(None);
-            ui.inbox.reply_draft.set(String::new());
-        } else {
-            ui.inbox.reply_target.set(Some(target));
-            ui.inbox.reply_draft.set(String::new());
-        }
+        ui.inbox
+            .reply_generation
+            .update(|generation| *generation = generation.wrapping_add(1));
+        ui.inbox.reply_draft.set(text);
     });
+}
+
+fn set_reply_target(ui: Ui, target: Option<ReplyTarget>) {
+    batch(|| {
+        ui.inbox.reply_target.set(target);
+        set_inline_reply_draft(ui, String::new());
+    });
+}
+
+pub fn cancel_inline_reply(ui: Ui) {
+    set_reply_target(ui, None);
+}
+
+pub fn start_inline_reply(ui: Ui, target: ReplyTarget) {
+    let same = ui
+        .inbox
+        .reply_target
+        .with_untracked(|active| active.as_ref() == Some(&target));
+    set_reply_target(ui, (!same).then_some(target));
 }
 
 pub fn submit_inline_reply(ui: Ui) {
@@ -1045,54 +1116,22 @@ pub fn submit_inline_reply(ui: Ui) {
     if text.is_empty() || ui.inbox.reply_sending.get_untracked() {
         return;
     }
-    if !crate::backend::is_connected() {
-        batch(|| {
-            ui.inbox.reply_target.set(None);
-            ui.inbox.reply_draft.set(String::new());
-        });
+    if !ui.has_rpc_dispatcher() {
+        cancel_inline_reply(ui);
         ui.notify("Fixture: reply sent");
         return;
     }
-    ui.inbox.reply_sending.set(true);
-    match target {
-        ReplyTarget::Card { card_id, .. } => {
-            dispatch_complete(
-                ui,
-                "comment.add",
-                json!({ "card_id": card_id, "body": text }),
-                move |res| {
-                    ui.inbox.reply_sending.set(false);
-                    if res.is_ok() {
-                        batch(|| {
-                            ui.inbox.reply_target.set(None);
-                            ui.inbox.reply_draft.set(String::new());
-                        });
-                        ui.notify("Reply sent");
-                    }
-                },
-            );
-        }
-        ReplyTarget::Terminal { terminal_id, .. } => {
-            let tid_refresh = terminal_id.clone();
-            dispatch_complete(
-                ui,
-                "terminal.send",
-                json!({ "terminal_id": terminal_id, "text": text, "submit": true }),
-                move |res| {
-                    ui.inbox.reply_sending.set(false);
-                    if res.is_ok() {
-                        batch(|| {
-                            ui.inbox.reply_target.set(None);
-                            ui.inbox.reply_draft.set(String::new());
-                        });
-                        ui.notify("Sent to terminal");
-                        set_timeout(std::time::Duration::from_millis(600), move || {
-                            fetch_terminal_preview(ui, tid_refresh, 16);
-                        });
-                    }
-                },
-            );
-        }
+    let (method, params, message) = match &target {
+        ReplyTarget::Card { card_id, .. } => (
+            "comment.add",
+            json!({ "card_id": card_id, "body": text }),
+            "Reply sent",
+        ),
+        ReplyTarget::Terminal { terminal_id, .. } => (
+            "terminal.send",
+            json!({ "terminal_id": terminal_id, "text": text, "submit": true }),
+            "Sent to terminal",
+        ),
         ReplyTarget::GitHub {
             repository,
             kind,
@@ -1101,29 +1140,43 @@ pub fn submit_inline_reply(ui: Ui) {
             ..
         } => {
             let reference = GitHubReference {
-                repository,
-                kind,
-                number: Some(number),
+                repository: repository.clone(),
+                kind: kind.clone(),
+                number: Some(*number),
                 sha: None,
-                url,
+                url: url.clone(),
             };
-            dispatch_complete(
-                ui,
+            (
                 "github.remote.comment",
                 json!({ "reference": reference, "body": text }),
-                move |res| {
-                    ui.inbox.reply_sending.set(false);
-                    if res.is_ok() {
-                        batch(|| {
-                            ui.inbox.reply_target.set(None);
-                            ui.inbox.reply_draft.set(String::new());
-                        });
-                        ui.notify("GitHub comment posted");
-                    }
-                },
-            );
+                "GitHub comment posted",
+            )
         }
-    }
+    };
+    let generation = ui.inbox.reply_generation.get_untracked();
+    ui.inbox.reply_sending.set(true);
+    dispatch_complete(ui, method, params, move |res| {
+        batch(|| {
+            ui.inbox.reply_sending.set(false);
+            if res.is_ok()
+                && ui.inbox.reply_generation.get_untracked() == generation
+                && ui
+                    .inbox
+                    .reply_target
+                    .with_untracked(|active| active.as_ref() == Some(&target))
+            {
+                cancel_inline_reply(ui);
+            }
+        });
+        if res.is_ok() {
+            ui.notify(message);
+            if let ReplyTarget::Terminal { terminal_id, .. } = target {
+                set_timeout(std::time::Duration::from_millis(600), move || {
+                    fetch_terminal_preview(ui, terminal_id, 16);
+                });
+            }
+        }
+    });
 }
 
 pub fn format_relative(ts_ms: u64, now_ms: u64) -> String {
