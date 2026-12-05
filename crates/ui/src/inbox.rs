@@ -20,6 +20,7 @@ use canban_ui_kit::{compact_home, tokens::*, *};
 use nsh_core::prelude::*;
 use serde_json::json;
 use state::*;
+use std::collections::BTreeSet;
 
 pub(crate) fn engine_icon(engine: Option<&str>) -> Icon {
     match engine
@@ -72,8 +73,14 @@ fn shorten_path(path: &str) -> String {
     compact_home(path, &home)
 }
 
-fn format_today_date_long() -> String {
-    chrono::Local::now().format("%A, %B %-d").to_string()
+fn format_today_date_long(now_ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(now_ms as i64)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%A, %B %-d")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn format_duration_short(since_ms: u64, now_ms: u64) -> String {
@@ -523,7 +530,57 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
 
 /// Compact live hosts + AI quota strip for the top-right Masthead.
 fn render_environment_pulse(ui: Ui) -> View {
-    let hosts = ui.hosts.get();
+    let hosts = computed(move || {
+        ui.hosts.with(|hosts| {
+            hosts
+                .iter()
+                .take(4)
+                .map(|host| {
+                    let name = if host.is_local {
+                        "local".to_owned()
+                    } else {
+                        host.name.clone()
+                    };
+                    (name, host.is_local || host.connection.is_connected())
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let quota = computed(move || {
+        ui.usage.with(|usage| {
+            [("claude", "Claude"), ("codex", "Codex")]
+                .into_iter()
+                .filter_map(|(provider, name)| {
+                    let max_used = usage["readings"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|row| row["provider"] == provider)
+                        .flat_map(|row| row["windows"].as_array().into_iter().flatten())
+                        .filter_map(|window| window["used"].as_f64())
+                        .reduce(f64::max)?;
+                    Some(format!("{name} {:.0}%", max_used.clamp(0.0, 100.0)))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+    });
+
+    view()
+        .items_end()
+        .gap_0p5()
+        .child(dynamic(move || render_host_pulse(hosts.get())))
+        .child(when(
+            move || quota.with(|text| !text.is_empty()),
+            move || {
+                muted(move || quota.get())
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+            },
+        ))
+}
+
+fn render_host_pulse(hosts: Vec<(String, bool)>) -> View {
     let mut host_row = view().flex_row().items_center().gap_2p5();
     if hosts.is_empty() {
         host_row = host_row.child(
@@ -535,14 +592,8 @@ fn render_environment_pulse(ui: Ui) -> View {
                 .child(muted("local").font_family(MONO_FONT).text_size(px(11.5))),
         );
     } else {
-        for h in hosts.iter().take(4) {
-            let ok = h.is_local || h.connection.is_connected();
+        for (name, ok) in hosts {
             let dot = if ok { SUCCESS } else { DANGER };
-            let name = if h.is_local {
-                "local".to_owned()
-            } else {
-                h.name.clone()
-            };
             host_row = host_row.child(
                 view()
                     .flex_row()
@@ -559,32 +610,10 @@ fn render_environment_pulse(ui: Ui) -> View {
         }
     }
 
-    let usage_val = ui.usage.get();
-    let readings = crate::utilities::readings(&usage_val);
-    let mut quota_parts = Vec::new();
-    for (prov, lbl) in [("claude", "Claude"), ("codex", "Codex")] {
-        let max_used = readings
-            .iter()
-            .filter(|r| r["provider"] == prov)
-            .flat_map(|r| r["windows"].as_array().into_iter().flatten())
-            .filter_map(|w| w["used"].as_f64())
-            .reduce(f64::max);
-        if let Some(pct) = max_used {
-            quota_parts.push(format!("{lbl} {:.0}%", pct.clamp(0.0, 100.0)));
-        }
-    }
-
-    let mut col = view().items_end().gap_0p5().child(host_row);
-    if !quota_parts.is_empty() {
-        col = col.child(
-            muted(quota_parts.join(" · "))
-                .font_family(MONO_FONT)
-                .text_size(px(11.)),
-        );
-    }
-    col
+    host_row
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ReadyMergeSummary {
     pub needs_you_items: Vec<NeedsYouItem>,
     pub open_cards: Vec<InboxCardWork>,
@@ -711,17 +740,28 @@ pub(crate) fn collect_ready_to_merge(
     }
 }
 
-/// Editorial Masthead + clickable 4-column decision KPI strip
-/// (`WAITING ON YOU | READY TO MERGE | AGENTS | SHIPPED TODAY`).
-fn render_editorial_masthead(
-    ui: Ui,
-    inbox: &DailyInbox,
-    ready: &ReadyMergeSummary,
-    active_focus: &str,
-    now_ms: u64,
-) -> View {
-    let rem = inbox.remaining_today;
+#[derive(Clone, PartialEq, Eq)]
+struct BriefingKpi {
+    value: String,
+    color: ThemeColor,
+    subtitle: String,
+    detail: Option<(String, ThemeColor)>,
+}
 
+#[derive(Clone, PartialEq, Eq)]
+struct BriefingMasthead {
+    has_remaining: bool,
+    deferred: usize,
+    cutoff_minutes: u16,
+    waiting: BriefingKpi,
+    oldest_wait_ts: Option<u64>,
+    ready: BriefingKpi,
+    agents: BriefingKpi,
+    shipped: BriefingKpi,
+    has_shipped: bool,
+}
+
+fn briefing_masthead(inbox: &DailyInbox, ready: &ReadyMergeSummary) -> BriefingMasthead {
     // KPI #1: Waiting On You (1:1 with `needs_you` + oldest waiting age)
     let mut card_n = 0usize;
     let mut term_n = 0usize;
@@ -729,7 +769,7 @@ fn render_editorial_masthead(
     let mut sched_fail_n = 0usize;
     let mut oldest_wait_ts = u64::MAX;
     for item in &inbox.needs_you {
-        if item.timestamp_ms > 0 && item.timestamp_ms < now_ms {
+        if item.timestamp_ms > 0 {
             oldest_wait_ts = oldest_wait_ts.min(item.timestamp_ms);
         }
         match item.kind {
@@ -758,34 +798,10 @@ fn render_editorial_masthead(
     } else {
         k1_parts.join(" · ")
     };
-    let k1_extra = if inbox.actionable_count > 0 && oldest_wait_ts < now_ms {
-        let dur = format_duration_short(oldest_wait_ts, now_ms);
-        if !dur.is_empty() {
-            let stale = now_ms.saturating_sub(oldest_wait_ts) >= 3_600_000;
-            Some(
-                label(format!("oldest {dur}"))
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.))
-                    .text_color(if stale { ATTENTION } else { MUTED })
-                    .into_element(),
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     // KPI #2: Ready to Merge (CI green PRs & quick-merge Cards)
     let ready_n = ready.total();
     let k2_val = ready_n.to_string();
-    let k2_extra = (ready_n > 0).then(|| {
-        label("CI green")
-            .font_family(MONO_FONT)
-            .text_size(px(11.))
-            .text_color(SUCCESS)
-            .into_element()
-    });
+    let k2_extra = (ready_n > 0).then(|| ("CI green".to_owned(), SUCCESS));
     let k2_sub = if ready.refs.is_empty() {
         "—".to_owned()
     } else if ready.refs.len() <= 3 {
@@ -836,29 +852,11 @@ fn render_editorial_masthead(
         ("0".to_owned(), MUTED)
     };
     let k3_extra = if running_n > 0 && waiting_n > 0 {
-        Some(
-            label(format!("{waiting_n} wait"))
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .text_color(ATTENTION)
-                .into_element(),
-        )
+        Some((format!("{waiting_n} wait"), ATTENTION))
     } else if error_n > 0 && (running_n > 0 || waiting_n > 0) {
-        Some(
-            label(format!("{error_n} err"))
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .text_color(DANGER)
-                .into_element(),
-        )
+        Some((format!("{error_n} err"), DANGER))
     } else if running_n > 0 && idle_n > 0 {
-        Some(
-            label(format!("{idle_n} idle"))
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .text_color(MUTED)
-                .into_element(),
-        )
+        Some((format!("{idle_n} idle"), MUTED))
     } else {
         None
     };
@@ -893,11 +891,7 @@ fn render_editorial_masthead(
     let k4_val = shipped_total.to_string();
     let k4_extra = (inbox.shipped_prev_7d_total > 0).then(|| {
         let avg = inbox.shipped_prev_7d_total as f64 / 7.0;
-        label(format!("avg {avg:.1}/d"))
-            .font_family(MONO_FONT)
-            .text_size(px(11.))
-            .text_color(MUTED)
-            .into_element()
+        (format!("avg {avg:.1}/d"), MUTED)
     });
     let mut k4_parts = Vec::new();
     if shipped_prs > 0 {
@@ -918,8 +912,50 @@ fn render_editorial_masthead(
         k4_parts.join(" · ")
     };
 
-    let cutoff_str = format_cutoff(inbox.cutoff_minutes);
-    let deferred_n = inbox.deferred_items.len();
+    BriefingMasthead {
+        has_remaining: inbox.remaining_today > 0,
+        deferred: inbox.deferred_items.len(),
+        cutoff_minutes: inbox.cutoff_minutes,
+        waiting: BriefingKpi {
+            value: inbox.actionable_count.to_string(),
+            color: if inbox.actionable_count > 0 {
+                ATTENTION
+            } else {
+                SUCCESS
+            },
+            subtitle: k1_sub,
+            detail: None,
+        },
+        oldest_wait_ts: (oldest_wait_ts != u64::MAX).then_some(oldest_wait_ts),
+        ready: BriefingKpi {
+            value: k2_val,
+            color: if ready_n > 0 { SUCCESS } else { TEXT },
+            subtitle: k2_sub,
+            detail: k2_extra,
+        },
+        agents: BriefingKpi {
+            value: k3_val,
+            color: k3_color,
+            subtitle: k3_sub,
+            detail: k3_extra,
+        },
+        shipped: BriefingKpi {
+            value: k4_val,
+            color: if shipped_total > 0 { SUCCESS } else { TEXT },
+            subtitle: k4_sub,
+            detail: k4_extra,
+        },
+        has_shipped: shipped_total > 0,
+    }
+}
+
+fn briefing_now_ms(ui: Ui) -> u64 {
+    ui.utility_clock.get().saturating_mul(1000).max(ui.now_ms())
+}
+
+fn render_editorial_masthead(ui: Ui, model: BriefingMasthead, active_focus: &str) -> View {
+    let cutoff_str = format_cutoff(model.cutoff_minutes);
+    let deferred_n = model.deferred;
 
     let mut meta_line = view()
         .flex_row()
@@ -944,7 +980,7 @@ fn render_editorial_masthead(
         .items_center()
         .gap_3()
         .child(render_environment_pulse(ui));
-    if rem > 0 {
+    if model.has_remaining {
         right_bar = right_bar.child(compact_action_with_icon(
             Icon::Clock,
             "Defer rest ▾",
@@ -962,7 +998,7 @@ fn render_editorial_masthead(
             view()
                 .gap_0p5()
                 .child(
-                    label(format_today_date_long())
+                    label(move || format_today_date_long(briefing_now_ms(ui)))
                         .text_size(px(22.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT),
@@ -974,21 +1010,27 @@ fn render_editorial_masthead(
     let v_sep = || view().w(px(1.)).my_1p5().bg(BORDER).flex_shrink_0();
 
     let kpi_cell = |heading_lbl: &'static str,
-                    value: String,
-                    val_color: ThemeColor,
-                    sub: String,
-                    inline_extra: Option<AnyElement>,
+                    kpi: BriefingKpi,
                     selected: bool,
+                    extra: Option<AnyElement>,
                     on_click: Box<dyn Fn()>| {
         let mut val_row = view().flex_row().items_baseline().gap_2().child(
-            label(value)
+            label(kpi.value)
                 .font_family(MONO_FONT)
                 .text_size(px(21.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(val_color),
+                .text_color(kpi.color),
         );
-        if let Some(el) = inline_extra {
-            val_row = val_row.child(el);
+        if let Some((detail, color)) = kpi.detail {
+            val_row = val_row.child(
+                label(detail)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .text_color(color),
+            );
+        }
+        if let Some(extra) = extra {
+            val_row = val_row.child(extra);
         }
         press_target()
             .flex_1()
@@ -1013,7 +1055,7 @@ fn render_editorial_masthead(
                     )
                     .child(val_row)
                     .child(
-                        muted(sub)
+                        muted(kpi.subtitle)
                             .font_family(MONO_FONT)
                             .text_size(px(11.))
                             .truncate(),
@@ -1021,6 +1063,22 @@ fn render_editorial_masthead(
             )
     };
 
+    let waiting_age = model.oldest_wait_ts.map(|timestamp_ms| {
+        dynamic(move || {
+            let now_ms = briefing_now_ms(ui);
+            let age = format_duration_short(timestamp_ms, now_ms);
+            (!age.is_empty()).then(|| {
+                label(format!("oldest {age}"))
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .text_color(if now_ms.saturating_sub(timestamp_ms) >= 3_600_000 {
+                        ATTENTION
+                    } else {
+                        MUTED
+                    })
+            })
+        })
+    });
     let kpi_strip = view()
         .flex_row()
         .items_stretch()
@@ -1031,47 +1089,35 @@ fn render_editorial_masthead(
         .border_color(BORDER)
         .child(kpi_cell(
             "WAITING ON YOU",
-            inbox.actionable_count.to_string(),
-            if inbox.actionable_count > 0 {
-                ATTENTION
-            } else {
-                SUCCESS
-            },
-            k1_sub,
-            k1_extra,
+            model.waiting,
             active_focus == "waiting",
+            waiting_age,
             Box::new(move || toggle_focus_filter(ui, "waiting")),
         ))
         .child(v_sep())
         .child(kpi_cell(
             "READY TO MERGE",
-            k2_val,
-            if ready_n > 0 { SUCCESS } else { TEXT },
-            k2_sub,
-            k2_extra,
+            model.ready,
             active_focus == "merge",
+            None,
             Box::new(move || toggle_focus_filter(ui, "merge")),
         ))
         .child(v_sep())
         .child(kpi_cell(
             "AGENTS",
-            k3_val,
-            k3_color,
-            k3_sub,
-            k3_extra,
+            model.agents,
             active_focus == "agents",
+            None,
             Box::new(move || toggle_focus_filter(ui, "agents")),
         ))
         .child(v_sep())
         .child(kpi_cell(
             "SHIPPED TODAY",
-            k4_val,
-            if shipped_total > 0 { SUCCESS } else { TEXT },
-            k4_sub,
-            k4_extra,
+            model.shipped,
             active_focus == "shipped",
+            None,
             Box::new(move || {
-                if shipped_total > 0 {
+                if model.has_shipped {
                     toggle_focus_filter(ui, "shipped");
                 } else {
                     ui.navigate("insights");
@@ -1300,9 +1346,24 @@ fn render_terminal_diff_strip(term: &InboxTerminalWork) -> View {
     row
 }
 
+fn github_item_detail(ui: Ui, key: String) -> Memo<Option<GitHubItemDetail>> {
+    computed(move || {
+        ui.inbox
+            .github_item_details
+            .with(|details| details.get(&key).cloned())
+    })
+}
+
+fn github_item_expanded(ui: Ui, key: String) -> Memo<bool> {
+    computed(move || {
+        ui.inbox
+            .expanded_github_items
+            .with(|items| items.contains(&key))
+    })
+}
+
 /// Borderless expanded GitHub PR/Issue Markdown drawer (left quote rule, avatar, CI, comments, Collapse).
 fn render_expanded_github_detail(ui: Ui, item: &GitHubStackItem) -> AnyElement {
-    let key_body = item.key.clone();
     let key_collapse = item.key.clone();
     let static_body = item.body.clone();
     let static_author = item.author.clone();
@@ -1316,19 +1377,22 @@ fn render_expanded_github_detail(ui: Ui, item: &GitHubStackItem) -> AnyElement {
     let cid_open = item.card_id.clone();
     let is_pr = item.kind == "pr";
 
+    let expanded = github_item_expanded(ui, item.key.clone());
+    let detail = github_item_detail(ui, item.key.clone());
+    let loading = {
+        let key = item.key.clone();
+        computed(move || {
+            ui.inbox
+                .github_item_loading
+                .with(|items| items.contains(&key))
+        })
+    };
     dynamic(move || {
-        let open = ui
-            .inbox
-            .expanded_github_items
-            .with(|s| s.contains(&key_body));
-        if !open {
+        if !expanded.get() {
             return view().into_element();
         }
-        let detail = ui
-            .inbox
-            .github_item_details
-            .with(|m| m.get(&key_body).cloned());
-        let loading = ui.inbox.github_item_loading.with(|s| s.contains(&key_body));
+        let detail = detail.get();
+        let loading = loading.get();
 
         let author = detail
             .as_ref()
@@ -2091,15 +2155,11 @@ fn render_needs_you_row(ui: Ui, item: NeedsYouItem, now_ms: u64) -> View {
                 gh.reason.clone()
             };
 
+            let detail = github_item_detail(ui, gh_key_for_meta.clone());
+            let expanded = github_item_expanded(ui, gh_key_for_meta);
             let live_meta = dynamic(move || {
-                let detail = ui
-                    .inbox
-                    .github_item_details
-                    .with(|m| m.get(&gh_key_for_meta).cloned());
-                let is_open = ui
-                    .inbox
-                    .expanded_github_items
-                    .with(|s| s.contains(&gh_key_for_meta));
+                let detail = detail.get();
+                let is_open = expanded.get();
                 let author = detail
                     .as_ref()
                     .and_then(|d| d.author_login.clone())
@@ -2937,15 +2997,11 @@ fn render_github_row(
     let static_labels = item.labels.clone();
     let static_comments = item.comments_count;
 
+    let expanded = github_item_expanded(ui, key_row.clone());
+    let detail = github_item_detail(ui, key_row);
     let left_dynamic = dynamic(move || {
-        let expanded = ui
-            .inbox
-            .expanded_github_items
-            .with(|s| s.contains(&key_row));
-        let detail = ui
-            .inbox
-            .github_item_details
-            .with(|m| m.get(&key_row).cloned());
+        let expanded = expanded.get();
+        let detail = detail.get();
 
         let author = detail
             .as_ref()
@@ -3180,6 +3236,7 @@ fn render_github_activity(
     direct_stacks: Vec<GitHubProjectStack>,
     watching_stacks: Vec<GitHubProjectStack>,
     now_ms: u64,
+    expanded_stacks: &BTreeSet<String>,
 ) -> Option<View> {
     if direct_stacks.is_empty() && watching_stacks.is_empty() {
         return None;
@@ -3245,7 +3302,7 @@ fn render_github_activity(
         for stack in watching_stacks {
             let sid = stack.stack_id.clone();
             let sid_toggle = sid.clone();
-            let expanded = ui.inbox.expanded_stacks.with(|s| s.contains(&sid));
+            let expanded = expanded_stacks.contains(&sid);
             let count = stack.items.len();
             let age = format_age_compact(stack.latest_at, now_ms);
             let stack_dismiss = stack.clone();
@@ -3655,6 +3712,7 @@ fn render_active_work(
     groups: Vec<ActiveWorkProjectGroup>,
     now_ms: u64,
     narrow: bool,
+    expanded_stacks: &BTreeSet<String>,
 ) -> Option<View> {
     if groups.is_empty() {
         return None;
@@ -3944,7 +4002,7 @@ fn render_active_work(
         // 3. Per-project borderless Idle Shells collapsible row (no bare Close; `⋯` menu per shell)
         if !group.plain_shells.is_empty() {
             let stack_id = format!("plain-shells-stack:{}", group.group_id);
-            let expanded = ui.inbox.expanded_stacks.with(|s| s.contains(&stack_id));
+            let expanded = expanded_stacks.contains(&stack_id);
             let count = group.plain_shells.len();
             let preview = group
                 .plain_shells
@@ -4313,12 +4371,12 @@ fn render_earlier_section(
     carryover: Vec<InboxCardWork>,
     day_start_ms: u64,
     now_ms: u64,
+    expanded: bool,
 ) -> Option<View> {
     if earlier_github.is_empty() && carryover.is_empty() {
         return None;
     }
     let stack_id = "earlier-carryover-stack".to_owned();
-    let expanded = ui.inbox.expanded_stacks.with(|s| s.contains(&stack_id));
     let gh_count = earlier_github.len();
     let card_count = carryover.len();
     let mut parts = Vec::new();
@@ -4525,7 +4583,7 @@ fn render_first_run(ui: Ui, gh_connected: bool) -> View {
                 .border_b_1()
                 .border_color(BORDER)
                 .child(
-                    label(format_today_date_long())
+                    label(move || format_today_date_long(briefing_now_ms(ui)))
                         .text_size(px(22.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT),
@@ -4582,9 +4640,7 @@ fn render_first_run(ui: Ui, gh_connected: bool) -> View {
         )
 }
 
-fn render_inbox_zero(ui: Ui, inbox: &DailyInbox) -> View {
-    let done = inbox.completed_today;
-    let deferred = inbox.deferred_items.len();
+fn render_inbox_zero(ui: Ui, done: usize, deferred: usize) -> View {
     let mut actions = view().flex_row().items_center().gap_2().pt_2();
     if deferred > 0 {
         actions = actions.child(action(
@@ -4729,11 +4785,333 @@ fn render_done_drawer(ui: Ui, items: Vec<DoneInboxItem>, now_ms: u64) -> View {
     list
 }
 
+fn inbox_slice<T: PartialEq + 'static>(
+    ui: Ui,
+    project: impl Fn(&DailyInbox) -> T + 'static,
+) -> Memo<T> {
+    computed(move || ui.daily_inbox.with(|inbox| project(inbox)))
+}
+
+fn render_needs_action(
+    ui: Ui,
+    items: Vec<NeedsYouItem>,
+    focused_title: Option<&str>,
+) -> Option<View> {
+    if items.is_empty() {
+        return None;
+    }
+    let trailing = focused_title.map(|_| {
+        compact_action("Show all", Variant::Quiet, move |_| {
+            ui.inbox.focus_filter.set(String::new());
+        })
+        .into_element()
+    });
+    let mut list = if focused_title.is_some() {
+        view().gap_2()
+    } else {
+        view().border_t_1().border_color(BORDER)
+    };
+    let count = items.len();
+    let now_ms = ui.now_ms();
+    for item in items {
+        list = list.child(render_needs_you_row(ui, item, now_ms));
+    }
+    Some(
+        view()
+            .gap(if focused_title.is_some() {
+                px(10.)
+            } else {
+                px(8.)
+            })
+            .child(chapter_header(
+                Icon::ShieldAlert,
+                ATTENTION,
+                focused_title.unwrap_or("Needs Action"),
+                count.to_string(),
+                trailing,
+            ))
+            .child(list),
+    )
+}
+
+fn render_active_work_section(
+    ui: Ui,
+    groups: Memo<Vec<ActiveWorkProjectGroup>>,
+) -> impl IntoElement {
+    let expanded_shells = computed(move || {
+        groups.with(|groups| {
+            ui.inbox.expanded_stacks.with(|expanded| {
+                groups
+                    .iter()
+                    .filter(|group| !group.plain_shells.is_empty())
+                    .map(|group| format!("plain-shells-stack:{}", group.group_id))
+                    .filter(|key| expanded.contains(key))
+                    .collect::<BTreeSet<_>>()
+            })
+        })
+    });
+    dynamic(move || {
+        render_active_work(
+            ui,
+            groups.get(),
+            ui.now_ms(),
+            ui.narrow.get(),
+            &expanded_shells.get(),
+        )
+    })
+}
+
+fn inbox_zero_counts(ui: Ui) -> Memo<(usize, usize)> {
+    inbox_slice(ui, |inbox| {
+        (inbox.completed_today, inbox.deferred_items.len())
+    })
+}
+
+fn render_today_sections(
+    ui: Ui,
+    gh_connected: Memo<bool>,
+    needs_action: Memo<Vec<NeedsYouItem>>,
+    active_work: Memo<Vec<ActiveWorkProjectGroup>>,
+    shipped: Memo<Vec<ShippedTodayItem>>,
+) -> View {
+    let projects = inbox_slice(ui, |inbox| inbox.project_pulses.clone());
+    let github_disconnected = computed(move || {
+        !gh_connected.get()
+            && ui.daily_inbox.with(|inbox| {
+                inbox.github_stacks.is_empty()
+                    && inbox.github_watching.is_empty()
+                    && inbox.earlier_github.is_empty()
+            })
+    });
+    let all_active_empty = inbox_slice(ui, |inbox| {
+        inbox.needs_you.is_empty()
+            && inbox.github_stacks.is_empty()
+            && inbox.github_watching.is_empty()
+            && inbox.schedule_stacks.is_empty()
+            && inbox.schedule_pulse.is_empty()
+            && inbox.upcoming_schedules.is_empty()
+            && inbox.open_cards.is_empty()
+            && inbox.agent_terminals.is_empty()
+            && inbox.plain_shells.is_empty()
+    });
+    let zero = inbox_zero_counts(ui);
+    let github = inbox_slice(ui, |inbox| {
+        (inbox.github_stacks.clone(), inbox.github_watching.clone())
+    });
+    let expanded_watching = computed(move || {
+        github.with(|(_, watching)| {
+            ui.inbox.expanded_stacks.with(|expanded| {
+                watching
+                    .iter()
+                    .filter(|stack| expanded.contains(&stack.stack_id))
+                    .map(|stack| stack.stack_id.clone())
+                    .collect::<BTreeSet<_>>()
+            })
+        })
+    });
+    let schedules = inbox_slice(ui, |inbox| {
+        (
+            inbox.schedule_pulse.clone(),
+            inbox.upcoming_schedules.clone(),
+            inbox.schedule_stacks.clone(),
+        )
+    });
+    let earlier = inbox_slice(ui, |inbox| {
+        (
+            inbox.earlier_github.clone(),
+            inbox.carryover_cards.clone(),
+            inbox.day_start_ms,
+        )
+    });
+    let earlier_expanded = computed(move || {
+        ui.inbox
+            .expanded_stacks
+            .with(|stacks| stacks.contains("earlier-carryover-stack"))
+    });
+
+    view()
+        .gap(px(26.))
+        .child(dynamic(move || {
+            projects.with(|items| render_project_pulses(ui, items))
+        }))
+        .child(when(
+            move || github_disconnected.get(),
+            move || {
+                view()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon_tinted(Icon::GitHub, MUTED).w(px(14.)).h(px(14.)))
+                            .child(muted("GitHub disconnected").text_size(px(12.))),
+                    )
+                    .child(compact_action("Connect →", Variant::Quiet, move |_| {
+                        ui.navigate("github-account")
+                    }))
+            },
+        ))
+        .child(
+            when(
+                move || all_active_empty.get(),
+                move || {
+                    dynamic(move || {
+                        let (done, deferred) = zero.get();
+                        render_inbox_zero(ui, done, deferred)
+                    })
+                },
+            )
+            .otherwise(move || {
+                [
+                    dynamic(move || render_needs_action(ui, needs_action.get(), None)),
+                    render_active_work_section(ui, active_work).into_element(),
+                    dynamic(move || {
+                        let (direct, watching) = github.get();
+                        render_github_activity(
+                            ui,
+                            direct,
+                            watching,
+                            ui.now_ms(),
+                            &expanded_watching.get(),
+                        )
+                    }),
+                    dynamic(move || {
+                        let (pulse, upcoming, stacks) = schedules.get();
+                        render_schedules_report(ui, &pulse, &upcoming, stacks)
+                    }),
+                ]
+            }),
+        )
+        .child(dynamic(move || {
+            shipped.with(|items| render_shipped_today(ui, items, ui.now_ms()))
+        }))
+        .child(dynamic(move || {
+            let (github, cards, day_start_ms) = earlier.get();
+            render_earlier_section(
+                ui,
+                github,
+                cards,
+                day_start_ms,
+                ui.now_ms(),
+                earlier_expanded.get(),
+            )
+        }))
+}
+
+fn render_today(ui: Ui, gh_connected: Memo<bool>) -> View {
+    let focus = ui.inbox.focus_filter;
+    let ready = computed(move || {
+        ui.daily_inbox.with(|inbox| {
+            ui.inbox
+                .github_item_details
+                .with(|details| collect_ready_to_merge(inbox, details))
+        })
+    });
+    let masthead = computed(move || {
+        ui.daily_inbox
+            .with(|inbox| ready.with(|ready| briefing_masthead(inbox, ready)))
+    });
+    let needs_action = inbox_slice(ui, |inbox| inbox.needs_you.clone());
+    let active_work = inbox_slice(ui, |inbox| inbox.active_work_groups.clone());
+    let shipped = inbox_slice(ui, |inbox| inbox.shipped_today.clone());
+
+    view()
+        .gap(px(26.))
+        .child(dynamic(move || {
+            render_editorial_masthead(ui, masthead.get(), &focus.get())
+        }))
+        .child(dynamic(move || match focus.get().as_str() {
+            "" => Some(
+                render_today_sections(ui, gh_connected, needs_action, active_work, shipped)
+                    .into_element(),
+            ),
+            "waiting" => {
+                let zero = inbox_zero_counts(ui);
+                Some(dynamic(move || {
+                    render_needs_action(ui, needs_action.get(), Some("Waiting On You"))
+                        .unwrap_or_else(|| {
+                            let (done, deferred) = zero.get();
+                            render_inbox_zero(ui, done, deferred)
+                        })
+                }))
+            }
+            "merge" => Some(dynamic(move || {
+                render_ready_to_merge_focus(ui, ready.get(), ui.now_ms())
+            })),
+            "agents" => {
+                let blocked = computed(move || {
+                    needs_action.with(|items| {
+                        items.iter()
+                            .filter(|item| matches!(
+                                &item.kind, NeedsYouKind::Terminal { terminal } if terminal.is_agent
+                            ))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                });
+                Some(
+                    view()
+                        .gap(px(26.))
+                        .child(dynamic(move || {
+                            render_needs_action(ui, blocked.get(), Some("Waiting Agents"))
+                        }))
+                        .child(render_active_work_section(ui, active_work))
+                        .child(when(
+                            move || blocked.with(Vec::is_empty) && active_work.with(Vec::is_empty),
+                            move || {
+                                view()
+                                    .py_6()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(muted("No active agents"))
+                            },
+                        ))
+                        .into_element(),
+                )
+            }
+            "shipped" => Some(dynamic(move || {
+                shipped
+                    .with(|items| render_shipped_today(ui, items, ui.now_ms()))
+                    .unwrap_or_else(|| {
+                        view()
+                            .py_6()
+                            .items_center()
+                            .gap_2()
+                            .child(muted("Nothing shipped today"))
+                            .child(compact_action(
+                                "Open Insights ↗",
+                                Variant::Secondary,
+                                move |_| ui.navigate("insights"),
+                            ))
+                    })
+            })),
+            _ => None,
+        }))
+}
+
 pub fn screen(ui: Ui) -> impl IntoElement {
     let gh_connected = computed(move || {
         ui.github
             .gh_status
             .with(|s| s["state"].as_str() == Some("connected"))
+    });
+    let first_run = inbox_slice(ui, |inbox| {
+        !inbox.has_projects
+            && inbox.agent_terminals.is_empty()
+            && inbox.plain_shells.is_empty()
+            && inbox.needs_you.is_empty()
+            && inbox.github_stacks.is_empty()
+            && inbox.github_watching.is_empty()
+            && inbox.shipped_today.is_empty()
+            && inbox.schedule_pulse.is_empty()
+            && inbox.upcoming_schedules.is_empty()
     });
 
     view()
@@ -4749,293 +5127,21 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .w_full()
                         .max_w(px(1060.))
                         .pb_10()
-                        .child(dynamic(move || {
-                            let inbox = ui.daily_inbox.get();
-                            let active_drawer = ui.inbox.drawer.get();
-                            let narrow = ui.narrow.get();
-                            let now_ms = canban_types::now();
-
-                            if active_drawer == "deferred" {
-                                return render_deferred_drawer(ui, inbox.deferred_items.clone())
-                                    .into_element();
+                        .child(dynamic(move || match ui.inbox.drawer.get().as_str() {
+                            "deferred" => {
+                                let items = inbox_slice(ui, |inbox| inbox.deferred_items.clone());
+                                dynamic(move || render_deferred_drawer(ui, items.get()))
                             }
-                            if active_drawer == "done" {
-                                return render_done_drawer(
-                                    ui,
-                                    inbox.done_today_items.clone(),
-                                    now_ms,
-                                )
-                                .into_element();
+                            "done" => {
+                                let items = inbox_slice(ui, |inbox| inbox.done_today_items.clone());
+                                dynamic(move || render_done_drawer(ui, items.get(), ui.now_ms()))
                             }
-
-                            let is_first_run = !inbox.has_projects
-                                && inbox.agent_terminals.is_empty()
-                                && inbox.plain_shells.is_empty()
-                                && inbox.needs_you.is_empty()
-                                && inbox.github_stacks.is_empty()
-                                && inbox.github_watching.is_empty()
-                                && inbox.shipped_today.is_empty()
-                                && inbox.schedule_pulse.is_empty()
-                                && inbox.upcoming_schedules.is_empty();
-
-                            if is_first_run {
-                                return render_first_run(ui, gh_connected.get()).into_element();
-                            }
-
-                            let focus = ui.inbox.focus_filter.get();
-                            let gh_details = ui.inbox.github_item_details.get();
-                            let ready = collect_ready_to_merge(&inbox, &gh_details);
-
-                            let mut col = view().gap(px(26.));
-
-                            // 1. Editorial Masthead + clickable 4-Column Decision KPI Strip
-                            col = col.child(render_editorial_masthead(
-                                ui, &inbox, &ready, &focus, now_ms,
-                            ));
-
-                            if !focus.is_empty() {
-                                match focus.as_str() {
-                                    "waiting" => {
-                                        if !inbox.needs_you.is_empty() {
-                                            let count = inbox.needs_you.len();
-                                            let mut sec = view().gap_2p5().child(chapter_header(
-                                                Icon::ShieldAlert,
-                                                ATTENTION,
-                                                "Waiting On You",
-                                                format!("{count}"),
-                                                Some(
-                                                    compact_action(
-                                                        "Show all",
-                                                        Variant::Quiet,
-                                                        move |_| {
-                                                            ui.inbox.focus_filter.set(String::new())
-                                                        },
-                                                    )
-                                                    .into_element(),
-                                                ),
-                                            ));
-                                            let mut list = view().gap_2();
-                                            for item in inbox.needs_you.iter().cloned() {
-                                                list = list.child(render_needs_you_row(
-                                                    ui, item, now_ms,
-                                                ));
-                                            }
-                                            sec = sec.child(list);
-                                            col = col.child(sec);
-                                        } else {
-                                            col = col.child(render_inbox_zero(ui, &inbox));
-                                        }
-                                    }
-                                    "merge" => {
-                                        col = col.child(render_ready_to_merge_focus(
-                                            ui, ready, now_ms,
-                                        ));
-                                    }
-                                    "agents" => {
-                                        let blocked_terms: Vec<NeedsYouItem> = inbox
-                                            .needs_you
-                                            .iter()
-                                            .filter(|i| {
-                                                matches!(
-                                                    &i.kind,
-                                                    NeedsYouKind::Terminal { terminal } if terminal.is_agent
-                                                )
-                                            })
-                                            .cloned()
-                                            .collect();
-                                        let has_blocked = !blocked_terms.is_empty();
-                                        if has_blocked {
-                                            let mut sec = view().gap_2p5().child(chapter_header(
-                                                Icon::ShieldAlert,
-                                                ATTENTION,
-                                                "Waiting Agents",
-                                                format!("{}", blocked_terms.len()),
-                                                Some(
-                                                    compact_action(
-                                                        "Show all",
-                                                        Variant::Quiet,
-                                                        move |_| {
-                                                            ui.inbox.focus_filter.set(String::new())
-                                                        },
-                                                    )
-                                                    .into_element(),
-                                                ),
-                                            ));
-                                            let mut list = view().gap_2();
-                                            for item in blocked_terms {
-                                                list = list.child(render_needs_you_row(
-                                                    ui, item, now_ms,
-                                                ));
-                                            }
-                                            sec = sec.child(list);
-                                            col = col.child(sec);
-                                        }
-                                        if let Some(work) = render_active_work(
-                                            ui,
-                                            inbox.active_work_groups.clone(),
-                                            now_ms,
-                                            narrow,
-                                        ) {
-                                            col = col.child(work);
-                                        } else if !has_blocked {
-                                            col = col.child(
-                                                view()
-                                                    .py_6()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(muted("No active agents")),
-                                            );
-                                        }
-                                    }
-                                    "shipped" => {
-                                        if let Some(shipped) =
-                                            render_shipped_today(ui, &inbox.shipped_today, now_ms)
-                                        {
-                                            col = col.child(shipped);
-                                        } else {
-                                            col = col.child(
-                                                view()
-                                                    .py_6()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(muted("Nothing shipped today"))
-                                                    .child(compact_action(
-                                                        "Open Insights ↗",
-                                                        Variant::Secondary,
-                                                        move |_| ui.navigate("insights"),
-                                                    )),
-                                            );
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                return col.into_element();
-                            }
-
-                            // 2. Active Projects quick-jump strip
-                            if let Some(proj_strip) =
-                                render_project_pulses(ui, &inbox.project_pulses)
-                            {
-                                col = col.child(proj_strip);
-                            }
-
-                            if !gh_connected.get()
-                                && inbox.github_stacks.is_empty()
-                                && inbox.github_watching.is_empty()
-                                && inbox.earlier_github.is_empty()
-                            {
-                                col = col.child(
-                                    view()
-                                        .py_2()
-                                        .border_b_1()
-                                        .border_color(BORDER)
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    icon_tinted(Icon::GitHub, MUTED)
-                                                        .w(px(14.))
-                                                        .h(px(14.)),
-                                                )
-                                                .child(
-                                                    muted("GitHub disconnected").text_size(px(12.)),
-                                                ),
-                                        )
-                                        .child(compact_action(
-                                            "Connect →",
-                                            Variant::Quiet,
-                                            move |_| ui.navigate("github-account"),
-                                        )),
-                                );
-                            }
-
-                            let all_active_empty = inbox.needs_you.is_empty()
-                                && inbox.github_stacks.is_empty()
-                                && inbox.github_watching.is_empty()
-                                && inbox.schedule_stacks.is_empty()
-                                && inbox.schedule_pulse.is_empty()
-                                && inbox.upcoming_schedules.is_empty()
-                                && inbox.open_cards.is_empty()
-                                && inbox.agent_terminals.is_empty()
-                                && inbox.plain_shells.is_empty();
-
-                            if all_active_empty {
-                                col = col.child(render_inbox_zero(ui, &inbox));
-                            } else {
-                                // 3. Needs Action (flat editorial hairline rows directly on canvas)
-                                if !inbox.needs_you.is_empty() {
-                                    let count = inbox.needs_you.len();
-                                    let mut sec = view().gap_2().child(chapter_header(
-                                        Icon::ShieldAlert,
-                                        ATTENTION,
-                                        "Needs Action",
-                                        format!("{count}"),
-                                        None,
-                                    ));
-                                    let mut list = view().border_t_1().border_color(BORDER);
-                                    for item in inbox.needs_you.iter().cloned() {
-                                        list = list.child(render_needs_you_row(ui, item, now_ms));
-                                    }
-                                    sec = sec.child(list);
-                                    col = col.child(sec);
-                                }
-
-                                // 4. Active Work (project-grouped 2-column borderless `SURFACE` Agent cards + Today's Cards + Idle Shells)
-                                if let Some(work) = render_active_work(
-                                    ui,
-                                    inbox.active_work_groups.clone(),
-                                    now_ms,
-                                    narrow,
-                                ) {
-                                    col = col.child(work);
-                                }
-
-                                // 5. GitHub & PRs (colored PR state, CI, comments, avatars, toggleable Markdown reader)
-                                if let Some(gh) = render_github_activity(
-                                    ui,
-                                    inbox.github_stacks.clone(),
-                                    inbox.github_watching.clone(),
-                                    now_ms,
-                                ) {
-                                    col = col.child(gh);
-                                }
-
-                                // 6. Scheduled Runs (past/live runs + upcoming ticks + created cards)
-                                if let Some(sched) = render_schedules_report(
-                                    ui,
-                                    &inbox.schedule_pulse,
-                                    &inbox.upcoming_schedules,
-                                    inbox.schedule_stacks.clone(),
-                                ) {
-                                    col = col.child(sched);
-                                }
-                            }
-
-                            // 7. Shipped Today (merged PRs & resolved cards today — shown even on Inbox Zero!)
-                            if let Some(shipped) =
-                                render_shipped_today(ui, &inbox.shipped_today, now_ms)
-                            {
-                                col = col.child(shipped);
-                            }
-
-                            // 8. Earlier fold
-                            if let Some(earlier) = render_earlier_section(
-                                ui,
-                                inbox.earlier_github.clone(),
-                                inbox.carryover_cards.clone(),
-                                inbox.day_start_ms,
-                                now_ms,
-                            ) {
-                                col = col.child(earlier);
-                            }
-
-                            col.into_element()
+                            _ => when(
+                                move || first_run.get(),
+                                move || dynamic(move || render_first_run(ui, gh_connected.get())),
+                            )
+                            .otherwise(move || render_today(ui, gh_connected))
+                            .into_element(),
                         })),
                 ),
             ),

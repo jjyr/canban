@@ -39,11 +39,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run one complete deterministic simulation round (all 17 scripted scenarios + chaos),
+    /// Run one complete deterministic simulation round (all 18 scripted scenarios + chaos),
     /// or replay a specific `--seed` / `--scenario` or `--replay-file`.
     Run {
-        /// Optional scenario name (e.g. `remote_faults`, `transport_auth`, `workspaces_delivery`, `project_import_export`, `sessions_and_adoption`, `review_and_events`, `scheduler_cross_contention`, `chaos`).
-        /// Omit to run one complete round (all 17 scripted scenarios + chaos).
+        /// Optional scenario name (e.g. `remote_faults`, `transport_auth`, `workspaces_delivery`, `project_import_export`, `sessions_and_adoption`, `review_and_events`, `scheduler_cross_contention`, `ui_hover_stability`, `chaos`).
+        /// Omit to run one complete round (all 18 scripted scenarios + chaos).
         #[arg(long)]
         scenario: Option<String>,
         /// Deterministic seed (default: 2026). Pass a failing seed to replay it exactly.
@@ -95,7 +95,7 @@ enum Command {
         /// Stop immediately on the first failing seed instead of continuing until Ctrl-C.
         #[arg(long, short = 'x')]
         fail_fast: bool,
-        /// Target scenario: `chaos` (default), `all` (random mix of all 17 scripted + chaos), or a specific scenario name.
+        /// Target scenario: `chaos` (default), `all` (random mix of all 18 scripted + chaos), or a specific scenario name.
         #[arg(long, default_value = "chaos")]
         scenario: String,
         /// Optional cap on total seeds (omit to run continuously until Ctrl-C).
@@ -433,12 +433,11 @@ fn build_coverage_report(
     tracker: &CoverageTracker,
     assert_coverage: bool,
     extra_required: &[String],
-    suite_required: &[&str],
+    required_properties: &[&str],
 ) -> CoverageReport {
     let mut required: Vec<&str> = Vec::new();
     if assert_coverage {
-        required.extend_from_slice(BASE_REQUIRED_COVERAGE);
-        required.extend_from_slice(suite_required);
+        required.extend_from_slice(required_properties);
     }
     for prop in extra_required {
         required.push(prop.as_str());
@@ -814,7 +813,15 @@ const BASE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.sqlite_integrity_checked",
 ];
 
+// The hover probe mounts actual desktop components without a SimWorld.
+const UI_HOVER_REQUIRED_COVERAGE: &[&str] = &[
+    "sim.scenario.started",
+    "sim.scenario.passed",
+    canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
+];
+
 const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
+    canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
     "oracle.post_bounce_recovery_checked",
     "oracle.outbox_file_scanned",
     "oracle.committed_durability_checked",
@@ -1007,6 +1014,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
         Scenario::TransportAuth => TRANSPORT_AUTH_REQUIRED_COVERAGE,
+        Scenario::UiHoverStability => &[canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE],
         _ => &[],
     }
 }
@@ -1168,7 +1176,7 @@ fn verify_coverage(
     tracker: &CoverageTracker,
     assert_coverage: bool,
     extra_required: &[String],
-    suite_required: &[&str],
+    required_properties: &[&str],
 ) -> Result<()> {
     if !assert_coverage && extra_required.is_empty() {
         return Ok(());
@@ -1180,8 +1188,7 @@ fn verify_coverage(
     );
     let mut required: Vec<&str> = Vec::new();
     if assert_coverage {
-        required.extend_from_slice(BASE_REQUIRED_COVERAGE);
-        required.extend_from_slice(suite_required);
+        required.extend_from_slice(required_properties);
     }
     for prop in extra_required {
         required.push(prop.as_str());
@@ -1563,7 +1570,7 @@ fn run_suite(
     } else {
         "all".to_owned()
     };
-    let suite_req: &'static [&'static str] = if is_full_suite {
+    let scenario_required = if is_full_suite {
         FULL_SUITE_REQUIRED_COVERAGE
     } else if let Some(sc) = single_scenario {
         required_coverage_for_scenario(sc)
@@ -1594,6 +1601,15 @@ fn run_suite(
         items
     };
 
+    let required = if plan
+        .iter()
+        .all(|entry| entry.scenario == Scenario::UiHoverStability)
+    {
+        UI_HOVER_REQUIRED_COVERAGE.to_vec()
+    } else {
+        [BASE_REQUIRED_COVERAGE, scenario_required].concat()
+    };
+
     let started = Instant::now();
     let digests = SeedDigests::new(report_json.is_some());
     let passed_count = Arc::new(AtomicU64::new(0));
@@ -1607,6 +1623,7 @@ fn run_suite(
         let cov_ref = Arc::clone(&total_coverage);
         let report_scenario = report_scenario.clone();
         let req_cov = require_coverage.clone();
+        let required = required.clone();
         Arc::new(
             move |item: &ActiveSeed, _elapsed: Duration, err: &anyhow::Error| {
                 let passed = passed_ref.load(Ordering::Relaxed);
@@ -1626,14 +1643,14 @@ fn run_suite(
                 let coverage = cov_ref
                     .try_lock()
                     .map(|guard| {
-                        build_coverage_report(&guard, assert_coverage, &req_cov, suite_req)
+                        build_coverage_report(&guard, assert_coverage, &req_cov, &required)
                     })
                     .unwrap_or_else(|_| {
                         build_coverage_report(
                             &CoverageTracker::new(),
                             assert_coverage,
                             &req_cov,
-                            suite_req,
+                            &required,
                         )
                     });
                 let report = SimReport {
@@ -1748,7 +1765,7 @@ fn run_suite(
             failed,
             timed_out: 0,
             total: passed + failed,
-            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &required),
             successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
@@ -1784,7 +1801,7 @@ fn run_suite(
             failed,
             timed_out: 0,
             total: passed + failed,
-            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &required),
             successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
@@ -1806,7 +1823,7 @@ fn run_suite(
         print_fault_telemetry_table(&cov);
         print_cold_properties_table(&cov, COLD_PROPERTIES_TOP_N);
     }
-    let cov_res = verify_coverage(&cov, assert_coverage, &require_coverage, suite_req);
+    let cov_res = verify_coverage(&cov, assert_coverage, &require_coverage, &required);
     let report = SimReport {
         command: "run",
         scenario: report_scenario,
@@ -1818,7 +1835,7 @@ fn run_suite(
         failed: 0,
         timed_out: 0,
         total: passed,
-        coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, suite_req),
+        coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &required),
         successful_seeds: digests.report(),
         failures: Vec::new(),
     };
@@ -1844,7 +1861,7 @@ impl RandomTarget {
         match self {
             Self::Single(sc) => *sc,
             Self::AllMixed => {
-                // 50% full-spectrum chaos, 50% one of the 17 focused scenarios.
+                // 50% full-spectrum chaos, 50% one of the focused scenarios.
                 if rng.random_bool(0.5) {
                     Scenario::Chaos
                 } else {
@@ -1883,7 +1900,13 @@ fn random_required_coverage(
     passed: u64,
     cov: &CoverageTracker,
 ) -> Vec<&'static str> {
-    let mut random_req: Vec<&'static str> = Vec::new();
+    if scenario_arg
+        .trim()
+        .eq_ignore_ascii_case("ui_hover_stability")
+    {
+        return UI_HOVER_REQUIRED_COVERAGE.to_vec();
+    }
+    let mut random_req = BASE_REQUIRED_COVERAGE.to_vec();
     if scenario_arg.trim().eq_ignore_ascii_case("chaos") && passed >= 10 {
         random_req.extend_from_slice(CHAOS_RANDOM_REQUIRED_COVERAGE);
         if passed >= 24 {
@@ -1974,7 +1997,11 @@ fn run_random(
                             &CoverageTracker::new(),
                             assert_coverage,
                             &req_cov,
-                            &[],
+                            &random_required_coverage(
+                                &scenario_name,
+                                passed,
+                                &CoverageTracker::new(),
+                            ),
                         )
                     });
                 let report = SimReport {
@@ -2372,8 +2399,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            141,
-            "full suite coverage gate must require 141 properties"
+            143,
+            "full suite coverage gate must require 143 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2385,17 +2412,20 @@ mod tests {
         for key in &all {
             tracker.hit(key);
         }
-        verify_coverage(&tracker, true, &[], FULL_SUITE_REQUIRED_COVERAGE).unwrap();
+        verify_coverage(&tracker, true, &[], &all).unwrap();
 
         let mut incomplete = CoverageTracker::new();
         for key in all.iter().skip(1) {
             incomplete.hit(key);
         }
-        assert!(verify_coverage(&incomplete, true, &[], FULL_SUITE_REQUIRED_COVERAGE).is_err());
+        assert!(verify_coverage(&incomplete, true, &[], &all).is_err());
 
-        // Per-scenario required coverage for Scenario 18 and transport_auth must have no duplicates
-        // and be subsets of Gate A.
-        for sc in [Scenario::SchedulerCrossContention, Scenario::TransportAuth] {
+        // Per-scenario coverage properties must be unique and included in Gate A.
+        for sc in [
+            Scenario::SchedulerCrossContention,
+            Scenario::TransportAuth,
+            Scenario::UiHoverStability,
+        ] {
             let per_sc = required_coverage_for_scenario(sc);
             assert!(
                 !per_sc.is_empty(),
@@ -2451,15 +2481,13 @@ mod tests {
         for key in &chaos_all {
             chaos_tracker.hit(key);
         }
-        verify_coverage(&chaos_tracker, true, &[], CHAOS_RANDOM_REQUIRED_COVERAGE).unwrap();
+        verify_coverage(&chaos_tracker, true, &[], &chaos_all).unwrap();
 
         let mut chaos_incomplete = CoverageTracker::new();
         for key in chaos_all.iter().skip(1) {
             chaos_incomplete.hit(key);
         }
-        assert!(
-            verify_coverage(&chaos_incomplete, true, &[], CHAOS_RANDOM_REQUIRED_COVERAGE).is_err()
-        );
+        assert!(verify_coverage(&chaos_incomplete, true, &[], &chaos_all).is_err());
     }
 
     #[test]
@@ -2527,19 +2555,19 @@ mod tests {
             tracker.hit(key);
         }
         tracker.add_fault_counts("herdr.after_terminal_run_before_db_commit", 2, 2);
-        verify_coverage(&tracker, true, &[], &[]).expect("clean tracker passes");
+        verify_coverage(&tracker, true, &[], BASE_REQUIRED_COVERAGE).expect("clean tracker passes");
 
         // Hitting `exec.blocked_command` must fail the `never!` gate.
         let mut with_blocked = tracker.clone();
         with_blocked.hit("exec.blocked_command");
-        let err = verify_coverage(&with_blocked, true, &[], &[])
+        let err = verify_coverage(&with_blocked, true, &[], BASE_REQUIRED_COVERAGE)
             .expect_err("exec.blocked_command > 0 must fail --assert-coverage");
         assert!(err.to_string().contains("exec.blocked_command"));
 
         // An armed-but-never-fired fault must fail the vacuous fault gate under `--assert-coverage`.
         let with_vacuous = tracker.clone();
         with_vacuous.arm_fault("git.after_push_before_batch_finalize");
-        let err = verify_coverage(&with_vacuous, true, &[], &[])
+        let err = verify_coverage(&with_vacuous, true, &[], BASE_REQUIRED_COVERAGE)
             .expect_err("vacuous armed fault must fail --assert-coverage");
         assert!(
             err.to_string()
@@ -2646,7 +2674,7 @@ mod tests {
         tracker.add_fault_counts("herdr.after_terminal_run_before_db_commit", 3, 2);
         tracker.arm_fault("git.after_push_before_batch_finalize");
 
-        let coverage = build_coverage_report(&tracker, true, &[], &[]);
+        let coverage = build_coverage_report(&tracker, true, &[], BASE_REQUIRED_COVERAGE);
         assert!(!coverage.coverage_gate_passed);
         assert!(coverage.never_gate_passed);
         assert_eq!(

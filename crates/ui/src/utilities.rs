@@ -538,7 +538,7 @@ pub fn bar(ui: Ui) -> impl IntoElement {
         .gap_1()
         .px_2()
         .bg(SURFACE)
-        .child(dynamic(move || usage_summary(ui, ui.utility_clock.get())))
+        .child(usage_summary(ui))
         .child(view().flex_1().min_w(px(0.)))
         .child(utility_button(
             Icon::Coffee,
@@ -574,111 +574,131 @@ pub fn bar(ui: Ui) -> impl IntoElement {
             move |_| report::open(ui),
         ))
 }
-fn usage_summary(ui: Ui, now: u64) -> View {
-    let v = ui.usage.get();
-    let busy = v["busy"] == true;
-    let rows = readings(&v);
-    if rows.is_empty() {
-        return view();
-    }
-    let mut area = view()
-        .flex_row()
-        .min_w(px(0.))
-        .items_center()
-        .gap_1()
-        .overflow_hidden();
-    for provider in ["codex", "claude"] {
-        let values: Vec<_> = rows.iter().filter(|r| r["provider"] == provider).collect();
-        if values.is_empty() {
-            continue;
-        }
-        let provider_name = if provider == "codex" {
-            "Codex"
-        } else {
-            "Claude"
-        };
-        let account = values.iter().find_map(|r| {
-            r["account"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-        let all_windows: Vec<_> = values
-            .iter()
-            .flat_map(|r| r["windows"].as_array().into_iter().flatten())
-            .filter(|w| w["used"].as_f64().is_some())
-            .collect();
-        let window = all_windows.iter().copied().max_by(|a, b| {
-            a["used"]
-                .as_f64()
-                .unwrap()
-                .total_cmp(&b["used"].as_f64().unwrap())
-        });
-        let stale = values
-            .iter()
-            .any(|r| r["stale"] == true || r["error"].is_string());
-        let text = window
-            .map(|w| window_summary(w, now, stale))
-            .unwrap_or_else(|| "Unavailable".into());
-
-        let header = match account {
-            Some(acc) => format!("{provider_name} · {acc}"),
-            None => format!("{provider_name} subscription"),
-        };
-        let mut tip = view()
-            .gap_1()
-            .child(label(header).font_weight(FontWeight::SEMIBOLD));
-        if all_windows.is_empty() {
-            tip = tip.child(muted("Subscription usage unavailable"));
-        } else {
-            for w in &all_windows {
-                let win_name = w["name"].as_str().unwrap_or("Quota");
-                let summary = window_summary(w, now, false);
-                tip = tip.child(label(format!("{win_name}: {summary}")));
-            }
-        }
-        if let Some(err) = values.iter().find_map(|r| r["error"].as_str()) {
-            tip = tip.child(muted(err.to_owned()));
-        }
-        tip = tip.child(muted(if busy {
-            "Refreshing subscription usage…"
-        } else {
-            "Click to refresh usage"
-        }));
-
-        area = area.child(
+fn usage_summary(ui: Ui) -> impl IntoElement {
+    let visible = computed(move || {
+        ui.usage.with(|usage| {
+            let rows = usage["readings"].as_array().into_iter().flatten();
+            ["codex", "claude"].map(|provider| rows.clone().any(|row| row["provider"] == provider))
+        })
+    });
+    let has_usage = computed(move || visible.get().into_iter().any(|present| present));
+    when(
+        move || has_usage.get(),
+        move || {
             view()
-                .tooltip(tooltip_box().placement(Placement::Top).child(tip))
-                .child(
-                    canban_ui_kit::press_target()
-                        .min_h(px(28.))
-                        .px_2()
-                        .rounded(px(5.))
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .bg(CLEAR)
-                        .hover(|s| s.bg(INSET))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .accessibility_label(move || {
-                            Some(format!("Refresh {provider_name} subscription usage").into())
-                        })
-                        .child(
-                            icon(if provider == "codex" {
-                                Icon::Codex
-                            } else {
-                                Icon::Claude
-                            })
-                            .w(px(14.))
-                            .h(px(14.)),
-                        )
-                        .child(muted(text))
-                        .on_press(move |_: &()| usage(ui, host(ui), true)),
-                ),
-        );
-    }
-    area
+                .flex_row()
+                .min_w(px(0.))
+                .items_center()
+                .gap_1()
+                .overflow_hidden()
+                .child(when(
+                    move || visible.get()[0],
+                    move || usage_chip(ui, "codex", "Codex", Icon::Codex),
+                ))
+                .child(when(
+                    move || visible.get()[1],
+                    move || usage_chip(ui, "claude", "Claude", Icon::Claude),
+                ))
+        },
+    )
 }
+
+fn usage_chip(ui: Ui, provider: &'static str, provider_name: &'static str, glyph: Icon) -> View {
+    let rows = computed(move || {
+        ui.usage.with(|usage| {
+            usage["readings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["provider"] == provider)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let summary = computed(move || {
+        let now = ui.utility_clock.get();
+        rows.with(|rows| {
+            let stale = rows
+                .iter()
+                .any(|row| row["stale"] == true || row["error"].is_string());
+            quota_windows(rows)
+                .max_by(|a, b| {
+                    a["used"]
+                        .as_f64()
+                        .unwrap()
+                        .total_cmp(&b["used"].as_f64().unwrap())
+                })
+                .map(|window| window_summary(window, now, stale))
+                .unwrap_or_else(|| "Unavailable".into())
+        })
+    });
+    let busy = computed(move || ui.usage.with(|usage| usage["busy"] == true));
+
+    view()
+        .tooltip(
+            tooltip_box()
+                .placement(Placement::Top)
+                .child(dynamic(move || {
+                    let now = ui.utility_clock.get();
+                    let values = rows.get();
+                    let account = values.iter().find_map(|row| {
+                        row["account"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                    let header = match account {
+                        Some(acc) => format!("{provider_name} · {acc}"),
+                        None => format!("{provider_name} subscription"),
+                    };
+                    let mut tip = view()
+                        .gap_1()
+                        .child(label(header).font_weight(FontWeight::SEMIBOLD));
+                    let mut windows = quota_windows(&values).peekable();
+                    if windows.peek().is_none() {
+                        tip = tip.child(muted("Subscription usage unavailable"));
+                    }
+                    for window in windows {
+                        let name = window["name"].as_str().unwrap_or("Quota");
+                        let summary = window_summary(window, now, false);
+                        tip = tip.child(label(format!("{name}: {summary}")));
+                    }
+                    if let Some(err) = values.iter().find_map(|row| row["error"].as_str()) {
+                        tip = tip.child(muted(err.to_owned()));
+                    }
+                    tip.child(muted(if busy.get() {
+                        "Refreshing subscription usage…"
+                    } else {
+                        "Click to refresh usage"
+                    }))
+                })),
+        )
+        .child(
+            canban_ui_kit::press_target()
+                .min_h(px(28.))
+                .px_2()
+                .rounded(px(5.))
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .bg(CLEAR)
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .accessibility_label(move || {
+                    Some(format!("Refresh {provider_name} subscription usage").into())
+                })
+                .child(icon(glyph).w(px(14.)).h(px(14.)))
+                .child(muted(move || summary.get()))
+                .on_press(move |_: &()| usage(ui, host(ui), true)),
+        )
+}
+
+fn quota_windows(rows: &[Value]) -> impl Iterator<Item = &Value> {
+    rows.iter()
+        .flat_map(|row| row["windows"].as_array().into_iter().flatten())
+        .filter(|window| window["used"].as_f64().is_some())
+}
+
 /// Compact reset countdown for the exact quota window shown beside it.
 fn window_summary(window: &Value, now: u64, stale: bool) -> String {
     let mut text = format!("{:.0}%", window["used"].as_f64().unwrap_or(0.));
