@@ -57,7 +57,7 @@ impl SectionId {
             "hosts" => Some(Self::Hosts),
             "updates" => Some(Self::Updates),
             "scheduling" => Some(Self::Scheduling),
-            "agents" => Some(Self::Agents),
+            "agents" | "engines" => Some(Self::Agents),
             "diagnostics" | "herdr" => Some(Self::Diagnostics),
             "storage" => Some(Self::Storage),
             "acknowledgements" | "about" | "licenses" => Some(Self::Acknowledgements),
@@ -77,7 +77,7 @@ impl SectionId {
             Self::Hosts => "Hosts & Pairing",
             Self::Updates => "Updates",
             Self::Scheduling => "Scheduling",
-            Self::Agents => "Agents & Identities",
+            Self::Agents => "Engines",
             Self::Diagnostics => "Diagnostics & Runtime",
             Self::Storage => "Storage & Archives",
             Self::Acknowledgements => "About & Licenses",
@@ -590,7 +590,7 @@ pub(crate) fn global_env_section(ui: Ui) -> impl IntoElement {
 
     settings_section(
         "Environment & Secrets",
-        "Global secrets (${{ secrets.KEY }}) and variables (${{ vars.KEY }}) injected into Agents, Scripts, and Terminals; replicated on demand via Cross-host sync.",
+        "Global secrets (${{ secrets.KEY }}) and variables (${{ vars.KEY }}) injected into Engines, Scripts, and Terminals; replicated on demand via Cross-host sync.",
     )
     .child(crate::components::env_table::env_table(
         ui,
@@ -718,7 +718,7 @@ fn terminal_section(ui: Ui) -> impl IntoElement {
     let hosts_memo = computed(move || crate::hosts::effective_hosts(ui));
     let env_group = settings_group()
         .title("Automation Environment")
-        .subtitle("Host login-shell environment inherited by automated Agent and Script workflow steps.")
+        .subtitle("Host login-shell environment inherited by automated Engine and Script workflow steps.")
         .trailing(
             view()
                 .flex_row()

@@ -9,6 +9,9 @@ use canban_types::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
 
 fn status_pill(label_text: impl Into<SharedString>, tone: Tone) -> View {
     let (bg, fg) = tone_colors(tone);
@@ -20,8 +23,71 @@ fn status_pill(label_text: impl Into<SharedString>, tone: Tone) -> View {
     )
 }
 
-fn compact_age(ts: u64) -> String {
-    crate::components::activity::compact_duration(canban_types::now().saturating_sub(ts))
+fn streaming_pulse_dots() -> impl IntoElement {
+    let reduced = canban_ui_kit::motion::reduced();
+    let mut row = view()
+        .flex_row()
+        .items_center()
+        .gap(px(3.))
+        .pointer_events(PointerEvents::None);
+    for idx in 0..3u32 {
+        let dot = view()
+            .w(px(5.))
+            .h(px(5.))
+            .rounded(px(2.5))
+            .bg(ACCENT)
+            .flex_shrink_0();
+        if reduced {
+            row = row.child(dot.opacity(0.85));
+        } else {
+            let phase = signal(idx);
+            let tick = set_interval(Duration::from_millis(280), move || {
+                phase.update(|p| *p = (*p + 1) % 3);
+            });
+            cleanup(move || drop(tick));
+            row = row.child(dot.opacity(move || match phase.get() {
+                0 => 1.0_f32,
+                1 => 0.45_f32,
+                _ => 0.22_f32,
+            }));
+        }
+    }
+    row
+}
+
+fn streaming_cursor() -> impl IntoElement {
+    let reduced = canban_ui_kit::motion::reduced();
+    let bar = view()
+        .w(px(2.))
+        .h(px(14.))
+        .rounded(px(1.))
+        .bg(ACCENT)
+        .flex_shrink_0()
+        .pointer_events(PointerEvents::None);
+    if reduced {
+        bar.opacity(0.9)
+    } else {
+        let on = signal(true);
+        let timer = set_interval(Duration::from_millis(520), move || {
+            on.update(|v| *v = !*v);
+        });
+        cleanup(move || drop(timer));
+        bar.opacity(move || if on.get() { 0.95_f32 } else { 0.15_f32 })
+    }
+}
+
+fn compact_age(ui: Ui, ts: u64) -> String {
+    crate::components::activity::compact_duration(ui.now_ms().saturating_sub(ts))
+}
+
+fn is_grouped_with_prev(prev: Option<&ChatMessage>, cur: &ChatMessage) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    prev.sender_kind == cur.sender_kind
+        && prev.sender_id == cur.sender_id
+        && prev.profile_id == cur.profile_id
+        && cur.created_at.saturating_sub(prev.created_at) <= GROUP_WINDOW_MS
 }
 
 #[derive(Clone, PartialEq)]
@@ -268,7 +334,7 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                 .collect();
             let mut rendered_action_ids = BTreeSet::new();
 
-            let mut col = view().w_full().gap_2();
+            let mut col = view().w_full().gap_1p5();
 
             if is_loading && msgs.is_empty() {
                 return col.child(muted("Loading thread…")).into_element();
@@ -285,15 +351,21 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                     .into_element();
             }
 
-            for msg in &msgs {
+            for (msg_idx, msg) in msgs.iter().enumerate() {
                 for part in &msg.parts {
                     if let ChatContentPart::ActionCard(card) = part {
                         rendered_action_ids.insert(card.action_id.clone());
                     }
                 }
+                let prev = msg_idx.checked_sub(1).and_then(|i| msgs.get(i));
+                let grouped = is_grouped_with_prev(prev, msg);
                 col = col.child(render_message_row(
                     ui,
                     msg,
+                    MessageRowLayout {
+                        is_first: msg_idx == 0,
+                        grouped,
+                    },
                     &action_map,
                     expanded_tools,
                     expanded_thinking,
@@ -356,7 +428,7 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
-                                .child(live_dot(ACCENT))
+                                .child(streaming_pulse_dots())
                                 .child(muted(state_text).text_size(px(12.))),
                         )
                         .child(compact_action("Cancel", Variant::Quiet, move |_| {
@@ -462,7 +534,7 @@ fn render_legacy_header(
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(MUTED),
                                 )
-                                .child(muted(compact_age(ev.created_at)).text_size(px(11.))),
+                                .child(muted(compact_age(ui, ev.created_at)).text_size(px(11.))),
                         )
                         .child(super::markdown(ui, move || body.clone())),
                 );
@@ -488,58 +560,74 @@ fn sender_display(msg: &ChatMessage) -> (String, ThemeColor) {
     }
 }
 
+#[derive(Clone)]
+struct ToolCallEntry {
+    key: String,
+    name: String,
+    status: String,
+    arguments: serde_json::Value,
+    output: Option<serde_json::Value>,
+    error: Option<String>,
+}
+
+fn is_tool_running(status: &str) -> bool {
+    matches!(status, "" | "running" | "pending" | "in_progress")
+}
+
+fn is_tool_failed(status: &str) -> bool {
+    matches!(status, "failed" | "error")
+}
+
+#[derive(Clone, Copy)]
+struct MessageRowLayout {
+    is_first: bool,
+    grouped: bool,
+}
+
 fn render_message_row(
     ui: Ui,
     msg: &ChatMessage,
+    layout: MessageRowLayout,
     action_map: &BTreeMap<String, PendingAction>,
     expanded_tools: Signal<BTreeSet<String>>,
     expanded_thinking: Signal<BTreeSet<String>>,
     card_id: &str,
 ) -> View {
+    let MessageRowLayout { is_first, grouped } = layout;
+    let is_user = msg.sender_kind == ChatSenderKind::User;
+    let is_streaming_msg = msg.status == ChatMessageStatus::Streaming;
     let (sender_label, sender_color) = sender_display(msg);
     let status_badge: Option<(&'static str, Tone)> = match msg.status {
-        ChatMessageStatus::Streaming => Some(("Streaming", Tone::Info)),
+        ChatMessageStatus::Streaming => None,
         ChatMessageStatus::Interrupted => Some(("Interrupted", Tone::Attention)),
         ChatMessageStatus::Failed => Some(("Failed", Tone::Danger)),
         ChatMessageStatus::Completed => None,
     };
 
-    let header = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    label(sender_label)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(sender_color),
-                )
-                .children(status_badge.map(|(text_val, tone)| status_pill(text_val, tone))),
-        )
-        .child(muted(compact_age(msg.created_at)).text_size(px(11.)));
+    let mut content = view().w_full().min_w(px(0.)).gap_2();
 
-    let mut row = view()
-        .w_full()
-        .pt_2p5()
-        .border_t_1()
-        .border_color(BORDER)
-        .gap_2()
-        .child(header);
+    let last_text_idx = msg
+        .parts
+        .iter()
+        .rposition(|p| matches!(p, ChatContentPart::Text { .. }));
 
-    for (idx, part) in msg.parts.iter().enumerate() {
-        match part {
+    let mut idx = 0;
+    while idx < msg.parts.len() {
+        match &msg.parts[idx] {
             ChatContentPart::Text { text } => {
                 if !text.trim().is_empty() {
-                    let body = text.clone();
-                    row = row.child(super::markdown(ui, move || body.clone()));
+                    let mut text_block = view().w_full().min_w(px(0.)).gap_1().child(
+                        canban_ui_kit::markdown::rich_reader(text, move || {
+                            ui.notify("Copied");
+                        }),
+                    );
+                    if is_streaming_msg && last_text_idx == Some(idx) {
+                        text_block = text_block
+                            .child(view().flex_row().items_center().child(streaming_cursor()));
+                    }
+                    content = content.child(text_block);
                 }
+                idx += 1;
             }
             ChatContentPart::Image {
                 name,
@@ -553,7 +641,7 @@ fn render_message_row(
                 } else {
                     name.clone()
                 };
-                row = row.child(
+                content = content.child(
                     view()
                         .self_start()
                         .gap_1()
@@ -567,13 +655,16 @@ fn render_message_row(
                         )
                         .child(muted(caption).text_size(px(11.))),
                 );
+                idx += 1;
             }
             ChatContentPart::Thinking { text } => {
                 if !text.trim().is_empty() {
                     let key = format!("{}:think:{idx}", msg.id);
                     let body = text.clone();
-                    row = row.child(render_collapsible_thinking(key, body, expanded_thinking));
+                    content =
+                        content.child(render_collapsible_thinking(key, body, expanded_thinking));
                 }
+                idx += 1;
             }
             ChatContentPart::Plan { steps } => {
                 if !steps.is_empty() {
@@ -603,29 +694,44 @@ fn render_message_row(
                                 .child(label(step.label.clone()).text_size(px(12.5))),
                         );
                     }
-                    row = row.child(list);
+                    content = content.child(list);
                 }
+                idx += 1;
             }
-            ChatContentPart::ToolCall {
-                id,
-                name,
-                arguments,
-                status,
-                output,
-                error,
-            } => {
-                let key = if id.is_empty() {
-                    format!("{}:tool:{idx}", msg.id)
-                } else {
-                    format!("{}:{}", msg.id, id)
-                };
-                row = row.child(render_collapsible_tool_call(
-                    key,
-                    name.clone(),
-                    status.clone(),
-                    arguments.clone(),
-                    output.clone(),
-                    error.clone(),
+            ChatContentPart::ToolCall { .. } => {
+                let group_start = idx;
+                let mut group = Vec::new();
+                while idx < msg.parts.len() {
+                    let ChatContentPart::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                        status,
+                        output,
+                        error,
+                    } = &msg.parts[idx]
+                    else {
+                        break;
+                    };
+                    let key = if id.is_empty() {
+                        format!("{}:tool:{idx}", msg.id)
+                    } else {
+                        format!("{}:{}", msg.id, id)
+                    };
+                    group.push(ToolCallEntry {
+                        key,
+                        name: name.clone(),
+                        status: status.clone(),
+                        arguments: arguments.clone(),
+                        output: output.clone(),
+                        error: error.clone(),
+                    });
+                    idx += 1;
+                }
+                let group_key = format!("{}:toolgroup:{group_start}", msg.id);
+                content = content.child(render_collapsible_tool_group(
+                    group_key,
+                    group,
                     expanded_tools,
                 ));
             }
@@ -696,7 +802,8 @@ fn render_message_row(
                             ),
                     );
                 }
-                row = row.child(diff_box);
+                content = content.child(diff_box);
+                idx += 1;
             }
             ChatContentPart::RichEmbed(embed) => {
                 let mut block = view()
@@ -738,16 +845,173 @@ fn render_message_row(
                             .child(label(field.value.clone()).text_size(px(11.5))),
                     );
                 }
-                row = row.child(block);
+                content = content.child(block);
+                idx += 1;
             }
             ChatContentPart::ActionCard(card) => {
                 let live_action = action_map.get(&card.action_id);
-                row = row.child(render_action_card(ui, card, live_action));
+                content = content.child(render_action_card(ui, card, live_action));
+                idx += 1;
             }
         }
     }
 
-    row
+    if is_streaming_msg && last_text_idx.is_none() {
+        content = content.child(view().flex_row().items_center().child(streaming_cursor()));
+    }
+
+    let mut row = view().w_full().min_w(px(0.)).gap_1p5();
+    row = if is_first {
+        row.pt_1()
+    } else if grouped {
+        row.pt_0p5()
+    } else {
+        row.pt_3()
+    };
+
+    if !grouped {
+        let mut left_meta = view().flex_row().items_center().gap_1p5().child(
+            label(sender_label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(sender_color),
+        );
+        if is_streaming_msg {
+            left_meta = left_meta.child(streaming_pulse_dots());
+        } else if let Some((text_val, tone)) = status_badge {
+            left_meta = left_meta.child(status_pill(text_val, tone));
+        }
+        let header = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(left_meta)
+            .child(muted(compact_age(ui, msg.created_at)).text_size(px(11.)));
+        row = row.child(header);
+    } else if is_streaming_msg {
+        row = row.child(
+            view()
+                .flex_row()
+                .items_center()
+                .child(streaming_pulse_dots()),
+        );
+    } else if let Some((text_val, tone)) = status_badge {
+        row = row.child(
+            view()
+                .flex_row()
+                .items_center()
+                .child(status_pill(text_val, tone)),
+        );
+    }
+
+    if is_user {
+        row.child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .px_3()
+                .py_2p5()
+                .rounded(px(10.))
+                .bg(INSET)
+                .child(content),
+        )
+    } else {
+        row.child(content)
+    }
+}
+
+fn render_collapsible_tool_group(
+    group_key: String,
+    tools: Vec<ToolCallEntry>,
+    expanded: Signal<BTreeSet<String>>,
+) -> impl IntoElement {
+    let key_check = group_key.clone();
+    let is_open = computed(move || expanded.with(|set| set.contains(&key_check)));
+    let count = tools.len();
+    let running_name = tools
+        .iter()
+        .rev()
+        .find(|t| is_tool_running(&t.status))
+        .map(|t| t.name.clone());
+    let failed_count = tools.iter().filter(|t| is_tool_failed(&t.status)).count();
+    let summary_label = if let Some(ref active) = running_name {
+        if count == 1 {
+            format!("Running {active}")
+        } else {
+            format!("Running {active} · {count} tools")
+        }
+    } else if failed_count > 0 {
+        if count == 1 {
+            format!("× {} failed", tools[0].name)
+        } else {
+            format!("× Ran {count} tools ({failed_count} failed)")
+        }
+    } else if count == 1 {
+        format!("✓ Ran 1 tool · {}", tools[0].name)
+    } else {
+        format!("✓ Ran {count} tools")
+    };
+    let is_running = running_name.is_some();
+
+    dynamic(move || {
+        let open = is_open.get();
+        let k = group_key.clone();
+        let chevron = if open { "▾" } else { "▸" };
+        let summary_text = format!("{summary_label} {chevron}");
+        let mut trigger = press_target()
+            .self_start()
+            .py_0p5()
+            .flex_row()
+            .items_center()
+            .gap_1p5();
+        if is_running {
+            trigger = trigger.child(streaming_pulse_dots());
+        }
+        trigger = trigger
+            .child(
+                text(summary_text)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if failed_count > 0 && !is_running {
+                        DANGER
+                    } else {
+                        MUTED
+                    }),
+            )
+            .on_press(move |_: &()| {
+                expanded.update(|set| {
+                    if !set.remove(&k) {
+                        set.insert(k.clone());
+                    }
+                });
+            });
+
+        let mut col = view().w_full().min_w(px(0.)).gap_1().child(trigger);
+        if open {
+            let mut list = view()
+                .w_full()
+                .min_w(px(0.))
+                .pl_2p5()
+                .border_l(px(2.))
+                .border_color(BORDER)
+                .gap_1();
+            for tool in &tools {
+                list = list.child(render_collapsible_tool_call(
+                    tool.key.clone(),
+                    tool.name.clone(),
+                    tool.status.clone(),
+                    tool.arguments.clone(),
+                    tool.output.clone(),
+                    tool.error.clone(),
+                    expanded,
+                ));
+            }
+            col = col.child(list);
+        }
+        col
+    })
 }
 
 fn render_collapsible_thinking(

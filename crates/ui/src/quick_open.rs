@@ -480,6 +480,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         detail: r.detail,
                         icon: match r.kind {
                             "Project" => Icon::Projects,
+                            "Bot" => Icon::MessageSquare,
                             "Card" => Icon::Board,
                             "Terminal" => Icon::Terminal,
                             "Worktree" => Icon::Branch,
@@ -536,7 +537,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                     } else if ui.project_picker.get() {
                         "Search projects…".into()
                     } else {
-                        "Search projects, cards, schedules, #tags, worktrees, agents… or type > for commands"
+                        "Search projects, bots, cards, schedules, #tags, worktrees… or type > for commands"
                             .into()
                     }
                 },
@@ -588,6 +589,9 @@ pub fn activate(ui: Ui, row: Candidate) {
     });
     match row.target {
         Target::Project(id) => ui.select_project(id),
+        Target::Bot(thread_id) => {
+            crate::chats::open_thread(ui, thread_id);
+        }
         Target::Card(id) => {
             ui.open_card(id);
         }

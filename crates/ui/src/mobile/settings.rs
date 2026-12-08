@@ -843,7 +843,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                     let workload_row = key_value_row(
                         "Workload",
                         format!(
-                            "{} projects · {} active agents",
+                            "{} projects · {} active engines",
                             host.project_count, host.active_agents
                         ),
                     );

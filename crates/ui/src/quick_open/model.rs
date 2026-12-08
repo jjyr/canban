@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Project(String),
+    Bot(String),
     Card(String),
     Agent(String),
     Terminal(String),
@@ -88,6 +89,63 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
             kind: "Project",
             target: Target::Project(p.id.clone()),
             fields: vec![p.name.clone(), p.directory.clone(), host_label.to_owned()],
+            tags: Vec::new(),
+        });
+    }
+    for bot in s.bots.iter().filter(|b| b.enabled) {
+        let is_chief = crate::chats::state::is_chief_bot(bot);
+        let thread_id = s
+            .chat_threads
+            .iter()
+            .find(|t| {
+                t.bot_id.as_deref() == Some(bot.id.as_str())
+                    || (is_chief && crate::chats::state::is_chief_thread_id(&t.id))
+            })
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| bot_thread_id(&bot.id));
+        let title = crate::chats::state::bot_display_name(bot);
+        let handle = format!("@{}", bot.slug);
+        let scope_label = if is_chief {
+            "Chief".to_owned()
+        } else {
+            match bot.scope {
+                BotScope::Global => "Global".to_owned(),
+                BotScope::Project => bot
+                    .scope_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(&project)
+                    .unwrap_or_else(|| "Project".to_owned()),
+                BotScope::Specialist => "Specialist".to_owned(),
+            }
+        };
+        let detail = if bot.slug.is_empty() {
+            format!("Bot · {scope_label}")
+        } else {
+            format!("Bot · {scope_label} · {handle}")
+        };
+        let mut fields = vec![
+            title.clone(),
+            bot.name.clone(),
+            bot.slug.clone(),
+            handle,
+            scope_label,
+            "chat".to_owned(),
+        ];
+        if !bot.profile_id.is_empty() {
+            fields.push(bot.profile_id.clone());
+        }
+        if is_chief {
+            fields.push("chief".to_owned());
+            fields.push("@chief".to_owned());
+        }
+        rows.push(Candidate {
+            id: format!("bot:{}", bot.id),
+            title,
+            detail,
+            kind: "Bot",
+            target: Target::Bot(thread_id),
+            fields,
             tags: Vec::new(),
         });
     }
@@ -282,12 +340,13 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
 fn kind_rank(kind: &str) -> u8 {
     match kind {
         "Project" => 0,
-        "Agent" => 1,
-        "Card" => 2,
-        "Worktree" => 3,
-        "Schedule" => 4,
-        "Terminal" => 5,
-        _ => 6,
+        "Bot" => 1,
+        "Agent" => 2,
+        "Card" => 3,
+        "Worktree" => 4,
+        "Schedule" => 5,
+        "Terminal" => 6,
+        _ => 7,
     }
 }
 
