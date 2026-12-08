@@ -1034,7 +1034,6 @@ impl SimWorld {
             if !cfg_path.exists() {
                 let mut sim_cfg = Config::default();
                 for prof in &mut sim_cfg.profiles {
-                    prof.preset = None;
                     prof.argv = Some(vec!["/bin/echo".into(), "{prompt}".into()]);
                     prof.resume_argv = Some(vec![
                         "/bin/echo".into(),

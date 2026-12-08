@@ -50,6 +50,7 @@ struct LiveAcpSession {
     provider_session_id: String,
     backend_kind: AcpBackendKind,
     profile_id: String,
+    bot_id: Option<String>,
     cwd: String,
     generation: u64,
     source_trust: SourceTrust,
@@ -385,10 +386,15 @@ impl AppServer {
         cwd: &str,
         mcp_bridge: McpBridgeConfig,
         compacted_context: Option<String>,
-    ) -> (AcpBackendKind, AcpLaunchConfig) {
+    ) -> Result<(AcpBackendKind, AcpLaunchConfig)> {
         let backend = canban_profiles::acp_backend_for_profile(profile)
             .map(map_profile_backend)
-            .unwrap_or(AcpBackendKind::Agy);
+            .with_context(|| {
+                format!(
+                    "Profile '{}' is not backed by a supported ACP engine",
+                    profile.id
+                )
+            })?;
         let mut launch = AcpLaunchConfig::new(backend, PathBuf::from(cwd));
         launch.mcp_bridge = Some(mcp_bridge);
         launch.system_prompt_append = compacted_context;
@@ -411,7 +417,7 @@ impl AppServer {
         ) {
             launch.program_override = Some(found.to_string_lossy().into_owned());
         }
-        (backend, launch)
+        Ok((backend, launch))
     }
 
     /// Resolves the workspace directory for a thread (project directory if scoped, else `self.home`).
@@ -562,37 +568,43 @@ impl AppServer {
                     (found, matched)
                 }
             };
-            let resolved_profile_id = if matched_via_role_alias {
-                bot_opt
-                    .as_ref()
-                    .map(|b| b.profile_id.trim())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        req.profile_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| config.default_agent.clone())
-            } else {
-                req.profile_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        bot_opt
-                            .as_ref()
-                            .map(|b| b.profile_id.trim())
-                            .filter(|s| !s.is_empty())
-                    })
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| config.default_agent.clone())
-            };
+            let req_profile_id = req
+                .profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let req_matches_bot_alias = bot_opt
+                .as_ref()
+                .is_some_and(|b| req_profile_id.is_some_and(|rp| rp == b.id || rp == b.slug));
+            let resolved_profile_id =
+                if matched_via_role_alias || req_matches_bot_alias || req_profile_id.is_none() {
+                    bot_opt
+                        .as_ref()
+                        .map(|b| b.profile_id.trim())
+                        .filter(|s| !s.is_empty())
+                        .or(req_profile_id)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| config.default_agent.clone())
+                } else {
+                    req_profile_id
+                        .or_else(|| {
+                            bot_opt
+                                .as_ref()
+                                .map(|b| b.profile_id.trim())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| config.default_agent.clone())
+                };
             let profile = self.resolve_acp_profile(&config, &resolved_profile_id)?;
             let backend_kind = canban_profiles::acp_backend_for_profile(&profile)
                 .map(map_profile_backend)
-                .unwrap_or(AcpBackendKind::Agy);
+                .with_context(|| {
+                    format!(
+                        "Profile '{}' is not backed by a supported ACP engine",
+                        profile.id
+                    )
+                })?;
             let cwd = self.resolve_thread_cwd(db, &thread, req.cwd.as_deref());
             let prev_session = db.latest_acp_session_for_thread(&thread.id)?;
 
@@ -605,6 +617,21 @@ impl AppServer {
                 None => None,
             };
             let recent_messages = db.list_recent_chat_messages(&thread.id, 20)?;
+            let prev_turn_bot_id: Option<String> = recent_messages
+                .iter()
+                .rev()
+                .find(|m| matches!(m.sender_kind, ChatSenderKind::Bot | ChatSenderKind::Agent))
+                .and_then(|m| (m.sender_kind == ChatSenderKind::Bot).then(|| m.sender_id.clone()));
+            let current_bot_id = bot_opt.as_ref().map(|b| b.id.clone());
+            let same_bot_as_prev = prev_turn_bot_id == current_bot_id
+                || (prev_turn_bot_id.is_none() && current_bot_id == thread.bot_id);
+            let can_resume_prev = !req.force_new_context
+                && same_bot_as_prev
+                && prev_session.as_ref().is_some_and(|prev| {
+                    prev.profile_id == profile.id
+                        && prev.backend_kind == backend_kind.as_str()
+                        && prev.cwd == cwd
+                });
             let mut compacted = ContextCompactionBuilder::new(role_instruction)
                 .with_memory(memory)
                 .with_recent_messages(recent_messages)
@@ -626,10 +653,8 @@ impl AppServer {
                 prev_session.as_ref().map_or(1, |s| s.generation)
             };
 
-            let acp_session_id = if !req.force_new_context
+            let acp_session_id = if can_resume_prev
                 && let Some(prev) = prev_session.as_ref()
-                && prev.profile_id == profile.id
-                && prev.cwd == cwd
                 && prev.state == AcpSessionState::Idle
             {
                 prev.id.clone()
@@ -657,12 +682,12 @@ impl AppServer {
                 thread_id: thread.id.clone(),
                 profile_id: profile.id.clone(),
                 backend_kind: backend_kind.as_str().to_owned(),
-                provider_session_id: if req.force_new_context {
-                    None
-                } else {
+                provider_session_id: if can_resume_prev {
                     prev_session
                         .as_ref()
                         .and_then(|s| s.provider_session_id.clone())
+                } else {
+                    None
                 },
                 cwd: cwd.clone(),
                 state: AcpSessionState::Starting,
@@ -676,6 +701,7 @@ impl AppServer {
                 updated_at: now_ms,
             };
             db.save_acp_session(&session_rec)?;
+            let resumable_prev_session = if can_resume_prev { prev_session } else { None };
 
             let sender_kind = if bot_opt.is_some() {
                 ChatSenderKind::Bot
@@ -708,7 +734,7 @@ impl AppServer {
                 cwd,
                 bot_opt,
                 thread,
-                prev_session,
+                resumable_prev_session,
                 compacted,
             ))
         })
@@ -732,16 +758,19 @@ impl AppServer {
 
         let now_ms = self.now_ms();
 
+        let turn_bot_id = bot_opt.as_ref().map(|b| b.id.clone());
+
         // 1. Warm reuse -> 2. session/load -> 3. fallback session/new
-        // Warm reuse requires an exact match on `source_trust` (in addition to
-        // backend, profile, and cwd) so a `TrustedOwner` MCP token can never leak
-        // into an `UntrustedExternal` turn. Whenever an idle warm session cannot be
-        // reused, evict it and revoke its MCP token before spawning a fresh session.
+        // Warm reuse requires an exact match on `source_trust` and `bot_id` (in addition to
+        // backend, profile, and cwd) so a `TrustedOwner` MCP token or another Bot's
+        // memory/instructions/policy can never leak across turns. Whenever an idle warm session
+        // cannot be reused, evict it and revoke its MCP token before spawning a fresh session.
         let warm_reused = if !req.force_new_context {
             let mut live = self.acp_runtime.live_sessions.lock().unwrap();
             let can_reuse = live.get(&thread.id).is_some_and(|existing| {
                 existing.backend_kind == backend_kind
                     && existing.profile_id == profile_id
+                    && existing.bot_id == turn_bot_id
                     && existing.cwd == cwd
                     && existing.source_trust == req.source_trust
                     && !existing.active_turn
@@ -830,7 +859,7 @@ impl AppServer {
                     &cwd,
                     mcp_bridge,
                     (!compacted_ctx.is_empty()).then_some(compacted_ctx.clone()),
-                );
+                )?;
 
                 let transport = self.acp_runtime.transport();
                 let sess = transport.connect(&launch_cfg).await?;
@@ -882,6 +911,7 @@ impl AppServer {
                         provider_session_id: provider_id.clone(),
                         backend_kind,
                         profile_id: profile_id.clone(),
+                        bot_id: turn_bot_id.clone(),
                         cwd: cwd.clone(),
                         generation,
                         source_trust: req.source_trust,

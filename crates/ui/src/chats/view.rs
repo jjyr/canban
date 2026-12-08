@@ -703,6 +703,7 @@ struct NeedsYouStripModel {
 fn needs_you_strip(ui: Ui) -> impl IntoElement {
     let seen_open_ids: Stored<BTreeSet<String>> = stored(BTreeSet::new());
     let strip = computed(move || {
+        let _ = ui.chats.epoch.get();
         let thread_id = ui.chats.selected_thread.get();
         ui.snapshot.with(|snap| {
             let bot = state::bot_for_thread(snap, &thread_id);

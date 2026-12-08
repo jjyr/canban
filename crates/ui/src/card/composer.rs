@@ -4,6 +4,7 @@ use serde_json::json;
 
 #[derive(Clone, PartialEq, Eq)]
 struct BotPickerOption {
+    bot_id: Option<String>,
     slug: String,
     profile_id: String,
 }
@@ -49,6 +50,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                 && b.scope_id.as_deref() == Some(current_project.as_str())))
                 })
                 .map(|b| BotPickerOption {
+                    bot_id: Some(b.id.clone()),
                     slug: b.slug.clone(),
                     profile_id: if b.profile_id.trim().is_empty() {
                         b.slug.clone()
@@ -67,6 +69,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             ps.iter()
                 .filter(|p| p.enabled)
                 .map(|p| BotPickerOption {
+                    bot_id: None,
                     slug: p.id.clone(),
                     profile_id: p.id.clone(),
                 })
@@ -112,13 +115,17 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         let body = comment.get_untracked();
         let current_draft = draft.get_untracked();
         let role = selected_role.get_untracked();
-        let resolved_profile = role_options.with_untracked(|opts| {
+        let selected_opt = role_options.with_untracked(|opts| {
             opts.iter()
-                .find(|o| o.slug == role || o.profile_id == role)
-                .map(|o| o.profile_id.clone())
+                .find(|o| o.slug == role || o.bot_id.as_deref() == Some(role.as_str()))
+                .cloned()
+                .or_else(|| opts.iter().find(|o| o.profile_id == role).cloned())
         });
-        let profile_id =
-            resolved_profile.or_else(|| (!role.trim().is_empty()).then_some(role.clone()));
+        let selected_bot_id = selected_opt.as_ref().and_then(|o| o.bot_id.clone());
+        let profile_id = selected_opt
+            .as_ref()
+            .map(|o| o.profile_id.clone())
+            .or_else(|| (!role.trim().is_empty()).then_some(role.clone()));
         let assignee = ui.current_card().and_then(|c| c.assignee);
         let mentions = crate::profiles::active_recipients_with_assignee(
             &[&body],
@@ -135,12 +142,16 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         send_seq.replace(req_num);
         let client_request_key = format!("ui-card:{card}:{req_num}");
 
-        let payload = json!({
+        let mut payload = json!({
             "thread_id": thread_id,
             "text": body,
-            "profile_id": profile_id,
             "client_request_key": client_request_key,
         });
+        if let Some(bot_id) = selected_bot_id {
+            payload["bot_id"] = json!(bot_id);
+        } else if let Some(ref pid) = profile_id {
+            payload["profile_id"] = json!(pid);
+        }
 
         let body_fallback = body.clone();
         let card_fallback = card.clone();
@@ -278,7 +289,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             let current = selected_role.get();
             let mut bar = view().flex_row().flex_wrap().items_center().gap_1();
             for opt in roles {
-                let is_sel = opt.slug == current || opt.profile_id == current;
+                let is_sel = opt.slug == current || opt.bot_id.as_deref() == Some(current.as_str());
                 let r_click = opt.slug.clone();
                 bar = bar.child(
                     press_target()
