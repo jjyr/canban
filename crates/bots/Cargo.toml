@@ -1,0 +1,15 @@
+[package]
+name = "canban-bots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure leaf domain models for Canban Bots, Chat threads, Pending Actions, and Permission Policies."
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

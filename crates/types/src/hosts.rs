@@ -679,6 +679,18 @@ fn resolve_runtime_id(
     }
 }
 
+/// Merge one or more remote host snapshots into a base snapshot, qualifying colliding IDs
+/// and flagging `chief_conflict` whenever more than one host reports an active `* Chief`.
+pub fn merge_host_snapshots(
+    mut base: Snapshot,
+    remotes: impl IntoIterator<Item = (Snapshot, HostSummary)>,
+) -> Snapshot {
+    for (remote, summary) in remotes {
+        base.merge_remote_snapshot(remote, summary);
+    }
+    base
+}
+
 impl Snapshot {
     pub fn register_host_entities(&mut self, host_id: &str) {
         let h = host_id.to_owned();
@@ -771,12 +783,30 @@ impl Snapshot {
         for sub in &self.event_subscriptions {
             self.entity_hosts.insert(sub.id.clone(), h.clone());
         }
+        for pa in &mut self.pending_actions {
+            if pa.host_id.is_empty() || (pa.host_id == "local" && host_id != "local") {
+                pa.host_id = h.clone();
+            }
+        }
+        for b in &self.bots {
+            self.entity_hosts.insert(b.id.clone(), h.clone());
+        }
+        for t in &self.chat_threads {
+            self.entity_hosts.insert(t.id.clone(), h.clone());
+        }
+        for pa in &self.pending_actions {
+            self.entity_hosts.insert(pa.id.clone(), h.clone());
+        }
+        for s in &self.acp_sessions {
+            self.entity_hosts.insert(s.id.clone(), h.clone());
+        }
     }
 
     pub fn merge_remote_snapshot(&mut self, mut remote: Snapshot, summary: HostSummary) {
         use std::collections::{HashMap, HashSet};
 
         let host_id = summary.id.clone();
+        let host_offline = summary.is_offline();
         remote.register_host_entities(&host_id);
         self.host_summaries.insert(host_id.clone(), summary);
 
@@ -834,6 +864,27 @@ impl Snapshot {
             .iter()
             .map(|s| s.id.clone())
             .collect();
+        let existing_bots: HashSet<String> = self.bots.iter().map(|b| b.id.clone()).collect();
+        let existing_chat_threads: HashSet<String> =
+            self.chat_threads.iter().map(|t| t.id.clone()).collect();
+        let existing_pending_actions: HashSet<String> =
+            self.pending_actions.iter().map(|p| p.id.clone()).collect();
+        let existing_acp_sessions: HashSet<String> =
+            self.acp_sessions.iter().map(|s| s.id.clone()).collect();
+        let self_has_active_chief = self
+            .bots
+            .iter()
+            .any(|b| b.enabled && unqualified_entity_id(&b.id) == CHIEF_BOT_ID);
+        let remote_has_active_chief = remote
+            .bots
+            .iter()
+            .any(|b| b.enabled && unqualified_entity_id(&b.id) == CHIEF_BOT_ID);
+        if self_has_active_chief && remote_has_active_chief {
+            self.chief_conflict = true;
+        }
+        if remote.chief_conflict {
+            self.chief_conflict = true;
+        }
 
         let mut project_map: HashMap<String, String> = HashMap::new();
         let mut card_map: HashMap<String, String> = HashMap::new();
@@ -847,6 +898,9 @@ impl Snapshot {
         let mut schedule_map: HashMap<String, String> = HashMap::new();
         let mut scheduled_run_map: HashMap<String, String> = HashMap::new();
         let mut note_map: HashMap<String, String> = HashMap::new();
+        let mut bot_map: HashMap<String, String> = HashMap::new();
+        let mut chat_thread_map: HashMap<String, String> = HashMap::new();
+        let mut acp_session_map: HashMap<String, String> = HashMap::new();
 
         // 1. Projects
         for mut p in remote.projects {
@@ -1292,6 +1346,85 @@ impl Snapshot {
                 .or_insert_with(|| host_id.clone());
             self.event_subscriptions.push(sub);
         }
+
+        let remap_resource_ref = |r: &mut ResourceRef| {
+            remap_opt(&mut r.scope_id, &project_map);
+            remap_string(&mut r.id, &card_map);
+            remap_string(&mut r.id, &merge_batch_map);
+            remap_string(&mut r.id, &workflow_run_map);
+            remap_string(&mut r.id, &config_session_map);
+            remap_string(&mut r.id, &project_map);
+        };
+
+        for mut b in remote.bots {
+            if b.scope == BotScope::Project {
+                remap_opt(&mut b.scope_id, &project_map);
+            }
+            if existing_bots.contains(&b.id) {
+                let q = qualify_host_id(&host_id, &b.id);
+                bot_map.insert(b.id, q.clone());
+                b.id = q;
+            }
+            self.entity_hosts
+                .entry(b.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.bots.push(b);
+        }
+
+        for mut t in remote.chat_threads {
+            remap_opt(&mut t.bot_id, &bot_map);
+            match &mut t.owner {
+                ThreadOwner::Bot { bot_id } => remap_string(bot_id, &bot_map),
+                ThreadOwner::Resource(r) => remap_resource_ref(r),
+            }
+            if existing_chat_threads.contains(&t.id) {
+                let q = qualify_host_id(&host_id, &t.id);
+                chat_thread_map.insert(t.id, q.clone());
+                t.id = q;
+            }
+            self.entity_hosts
+                .entry(t.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.chat_threads.push(t);
+        }
+
+        for mut s in remote.acp_sessions {
+            remap_string(&mut s.thread_id, &chat_thread_map);
+            match &mut s.owner {
+                ThreadOwner::Bot { bot_id } => remap_string(bot_id, &bot_map),
+                ThreadOwner::Resource(r) => remap_resource_ref(r),
+            }
+            if existing_acp_sessions.contains(&s.id) {
+                let q = qualify_host_id(&host_id, &s.id);
+                acp_session_map.insert(s.id, q.clone());
+                s.id = q;
+            }
+            self.entity_hosts
+                .entry(s.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.acp_sessions.push(s);
+        }
+
+        for mut pa in remote.pending_actions {
+            if pa.host_id.is_empty() || pa.host_id == "local" {
+                pa.host_id = host_id.clone();
+            }
+            pa.host_offline = host_offline;
+            remap_string(&mut pa.thread_id, &chat_thread_map);
+            remap_opt(&mut pa.bot_id, &bot_map);
+            remap_opt(&mut pa.scope_id, &project_map);
+            remap_opt(&mut pa.acp_session_id, &acp_session_map);
+            if let Some(ref mut r) = pa.resource_ref {
+                remap_resource_ref(r);
+            }
+            if existing_pending_actions.contains(&pa.id) {
+                pa.id = qualify_host_id(&host_id, &pa.id);
+            }
+            self.entity_hosts
+                .entry(pa.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.pending_actions.push(pa);
+        }
     }
 
     pub fn host_of<'a>(&'a self, entity_id: &str) -> &'a str {
@@ -1481,6 +1614,10 @@ impl Snapshot {
             .chain(self.merge_batches.iter().map(|b| b.id.as_str()))
             .chain(self.schedule_states.iter().map(|s| s.id.as_str()))
             .chain(self.scheduled_runs.iter().map(|r| r.id.as_str()))
+            .chain(self.bots.iter().map(|b| b.id.as_str()))
+            .chain(self.chat_threads.iter().map(|t| t.id.as_str()))
+            .chain(self.pending_actions.iter().map(|p| p.id.as_str()))
+            .chain(self.acp_sessions.iter().map(|s| s.id.as_str()))
             .collect();
 
         for old_id in prev_terminal_ids {

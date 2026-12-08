@@ -121,6 +121,10 @@ pub fn run_view(run: WorkflowRun) -> impl IntoElement {
                 max_ready,
                 ..
             } => admit_label(*agent_slot, *max_ready),
+            WorkflowStep::BotPost { bot, message, .. } => {
+                format!("Bot post (@{bot}) · {message}")
+            }
+            WorkflowStep::BotAsk { bot, title, .. } => format!("Bot ask (@{bot}) · {title}"),
             WorkflowStep::Complete => "Complete".into(),
         };
         let marker = if current {

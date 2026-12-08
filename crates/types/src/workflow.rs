@@ -106,6 +106,17 @@ pub fn is_default_merge_strategy(v: &MergeStrategy) -> bool {
     *v == MergeStrategy::Rebase
 }
 
+/// One selectable choice presented by a `WorkflowStep::BotAsk` action card.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BotAskOption {
+    #[serde(alias = "value")]
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkflowStep {
@@ -198,6 +209,33 @@ pub enum WorkflowStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<String>,
     },
+    /// Post a message or rich embed to a Bot chat thread (`uses: bot.post`).
+    BotPost {
+        bot: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        embed: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
+    /// Post an interactive question to a Bot chat thread and pause (`waiting_bot_ask`) until
+    /// answered or timed out (`uses: bot.ask`).
+    BotAsk {
+        bot: String,
+        title: String,
+        message: String,
+        options: Vec<BotAskOption>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_timeout: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_choice: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
     Complete,
 }
 impl WorkflowStep {
@@ -209,7 +247,9 @@ impl WorkflowStep {
             | Self::Approval { next, .. }
             | Self::Deliver { next, .. }
             | Self::Admit { next, .. }
-            | Self::Notify { next, .. } => next.as_deref(),
+            | Self::Notify { next, .. }
+            | Self::BotPost { next, .. }
+            | Self::BotAsk { next, .. } => next.as_deref(),
             _ => None,
         }
     }
@@ -471,6 +511,9 @@ pub struct EventSelector {
     /// When `true`, ignore events marked `data.self_action == true`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub exclude_self: bool,
+    /// Optional Bot slug selector for `event: bot.message` rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -768,6 +811,9 @@ pub struct WorkflowRule {
     pub overlap: ScheduleOverlap,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<ScheduleCardConfig>,
+    /// Optional Bot slug delivery target for scheduled workflows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
     /// When `true`, matching non-schedule events start a cardless `WorkflowRun` (`card_id: None`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub cardless: bool,
@@ -784,6 +830,7 @@ impl Default for WorkflowRule {
             timezone: None,
             overlap: ScheduleOverlap::default(),
             card: None,
+            bot: None,
             cardless: false,
             enabled: true,
         }
@@ -796,6 +843,16 @@ impl WorkflowRule {
 
     pub fn is_github_event(&self) -> bool {
         self.event.starts_with("github.")
+    }
+
+    pub fn is_bot_message_event(&self) -> bool {
+        self.event == "bot.message"
+    }
+
+    /// True when this non-schedule rule executes without a bound Board Card.
+    /// `event: bot.message` rules are cardless by default.
+    pub fn is_cardless_event(&self) -> bool {
+        self.cardless || self.is_bot_message_event()
     }
 }
 fn enabled_rule() -> bool {

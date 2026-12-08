@@ -510,6 +510,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "canban-acp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "canban-exec",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "canban-android"
 version = "0.1.0"
 dependencies = [
@@ -557,6 +568,14 @@ dependencies = [
  "tokio",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "canban-bots"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -669,6 +688,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "canban-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "canban-notifications"
 version = "0.1.0"
 dependencies = [
@@ -742,6 +770,7 @@ name = "canban-storage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "canban-bots",
  "canban-exec",
  "canban-profiler",
  "canban-types",
@@ -825,6 +854,7 @@ dependencies = [
 name = "canban-types"
 version = "0.1.0"
 dependencies = [
+ "canban-bots",
  "chrono",
  "serde",
  "serde_json",

@@ -73,6 +73,8 @@ pub struct Step {
     pub on_changes_requested: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_timeout: Option<String>,
     /// Board column (Stage) this step belongs to in Studio. Inferred when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -97,6 +99,7 @@ impl Default for Step {
             next: None,
             on_changes_requested: None,
             on_failure: None,
+            on_timeout: None,
             stage: None,
             enabled: true,
         }
@@ -342,6 +345,8 @@ impl Document {
                 "admit" => "admit",
                 "condition" => "condition",
                 "notify" => "notify",
+                "bot.post" => "bot_post",
+                "bot.ask" => "bot_ask",
                 "complete" => "complete",
                 other => bail!("Unknown uses: {other}"),
             };
@@ -352,10 +357,23 @@ impl Document {
                         && step.shell.is_none()
                         && step.working_directory.is_none()
                         && step.timeout_minutes.is_none()
-                        && step.timeout_seconds.is_none()
                         && step.continue_on_error.is_none()
                         && step.on_failure.is_none(),
                     "Step {} ({kind}) cannot define script-only fields",
+                    step.id
+                );
+            }
+            if !matches!(kind, "script" | "bot_ask") {
+                ensure!(
+                    step.timeout_seconds.is_none(),
+                    "Step {} ({kind}) cannot define `timeout_seconds`",
+                    step.id
+                );
+            }
+            if kind != "bot_ask" {
+                ensure!(
+                    step.on_timeout.is_none(),
+                    "Step {} ({kind}) cannot define `on_timeout`",
                     step.id
                 );
             }
@@ -599,6 +617,84 @@ impl Document {
                             .filter(|_| step.on_changes_requested.is_some())
                     ),
                 );
+            }
+            if kind == "bot_post" {
+                if let Some(Value::String(bot)) = args.get("bot").cloned() {
+                    args.insert("bot".into(), json!(bot.trim()));
+                }
+                if args
+                    .get("title")
+                    .is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+                {
+                    args.remove("title");
+                }
+                if args.get("embed").is_some_and(Value::is_null) {
+                    args.remove("embed");
+                }
+            }
+            if kind == "bot_ask" {
+                if let Some(Value::String(bot)) = args.get("bot").cloned() {
+                    args.insert("bot".into(), json!(bot.trim()));
+                }
+                let from_with_timeout = match args.remove("timeout_seconds") {
+                    Some(Value::Null) | None => None,
+                    Some(v) => Some(v.as_u64().with_context(|| {
+                        format!(
+                            "Step {} `with.timeout_seconds` must be a non-negative integer",
+                            step.id
+                        )
+                    })?),
+                };
+                match (step.timeout_seconds, from_with_timeout) {
+                    (Some(a), Some(b)) if a != b => bail!(
+                        "Step {} specifies conflicting `timeout_seconds` and `with.timeout_seconds`",
+                        step.id
+                    ),
+                    (Some(a), _) | (None, Some(a)) => {
+                        args.insert("timeout_seconds".into(), json!(a));
+                    }
+                    (None, None) => {}
+                }
+                let from_with_on_timeout = match args.remove("on_timeout") {
+                    Some(Value::Null) | None => None,
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    }
+                    Some(_) => bail!("Step {} `with.on_timeout` must be a string", step.id),
+                };
+                let top_on_timeout = step
+                    .on_timeout
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let resolved_on_timeout = match (top_on_timeout, from_with_on_timeout) {
+                    (Some(a), Some(b)) if a != b => bail!(
+                        "Step {} specifies conflicting `on_timeout` and `with.on_timeout`",
+                        step.id
+                    ),
+                    (Some(a), _) | (None, Some(a)) => target(Some(a), true),
+                    (None, None) => None,
+                };
+                if let Some(to) = resolved_on_timeout {
+                    args.insert("on_timeout".into(), json!(to));
+                }
+                if let Some(raw_default) = args.remove("default_choice") {
+                    match raw_default {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                args.insert("default_choice".into(), json!(t));
+                            }
+                        }
+                        _ => bail!(
+                            "Step {} `with.default_choice` must be a string or null",
+                            step.id
+                        ),
+                    }
+                }
             }
             let compiled: WorkflowStep = serde_json::from_value(Value::Object(args))?;
             steps.insert(step.id.clone(), compiled);
@@ -2487,6 +2583,22 @@ fn walk_stage_summary(
                 details.push(format!("• Posts notification: {message}"));
                 cur = next.as_deref();
             }
+            WorkflowStep::BotPost {
+                bot,
+                title,
+                message,
+                next,
+                ..
+            } => {
+                has_notify = true;
+                let preview = title.as_deref().unwrap_or(message.as_str());
+                details.push(format!("• Posts to @{bot}: {preview}"));
+                cur = next.as_deref();
+            }
+            WorkflowStep::BotAsk { bot, title, .. } => {
+                details.push(format!("• Asks @{bot}: {title}"));
+                break;
+            }
         }
     }
 
@@ -2688,9 +2800,21 @@ fn validate_cardless_event_steps(
                 stack.push(then.as_str());
                 stack.push(otherwise.as_str());
             }
-            WorkflowStep::Agent { next, .. } | WorkflowStep::Notify { next, .. } => {
+            WorkflowStep::Agent { next, .. }
+            | WorkflowStep::Notify { next, .. }
+            | WorkflowStep::BotPost { next, .. } => {
                 if let Some(to) = next {
                     stack.push(to.as_str());
+                }
+            }
+            WorkflowStep::BotAsk {
+                next, on_timeout, ..
+            } => {
+                if let Some(to) = next {
+                    stack.push(to.as_str());
+                }
+                if let Some(timeout_to) = on_timeout {
+                    stack.push(timeout_to.as_str());
                 }
             }
             WorkflowStep::Move { .. } => {
@@ -2723,8 +2847,8 @@ pub fn validate_schedules(
         );
         for (rule_id, rule) in &doc.on {
             ensure!(
-                rule.is_schedule() || rule.event == "manual",
-                "Global workflow rule `{rule_id}` only supports `schedule` or `manual` triggers"
+                rule.is_schedule() || rule.event == "manual" || rule.is_bot_message_event(),
+                "Global workflow rule `{rule_id}` only supports `schedule`, `manual`, or `bot.message` triggers"
             );
             ensure!(
                 rule.card.is_none(),
@@ -2738,17 +2862,24 @@ pub fn validate_schedules(
                 rule.cron.is_none()
                     && rule.timezone.is_none()
                     && rule.overlap == ScheduleOverlap::Skip
-                    && rule.card.is_none(),
-                "Rule `{rule_id}` ({}) cannot define schedule-only fields (`cron`, `timezone`, `overlap`, `card`)",
+                    && rule.card.is_none()
+                    && rule.bot.is_none(),
+                "Rule `{rule_id}` ({}) cannot define schedule-only fields (`cron`, `timezone`, `overlap`, `card`, `bot`)",
                 rule.event
             );
-            if rule.cardless {
+            if rule.is_cardless_event() {
                 let start_id = flow.entries.get(rule_id).with_context(|| {
                     format!("Cardless rule `{rule_id}` is missing an entry step")
                 })?;
                 validate_cardless_event_steps(flow, rule_id, start_id)?;
             }
             continue;
+        }
+        if let Some(bot) = &rule.bot {
+            ensure!(
+                !bot.trim().is_empty(),
+                "Scheduled rule `{rule_id}` `bot` target cannot be empty"
+            );
         }
         let cron = rule
             .cron
@@ -2775,41 +2906,55 @@ pub fn validate_schedules(
                 );
             }
         } else {
-            // Cardless Terminal Agent mode: walk reachable steps from `start_id` and ensure only
-            // `script`, `agent` (at most one terminal Agent step), and `complete` are used.
-            let mut cur = Some(start_id.as_str());
+            // Cardless scheduled workflow: walk reachable steps from `start_id` and allow
+            // `script`, `agent`, `bot.post`, `bot.ask`, `condition`, `notify`, and `complete`.
+            let mut stack = vec![start_id.as_str()];
             let mut seen = BTreeSet::new();
-            let mut agent_count = 0usize;
-            while let Some(step_id) = cur {
+            let mut has_executable = false;
+            while let Some(step_id) = stack.pop() {
                 if !seen.insert(step_id) {
-                    break;
+                    continue;
                 }
                 let Some(step) = flow.steps.get(step_id) else {
-                    break;
+                    continue;
                 };
                 match step {
-                    WorkflowStep::Complete => break,
+                    WorkflowStep::Complete => {}
                     WorkflowStep::Script {
                         next, on_failure, ..
                     } => {
+                        has_executable = true;
+                        if let Some(to) = next {
+                            stack.push(to.as_str());
+                        }
                         if let Some(fail_to) = on_failure {
-                            ensure!(
-                                matches!(flow.steps.get(fail_to), Some(WorkflowStep::Agent { .. })),
-                                "Cardless schedule `{rule_id}` script `on_failure` must target an `agent` step (or configure `card:`)"
-                            );
+                            stack.push(fail_to.as_str());
                         }
-                        cur = next.as_deref();
                     }
-                    WorkflowStep::Agent { next, .. } => {
-                        agent_count += 1;
-                        if let Some(next_id) = next
-                            && !matches!(flow.steps.get(next_id), Some(WorkflowStep::Complete))
-                        {
-                            bail!(
-                                "Cardless schedule `{rule_id}` runs a single Terminal Agent session (`{step_id}`) and cannot continue to `{next_id}`; add `card:` to run multi-step Card pipelines"
-                            );
+                    WorkflowStep::Agent { next, .. }
+                    | WorkflowStep::Notify { next, .. }
+                    | WorkflowStep::BotPost { next, .. } => {
+                        has_executable = true;
+                        if let Some(to) = next {
+                            stack.push(to.as_str());
                         }
-                        break;
+                    }
+                    WorkflowStep::BotAsk {
+                        next, on_timeout, ..
+                    } => {
+                        has_executable = true;
+                        if let Some(to) = next {
+                            stack.push(to.as_str());
+                        }
+                        if let Some(timeout_to) = on_timeout {
+                            stack.push(timeout_to.as_str());
+                        }
+                    }
+                    WorkflowStep::Condition {
+                        then, otherwise, ..
+                    } => {
+                        stack.push(then.as_str());
+                        stack.push(otherwise.as_str());
                     }
                     other => {
                         let kind = match other {
@@ -2817,8 +2962,6 @@ pub fn validate_schedules(
                             WorkflowStep::Deliver { .. } => "deliver",
                             WorkflowStep::Approval { .. } => "approval",
                             WorkflowStep::Admit { .. } => "admit",
-                            WorkflowStep::Condition { .. } => "condition",
-                            WorkflowStep::Notify { .. } => "notify",
                             _ => "step",
                         };
                         bail!(
@@ -2828,11 +2971,8 @@ pub fn validate_schedules(
                 }
             }
             ensure!(
-                agent_count > 0
-                    || seen
-                        .iter()
-                        .any(|id| matches!(flow.steps.get(*id), Some(WorkflowStep::Script { .. }))),
-                "Cardless schedule `{rule_id}` needs an `agent` or `script` step at `{start_id}`"
+                has_executable,
+                "Cardless schedule `{rule_id}` needs an executable step (`agent`, `script`, `bot.post`, `bot.ask`, or `notify`) at `{start_id}`"
             );
         }
     }

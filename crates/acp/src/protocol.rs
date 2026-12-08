@@ -1,0 +1,420 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+pub const JSONRPC_VERSION: &str = "2.0";
+pub const ACP_PROTOCOL_VERSION: u32 = 1;
+
+/// JSON-RPC 2.0 identifier used on the ACP wire.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AcpJsonRpcId {
+    Number(i64),
+    String(String),
+}
+
+/// JSON-RPC 2.0 error object on the ACP wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpJsonRpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl std::fmt::Display for AcpJsonRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ACP JSON-RPC error {}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for AcpJsonRpcError {}
+
+/// Single environment variable entry passed to an ACP-hosted MCP server child process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpMcpServerEnv {
+    pub name: String,
+    pub value: String,
+}
+
+/// Stdio MCP server entry passed in ACP `session/new` / `session/load` `mcpServers`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpMcpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<AcpMcpServerEnv>,
+}
+
+/// Client or agent implementation metadata exchanged during `initialize`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpImplementationInfo {
+    pub name: String,
+    pub version: String,
+}
+
+/// Capabilities advertised by the ACP client during `initialize`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpClientCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs: Option<Value>,
+    #[serde(default)]
+    pub terminal: bool,
+}
+
+/// Parameters for ACP `initialize`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpInitializeParams {
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub client_capabilities: AcpClientCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_info: Option<AcpImplementationInfo>,
+}
+
+impl Default for AcpInitializeParams {
+    fn default() -> Self {
+        Self {
+            protocol_version: ACP_PROTOCOL_VERSION,
+            client_capabilities: AcpClientCapabilities::default(),
+            client_info: Some(AcpImplementationInfo {
+                name: "canban".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            }),
+        }
+    }
+}
+
+/// Result returned by ACP `initialize`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpInitializeResult {
+    #[serde(default)]
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub agent_capabilities: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_info: Option<AcpImplementationInfo>,
+    #[serde(default)]
+    pub auth_methods: Vec<Value>,
+}
+
+/// Parameters for ACP `session/new`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionNewParams {
+    pub cwd: String,
+    #[serde(default)]
+    pub mcp_servers: Vec<AcpMcpServerConfig>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// Result returned by ACP `session/new`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionNewResult {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Value>,
+}
+
+/// Parameters for ACP `session/load`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionLoadParams {
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub mcp_servers: Vec<AcpMcpServerConfig>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// Result returned by ACP `session/load`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionLoadResult {
+    #[serde(default)]
+    pub session_id: String,
+}
+
+/// Prompt content block sent in ACP `session/prompt`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AcpContentBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    Resource {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+}
+
+impl AcpContentBlock {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+}
+
+/// Parameters for ACP `session/prompt`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionPromptParams {
+    pub session_id: String,
+    pub prompt: Vec<AcpContentBlock>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// Normalized stop reason for an ACP prompt turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpStopReason {
+    EndTurn,
+    MaxTokens,
+    MaxTurnRequests,
+    Refusal,
+    Cancelled,
+    Other(String),
+}
+
+impl AcpStopReason {
+    pub fn from_wire(raw: &str) -> Self {
+        match raw {
+            "end_turn" => Self::EndTurn,
+            "max_tokens" => Self::MaxTokens,
+            "max_turn_requests" => Self::MaxTurnRequests,
+            "refusal" => Self::Refusal,
+            "cancelled" => Self::Cancelled,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// Result returned by ACP `session/prompt`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionPromptResult {
+    #[serde(default)]
+    pub stop_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+impl AcpSessionPromptResult {
+    pub fn parsed_stop_reason(&self) -> AcpStopReason {
+        AcpStopReason::from_wire(&self.stop_reason)
+    }
+}
+
+/// Parameters for ACP `session/cancel` notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionCancelParams {
+    pub session_id: String,
+}
+
+/// Parameters for incoming ACP `session/update` notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionUpdateParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub update: Value,
+}
+
+/// Selectable permission option offered by an ACP agent in `session/request_permission`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// Parameters for incoming server-to-client `session/request_permission` request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPermissionRequestParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub tool_call: Value,
+    #[serde(default)]
+    pub options: Vec<AcpPermissionOption>,
+}
+
+/// User decision returned for an ACP `session/request_permission` request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum AcpPermissionOutcome {
+    Selected {
+        #[serde(rename = "optionId")]
+        option_id: String,
+    },
+    Cancelled,
+}
+
+/// Response payload for `session/request_permission`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPermissionResponse {
+    pub outcome: AcpPermissionOutcome,
+}
+
+impl AcpPermissionResponse {
+    pub fn selected(option_id: impl Into<String>) -> Self {
+        Self {
+            outcome: AcpPermissionOutcome::Selected {
+                option_id: option_id.into(),
+            },
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self {
+            outcome: AcpPermissionOutcome::Cancelled,
+        }
+    }
+}
+
+/// One-shot handle allowing a consumer to reply directly to an incoming
+/// `session/request_permission` server-to-client JSON-RPC request.
+#[derive(Debug)]
+pub struct PermissionResponder {
+    request_id: AcpJsonRpcId,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    responded: AtomicBool,
+}
+
+impl PermissionResponder {
+    pub(crate) fn new(request_id: AcpJsonRpcId, outbound_tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            request_id,
+            outbound_tx,
+            responded: AtomicBool::new(false),
+        }
+    }
+
+    pub fn request_id(&self) -> &AcpJsonRpcId {
+        &self.request_id
+    }
+
+    /// Sends the JSON-RPC response for this permission request over the ACP wire.
+    pub async fn respond(&self, response: AcpPermissionResponse) -> Result<()> {
+        if self.responded.swap(true, Ordering::AcqRel) {
+            bail!(
+                "permission request {:?} has already been answered",
+                self.request_id
+            );
+        }
+        let frame = encode_jsonrpc_response(&self.request_id, serde_json::to_value(response)?)?;
+        self.outbound_tx
+            .send(frame)
+            .await
+            .map_err(|_| anyhow::anyhow!("ACP outbound writer channel is closed"))
+    }
+}
+
+/// Incoming `session/request_permission` event paired with its responder handle.
+#[derive(Debug)]
+pub struct AcpPermissionRequest {
+    pub id: AcpJsonRpcId,
+    pub params: AcpPermissionRequestParams,
+    pub responder: PermissionResponder,
+}
+
+/// Stream of asynchronous events received from an ACP agent connection.
+#[derive(Debug)]
+pub enum AcpEvent {
+    SessionUpdate(AcpSessionUpdateParams),
+    PermissionRequest(AcpPermissionRequest),
+    Notification {
+        method: String,
+        params: Value,
+    },
+    ProtocolError {
+        message: String,
+        raw_line: Option<String>,
+    },
+    Closed {
+        reason: Option<String>,
+    },
+}
+
+pub(crate) fn encode_jsonrpc_request(
+    id: &AcpJsonRpcId,
+    method: &str,
+    params: Value,
+) -> Result<Vec<u8>> {
+    let payload = json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    let mut bytes = serde_json::to_vec(&payload)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(crate) fn encode_jsonrpc_notification(method: &str, params: Value) -> Result<Vec<u8>> {
+    let payload = json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "method": method,
+        "params": params,
+    });
+    let mut bytes = serde_json::to_vec(&payload)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(crate) fn encode_jsonrpc_response(id: &AcpJsonRpcId, result: Value) -> Result<Vec<u8>> {
+    let payload = json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "result": result,
+    });
+    let mut bytes = serde_json::to_vec(&payload)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(crate) fn encode_jsonrpc_error_response(
+    id: &AcpJsonRpcId,
+    code: i64,
+    message: &str,
+) -> Result<Vec<u8>> {
+    let payload = json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    });
+    let mut bytes = serde_json::to_vec(&payload)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}

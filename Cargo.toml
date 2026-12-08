@@ -42,7 +42,10 @@ nsh-platform-linux = { git = "https://github.com/longbridge/nsh", rev = "ff30a15
 nsh-platform-ios = { git = "https://github.com/longbridge/nsh", rev = "ff30a1509149c3d31f11723c46ff68e931806dc3", default-features = false, features = ["editor", "highlight", "term", "svg"] }
 nsh-platform-android = { git = "https://github.com/longbridge/nsh", rev = "ff30a1509149c3d31f11723c46ff68e931806dc3", default-features = false, features = ["editor", "highlight", "term", "svg"] }
 canban-profiler = { path = "crates/profiler" }
+canban-bots = { path = "crates/bots" }
 canban-exec = { path = "crates/exec" }
+canban-mcp = { path = "crates/mcp" }
+canban-acp = { path = "crates/acp" }
 canban-themes = { path = "crates/themes" }
 canban-types = { path = "crates/types" }
 canban-usage = { path = "crates/usage" }

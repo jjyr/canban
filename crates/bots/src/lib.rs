@@ -1,0 +1,850 @@
+mod compaction;
+mod routing;
+mod slug;
+
+pub use compaction::*;
+pub use routing::*;
+pub use slug::*;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Default thread identifier for the built-in global Chief bot.
+pub const CHIEF_THREAD_ID: &str = "thread:bot:chief";
+
+/// Default toolsets enabled for the built-in global Chief bot.
+pub const DEFAULT_CHIEF_TOOLSETS: &[&str] = &[
+    "core",
+    "bot_routing",
+    "schedule",
+    "workflow",
+    "kanban",
+    "git",
+    "cross_host",
+    "permission",
+];
+
+/// Default toolsets enabled for auto-seeded project bots.
+pub const DEFAULT_PROJECT_TOOLSETS: &[&str] = &[
+    "core",
+    "bot_routing",
+    "schedule",
+    "workflow",
+    "kanban",
+    "git",
+    "permission",
+];
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_one_u64() -> u64 {
+    1
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn default_auto_approve() -> PermissionMode {
+    PermissionMode::AutoApprove
+}
+
+fn default_local_host() -> String {
+    "local".to_owned()
+}
+
+/// Deterministic thread ID helper for a bot-owned conversation.
+pub fn bot_thread_id(bot_id: &str) -> String {
+    format!("thread:bot:{bot_id}")
+}
+
+/// Deterministic thread ID helper for a generic resource-owned sub-conversation.
+pub fn resource_thread_id(kind: &str, id: &str) -> String {
+    format!("thread:{kind}:{id}")
+}
+
+/// Generic reference to an external domain resource without coupling `canban-bots` to Kanban types.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ResourceRef {
+    pub kind: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+}
+
+impl ResourceRef {
+    pub fn new(kind: impl Into<String>, id: impl Into<String>, scope_id: Option<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            id: id.into(),
+            scope_id,
+        }
+    }
+}
+
+/// Ownership of a chat thread: either a Bot's primary channel or a generic resource sub-conversation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThreadOwner {
+    Bot { bot_id: String },
+    Resource(ResourceRef),
+}
+
+impl ThreadOwner {
+    pub fn owner_kind(&self) -> &str {
+        match self {
+            Self::Bot { .. } => "bot",
+            Self::Resource(r) => r.kind.as_str(),
+        }
+    }
+
+    pub fn owner_id(&self) -> &str {
+        match self {
+            Self::Bot { bot_id } => bot_id.as_str(),
+            Self::Resource(r) => r.id.as_str(),
+        }
+    }
+
+    pub fn scope_id(&self) -> Option<&str> {
+        match self {
+            Self::Bot { .. } => None,
+            Self::Resource(r) => r.scope_id.as_deref(),
+        }
+    }
+
+    pub fn from_parts(owner_kind: &str, owner_id: &str, scope_id: Option<String>) -> Self {
+        if owner_kind == "bot" {
+            Self::Bot {
+                bot_id: owner_id.to_owned(),
+            }
+        } else {
+            Self::Resource(ResourceRef {
+                kind: owner_kind.to_owned(),
+                id: owner_id.to_owned(),
+                scope_id,
+            })
+        }
+    }
+}
+
+/// Trust classification of the event or caller initiating a bot turn, tool call, or workflow run.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceTrust {
+    #[default]
+    TrustedOwner,
+    UntrustedExternal,
+}
+
+impl SourceTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TrustedOwner => "trusted_owner",
+            Self::UntrustedExternal => "untrusted_external",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim() {
+            "untrusted_external" => Self::UntrustedExternal,
+            _ => Self::TrustedOwner,
+        }
+    }
+
+    pub fn is_untrusted(self) -> bool {
+        matches!(self, Self::UntrustedExternal)
+    }
+
+    /// Taint-propagating join: if either input is untrusted, the result is untrusted.
+    pub fn combine(a: Self, b: Self) -> Self {
+        if a.is_untrusted() || b.is_untrusted() {
+            Self::UntrustedExternal
+        } else {
+            Self::TrustedOwner
+        }
+    }
+}
+
+/// Scope of a Bot instance.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum BotScope {
+    Global,
+    #[default]
+    Project,
+    Specialist,
+}
+
+impl BotScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Project => "project",
+            Self::Specialist => "specialist",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim() {
+            "global" => Self::Global,
+            "specialist" => Self::Specialist,
+            _ => Self::Project,
+        }
+    }
+}
+
+/// Coarse capability domains governed by `PermissionPolicy`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityDomain {
+    Read,
+    Memory,
+    Dispatch,
+    Decision,
+    Config,
+}
+
+impl CapabilityDomain {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Memory => "memory",
+            Self::Dispatch => "dispatch",
+            Self::Decision => "decision",
+            Self::Config => "config",
+        }
+    }
+}
+
+/// Approval policy for a capability domain.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    AutoApprove,
+    #[default]
+    RequireApproval,
+}
+
+/// Per-Bot permission policy across the 5 capability domains.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PermissionPolicy {
+    #[serde(default = "default_auto_approve")]
+    pub read: PermissionMode,
+    #[serde(default = "default_auto_approve")]
+    pub memory: PermissionMode,
+    #[serde(default)]
+    pub dispatch: PermissionMode,
+    #[serde(default)]
+    pub decision: PermissionMode,
+    #[serde(default)]
+    pub config: PermissionMode,
+}
+
+impl Default for PermissionPolicy {
+    fn default() -> Self {
+        Self {
+            read: PermissionMode::AutoApprove,
+            memory: PermissionMode::AutoApprove,
+            dispatch: PermissionMode::RequireApproval,
+            decision: PermissionMode::RequireApproval,
+            config: PermissionMode::RequireApproval,
+        }
+    }
+}
+
+impl PermissionPolicy {
+    pub fn mode_for(&self, domain: CapabilityDomain) -> PermissionMode {
+        match domain {
+            CapabilityDomain::Read => self.read,
+            CapabilityDomain::Memory => self.memory,
+            CapabilityDomain::Dispatch => self.dispatch,
+            CapabilityDomain::Decision => self.decision,
+            CapabilityDomain::Config => self.config,
+        }
+    }
+
+    /// Evaluate the effective permission mode enforcing the Untrusted Source Hard Wall:
+    /// whenever `source_trust == SourceTrust::UntrustedExternal`, `Memory`, `Decision`, `Config`,
+    /// and any `high_risk_write` tool can NEVER be auto-approved regardless of Bot settings.
+    pub fn effective_mode(
+        &self,
+        domain: CapabilityDomain,
+        source_trust: SourceTrust,
+        high_risk_write: bool,
+    ) -> PermissionMode {
+        if source_trust.is_untrusted()
+            && (high_risk_write
+                || matches!(
+                    domain,
+                    CapabilityDomain::Memory
+                        | CapabilityDomain::Decision
+                        | CapabilityDomain::Config
+                ))
+        {
+            return PermissionMode::RequireApproval;
+        }
+        self.mode_for(domain)
+    }
+}
+
+/// Optional scheduled briefing configuration attached to a Bot (e.g., `* Chief`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotBriefingSchedule {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cron: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+/// Persistent Bot definition (global `* Chief`, project Bot, or specialist Bot).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Bot {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub scope: BotScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    pub profile_id: String,
+    #[serde(default)]
+    pub role_instruction: String,
+    #[serde(default)]
+    pub enabled_toolsets: Vec<String>,
+    #[serde(default)]
+    pub permission_policy: PermissionPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub briefing_schedule: Option<BotBriefingSchedule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_bindings: BTreeMap<String, Value>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl Bot {
+    pub fn is_chief(&self) -> bool {
+        self.id == CHIEF_BOT_ID
+    }
+
+    pub fn default_chief(now_ms: u64) -> Self {
+        Self {
+            id: CHIEF_BOT_ID.to_owned(),
+            slug: CHIEF_BOT_SLUG.to_owned(),
+            name: "Chief".to_owned(),
+            scope: BotScope::Global,
+            scope_id: None,
+            profile_id: "planner".to_owned(),
+            role_instruction: "You are Chief, the user's global engineering chief of staff across all Canban projects and connected hosts. Synthesize status, coordinate bots, surface decisions cleanly, and respect approval gates.".to_owned(),
+            enabled_toolsets: DEFAULT_CHIEF_TOOLSETS.iter().map(|s| (*s).to_owned()).collect(),
+            permission_policy: PermissionPolicy::default(),
+            briefing_schedule: None,
+            external_bindings: BTreeMap::new(),
+            enabled: true,
+            created_at: now_ms,
+            updated_at: now_ms,
+        }
+    }
+
+    pub fn default_project_bot(
+        bot_id: impl Into<String>,
+        slug: impl Into<String>,
+        project_id: impl Into<String>,
+        project_name: impl Into<String>,
+        now_ms: u64,
+    ) -> Self {
+        let project_name = project_name.into();
+        let name = if project_name.trim().is_empty() {
+            "Project Bot".to_owned()
+        } else {
+            project_name
+        };
+        Self {
+            id: bot_id.into(),
+            slug: slug.into(),
+            name: name.clone(),
+            scope: BotScope::Project,
+            scope_id: Some(project_id.into()),
+            profile_id: "planner".to_owned(),
+            role_instruction: format!(
+                "You are the dedicated project Bot for {name}. Help plan, triage, dispatch, and review work within this project while respecting approval policies."
+            ),
+            enabled_toolsets: DEFAULT_PROJECT_TOOLSETS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            permission_policy: PermissionPolicy::default(),
+            briefing_schedule: None,
+            external_bindings: BTreeMap::new(),
+            enabled: true,
+            created_at: now_ms,
+            updated_at: now_ms,
+        }
+    }
+}
+
+/// Persistent long-term memory document owned by a Bot.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotMemory {
+    pub bot_id: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default = "default_one_u64")]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Persistent Chat thread record.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatThread {
+    pub id: String,
+    pub owner: ThreadOwner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_message_at: u64,
+    #[serde(default)]
+    pub last_sequence: u64,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at: u64,
+}
+
+/// Bounded projection of a `ChatThread` included in `Snapshot` (never embeds full messages).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatThreadSummary {
+    pub id: String,
+    pub owner: ThreadOwner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_message_at: u64,
+    #[serde(default)]
+    pub last_sequence: u64,
+    #[serde(default)]
+    pub last_read_sequence: u64,
+    #[serde(default)]
+    pub unread_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_acp_state: Option<AcpSessionState>,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at: u64,
+}
+
+/// Sender classification for a `ChatMessage`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSenderKind {
+    #[default]
+    User,
+    Bot,
+    Agent,
+    System,
+}
+
+impl ChatSenderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Bot => "bot",
+            Self::Agent => "agent",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim() {
+            "bot" => Self::Bot,
+            "agent" => Self::Agent,
+            "system" => Self::System,
+            _ => Self::User,
+        }
+    }
+}
+
+/// Lifecycle state of a `ChatMessage`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMessageStatus {
+    Streaming,
+    #[default]
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+impl ChatMessageStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Streaming => "streaming",
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim() {
+            "streaming" => Self::Streaming,
+            "interrupted" => Self::Interrupted,
+            "failed" => Self::Failed,
+            _ => Self::Completed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanStep {
+    pub label: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffFileStat {
+    pub path: String,
+    #[serde(default)]
+    pub insertions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmbedField {
+    pub label: String,
+    pub value: String,
+}
+
+/// Generic structured embed rendered inside chat streams without coupling `canban-bots` to Kanban.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RichEmbed {
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_ref: Option<ResourceRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<EmbedField>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionCardOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+}
+
+/// Generic interactive action card rendered inline inside a `ChatMessage`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ActionCard {
+    pub action_id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ActionCardOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_ref: Option<ResourceRef>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub payload: Value,
+}
+
+/// Structured content part within a `ChatMessage`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatContentPart {
+    Text {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    Plan {
+        #[serde(default)]
+        steps: Vec<PlanStep>,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        #[serde(default)]
+        arguments: Value,
+        #[serde(default)]
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    DiffSummary {
+        summary: String,
+        #[serde(default)]
+        files_changed: u32,
+        #[serde(default)]
+        insertions: u32,
+        #[serde(default)]
+        deletions: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<DiffFileStat>,
+    },
+    RichEmbed(RichEmbed),
+    ActionCard(ActionCard),
+}
+
+/// Persistent message inside a `ChatThread`, strictly ordered by `sequence`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ChatMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_key: Option<String>,
+    pub sender_kind: ChatSenderKind,
+    pub sender_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub parts: Vec<ChatContentPart>,
+    pub status: ChatMessageStatus,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl ChatMessage {
+    /// Extract a bounded single-line text preview from message parts for thread summaries and compaction.
+    pub fn preview_text(&self, max_chars: usize) -> Option<String> {
+        if max_chars == 0 {
+            return None;
+        }
+        let raw = self.parts.iter().find_map(|part| match part {
+            ChatContentPart::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+            ChatContentPart::ActionCard(card) if !card.title.trim().is_empty() => {
+                Some(card.title.trim())
+            }
+            ChatContentPart::RichEmbed(embed) if !embed.title.trim().is_empty() => {
+                Some(embed.title.trim())
+            }
+            ChatContentPart::DiffSummary { summary, .. } if !summary.trim().is_empty() => {
+                Some(summary.trim())
+            }
+            ChatContentPart::ToolCall { name, .. } if !name.trim().is_empty() => Some(name.trim()),
+            _ => None,
+        })?;
+        let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if single_line.is_empty() {
+            return None;
+        }
+        let count = single_line.chars().count();
+        if count <= max_chars {
+            Some(single_line)
+        } else {
+            let truncated: String = single_line
+                .chars()
+                .take(max_chars.saturating_sub(1))
+                .collect();
+            Some(format!("{truncated}…"))
+        }
+    }
+}
+
+/// Per-thread read cursor tracking the highest read message sequence.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatReadCursor {
+    pub thread_id: String,
+    #[serde(default)]
+    pub last_read_sequence: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Lifecycle status of a `PendingAction`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingActionStatus {
+    #[default]
+    Open,
+    Resolved,
+    Expired,
+    Superseded,
+    Cancelled,
+}
+
+impl PendingActionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Resolved => "resolved",
+            Self::Expired => "expired",
+            Self::Superseded => "superseded",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim() {
+            "resolved" => Self::Resolved,
+            "expired" => Self::Expired,
+            "superseded" => Self::Superseded,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Open,
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
+/// Actionable decision, permission prompt, proposal, or review gate awaiting resolution.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PendingAction {
+    pub id: String,
+    #[serde(default = "default_local_host")]
+    pub host_id: String,
+    pub kind: String,
+    pub status: PendingActionStatus,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_ref: Option<ResourceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
+    #[serde(default)]
+    pub source_trust: SourceTrust,
+    pub title: String,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_request_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<Value>,
+    /// Client-side transient indicator set when the owning remote host is offline.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_offline: bool,
+}
+
+/// Lifecycle state of an ACP session record.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpSessionState {
+    Starting,
+    Running,
+    WaitingPermission,
+    #[default]
+    Idle,
+    Interrupted,
+    Failed,
+    Closed,
+}
+
+impl AcpSessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::WaitingPermission => "waiting_permission",
+            Self::Idle => "idle",
+            Self::Interrupted => "interrupted",
+            Self::Failed => "failed",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim() {
+            "starting" => Self::Starting,
+            "running" => Self::Running,
+            "waiting_permission" => Self::WaitingPermission,
+            "interrupted" => Self::Interrupted,
+            "failed" => Self::Failed,
+            "closed" => Self::Closed,
+            _ => Self::Idle,
+        }
+    }
+
+    /// Returns `true` when the session occupies an active `max_agents` concurrency slot.
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Running | Self::WaitingPermission
+        )
+    }
+}
+
+/// Persistent ACP session metadata attached to a `ChatThread`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpSessionRecord {
+    pub id: String,
+    pub thread_id: String,
+    pub profile_id: String,
+    pub backend_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_id: Option<String>,
+    pub cwd: String,
+    pub state: AcpSessionState,
+    pub owner: ThreadOwner,
+    #[serde(default = "default_one_u64")]
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Portable `* Chief` state bundle for live Primary Host machine migration (`chief.export` / `chief.import`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ChiefExportBundle {
+    #[serde(default = "default_one_u32")]
+    pub format_version: u32,
+    pub exported_at: u64,
+    pub bot: Bot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<BotMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ChatThread>,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_cursor: Option<ChatReadCursor>,
+}

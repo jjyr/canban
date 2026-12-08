@@ -1,7 +1,9 @@
+pub mod bots;
 pub mod env;
 pub mod migrations;
 pub mod vault;
 use anyhow::{Context, Result};
+pub use bots::ResolvePendingActionOutcome;
 use canban_types::*;
 use rusqlite::{Connection, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -762,7 +764,8 @@ impl Db<'_> {
             ],
         )?;
 
-        // 5. Delete project-scoped secrets, cards and finally the project itself.
+        // 5. Delete project-scoped bots/threads, secrets, cards and finally the project itself.
+        bots::delete_project_bot_rows(self.conn, project_id)?;
         env::delete_scope(self.conn, env::SCOPE_PROJECT, project_id)?;
         self.conn
             .execute("DELETE FROM cards WHERE project_id=?1", [project_id])?;
@@ -1025,6 +1028,10 @@ impl Db<'_> {
             inbox_entries: self.list_inbox_entries()?,
             global_env,
             scoped_env,
+            bots: self.list_bots()?,
+            chat_threads: self.list_chat_thread_summaries(200)?,
+            pending_actions: self.list_pending_actions(Some(PendingActionStatus::Open), 200)?,
+            acp_sessions: self.list_acp_sessions(200)?,
             ..Default::default()
         })
     }

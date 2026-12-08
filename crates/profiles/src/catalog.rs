@@ -6,6 +6,7 @@
 //! `devin`, `cline`, `grok`, `hermes`, `kilo`, `qodercli`, `letta`, `mastracode`,
 //! `maki`, `muse`), plus helper construction for dynamic Herdr templates.
 
+use crate::acp::AcpBackendKind;
 use canban_types::{ExitAction, ORCHESTRATOR_MODEL_ID, Profile, is_orchestrator_model_id};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -410,6 +411,8 @@ pub struct CatalogEntry {
     pub default_models: Vec<ModelOption>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub supports_orchestrator: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_backend: Option<AcpBackendKind>,
 }
 
 impl CatalogEntry {
@@ -533,6 +536,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
                 ("gpt-5.3-codex", "GPT-5.3 Codex"),
             ]),
             supports_orchestrator: false,
+            acp_backend: Some(AcpBackendKind::Codex),
         },
         CatalogEntry {
             id: "claude".into(),
@@ -575,6 +579,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
                 },
             ],
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "agy".into(),
@@ -616,6 +621,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: s(&["low", "medium", "high", "xhigh", "max"]),
             default_models: agy_default_models(),
             supports_orchestrator: true,
+            acp_backend: Some(AcpBackendKind::Agy),
         },
         CatalogEntry {
             id: "gemini".into(),
@@ -650,6 +656,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
                 ("gemini-2.5-flash", "Gemini 2.5 Flash"),
             ]),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "opencode".into(),
@@ -671,6 +678,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: s(&["low", "medium", "high", "max"]),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "cursor".into(),
@@ -686,6 +694,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "pi".into(),
@@ -701,6 +710,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: s(&["low", "medium", "high", "xhigh"]),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: Some(AcpBackendKind::Pi),
         },
         CatalogEntry {
             id: "omp".into(),
@@ -716,6 +726,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "copilot".into(),
@@ -731,6 +742,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "droid".into(),
@@ -746,6 +758,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "amp".into(),
@@ -761,6 +774,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "kimi".into(),
@@ -776,6 +790,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "kiro".into(),
@@ -791,6 +806,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "qwen".into(),
@@ -806,6 +822,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "devin".into(),
@@ -821,6 +838,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "cline".into(),
@@ -836,6 +854,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "grok".into(),
@@ -851,6 +870,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "hermes".into(),
@@ -866,6 +886,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "kilo".into(),
@@ -881,6 +902,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "qodercli".into(),
@@ -896,6 +918,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "letta".into(),
@@ -911,6 +934,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "mastracode".into(),
@@ -926,6 +950,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "maki".into(),
@@ -941,6 +966,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
         CatalogEntry {
             id: "muse".into(),
@@ -956,6 +982,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             supported_efforts: Vec::new(),
             default_models: Vec::new(),
             supports_orchestrator: false,
+            acp_backend: None,
         },
     ]
 }

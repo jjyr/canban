@@ -1,4 +1,9 @@
 //! Resolve editable presets and prepare provider-adapted process launches.
+pub mod acp;
+pub use acp::{
+    AcpBackendKind, AcpProfileConfig, acp_args_for_backend, acp_backend_for_catalog_id,
+    acp_backend_for_profile, acp_binary_for_backend, resolve_acp_profile_config,
+};
 #[cfg(feature = "local-exec")]
 mod adapters;
 #[cfg(feature = "local-exec")]

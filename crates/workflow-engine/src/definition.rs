@@ -327,6 +327,70 @@ pub fn validate_definition(
                 );
                 targets.extend([then.as_str(), otherwise.as_str()]);
             }
+            WorkflowStep::BotPost { bot, message, .. } => {
+                ensure!(
+                    !bot.trim().is_empty(),
+                    "BotPost needs a `bot` target at {id}"
+                );
+                ensure!(
+                    !message.trim().is_empty(),
+                    "BotPost needs a `message` at {id}"
+                );
+            }
+            WorkflowStep::BotAsk {
+                bot,
+                title,
+                message,
+                options,
+                timeout_seconds,
+                on_timeout,
+                default_choice,
+                ..
+            } => {
+                ensure!(
+                    !bot.trim().is_empty(),
+                    "BotAsk needs a `bot` target at {id}"
+                );
+                ensure!(!title.trim().is_empty(), "BotAsk needs a `title` at {id}");
+                ensure!(
+                    !message.trim().is_empty(),
+                    "BotAsk needs a `message` at {id}"
+                );
+                ensure!(
+                    !options.is_empty(),
+                    "BotAsk needs at least one option at {id}"
+                );
+                let mut opt_ids = BTreeSet::new();
+                for opt in options {
+                    ensure!(
+                        !opt.id.trim().is_empty() && !opt.label.trim().is_empty(),
+                        "BotAsk option id and label must be non-empty at {id}"
+                    );
+                    ensure!(
+                        opt_ids.insert(opt.id.as_str()),
+                        "Duplicate BotAsk option id `{}` at {id}",
+                        opt.id
+                    );
+                }
+                if let Some(secs) = timeout_seconds {
+                    ensure!(
+                        (1..=604_800).contains(secs),
+                        "timeout_seconds must be between 1 and 604800 at {id}"
+                    );
+                }
+                if let Some(to) = on_timeout {
+                    ensure!(
+                        flow.steps.contains_key(to),
+                        "Unknown on_timeout target {to} at {id}"
+                    );
+                }
+                if let Some(choice) = default_choice {
+                    ensure!(
+                        opt_ids.contains(choice.as_str()),
+                        "default_choice `{choice}` must match one of the BotAsk options at {id}"
+                    );
+                }
+            }
             _ => {}
         }
         for to in targets {
@@ -385,7 +449,12 @@ pub fn compile_rule_selector(
     {
         selector.origin = Some("local".into());
     }
-    if (rule.is_github_event() || rule.cardless)
+    if let Some(bot) = selector.bot.as_deref() {
+        let trimmed = bot.trim();
+        selector.bot = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if !rule.is_bot_message_event()
+        && (rule.is_github_event() || rule.cardless)
         && selector
             .repository
             .as_deref()
@@ -412,15 +481,27 @@ pub fn matches(selector: &EventSelector, event: &Event) -> bool {
             .as_str()
             .is_some_and(|r| r.eq_ignore_ascii_case(v))
     });
+    let bot_matches = selector.bot.as_deref().is_none_or(|v| {
+        data["bot"]
+            .as_str()
+            .or_else(|| data["bot_slug"].as_str())
+            .or_else(|| data["bot_id"].as_str())
+            .is_some_and(|b| b.eq_ignore_ascii_case(v))
+    });
     let project_mismatch = selector.project_id.as_deref().is_some_and(|v| {
         let direct_or_related = v == event.project_id
             || data["related_cards"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|r| r["project_id"] == v));
         let unbound_repo_match = event.project_id.is_empty() && !has_related_cards && repo_matches;
-        !direct_or_related && !unbound_repo_match
+        let unbound_bot_match = event.project_id.is_empty()
+            && !has_related_cards
+            && selector.bot.is_some()
+            && bot_matches;
+        !direct_or_related && !unbound_repo_match && !unbound_bot_match
     });
     if project_mismatch
+        || !bot_matches
         || selector.actor.as_deref().is_some_and(|v| v != event.actor)
         || (selector.repository.is_some() && !repo_matches)
         || selector

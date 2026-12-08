@@ -19,6 +19,7 @@ serde_json.workspace = true
 sha2.workspace = true
 rusqlite.workspace = true
 canban-exec.workspace = true
+canban-bots.workspace = true
 canban-types.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true

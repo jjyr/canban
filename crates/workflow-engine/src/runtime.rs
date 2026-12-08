@@ -1011,6 +1011,50 @@ fn drive_at<Q: QueueHandler>(
                 run.inputs["pending_next"] = json!(to);
                 run.state = "waiting_capacity".into();
             }
+            WorkflowStep::BotPost {
+                bot,
+                message,
+                title,
+                embed,
+                next: to,
+            } => {
+                queue_bot_post(
+                    run,
+                    &key,
+                    &bot,
+                    &message,
+                    title.as_deref(),
+                    embed.as_ref(),
+                    now_ms,
+                );
+                record_at(db, run, "workflow.bot_post", &message, now_ms)?;
+                next_at(run, to, now_ms);
+            }
+            WorkflowStep::BotAsk {
+                bot,
+                title,
+                message,
+                options,
+                timeout_seconds,
+                on_timeout,
+                default_choice,
+                next: to,
+            } => {
+                enter_bot_ask(
+                    run,
+                    &key,
+                    &bot,
+                    &title,
+                    &message,
+                    &options,
+                    timeout_seconds,
+                    on_timeout.as_deref(),
+                    default_choice.as_deref(),
+                    to.as_deref(),
+                    now_ms,
+                );
+                record_at(db, run, "workflow.waiting_bot_ask", &title, now_ms)?;
+            }
             WorkflowStep::Complete => {
                 run.history
                     .push(json!({"step":key,"visit":run.visit,"event":"completed","at":now_ms}));
@@ -2350,6 +2394,50 @@ pub fn drive_cardless_at(db: Db<'_>, run: &mut WorkflowRun, now_ms: u64) -> Resu
                 record_at(db, run, "workflow.notified", &message, now_ms)?;
                 next_at(run, to, now_ms);
             }
+            WorkflowStep::BotPost {
+                bot,
+                message,
+                title,
+                embed,
+                next: to,
+            } => {
+                queue_bot_post(
+                    run,
+                    &key,
+                    &bot,
+                    &message,
+                    title.as_deref(),
+                    embed.as_ref(),
+                    now_ms,
+                );
+                record_at(db, run, "workflow.bot_post", &message, now_ms)?;
+                next_at(run, to, now_ms);
+            }
+            WorkflowStep::BotAsk {
+                bot,
+                title,
+                message,
+                options,
+                timeout_seconds,
+                on_timeout,
+                default_choice,
+                next: to,
+            } => {
+                enter_bot_ask(
+                    run,
+                    &key,
+                    &bot,
+                    &title,
+                    &message,
+                    &options,
+                    timeout_seconds,
+                    on_timeout.as_deref(),
+                    default_choice.as_deref(),
+                    to.as_deref(),
+                    now_ms,
+                );
+                record_at(db, run, "workflow.waiting_bot_ask", &title, now_ms)?;
+            }
             WorkflowStep::Complete => {
                 run.history
                     .push(json!({"step":key,"visit":run.visit,"event":"completed","at":now_ms}));
@@ -2380,6 +2468,271 @@ pub fn drive_cardless_at(db: Db<'_>, run: &mut WorkflowRun, now_ms: u64) -> Resu
     db.save(run)?;
     if run.state == "completed" {
         record_at(db, run, "workflow.completed", "Workflow completed", now_ms)?;
+    }
+    Ok(())
+}
+
+fn queue_bot_post(
+    run: &mut WorkflowRun,
+    step_id: &str,
+    bot: &str,
+    message: &str,
+    title: Option<&str>,
+    embed: Option<&Value>,
+    now_ms: u64,
+) {
+    let entry = json!({
+        "step": step_id,
+        "visit": run.visit,
+        "bot": bot,
+        "title": title,
+        "message": message,
+        "embed": embed,
+        "created_at": now_ms,
+    });
+    if !run.inputs["pending_bot_posts"].is_array() {
+        run.inputs["pending_bot_posts"] = json!([]);
+    }
+    if let Some(arr) = run.inputs["pending_bot_posts"].as_array_mut() {
+        arr.push(entry);
+    }
+    run.outputs.insert(
+        step_id.to_owned(),
+        json!({
+            "bot": bot,
+            "title": title,
+            "message": message,
+            "embed": embed,
+            "posted_at": now_ms,
+        }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_bot_ask(
+    run: &mut WorkflowRun,
+    step_id: &str,
+    bot: &str,
+    title: &str,
+    message: &str,
+    options: &[BotAskOption],
+    timeout_seconds: Option<u64>,
+    on_timeout: Option<&str>,
+    default_choice: Option<&str>,
+    next: Option<&str>,
+    now_ms: u64,
+) {
+    let expires_at = timeout_seconds.map(|s| now_ms.saturating_add(s.saturating_mul(1000)));
+    run.inputs["pending_next"] = json!(next);
+    run.inputs["pending_bot_ask"] = json!({
+        "step": step_id,
+        "visit": run.visit,
+        "bot": bot,
+        "title": title,
+        "message": message,
+        "options": options,
+        "timeout_seconds": timeout_seconds,
+        "expires_at": expires_at,
+        "on_timeout": on_timeout,
+        "default_choice": default_choice,
+        "created_at": now_ms,
+    });
+    run.state = "waiting_bot_ask".into();
+}
+
+/// Resolves an active `waiting_bot_ask` run with `choice`, populates `/outputs/<step_id>/choice`,
+/// and resumes `next` (automatically driving forward for cardless runs).
+pub fn resolve_bot_ask(db: Db<'_>, run: &mut WorkflowRun, choice: &str) -> Result<()> {
+    resolve_bot_ask_at(db, run, choice, now())
+}
+
+/// Pure clock-injected variant of [`resolve_bot_ask`].
+pub fn resolve_bot_ask_at(
+    db: Db<'_>,
+    run: &mut WorkflowRun,
+    choice: &str,
+    now_ms: u64,
+) -> Result<()> {
+    ensure!(
+        run.state == "waiting_bot_ask",
+        "Workflow run {} is not waiting for bot.ask (state={})",
+        run.id,
+        run.state
+    );
+    let key = run
+        .step
+        .clone()
+        .context("Workflow run is missing active step for bot.ask")?;
+    let (options, next) = match run.definition.steps.get(&key) {
+        Some(WorkflowStep::BotAsk { options, next, .. }) => (options.clone(), next.clone()),
+        _ => bail!("Active step `{key}` is not a bot.ask step"),
+    };
+    let trimmed = choice.trim();
+    ensure!(
+        !trimmed.is_empty() && options.iter().any(|o| o.id == trimmed),
+        "Invalid bot.ask choice `{choice}` for step `{key}`"
+    );
+    run.outputs.insert(
+        key.clone(),
+        json!({
+            "choice": trimmed,
+            "timed_out": false,
+            "resolved_at": now_ms,
+        }),
+    );
+    if let Some(obj) = run.inputs.as_object_mut() {
+        obj.remove("pending_bot_ask");
+    }
+    record_at(
+        db,
+        run,
+        "workflow.bot_ask_resolved",
+        &format!("BotAsk `{key}` answered with `{trimmed}`"),
+        now_ms,
+    )?;
+    next_at(run, next, now_ms);
+    if run.is_cardless() {
+        drive_cardless_at(db, run, now_ms)?;
+    } else {
+        db.save(run)?;
+    }
+    Ok(())
+}
+
+/// Resolves a card-bound `waiting_bot_ask` run and immediately drives the card workflow forward.
+pub fn resolve_bot_ask_card_at<Q: QueueHandler>(
+    db: Db<'_>,
+    config: &Config,
+    card: &mut Card,
+    run: &mut WorkflowRun,
+    choice: &str,
+    queue: &mut Q,
+    now_ms: u64,
+) -> Result<()> {
+    ensure!(
+        run.card_id.as_deref() == Some(card.id.as_str()),
+        "resolve_bot_ask_card_at requires a WorkflowRun bound to card {}",
+        card.id
+    );
+    resolve_bot_ask_at(db, run, choice, now_ms)?;
+    if run.state == "running" {
+        drive_at(db, config, card, run, queue, now_ms)?;
+    }
+    Ok(())
+}
+
+/// Handles timeout expiration for an active `waiting_bot_ask` run:
+/// 1. If `default_choice` is set, populates `/outputs/<step_id>/choice` and resumes `next`.
+/// 2. Else if `on_timeout` is set, jumps to `on_timeout`.
+/// 3. Else fails the run cleanly.
+pub fn timeout_bot_ask(db: Db<'_>, run: &mut WorkflowRun) -> Result<()> {
+    timeout_bot_ask_at(db, run, now())
+}
+
+/// Pure clock-injected variant of [`timeout_bot_ask`].
+pub fn timeout_bot_ask_at(db: Db<'_>, run: &mut WorkflowRun, now_ms: u64) -> Result<()> {
+    ensure!(
+        run.state == "waiting_bot_ask",
+        "Workflow run {} is not waiting for bot.ask (state={})",
+        run.id,
+        run.state
+    );
+    let key = run
+        .step
+        .clone()
+        .context("Workflow run is missing active step for bot.ask")?;
+    let (default_choice, on_timeout, next) = match run.definition.steps.get(&key) {
+        Some(WorkflowStep::BotAsk {
+            default_choice,
+            on_timeout,
+            next,
+            ..
+        }) => (default_choice.clone(), on_timeout.clone(), next.clone()),
+        _ => bail!("Active step `{key}` is not a bot.ask step"),
+    };
+    if let Some(obj) = run.inputs.as_object_mut() {
+        obj.remove("pending_bot_ask");
+    }
+    if let Some(choice) = default_choice {
+        run.outputs.insert(
+            key.clone(),
+            json!({
+                "choice": choice,
+                "timed_out": true,
+                "resolved_at": now_ms,
+            }),
+        );
+        record_at(
+            db,
+            run,
+            "workflow.bot_ask_timed_out",
+            &format!("BotAsk `{key}` timed out; using default choice `{choice}`"),
+            now_ms,
+        )?;
+        next_at(run, next, now_ms);
+        if run.is_cardless() {
+            drive_cardless_at(db, run, now_ms)?;
+        } else {
+            db.save(run)?;
+        }
+    } else if let Some(timeout_step) = on_timeout {
+        run.outputs.insert(
+            key.clone(),
+            json!({
+                "choice": Value::Null,
+                "timed_out": true,
+                "resolved_at": now_ms,
+            }),
+        );
+        record_at(
+            db,
+            run,
+            "workflow.bot_ask_timed_out",
+            &format!("BotAsk `{key}` timed out; jumping to `{timeout_step}`"),
+            now_ms,
+        )?;
+        next_at(run, Some(timeout_step), now_ms);
+        if run.is_cardless() {
+            drive_cardless_at(db, run, now_ms)?;
+        } else {
+            db.save(run)?;
+        }
+    } else {
+        run.outputs.insert(
+            key.clone(),
+            json!({
+                "choice": Value::Null,
+                "timed_out": true,
+                "resolved_at": now_ms,
+            }),
+        );
+        let err = format!("BotAsk step `{key}` timed out");
+        run.state = "failed".into();
+        run.error = Some(err.clone());
+        run.updated_at = now_ms;
+        db.save(run)?;
+        record_at(db, run, "workflow.failed", &err, now_ms)?;
+    }
+    Ok(())
+}
+
+/// Handles timeout expiration for a card-bound `waiting_bot_ask` run and drives forward if resumed.
+pub fn timeout_bot_ask_card_at<Q: QueueHandler>(
+    db: Db<'_>,
+    config: &Config,
+    card: &mut Card,
+    run: &mut WorkflowRun,
+    queue: &mut Q,
+    now_ms: u64,
+) -> Result<()> {
+    ensure!(
+        run.card_id.as_deref() == Some(card.id.as_str()),
+        "timeout_bot_ask_card_at requires a WorkflowRun bound to card {}",
+        card.id
+    );
+    timeout_bot_ask_at(db, run, now_ms)?;
+    if run.state == "running" {
+        drive_at(db, config, card, run, queue, now_ms)?;
     }
     Ok(())
 }

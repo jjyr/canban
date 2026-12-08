@@ -94,6 +94,8 @@ fn step_badge_label(id: &str, step: &WorkflowStep) -> String {
                 "Plan-ahead limit".into()
             }
         }
+        WorkflowStep::BotPost { bot, .. } => format!("Bot post · @{bot}"),
+        WorkflowStep::BotAsk { bot, .. } => format!("Bot ask · @{bot}"),
         WorkflowStep::Complete => "Done".into(),
     }
 }

@@ -1,0 +1,448 @@
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc};
+
+use anyhow::{Context, Result, bail};
+use canban_exec::{CommandRunner, CommandSpec, HERDR_TERMINAL_SCOPE_ENV_KEYS};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, ChildStdin, ChildStdout},
+    sync::Mutex,
+    task::JoinHandle,
+};
+
+use crate::{
+    protocol::{
+        AcpEvent, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpMcpServerConfig,
+        AcpMcpServerEnv, AcpPermissionResponse, AcpSessionCancelParams, AcpSessionLoadParams,
+        AcpSessionLoadResult, AcpSessionNewParams, AcpSessionNewResult, AcpSessionPromptParams,
+        AcpSessionPromptResult,
+    },
+    stdio::AcpStdioClient,
+    transport::{AgentTransport, BoxFuture, StructuredSession},
+};
+
+/// Environment variables stripped from every ACP agent subprocess environment so untrusted
+/// agent shell commands cannot discover `app.sock` or steal scoped MCP credentials.
+pub const STRIPPED_ACP_ENV_KEYS: [&str; 5] = [
+    "CANBAN_HOME",
+    "CANBAN_ENDPOINT",
+    "CANBAN_CLI",
+    "CANBAN_MCP_TOKEN",
+    "CANBAN_MCP_ENDPOINT",
+];
+
+const STDERR_BUFFER_LIMIT: usize = 16 * 1024;
+
+/// Supported Phase 1 ACP agent backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpBackendKind {
+    Agy,
+    Codex,
+    Pi,
+}
+
+impl AcpBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub fn default_program(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Codex => "codex-acp",
+            Self::Pi => "pi-acp",
+        }
+    }
+
+    pub fn default_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Agy => &["acp", "--stdio"],
+            Self::Codex => &[],
+            Self::Pi => &[],
+        }
+    }
+
+    /// Returns `true` when this backend supports `_meta.antigravity.systemPrompt.append`.
+    pub fn supports_system_prompt_meta(self) -> bool {
+        matches!(self, Self::Agy)
+    }
+
+    /// Builds the optional `_meta` payload for ACP `session/new` and `session/load`.
+    pub fn build_session_meta(self, system_prompt_append: Option<&str>) -> Option<Value> {
+        let prompt = system_prompt_append?.trim();
+        if prompt.is_empty() || !self.supports_system_prompt_meta() {
+            return None;
+        }
+        Some(json!({
+            "antigravity": {
+                "systemPrompt": {
+                    "append": prompt,
+                }
+            }
+        }))
+    }
+}
+
+/// Configuration for injecting the built-in `canban mcp` stdio bridge into ACP `mcpServers`.
+///
+/// `CANBAN_MCP_TOKEN` and `CANBAN_MCP_ENDPOINT` are placed ONLY inside `mcpServers[].env`,
+/// never in the ACP agent subprocess environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpBridgeConfig {
+    pub canban_bin: String,
+    pub mcp_token: String,
+    pub mcp_endpoint: String,
+    pub server_name: String,
+}
+
+impl McpBridgeConfig {
+    pub fn new(
+        canban_bin: impl Into<String>,
+        mcp_token: impl Into<String>,
+        mcp_endpoint: impl Into<String>,
+    ) -> Self {
+        Self {
+            canban_bin: canban_bin.into(),
+            mcp_token: mcp_token.into(),
+            mcp_endpoint: mcp_endpoint.into(),
+            server_name: "canban".to_owned(),
+        }
+    }
+
+    pub fn to_acp_mcp_server(&self) -> AcpMcpServerConfig {
+        AcpMcpServerConfig {
+            name: self.server_name.clone(),
+            command: self.canban_bin.clone(),
+            args: vec!["mcp".to_owned()],
+            env: vec![
+                AcpMcpServerEnv {
+                    name: "CANBAN_MCP_TOKEN".to_owned(),
+                    value: self.mcp_token.clone(),
+                },
+                AcpMcpServerEnv {
+                    name: "CANBAN_MCP_ENDPOINT".to_owned(),
+                    value: self.mcp_endpoint.clone(),
+                },
+            ],
+        }
+    }
+}
+
+/// Launch specification for an ACP agent session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpLaunchConfig {
+    pub backend: AcpBackendKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_override: Option<String>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub extra_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_bridge: Option<McpBridgeConfig>,
+    #[serde(default)]
+    pub extra_mcp_servers: Vec<AcpMcpServerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_append: Option<String>,
+}
+
+impl AcpLaunchConfig {
+    pub fn new(backend: AcpBackendKind, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            backend,
+            program_override: None,
+            extra_args: Vec::new(),
+            cwd: cwd.into(),
+            extra_env: BTreeMap::new(),
+            mcp_bridge: None,
+            extra_mcp_servers: Vec::new(),
+            system_prompt_append: None,
+        }
+    }
+
+    pub fn program(&self) -> &str {
+        self.program_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.backend.default_program())
+    }
+
+    /// Builds the sanitized [`CommandSpec`] for spawning the ACP backend subprocess.
+    ///
+    /// Guarantees that `CANBAN_HOME`, `CANBAN_ENDPOINT`, `CANBAN_CLI`, `CANBAN_MCP_TOKEN`,
+    /// `CANBAN_MCP_ENDPOINT`, and Herdr terminal scope keys are stripped from the subprocess env.
+    pub fn to_command_spec(&self) -> CommandSpec {
+        let mut spec = CommandSpec::new(self.program())
+            .args(self.backend.default_args().iter().copied())
+            .args(self.extra_args.iter().cloned())
+            .cwd(self.cwd.clone());
+
+        for key in STRIPPED_ACP_ENV_KEYS
+            .iter()
+            .chain(HERDR_TERMINAL_SCOPE_ENV_KEYS.iter())
+        {
+            spec = spec.env_remove(*key);
+        }
+
+        for (key, value) in &self.extra_env {
+            if is_stripped_acp_env_key(key) {
+                continue;
+            }
+            spec = spec.env(key.clone(), value.clone());
+        }
+
+        spec
+    }
+
+    /// Builds the `mcpServers` list passed to ACP `session/new` and `session/load`.
+    pub fn mcp_servers(&self) -> Vec<AcpMcpServerConfig> {
+        let mut servers = Vec::with_capacity(
+            self.extra_mcp_servers.len() + usize::from(self.mcp_bridge.is_some()),
+        );
+        if let Some(bridge) = &self.mcp_bridge {
+            servers.push(bridge.to_acp_mcp_server());
+        }
+        servers.extend(self.extra_mcp_servers.iter().cloned());
+        servers
+    }
+
+    /// Builds `session/new` parameters including `mcpServers` and backend-appropriate `_meta`.
+    pub fn session_new_params(&self) -> AcpSessionNewParams {
+        AcpSessionNewParams {
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            mcp_servers: self.mcp_servers(),
+            meta: self
+                .backend
+                .build_session_meta(self.system_prompt_append.as_deref()),
+        }
+    }
+
+    /// Builds `session/load` parameters including `mcpServers` and backend-appropriate `_meta`.
+    pub fn session_load_params(&self, session_id: impl Into<String>) -> AcpSessionLoadParams {
+        AcpSessionLoadParams {
+            session_id: session_id.into(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            mcp_servers: self.mcp_servers(),
+            meta: self
+                .backend
+                .build_session_meta(self.system_prompt_append.as_deref()),
+        }
+    }
+}
+
+fn is_stripped_acp_env_key(key: &str) -> bool {
+    STRIPPED_ACP_ENV_KEYS.contains(&key) || HERDR_TERMINAL_SCOPE_ENV_KEYS.contains(&key)
+}
+
+/// Live ACP session backed by a spawned child process and [`AcpStdioClient`].
+pub struct SpawnedAcpSession {
+    client: AcpStdioClient<ChildStdout, ChildStdin>,
+    child: Mutex<Child>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for SpawnedAcpSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpawnedAcpSession")
+            .field("client", &self.client)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SpawnedAcpSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl SpawnedAcpSession {
+    pub fn client(&self) -> &AcpStdioClient<ChildStdout, ChildStdin> {
+        &self.client
+    }
+
+    /// Returns the bounded stderr bytes captured from the child process so far.
+    pub async fn stderr_snapshot(&self) -> String {
+        let buf = self.stderr_tail.lock().await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Terminates the underlying ACP child process.
+    pub async fn kill(&self) -> Result<()> {
+        let mut child = self.child.lock().await;
+        child
+            .kill()
+            .await
+            .context("failed to kill ACP child process")
+    }
+}
+
+impl StructuredSession for SpawnedAcpSession {
+    fn initialize(
+        &self,
+        params: AcpInitializeParams,
+    ) -> BoxFuture<'_, Result<AcpInitializeResult>> {
+        Box::pin(self.client.initialize(params))
+    }
+
+    fn session_new(
+        &self,
+        params: AcpSessionNewParams,
+    ) -> BoxFuture<'_, Result<AcpSessionNewResult>> {
+        Box::pin(self.client.session_new(params))
+    }
+
+    fn session_load(
+        &self,
+        params: AcpSessionLoadParams,
+    ) -> BoxFuture<'_, Result<AcpSessionLoadResult>> {
+        Box::pin(self.client.session_load(params))
+    }
+
+    fn session_prompt(
+        &self,
+        params: AcpSessionPromptParams,
+    ) -> BoxFuture<'_, Result<AcpSessionPromptResult>> {
+        Box::pin(self.client.session_prompt(params))
+    }
+
+    fn session_cancel(&self, params: AcpSessionCancelParams) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.client.session_cancel(params))
+    }
+
+    fn respond_permission(
+        &self,
+        request_id: AcpJsonRpcId,
+        response: AcpPermissionResponse,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.client.respond_permission(request_id, response))
+    }
+
+    fn next_event(&self) -> BoxFuture<'_, Option<AcpEvent>> {
+        Box::pin(self.client.next_event())
+    }
+}
+
+/// Process-based [`AgentTransport`] that resolves and launches ACP backends strictly via
+/// `canban-exec` (`CommandRunner` + `canban_exec::command_with_env`).
+#[derive(Clone)]
+pub struct AcpProcessTransport {
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl std::fmt::Debug for AcpProcessTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpProcessTransport")
+            .field("is_system", &self.runner.is_system())
+            .finish()
+    }
+}
+
+impl AcpProcessTransport {
+    pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
+        Self { runner }
+    }
+
+    /// Spawns the configured ACP backend subprocess and attaches an [`AcpStdioClient`].
+    pub fn spawn(&self, config: &AcpLaunchConfig) -> Result<SpawnedAcpSession> {
+        let spec = config.to_command_spec();
+        if !self.runner.is_system() {
+            bail!(
+                "cannot spawn OS ACP subprocess '{}' with non-system CommandRunner; \
+                 connect AcpStdioClient over duplex streams in simulation",
+                spec.program
+            );
+        }
+
+        let resolved = self
+            .runner
+            .find_executable_with_env(&spec.program, &spec.env_set)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| spec.program.clone());
+
+        let mut std_cmd = canban_exec::command_with_env(&resolved, &spec.env_set);
+        std_cmd.args(&spec.args);
+        if let Some(cwd) = &spec.cwd {
+            std_cmd.current_dir(cwd);
+        }
+        for key in &spec.env_remove {
+            std_cmd.env_remove(key);
+        }
+        canban_exec::strip_herdr_terminal_scope_env(&mut std_cmd);
+        std_cmd.envs(&spec.env_set);
+
+        let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+        tokio_cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = tokio_cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn ACP backend '{}'", spec.program))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .context("spawned ACP child missing piped stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("spawned ACP child missing piped stdout")?;
+        let stderr = child.stderr.take();
+
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let stderr_task = stderr.map(|mut err_pipe| {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = err_pipe.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut guard = tail.lock().await;
+                    guard.extend_from_slice(&buf[..n]);
+                    if guard.len() > STDERR_BUFFER_LIMIT {
+                        let excess = guard.len() - STDERR_BUFFER_LIMIT;
+                        guard.drain(..excess);
+                    }
+                }
+            })
+        });
+
+        let client = AcpStdioClient::new(stdout, stdin);
+        Ok(SpawnedAcpSession {
+            client,
+            child: Mutex::new(child),
+            stderr_tail,
+            stderr_task,
+        })
+    }
+}
+
+impl AgentTransport for AcpProcessTransport {
+    fn backend_name(&self) -> &str {
+        "acp-stdio"
+    }
+
+    fn connect(
+        &self,
+        config: &AcpLaunchConfig,
+    ) -> BoxFuture<'_, Result<Arc<dyn StructuredSession>>> {
+        let config = config.clone();
+        Box::pin(async move {
+            let session = self.spawn(&config)?;
+            Ok(Arc::new(session) as Arc<dyn StructuredSession>)
+        })
+    }
+}

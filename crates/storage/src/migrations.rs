@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 25;
+pub const CURRENT: u32 = 26;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -98,6 +98,11 @@ const STEPS: &[Migration] = &[
         version: 25,
         up: inbox_entries_up,
         down: inbox_entries_down,
+    },
+    Migration {
+        version: 26,
+        up: bots_chat_acp_up,
+        down: bots_chat_acp_down,
     },
 ];
 
@@ -428,6 +433,242 @@ fn inbox_entries_up(tx: &Transaction<'_>) -> Result<()> {
 
 fn inbox_entries_down(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("DROP TABLE IF EXISTS inbox_entries;")?;
+    Ok(())
+}
+
+fn bots_chat_acp_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bots (\
+            id TEXT PRIMARY KEY,\
+            slug TEXT UNIQUE NOT NULL,\
+            name TEXT NOT NULL,\
+            scope TEXT NOT NULL,\
+            scope_id TEXT,\
+            profile_id TEXT NOT NULL,\
+            role_instruction TEXT NOT NULL,\
+            enabled_toolsets_json TEXT NOT NULL,\
+            permission_policy_json TEXT NOT NULL,\
+            briefing_schedule_json TEXT,\
+            external_bindings_json TEXT NOT NULL DEFAULT '{}',\
+            enabled INTEGER NOT NULL DEFAULT 1,\
+            created_at INTEGER NOT NULL,\
+            updated_at INTEGER NOT NULL\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_bots_scope ON bots(scope, scope_id);\
+        CREATE TABLE IF NOT EXISTS bot_memories (\
+            bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,\
+            content TEXT NOT NULL,\
+            revision INTEGER NOT NULL DEFAULT 1,\
+            updated_at INTEGER NOT NULL\
+        );\
+        CREATE TABLE IF NOT EXISTS chat_threads (\
+            id TEXT PRIMARY KEY,\
+            owner_kind TEXT NOT NULL,\
+            owner_id TEXT NOT NULL,\
+            scope_id TEXT,\
+            bot_id TEXT,\
+            title TEXT NOT NULL,\
+            pinned INTEGER NOT NULL DEFAULT 0,\
+            last_message_at INTEGER NOT NULL,\
+            last_sequence INTEGER NOT NULL DEFAULT 0,\
+            archived INTEGER NOT NULL DEFAULT 0,\
+            created_at INTEGER NOT NULL,\
+            UNIQUE(owner_kind, owner_id)\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_chat_threads_recent \
+            ON chat_threads(archived, pinned DESC, last_message_at DESC, id ASC);\
+        CREATE TABLE IF NOT EXISTS chat_messages (\
+            id TEXT PRIMARY KEY,\
+            thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,\
+            sequence INTEGER NOT NULL,\
+            client_request_key TEXT,\
+            sender_kind TEXT NOT NULL,\
+            sender_id TEXT NOT NULL,\
+            profile_id TEXT,\
+            parts_json TEXT NOT NULL,\
+            status TEXT NOT NULL,\
+            created_at INTEGER NOT NULL,\
+            updated_at INTEGER NOT NULL,\
+            UNIQUE(thread_id, sequence)\
+        );\
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_req_key \
+            ON chat_messages(thread_id, client_request_key) \
+            WHERE client_request_key IS NOT NULL;\
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_thread_seq \
+            ON chat_messages(thread_id, sequence);\
+        CREATE TABLE IF NOT EXISTS chat_reads (\
+            thread_id TEXT PRIMARY KEY REFERENCES chat_threads(id) ON DELETE CASCADE,\
+            last_read_sequence INTEGER NOT NULL DEFAULT 0,\
+            updated_at INTEGER NOT NULL\
+        );\
+        CREATE TABLE IF NOT EXISTS pending_actions (\
+            id TEXT PRIMARY KEY,\
+            host_id TEXT NOT NULL DEFAULT 'local',\
+            kind TEXT NOT NULL,\
+            status TEXT NOT NULL,\
+            thread_id TEXT NOT NULL,\
+            message_id TEXT,\
+            bot_id TEXT,\
+            scope_id TEXT,\
+            resource_kind TEXT,\
+            resource_id TEXT,\
+            acp_session_id TEXT,\
+            source_trust TEXT NOT NULL,\
+            title TEXT NOT NULL,\
+            payload_json TEXT NOT NULL,\
+            expires_at INTEGER,\
+            created_at INTEGER NOT NULL,\
+            resolved_at INTEGER,\
+            resolved_by TEXT,\
+            resolution_request_key TEXT,\
+            resolution_json TEXT\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_pending_actions_status \
+            ON pending_actions(status, created_at DESC);\
+        CREATE INDEX IF NOT EXISTS idx_pending_actions_expires \
+            ON pending_actions(status, expires_at) \
+            WHERE expires_at IS NOT NULL;\
+        CREATE INDEX IF NOT EXISTS idx_pending_actions_thread \
+            ON pending_actions(thread_id, status);\
+        CREATE TABLE IF NOT EXISTS acp_sessions (\
+            id TEXT PRIMARY KEY,\
+            thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,\
+            profile_id TEXT NOT NULL,\
+            backend_kind TEXT NOT NULL,\
+            provider_session_id TEXT,\
+            cwd TEXT NOT NULL,\
+            state TEXT NOT NULL,\
+            owner_kind TEXT NOT NULL,\
+            owner_id TEXT NOT NULL,\
+            generation INTEGER NOT NULL DEFAULT 1,\
+            last_error TEXT,\
+            created_at INTEGER NOT NULL,\
+            updated_at INTEGER NOT NULL\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_acp_sessions_thread \
+            ON acp_sessions(thread_id, updated_at DESC);\
+        CREATE INDEX IF NOT EXISTS idx_acp_sessions_state \
+            ON acp_sessions(state);",
+    )?;
+
+    // Seed built-in `* Chief` bot, its memory, and its pinned thread.
+    let chief = canban_bots::Bot::default_chief(0);
+    insert_seeded_bot(tx, &chief, true)?;
+
+    // Seed default project Bots for existing non-archived projects ordered by id ASC.
+    let mut used_slugs = std::collections::BTreeSet::from([canban_bots::CHIEF_BOT_SLUG.to_owned()]);
+    let project_rows: Vec<(String, String, String)> = {
+        let mut q = tx.prepare("SELECT id, state, data FROM projects ORDER BY id ASC")?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    for (project_id, state, raw_data) in project_rows {
+        if state == "archived" {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(&raw_data).unwrap_or(Value::Null);
+        if parsed.get("archived_at").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let project_name = parsed
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&project_id)
+            .to_owned();
+        let created_at = parsed
+            .get("created_at")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let slug =
+            canban_bots::allocate_project_bot_slug(&project_name, &project_id, &mut used_slugs);
+        let bot_id = format!("bot:project:{project_id}");
+        let bot = canban_bots::Bot::default_project_bot(
+            bot_id,
+            slug,
+            project_id,
+            project_name,
+            created_at,
+        );
+        insert_seeded_bot(tx, &bot, false)?;
+    }
+
+    Ok(())
+}
+
+fn insert_seeded_bot(tx: &Transaction<'_>, bot: &canban_bots::Bot, pinned: bool) -> Result<()> {
+    let toolsets_json = serde_json::to_string(&bot.enabled_toolsets)?;
+    let policy_json = serde_json::to_string(&bot.permission_policy)?;
+    let briefing_json = bot
+        .briefing_schedule
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let external_json = serde_json::to_string(&bot.external_bindings)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO bots(\
+            id, slug, name, scope, scope_id, profile_id, role_instruction,\
+            enabled_toolsets_json, permission_policy_json, briefing_schedule_json,\
+            external_bindings_json, enabled, created_at, updated_at\
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            bot.id,
+            bot.slug,
+            bot.name,
+            bot.scope.as_str(),
+            bot.scope_id,
+            bot.profile_id,
+            bot.role_instruction,
+            toolsets_json,
+            policy_json,
+            briefing_json,
+            external_json,
+            i64::from(bot.enabled),
+            bot.created_at as i64,
+            bot.updated_at as i64,
+        ],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO bot_memories(bot_id, content, revision, updated_at) \
+         VALUES(?1, '', 1, ?2)",
+        params![bot.id, bot.created_at as i64],
+    )?;
+    let thread_id = canban_bots::bot_thread_id(&bot.id);
+    tx.execute(
+        "INSERT OR IGNORE INTO chat_threads(\
+            id, owner_kind, owner_id, scope_id, bot_id, title, pinned,\
+            last_message_at, last_sequence, archived, created_at\
+         ) VALUES(?1, 'bot', ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8)",
+        params![
+            thread_id,
+            bot.id,
+            bot.scope_id,
+            bot.id,
+            bot.name,
+            i64::from(pinned),
+            bot.created_at as i64,
+            bot.created_at as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+fn bots_chat_acp_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS acp_sessions;\
+         DROP TABLE IF EXISTS pending_actions;\
+         DROP TABLE IF EXISTS chat_reads;\
+         DROP TABLE IF EXISTS chat_messages;\
+         DROP TABLE IF EXISTS chat_threads;\
+         DROP TABLE IF EXISTS bot_memories;\
+         DROP TABLE IF EXISTS bots;",
+    )?;
     Ok(())
 }
 

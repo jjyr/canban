@@ -1,0 +1,26 @@
+//! Agent Client Protocol (ACP) JSON-RPC 2.0 stdio client, transport traits, and backend launchers.
+//!
+//! [`AcpStdioClient`] is generic over `AsyncRead` and `AsyncWrite` so production subprocesses
+//! and deterministic simulation (`tokio::io::duplex`) execute the exact same wire framing,
+//! partial-line buffering, request/response correlation, and interleaved event routing.
+
+pub mod launch;
+pub mod protocol;
+pub mod stdio;
+pub mod transport;
+
+pub use launch::{
+    AcpBackendKind, AcpLaunchConfig, AcpProcessTransport, McpBridgeConfig, STRIPPED_ACP_ENV_KEYS,
+    SpawnedAcpSession,
+};
+pub use protocol::{
+    ACP_PROTOCOL_VERSION, AcpClientCapabilities, AcpContentBlock, AcpEvent, AcpImplementationInfo,
+    AcpInitializeParams, AcpInitializeResult, AcpJsonRpcError, AcpJsonRpcId, AcpMcpServerConfig,
+    AcpMcpServerEnv, AcpPermissionOption, AcpPermissionOutcome, AcpPermissionRequest,
+    AcpPermissionRequestParams, AcpPermissionResponse, AcpSessionCancelParams,
+    AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams, AcpSessionNewResult,
+    AcpSessionPromptParams, AcpSessionPromptResult, AcpSessionUpdateParams, AcpStopReason,
+    JSONRPC_VERSION, PermissionResponder,
+};
+pub use stdio::AcpStdioClient;
+pub use transport::{AgentTransport, BoxFuture, StructuredSession};

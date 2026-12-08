@@ -7,7 +7,7 @@ use crate::source::Document;
 use anyhow::{Result, ensure};
 
 pub const BASELINE: u32 = 1;
-pub const CURRENT: u32 = 13;
+pub const CURRENT: u32 = 14;
 
 pub struct Migration {
     pub version: u32,
@@ -62,6 +62,10 @@ const STEPS: &[Migration] = &[
     Migration {
         version: 13,
         up: v13_agent_default_and_override,
+    },
+    Migration {
+        version: 14,
+        up: v14_bot_steps_and_triggers,
     },
 ];
 
@@ -374,6 +378,57 @@ fn v13_agent_default_and_override(doc: &mut Document) -> Result<()> {
             step.with
                 .entry("default_agent".to_owned())
                 .or_insert_with(|| serde_json::json!(prof));
+        }
+    }
+    Ok(())
+}
+
+/// Schema 14: Bot-native workflow steps (`uses: bot.post`, `uses: bot.ask`), `event: bot.message`
+/// triggers with `match.bot`, and optional `bot` delivery targets on scheduled rules.
+/// Normalizes whitespace on bot slugs and drops blank optional string fields.
+fn v14_bot_steps_and_triggers(doc: &mut Document) -> Result<()> {
+    for rule in doc.on.values_mut() {
+        if let Some(bot) = rule.selector.bot.as_deref() {
+            let trimmed = bot.trim();
+            if trimmed.is_empty() {
+                rule.selector.bot = None;
+            } else if trimmed != bot {
+                rule.selector.bot = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(bot) = rule.bot.as_deref() {
+            let trimmed = bot.trim();
+            if trimmed.is_empty() {
+                rule.bot = None;
+            } else if trimmed != bot {
+                rule.bot = Some(trimmed.to_owned());
+            }
+        }
+    }
+    for step in &mut doc.steps {
+        if matches!(step.kind(), "bot.post" | "bot.ask") {
+            if let Some(raw) = step.with.get("bot").and_then(|v| v.as_str()) {
+                let trimmed = raw.trim();
+                if trimmed != raw {
+                    step.with
+                        .insert("bot".to_owned(), serde_json::json!(trimmed));
+                }
+            }
+            for optional_key in ["title", "on_timeout", "default_choice"] {
+                if step
+                    .with
+                    .get(optional_key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.trim().is_empty())
+                {
+                    step.with.remove(optional_key);
+                }
+            }
+            if let Some(on_timeout) = &step.on_timeout
+                && on_timeout.trim().is_empty()
+            {
+                step.on_timeout = None;
+            }
         }
     }
     Ok(())
