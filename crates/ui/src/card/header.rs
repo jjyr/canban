@@ -109,7 +109,7 @@ fn close(ui: Ui) {
     ui.close_card();
 }
 fn terminal_button(ui: Ui) -> View {
-    let selected = computed(move || ui.page.get() == "card" && ui.card_terminal_open.get());
+    let selected = computed(move || ui.page.get() == "card" && ui.files.sidebar_open.get());
     let has_live = computed(move || {
         let cid = ui.card_id();
         !cid.is_empty() && !crate::terminals::card_live_entries_for_ui(ui, &cid).is_empty()
@@ -184,7 +184,7 @@ fn terminal_button(ui: Ui) -> View {
                     ui.pending.get()
                         || ui.current_card().is_none_or(|c| {
                             c.archived_at.is_some()
-                                && !ui.card_terminal_open.get()
+                                && !ui.files.sidebar_open.get()
                                 && !has_live.get()
                         })
                 })
@@ -447,9 +447,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let is_review = computed(move || ui.page.get() == "review");
     let show_back = computed(move || {
         ui.page.get() == "card"
-            && (ui.narrow.get() || ui.card_standalone.get() || ui.card_terminal_open.get())
+            && (ui.narrow.get() || ui.card_standalone.get() || ui.files.sidebar_open.get())
     });
-    let show_expand = computed(move || !is_review.get() && !ui.card_terminal_open.get());
+    let show_expand = computed(move || !is_review.get() && !ui.files.sidebar_open.get());
 
     let top_model = computed(move || {
         let c = ui.current_card()?;

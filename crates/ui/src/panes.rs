@@ -151,7 +151,7 @@ pub(crate) fn close(ui: Ui) {
         right.terminal_selection.set(String::new());
         right.terminal_tabs.set(Vec::new());
         right.card_terminal_open.set(false);
-        right.navigate("board");
+        right.navigate("chats");
     }
     panes.open.set(false);
     panes.active.set(Side::Left);

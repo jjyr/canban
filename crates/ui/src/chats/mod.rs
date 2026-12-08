@@ -1,0 +1,10 @@
+//! Desktop Chats home (`* Chief`, Project & Specialist Bots, streaming ACP feed,
+//! inline ActionCards, Bot Settings & Memory drawer, and Chief split-brain resolution).
+pub mod state;
+mod view;
+
+pub use state::{
+    ChiefFilter, DrawerTab, State, init, needs_you_count, open_chief, open_thread, resolve_action,
+    send_message,
+};
+pub use view::{chrome_bar, screen};

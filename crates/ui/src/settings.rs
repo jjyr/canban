@@ -1081,9 +1081,12 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                         SectionId::Environment => {
                                             global_env_section(ui).into_element()
                                         }
-                                        SectionId::Hosts => {
-                                            crate::hosts::settings_section_view(ui).into_element()
-                                        }
+                                        SectionId::Hosts => view()
+                                            .gap_5()
+                                            .min_w(px(0.))
+                                            .child(primary_host_section(ui))
+                                            .child(crate::hosts::settings_section_view(ui))
+                                            .into_element(),
                                         SectionId::Updates => {
                                             crate::updates::settings(ui).into_element()
                                         }
@@ -1107,6 +1110,196 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         ),
                 ),
         )
+}
+
+fn primary_host_section(ui: Ui) -> impl IntoElement {
+    let busy = signal(false);
+    let err = signal(String::new());
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct PrimaryHostRow {
+        id: String,
+        name: String,
+        offline: bool,
+        is_primary: bool,
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct PrimaryHostModel {
+        rows: Vec<PrimaryHostRow>,
+        current_primary: String,
+        current_primary_offline: bool,
+        conflict: bool,
+    }
+
+    let model = computed(move || {
+        let hosts = ui.hosts.get();
+        let (primary_id, conflict) = ui.snapshot.with(|s| {
+            let pid = s
+                .primary_host_id
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "local".to_owned());
+            (pid, s.chief_conflict)
+        });
+        let active_chiefs = crate::backend::active_chief_hosts();
+        let current_primary = if !active_chiefs.is_empty() && !active_chiefs.contains(&primary_id) {
+            active_chiefs[0].clone()
+        } else {
+            primary_id
+        };
+        let current_primary_offline = hosts
+            .iter()
+            .find(|h| h.id == current_primary)
+            .is_some_and(|h| h.is_offline());
+
+        let rows: Vec<PrimaryHostRow> = if hosts.is_empty() {
+            vec![PrimaryHostRow {
+                id: "local".into(),
+                name: crate::platform::LOCAL_HOST_NAME.into(),
+                offline: false,
+                is_primary: true,
+            }]
+        } else {
+            hosts
+                .iter()
+                .map(|h| PrimaryHostRow {
+                    id: h.id.clone(),
+                    name: h.name.clone(),
+                    offline: h.is_offline(),
+                    is_primary: if conflict {
+                        active_chiefs.contains(&h.id)
+                    } else {
+                        h.id == current_primary
+                    },
+                })
+                .collect()
+        };
+
+        PrimaryHostModel {
+            rows,
+            current_primary,
+            current_primary_offline,
+            conflict,
+        }
+    });
+
+    let switch_primary = move |from_host: String, to_host: String, force: bool| {
+        if busy.get_untracked() || to_host.is_empty() {
+            return;
+        }
+        busy.set(true);
+        err.set(String::new());
+        ui.spawn(async move {
+            let to = to_host.clone();
+            let from = from_host.clone();
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                if !from.is_empty() && from != to {
+                    crate::backend::migrate_chief(&from, &to, force)?;
+                } else {
+                    crate::backend::call_routed(
+                        "host.set_primary",
+                        json!({ "host_id": to, "force": force }),
+                        None,
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
+            let _ = busy.try_set(false);
+            match res {
+                Ok(Ok(())) => {
+                    ui.notify("Primary Host updated");
+                    crate::presenter::refresh(ui);
+                }
+                Ok(Err(e)) => {
+                    let _ = err.try_set(e.to_string());
+                }
+                Err(e) => {
+                    let _ = err.try_set(e.to_string());
+                }
+            }
+        });
+    };
+
+    settings_section("Primary Host (* Chief)", "")
+        .child(when(
+            move || !err.get().is_empty(),
+            move || notice(move || err.get(), Tone::Attention),
+        ))
+        .child(dynamic(move || {
+            let m = model.get();
+            let mut col = view().min_w(px(0.)).gap_0();
+            if m.conflict {
+                col = col.child(notice(
+                    "Multiple active * Chief hosts detected",
+                    Tone::Attention,
+                ));
+            }
+            for row in m.rows {
+                let mut actions = view().flex_row().items_center().gap_1p5();
+                if row.is_primary && !m.conflict {
+                    actions = actions.child(status("Primary", Tone::Success));
+                } else {
+                    if row.is_primary && m.conflict {
+                        actions = actions.child(status("Active * Chief", Tone::Attention));
+                    }
+                    let from_normal = m.current_primary.clone();
+                    let to_normal = row.id.clone();
+                    actions = actions.child(
+                        compact_action("Set Primary", Variant::Secondary, move |_| {
+                            switch_primary(from_normal.clone(), to_normal.clone(), false);
+                        })
+                        .disabled(move || busy.get() || row.offline),
+                    );
+                    if m.current_primary_offline || m.conflict {
+                        let from_force = m.current_primary.clone();
+                        let to_force = row.id.clone();
+                        actions = actions.child(
+                            compact_action("Force Failover", Variant::Danger, move |_| {
+                                switch_primary(from_force.clone(), to_force.clone(), true);
+                            })
+                            .disabled(move || busy.get() || row.offline),
+                        );
+                    }
+                }
+
+                col = col.child(
+                    view()
+                        .w_full()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .min_w(px(0.))
+                                .child(
+                                    label(row.name)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(px(13.))
+                                        .truncate(),
+                                )
+                                .child(status(
+                                    if row.offline { "Offline" } else { "Online" },
+                                    if row.offline {
+                                        Tone::Neutral
+                                    } else {
+                                        Tone::Info
+                                    },
+                                )),
+                        )
+                        .child(actions),
+                );
+            }
+            col.into_element()
+        }))
 }
 
 fn gallery_archived_projects(host_id: &str) -> Vec<crate::projects::ArchivedProjectSummary> {

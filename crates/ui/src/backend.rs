@@ -243,6 +243,21 @@ pub trait UiBackend: Send + Sync + 'static {
     fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
         None
     }
+
+    /// Returns connected host IDs currently reporting an active `* Chief` bot.
+    fn active_chief_hosts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Orchestrates live `* Chief` migration (`chief.export` -> `chief.import` -> `host.set_primary`).
+    fn migrate_chief(
+        &self,
+        _from_host: &str,
+        _to_host: &str,
+        _force: bool,
+    ) -> Result<canban_client::ChiefMigrationReport> {
+        anyhow::bail!("Primary Host migration is not supported by this backend")
+    }
 }
 
 static BACKEND: OnceLock<Arc<dyn UiBackend>> = OnceLock::new();
@@ -397,6 +412,24 @@ pub fn on_foreground() {
 
 pub fn remote_client() -> Option<Arc<canban_client::RemoteClient>> {
     BACKEND.get().and_then(|b| b.remote_client())
+}
+
+pub fn active_chief_hosts() -> Vec<String> {
+    BACKEND
+        .get()
+        .map(|b| b.active_chief_hosts())
+        .unwrap_or_default()
+}
+
+pub fn migrate_chief(
+    from_host: &str,
+    to_host: &str,
+    force: bool,
+) -> Result<canban_client::ChiefMigrationReport> {
+    let backend = BACKEND
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
+    backend.migrate_chief(from_host, to_host, force)
 }
 
 /// Runtime capabilities of the active [`UiBackend`] (falls back to compile-time defaults in Gallery preview).
@@ -731,5 +764,18 @@ impl UiBackend for ClientBackend {
 
     fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
         (!self.client.has_local_host()).then(|| self.client.clone())
+    }
+
+    fn active_chief_hosts(&self) -> Vec<String> {
+        self.client.connected_active_chief_hosts()
+    }
+
+    fn migrate_chief(
+        &self,
+        from_host: &str,
+        to_host: &str,
+        force: bool,
+    ) -> Result<canban_client::ChiefMigrationReport> {
+        self.client.migrate_chief(from_host, to_host, force)
     }
 }

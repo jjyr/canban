@@ -332,7 +332,7 @@ fn mobile_card_row(
                     )
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
-                        state.push_card(term_cid.clone(), CardSegment::Terminal);
+                        state.push_card(term_cid.clone(), CardSegment::Shell);
                     }),
             );
         }
@@ -403,7 +403,7 @@ fn mobile_card_row(
             match raw {
                 "open" => state.push_card(cid_menu.clone(), CardSegment::Conversation),
                 "edit" => state.open_sheet(MobileSheet::EditCard(cid_menu.clone())),
-                "terminal" => state.push_card(cid_menu.clone(), CardSegment::Terminal),
+                "terminal" => state.push_card(cid_menu.clone(), CardSegment::Shell),
                 "diff" => state.push_card(cid_menu.clone(), CardSegment::Diff),
                 "resolve" => {
                     if card_for_resolve.resolved() {
@@ -758,7 +758,7 @@ pub(crate) fn move_card_sheet_body(
                 .child(
                     mobile_inline_button("Terminal", Variant::Secondary, move |_| {
                         state.close_sheet();
-                        state.push_card(term_cid.clone(), CardSegment::Terminal);
+                        state.push_card(term_cid.clone(), CardSegment::Shell);
                     })
                     .flex_1(),
                 )

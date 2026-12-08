@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use super::*;
 use crate::components::timeline_item::{
     MilestoneFold, Spine, is_alert_kind, render_connected_interactive,
@@ -512,6 +513,7 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    #![allow(dead_code)]
     use super::*;
 
     fn make_event(seq: u64, kind: &str, terminal: &str, message: &str) -> Event {

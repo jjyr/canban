@@ -1,16 +1,16 @@
-//! Mobile UI (`Inbox`, `Board`, `Terminals`, `Settings`, QR/URI pairing, pushed `Card`,
-//! `GitHubItem`, `Terminal`, & `HostDetail` routes) shared across iOS, Android, and Desktop Gallery phone scenes.
+//! Mobile UI (`Chats`, `Board`, `Schedules`, `Settings`, QR/URI pairing, pushed `Chat`, `Card`,
+//! `Terminal`, & `HostDetail` routes) shared across iOS, Android, and Desktop Gallery phone scenes.
 pub mod board;
 pub mod card;
+pub mod chats;
 pub mod chrome;
 pub mod diff;
-pub mod inbox;
 pub mod pairing;
+pub mod schedules;
 pub mod settings;
 pub mod terminals;
 
 use crate::presenter::Ui;
-use canban_notifications::GitHubStackItem;
 use canban_types::{DiscoveredCanbanHost, HostSummary, HostTransport};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::{MenuButtonItem, menu_button, nav_page, nav_stack};
@@ -26,56 +26,56 @@ use std::{collections::BTreeSet, rc::Rc};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MobileTab {
     #[default]
-    Inbox,
+    Chats,
     Board,
-    Terminals,
+    Schedules,
     Settings,
 }
 
 impl MobileTab {
     pub fn index(self) -> u32 {
         match self {
-            Self::Inbox => 0,
+            Self::Chats => 0,
             Self::Board => 1,
-            Self::Terminals => 2,
+            Self::Schedules => 2,
             Self::Settings => 3,
         }
     }
 
     pub fn from_index(index: u32) -> Option<Self> {
         match index {
-            0 => Some(Self::Inbox),
+            0 => Some(Self::Chats),
             1 => Some(Self::Board),
-            2 => Some(Self::Terminals),
+            2 => Some(Self::Schedules),
             3 => Some(Self::Settings),
             _ => None,
         }
     }
 }
 
-/// Active segment inside a pushed Card workspace.
+/// Active segment inside a pushed Card workspace (`Conversation | Diff | Shell`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CardSegment {
     #[default]
     Conversation,
-    Terminal,
     Diff,
+    Shell,
 }
 
 impl CardSegment {
     pub fn index(self) -> usize {
         match self {
             Self::Conversation => 0,
-            Self::Terminal => 1,
-            Self::Diff => 2,
+            Self::Diff => 1,
+            Self::Shell => 2,
         }
     }
 
     pub fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::Conversation),
-            1 => Some(Self::Terminal),
-            2 => Some(Self::Diff),
+            1 => Some(Self::Diff),
+            2 => Some(Self::Shell),
             _ => None,
         }
     }
@@ -84,15 +84,15 @@ impl CardSegment {
 /// Pushed navigation routes above the root 4-tab view.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MobileRoute {
+    Chat {
+        thread_id: String,
+    },
     Card {
         card_id: String,
         initial_segment: CardSegment,
     },
     Terminal {
         terminal_id: String,
-    },
-    GitHubItem {
-        item: Box<GitHubStackItem>,
     },
     HostDetail {
         host_id: String,
@@ -102,9 +102,9 @@ pub enum MobileRoute {
 impl MobileRoute {
     fn key(&self) -> String {
         match self {
+            Self::Chat { thread_id } => format!("chat:{thread_id}"),
             Self::Card { card_id, .. } => format!("card:{card_id}"),
             Self::Terminal { terminal_id } => format!("term:{terminal_id}"),
-            Self::GitHubItem { item } => format!("gh:{}", item.key),
             Self::HostDetail { host_id } => format!("host:{host_id}"),
         }
     }
@@ -123,19 +123,15 @@ pub enum MobileSheet {
     Diagnostics(String),
     ProjectPicker,
     Rework(String),
-    DeferInbox {
-        items: Vec<(String, Option<u64>)>,
-        subject: String,
-    },
     ThemePicker,
-    CutoffPicker,
+    PrimaryHostPicker,
 }
 
 impl MobileSheet {
     fn is_medium_default(&self) -> bool {
         matches!(
             self,
-            Self::ProjectPicker | Self::MoveCard(_) | Self::DeferInbox { .. } | Self::CutoffPicker
+            Self::ProjectPicker | Self::MoveCard(_) | Self::PrimaryHostPicker
         )
     }
 }
@@ -144,7 +140,10 @@ impl MobileSheet {
 #[derive(Clone, Copy)]
 pub struct MobileState {
     pub tab: Signal<MobileTab>,
+    /// Active tab's pushed routes (synchronized with `tab_stacks[tab.index()]`).
     pub stack: Signal<Vec<MobileRoute>>,
+    /// Per-tab preserved navigation stacks for both iOS and Android/Gallery.
+    pub tab_stacks: Signal<[Vec<MobileRoute>; 4]>,
     pub sheet: Signal<Option<MobileSheet>>,
     pub board_stage: Signal<String>,
     pub terminal_fullscreen: Signal<bool>,
@@ -168,8 +167,9 @@ impl Default for MobileState {
 impl MobileState {
     pub fn new() -> Self {
         Self {
-            tab: signal(MobileTab::Inbox),
+            tab: signal(MobileTab::Chats),
             stack: signal(Vec::new()),
+            tab_stacks: signal([Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
             sheet: signal(None),
             board_stage: signal(String::new()),
             terminal_fullscreen: signal(false),
@@ -186,66 +186,80 @@ impl MobileState {
     }
 
     pub fn select_tab(self, next: MobileTab) {
-        if self.tab.get_untracked() == MobileTab::Board
-            && next == MobileTab::Board
-            && self.stack.with_untracked(Vec::is_empty)
-        {
-            self.open_sheet(MobileSheet::ProjectPicker);
+        let current = self.tab.get_untracked();
+        if current == next {
+            let at_root = self.stack.with_untracked(Vec::is_empty);
+            if current == MobileTab::Board && at_root {
+                self.open_sheet(MobileSheet::ProjectPicker);
+                return;
+            }
+            if !at_root {
+                batch(move || {
+                    self.terminal_fullscreen.set(false);
+                    self.stack.set(Vec::new());
+                    self.tab_stacks.update(|all| {
+                        all[current.index() as usize].clear();
+                    });
+                });
+            }
             return;
         }
+
+        let current_routes = self.stack.get_untracked();
+        let next_routes = self
+            .tab_stacks
+            .with_untracked(|all| all[next.index() as usize].clone());
         batch(move || {
             self.terminal_fullscreen.set(false);
-            self.stack.set(Vec::new());
+            self.tab_stacks.update(|all| {
+                all[current.index() as usize] = current_routes;
+            });
             self.tab.set(next);
+            self.stack.set(next_routes);
         });
     }
 
-    pub fn push_card(self, card_id: String, segment: CardSegment) {
+    fn push_route(self, route: MobileRoute) {
+        let tab_idx = self.tab.get_untracked().index() as usize;
         batch(move || {
             self.terminal_fullscreen.set(false);
             self.stack.update(|routes| {
-                routes.push(MobileRoute::Card {
-                    card_id,
-                    initial_segment: segment,
-                });
+                routes.push(route.clone());
             });
+            self.tab_stacks.update(|all| {
+                all[tab_idx].push(route);
+            });
+        });
+    }
+
+    pub fn push_chat(self, thread_id: String) {
+        self.push_route(MobileRoute::Chat { thread_id });
+    }
+
+    pub fn push_card(self, card_id: String, segment: CardSegment) {
+        self.push_route(MobileRoute::Card {
+            card_id,
+            initial_segment: segment,
         });
     }
 
     pub fn push_terminal(self, terminal_id: String) {
-        batch(move || {
-            self.terminal_fullscreen.set(false);
-            self.stack.update(|routes| {
-                routes.push(MobileRoute::Terminal { terminal_id });
-            });
-        });
-    }
-
-    pub fn push_github_item(self, item: GitHubStackItem) {
-        batch(move || {
-            self.terminal_fullscreen.set(false);
-            self.stack.update(|routes| {
-                routes.push(MobileRoute::GitHubItem {
-                    item: Box::new(item),
-                });
-            });
-        });
+        self.push_route(MobileRoute::Terminal { terminal_id });
     }
 
     pub fn push_host_detail(self, host_id: String) {
-        batch(move || {
-            self.terminal_fullscreen.set(false);
-            self.stack.update(|routes| {
-                routes.push(MobileRoute::HostDetail { host_id });
-            });
-        });
+        self.push_route(MobileRoute::HostDetail { host_id });
     }
 
     pub fn pop(self) {
+        let tab_idx = self.tab.get_untracked().index() as usize;
         batch(move || {
             self.terminal_fullscreen.set(false);
             self.stack.update(|routes| {
                 routes.pop();
+            });
+            self.tab_stacks.update(|all| {
+                all[tab_idx].pop();
             });
         });
     }
@@ -257,13 +271,6 @@ impl MobileState {
             self.pairing_uri_input.set(uri.clone());
         }
         self.sheet.set(Some(sheet));
-    }
-
-    pub fn open_defer(self, items: Vec<(String, Option<u64>)>, subject: String) {
-        if items.is_empty() {
-            return;
-        }
-        self.open_sheet(MobileSheet::DeferInbox { items, subject });
     }
 
     pub fn open_pairing(self, prefill_uri: Option<String>) {
@@ -325,13 +332,8 @@ type NavHostGroup = (String, String, Vec<NavProjectEntry>);
 #[derive(Clone, PartialEq)]
 struct RootNavModel {
     tab: MobileTab,
-    inbox_drawer: String,
-    deferred_count: usize,
-    done_count: usize,
-    remaining_triage_count: usize,
     active_project_id: String,
     active_project_name: String,
-    unread_count: usize,
     host_projects: Vec<NavHostGroup>,
 }
 
@@ -339,17 +341,6 @@ fn build_root_nav_model(ui: Ui, state: MobileState) -> RootNavModel {
     let tab = state.tab.get();
     let selected_pid = ui.project.get();
     let hosts = mobile_hosts(ui);
-    let unread_count: usize = ui
-        .reminder_counts
-        .with(|counts| counts.values().map(|c| c.unread).sum());
-    let inbox_drawer = ui.inbox.drawer.get();
-    let (deferred_count, done_count, remaining_triage_count) = ui.daily_inbox.with(|i| {
-        (
-            i.deferred_items.len(),
-            i.done_today_items.len(),
-            i.remaining_triage_keys().len(),
-        )
-    });
 
     ui.snapshot.with(|s| {
         let active_proj = s
@@ -396,13 +387,8 @@ fn build_root_nav_model(ui: Ui, state: MobileState) -> RootNavModel {
 
         RootNavModel {
             tab,
-            inbox_drawer,
-            deferred_count,
-            done_count,
-            remaining_triage_count,
             active_project_id,
             active_project_name,
-            unread_count,
             host_projects,
         }
     })
@@ -416,40 +402,22 @@ fn switch_project(ui: Ui, state: MobileState, pid: String) {
     });
 }
 
-fn inbox_title_for_drawer(drawer: &str) -> String {
-    match drawer {
-        "deferred" => "Deferred".to_owned(),
-        "done" => "Done".to_owned(),
-        _ => "Inbox".to_owned(),
-    }
-}
-
 fn root_title(m: &RootNavModel) -> String {
     match m.tab {
-        MobileTab::Inbox => inbox_title_for_drawer(&m.inbox_drawer),
+        MobileTab::Chats => "Chats".to_owned(),
         MobileTab::Board => m.active_project_name.clone(),
-        MobileTab::Terminals => "Terminals".to_owned(),
+        MobileTab::Schedules => "Schedules".to_owned(),
         MobileTab::Settings => "Settings".to_owned(),
     }
 }
 
 fn root_back_title(tab: MobileTab) -> &'static str {
     match tab {
-        MobileTab::Inbox => "Inbox",
+        MobileTab::Chats => "Chats",
         MobileTab::Board => "Board",
-        MobileTab::Terminals => "Terminals",
+        MobileTab::Schedules => "Schedules",
         MobileTab::Settings => "Settings",
     }
-}
-
-fn defer_remaining_mobile(ui: Ui, state: MobileState) {
-    let items = ui.daily_inbox.with_untracked(|i| i.remaining_triage_keys());
-    if items.is_empty() {
-        ui.notify("All caught up");
-        return;
-    }
-    let count = items.len();
-    state.open_defer(items, format!("{count} remaining items"));
 }
 
 fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyElement {
@@ -477,7 +445,7 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
             board::move_card_sheet_body(ui, state, cid).into_element(),
         ),
         MobileSheet::CreateTerminal => (
-            "New Terminal".into(),
+            "New Shell".into(),
             terminals::create_terminal_sheet_body(ui, state).into_element(),
         ),
         MobileSheet::SyncConflicts => (
@@ -496,17 +464,13 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
             "Return for Rework".into(),
             card::rework_sheet_body(ui, state, cid).into_element(),
         ),
-        MobileSheet::DeferInbox { items, subject } => (
-            "Defer".into(),
-            inbox::defer_sheet_body(ui, state, items, subject).into_element(),
-        ),
         MobileSheet::ThemePicker => (
             "Theme".into(),
             settings::theme_picker_sheet_body(ui, state).into_element(),
         ),
-        MobileSheet::CutoffPicker => (
-            "Daily Cutoff".into(),
-            settings::cutoff_picker_sheet_body(ui, state).into_element(),
+        MobileSheet::PrimaryHostPicker => (
+            "Primary Host".into(),
+            settings::primary_host_picker_sheet_body(ui, state).into_element(),
         ),
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()
@@ -536,48 +500,7 @@ fn android_root_actions(
     dynamic(move || -> AnyElement {
         let m = nav_model.get();
         match m.tab {
-            MobileTab::Inbox => {
-                let mut items = vec![
-                    MenuButtonItem::new("drawer:today", "Today").checked(m.inbox_drawer == "today"),
-                    MenuButtonItem::new(
-                        "drawer:deferred",
-                        format!("Deferred ({})", m.deferred_count),
-                    )
-                    .checked(m.inbox_drawer == "deferred"),
-                    MenuButtonItem::new("drawer:done", format!("Done ({})", m.done_count))
-                        .checked(m.inbox_drawer == "done"),
-                ];
-                if m.unread_count > 0 {
-                    items.push(MenuButtonItem::new("mark-read", "Mark all read"));
-                }
-                if m.remaining_triage_count > 0 {
-                    items.push(MenuButtonItem::new("defer-rest", "Defer remaining…"));
-                }
-                menu_button()
-                    .title("Inbox View")
-                    .accessibility_label(Some(SharedString::from("Inbox options")))
-                    .items(items)
-                    .on_select(move |id: &SharedString| {
-                        chrome::trigger_haptic(Haptic::Selection);
-                        match id.as_ref() {
-                            "drawer:today" => ui.inbox.drawer.set("today".into()),
-                            "drawer:deferred" => ui.inbox.drawer.set("deferred".into()),
-                            "drawer:done" => ui.inbox.drawer.set("done".into()),
-                            "mark-read" => crate::overview::mark_all_read(ui, None),
-                            "defer-rest" => defer_remaining_mobile(ui, state),
-                            _ => {}
-                        }
-                    })
-                    .child(
-                        view()
-                            .w(px(44.))
-                            .h(px(44.))
-                            .items_center()
-                            .justify_center()
-                            .child(icon_tinted(Icon::More, ACCENT).w(px(21.)).h(px(21.))),
-                    )
-                    .into_element()
-            }
+            MobileTab::Chats => view().into_element(),
             MobileTab::Board => {
                 let mut items: Vec<MenuButtonItem> = m
                     .host_projects
@@ -640,10 +563,10 @@ fn android_root_actions(
                     )
                     .into_element()
             }
-            MobileTab::Terminals => header_btn(
-                Icon::Plus,
-                "New Terminal",
-                Rc::new(move || state.open_sheet(MobileSheet::CreateTerminal)),
+            MobileTab::Schedules => header_btn(
+                Icon::Refresh,
+                "Refresh Schedules",
+                Rc::new(move || crate::presenter::refresh(ui)),
             )
             .into_element(),
             MobileTab::Settings => header_btn(
@@ -664,37 +587,7 @@ fn gallery_root_header(
     dynamic(move || {
         let m = nav_model.get();
         let right: AnyElement = match m.tab {
-            MobileTab::Inbox => {
-                let next_drawer = match m.inbox_drawer.as_str() {
-                    "today" => "deferred",
-                    "deferred" => "done",
-                    _ => "today",
-                };
-                let pill_label = match m.inbox_drawer.as_str() {
-                    "today" if m.deferred_count > 0 => format!("Deferred ({})", m.deferred_count),
-                    "today" => "Done".to_owned(),
-                    "deferred" => "Done".to_owned(),
-                    _ => "Today".to_owned(),
-                };
-                press_target()
-                    .min_h(px(34.))
-                    .px_2p5()
-                    .rounded(px(8.))
-                    .bg(INSET)
-                    .items_center()
-                    .justify_center()
-                    .active(|s| s.opacity(0.65))
-                    .child(
-                        text(pill_label)
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ACCENT),
-                    )
-                    .on_press(move |_: &()| {
-                        ui.inbox.drawer.set(next_drawer.into());
-                    })
-                    .into_element()
-            }
+            MobileTab::Chats => view().into_element(),
             MobileTab::Board => {
                 let pid = m.active_project_id.clone();
                 let has_proj = !pid.is_empty();
@@ -715,15 +608,15 @@ fn gallery_root_header(
                     })
                     .into_element()
             }
-            MobileTab::Terminals => press_target()
+            MobileTab::Schedules => press_target()
                 .w(px(34.))
                 .h(px(34.))
                 .rounded_full()
-                .bg(ACCENT_FILL)
+                .bg(INSET)
                 .items_center()
                 .justify_center()
-                .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(17.)).h(px(17.)))
-                .on_press(move |_: &()| state.open_sheet(MobileSheet::CreateTerminal))
+                .child(icon_tinted(Icon::Refresh, ACCENT).w(px(16.)).h(px(16.)))
+                .on_press(move |_: &()| crate::presenter::refresh(ui))
                 .into_element(),
             MobileTab::Settings => press_target()
                 .min_h(px(34.))
@@ -790,15 +683,13 @@ fn gallery_root_header(
 
 fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyElement {
     match route {
+        MobileRoute::Chat { thread_id } => chats::pushed_page(ui, state, thread_id).into_element(),
         MobileRoute::Card {
             card_id,
             initial_segment,
         } => card::pushed_page(ui, state, card_id, initial_segment).into_element(),
         MobileRoute::Terminal { terminal_id } => {
             terminals::pushed_page(ui, state, terminal_id).into_element()
-        }
-        MobileRoute::GitHubItem { item } => {
-            inbox::github_item_page(ui, state, *item).into_element()
         }
         MobileRoute::HostDetail { host_id } => {
             settings::host_detail_page(ui, state, host_id).into_element()
@@ -813,61 +704,7 @@ fn ios_tab_right_items(
     tab: MobileTab,
 ) -> Vec<HeaderItem> {
     match tab {
-        MobileTab::Inbox => {
-            let m = root_nav_model.get();
-            let mut menu_items = vec![
-                MenuItem::new("Today")
-                    .symbol("tray")
-                    .checked(m.inbox_drawer == "today")
-                    .on_select(move || {
-                        chrome::trigger_haptic(Haptic::Selection);
-                        ui.inbox.drawer.set("today".into());
-                    }),
-                MenuItem::new(format!("Deferred ({})", m.deferred_count))
-                    .symbol("clock")
-                    .checked(m.inbox_drawer == "deferred")
-                    .on_select(move || {
-                        chrome::trigger_haptic(Haptic::Selection);
-                        ui.inbox.drawer.set("deferred".into());
-                    }),
-                MenuItem::new(format!("Done ({})", m.done_count))
-                    .symbol("checkmark.circle")
-                    .checked(m.inbox_drawer == "done")
-                    .on_select(move || {
-                        chrome::trigger_haptic(Haptic::Selection);
-                        ui.inbox.drawer.set("done".into());
-                    }),
-            ];
-            if m.unread_count > 0 || m.remaining_triage_count > 0 {
-                menu_items.push(MenuItem::separator());
-            }
-            if m.unread_count > 0 {
-                menu_items.push(
-                    MenuItem::new("Mark all read")
-                        .symbol("checkmark.circle")
-                        .on_select(move || {
-                            chrome::trigger_haptic(Haptic::Selection);
-                            crate::overview::mark_all_read(ui, None);
-                        }),
-                );
-            }
-            if m.remaining_triage_count > 0 {
-                menu_items.push(
-                    MenuItem::new("Defer remaining…")
-                        .symbol("clock.arrow.circlepath")
-                        .on_select(move || {
-                            chrome::trigger_haptic(Haptic::Selection);
-                            defer_remaining_mobile(ui, state);
-                        }),
-                );
-            }
-            vec![
-                HeaderItem::symbol("line.3.horizontal.decrease.circle")
-                    .key("inbox-menu")
-                    .label("Inbox View")
-                    .menu(menu_items),
-            ]
-        }
+        MobileTab::Chats => Vec::new(),
         MobileTab::Board => {
             let m = root_nav_model.get();
             let active_pid = m.active_project_id;
@@ -918,13 +755,13 @@ fn ios_tab_right_items(
                     .menu(menu_items),
             ]
         }
-        MobileTab::Terminals => vec![
-            HeaderItem::symbol("plus")
-                .key("terminals-add")
-                .label("New Terminal")
+        MobileTab::Schedules => vec![
+            HeaderItem::symbol("arrow.clockwise")
+                .key("schedules-refresh")
+                .label("Refresh")
                 .on_press(move || {
                     chrome::trigger_haptic(Haptic::Selection);
-                    state.open_sheet(MobileSheet::CreateTerminal);
+                    crate::presenter::refresh(ui);
                 }),
         ],
         MobileTab::Settings => vec![
@@ -941,9 +778,9 @@ fn ios_tab_right_items(
 
 fn tab_root_content(ui: Ui, state: MobileState, tab: MobileTab) -> AnyElement {
     match tab {
-        MobileTab::Inbox => inbox::screen(ui, state).into_element(),
+        MobileTab::Chats => chats::screen(ui, state).into_element(),
         MobileTab::Board => board::screen(ui, state).into_element(),
-        MobileTab::Terminals => terminals::screen(ui, state).into_element(),
+        MobileTab::Schedules => schedules::screen(ui, state).into_element(),
         MobileTab::Settings => settings::screen(ui, state).into_element(),
     }
 }
@@ -955,9 +792,9 @@ fn ios_retained_tab_stack(
     tab: MobileTab,
 ) -> View {
     let key = match tab {
-        MobileTab::Inbox => "tab-inbox",
+        MobileTab::Chats => "tab-chats",
         MobileTab::Board => "tab-board",
-        MobileTab::Terminals => "tab-terminals",
+        MobileTab::Schedules => "tab-schedules",
         MobileTab::Settings => "tab-settings",
     };
 
@@ -970,9 +807,9 @@ fn ios_retained_tab_stack(
         .header_title_align(HeaderTitleAlign::Center)
         .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
         .title(move || match tab {
-            MobileTab::Inbox => inbox_title_for_drawer(&root_nav_model.get().inbox_drawer),
+            MobileTab::Chats => "Chats".to_owned(),
             MobileTab::Board => root_nav_model.get().active_project_name,
-            MobileTab::Terminals => "Terminals".to_owned(),
+            MobileTab::Schedules => "Schedules".to_owned(),
             MobileTab::Settings => "Settings".to_owned(),
         })
         .header_back_title(root_back_title(tab))
@@ -985,14 +822,9 @@ fn ios_retained_tab_stack(
                 .child(tab_root_content(ui, state, tab)),
         );
 
+    let tab_idx = tab.index() as usize;
     let stack = nav_stack().child(root_page).child(each(
-        move || {
-            if state.tab.get() == tab {
-                state.stack.get()
-            } else {
-                Vec::new()
-            }
-        },
+        move || state.tab_stacks.with(|all| all[tab_idx].clone()),
         MobileRoute::key,
         move |route_sig, _| render_pushed_route(ui, state, route_sig.get_untracked()),
     ));
@@ -1016,7 +848,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
     let tab_bar_el = chrome::mobile_tab_bar(
         state.tab,
-        move || inbox::badge_count(ui),
+        move || chats::badge_count(ui),
         move || has_pushed_routes.get(),
         move |next| state.select_tab(next),
     );
@@ -1030,7 +862,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 ui,
                 state,
                 root_nav_model,
-                MobileTab::Inbox,
+                MobileTab::Chats,
             ))
             .child(ios_retained_tab_stack(
                 ui,
@@ -1042,7 +874,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 ui,
                 state,
                 root_nav_model,
-                MobileTab::Terminals,
+                MobileTab::Schedules,
             ))
             .child(ios_retained_tab_stack(
                 ui,
@@ -1124,7 +956,6 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 view().hidden().into_element()
             }
         }))
-        .child(chrome::undo_toast(ui))
         .child(when(
             move || !ui.operation_error.with(String::is_empty),
             move || {
@@ -1211,7 +1042,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             },
         ))
         .child(when(
-            move || !ui.toast.with(String::is_empty) && ui.inbox.undo_banner.with(Option::is_none),
+            move || !ui.toast.with(String::is_empty),
             move || {
                 view()
                     .absolute()
@@ -1259,14 +1090,7 @@ pub fn CanbanMobile() -> impl IntoElement {
     let state = MobileState::new();
     crate::links::install(ui);
 
-    // Mirror active mobile Inbox tab into shared Inbox state so GitHub notifications & PR details hydrate.
-    effect(move || {
-        ui.inbox
-            .mobile_active
-            .set(state.tab.get() == MobileTab::Inbox);
-    });
-
-    // Seed device-local preferences (theme, daily cutoff) synchronously on pure-remote startup
+    // Seed device-local preferences (theme) synchronously on pure-remote startup
     // so the very first rendered frame uses the saved theme without flashing the default palette.
     if let Some(backend) = crate::backend::get().filter(|b| b.remote_client().is_some())
         && let Ok(state_val) = backend.call_local("utilities.state", serde_json::json!({}))
@@ -1276,7 +1100,6 @@ pub fn CanbanMobile() -> impl IntoElement {
 
     crate::utilities::init(ui);
     crate::github::init(ui);
-    crate::inbox::init(ui);
 
     // Seed project selection once snapshots arrive.
     effect(move || {
@@ -1309,14 +1132,15 @@ pub fn CanbanMobile() -> impl IntoElement {
                         r.state.as_str(),
                         "waiting_agent" | "running" | "waiting_script"
                     )
-            }) || s.terminals.iter().any(|t| {
-                matches!(
-                    t.herdr_status(),
-                    canban_types::HerdrStatus::Working
-                        | canban_types::HerdrStatus::Starting
-                        | canban_types::HerdrStatus::Blocked
-                )
-            })
+            }) || s.acp_sessions.iter().any(|a| a.state.is_active())
+                || s.terminals.iter().any(|t| {
+                    matches!(
+                        t.herdr_status(),
+                        canban_types::HerdrStatus::Working
+                            | canban_types::HerdrStatus::Starting
+                            | canban_types::HerdrStatus::Blocked
+                    )
+                })
         });
         if has_active_runtime {
             ui.runtime_clock.set(canban_types::now());

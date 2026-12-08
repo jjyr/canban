@@ -56,6 +56,16 @@ pub fn immediate(method: &str) -> bool {
             | "worktree.promote"
             | "env.save"
             | "project.agents"
+            | "bot.create"
+            | "bot.update"
+            | "bot.delete"
+            | "bot.memory.update"
+            | "chat.send"
+            | "chat.cancel"
+            | "chat.new_context"
+            | "chat.mark_read"
+            | "action.resolve"
+            | "host.set_primary"
     )
 }
 

@@ -8,6 +8,7 @@ pub mod board;
 pub(crate) mod cache;
 pub mod card;
 mod card_actions;
+pub mod chats;
 pub mod commands;
 pub mod components;
 pub mod diagnostics;
@@ -159,6 +160,7 @@ pub(crate) fn workspace_root() -> impl IntoElement {
     updates::init(ui);
     github::init(ui);
     github::filters::init(ui);
+    chats::init(ui);
     inbox::init(ui);
     reminders::init(ui);
     projects::selection::remember(ui);
@@ -244,6 +246,7 @@ pub struct BackendEventPlan {
     pub notification_resync: bool,
     pub refresh_local_side_channels: bool,
     pub bump_github_epoch: bool,
+    pub bump_chat_epoch: bool,
     pub bump_env_sync_epoch: bool,
     pub refresh_action: BackendRefreshAction,
 }
@@ -318,6 +321,15 @@ pub fn plan_backend_events(
             })
         )
     });
+    plan.bump_chat_epoch = plan.host_events.iter().any(|e| {
+        matches!(
+            e.app_event(),
+            Some(canban_types::AppEvent::Changed {
+                topic: "chat" | "resync",
+                ..
+            })
+        )
+    });
     plan.bump_env_sync_epoch = plan.host_events.iter().any(|e| {
         matches!(
             e.app_event(),
@@ -373,6 +385,9 @@ pub(crate) fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) 
     if plan.bump_github_epoch {
         ui.github.epoch.update(|v| *v += 1);
         ui.inbox.gh_epoch.update(|v| *v += 1);
+    }
+    if plan.bump_chat_epoch {
+        ui.chats.epoch.update(|v| *v = v.wrapping_add(1));
     }
     review::handle_host_events(ui, &plan.host_events);
     if plan.bump_env_sync_epoch {

@@ -1,5 +1,6 @@
 //! Mobile `Settings` tab (flat hairline Hosts / Preferences / Sync),
-//! device-local Theme & Daily Cutoff pickers persisted via local `utilities.configure`,
+//! device-local Theme picker persisted via local `utilities.configure`,
+//! Primary Host (`* Chief` execution machine) selector,
 //! pushed `HostDetail` page, Offline Sync Queue sheet, and Host Diagnostics sheet.
 use super::{
     MobileSheet, MobileState,
@@ -12,10 +13,7 @@ use super::{
     },
     is_tailscale_auto_host, mobile_hosts,
 };
-use crate::{
-    inbox::state::{CUTOFF_OPTIONS, cutoff_minutes_from_utility, format_cutoff},
-    presenter::*,
-};
+use crate::presenter::*;
 use canban_types::{HostConnectionState, HostSummary, SyncAction, SyncItemState, SyncItemView};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
@@ -189,7 +187,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 let hosts = hosts_memo.get();
                 let (total_sync, conflicts, failed) = sync_memo.get();
                 let theme_name = current_theme_name(ui);
-                let cutoff_label = format_cutoff(ui.utility.with(cutoff_minutes_from_utility));
+                let primary_host_label = current_primary_host_name(&hosts, ui);
 
                 let mut host_rows: Vec<AnyElement> = hosts
                     .into_iter()
@@ -383,7 +381,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     })
                     .into_element();
 
-                let cutoff_row = press_target()
+                let primary_host_row = press_target()
                     .w_full()
                     .min_h(px(50.))
                     .px_4()
@@ -398,27 +396,27 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .child(icon_tinted(Icon::Clock, MUTED).w(px(17.)).h(px(17.)))
-                            .child(text("Daily Cutoff").text_size(px(15.5)).text_color(TEXT)),
+                            .child(icon_tinted(Icon::Server, ACCENT).w(px(17.)).h(px(17.)))
+                            .child(text("Primary Host").text_size(px(15.5)).text_color(TEXT)),
                     )
                     .child(
                         view()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(mobile_footnote(cutoff_label).tabular_nums())
+                            .child(mobile_footnote(primary_host_label))
                             .child(disclosure_chevron()),
                     )
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
-                        state.open_sheet(MobileSheet::CutoffPicker);
+                        state.open_sheet(MobileSheet::PrimaryHostPicker);
                     })
                     .into_element();
 
                 let prefs_section = view()
                     .w_full()
                     .child(view().px_4().child(section_header("PREFERENCES", None)))
-                    .child(hairline_list_inset(vec![theme_row, cutoff_row], 44.0));
+                    .child(hairline_list_inset(vec![primary_host_row, theme_row], 44.0));
 
                 let sync_tone = if conflicts > 0 || failed > 0 {
                     Tone::Attention
@@ -575,58 +573,153 @@ pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoEl
     })
 }
 
-/// Bottom sheet for choosing Inbox Daily Cutoff time (persisted locally on this device).
-pub(crate) fn cutoff_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
-    let current = computed(move || ui.utility.with(cutoff_minutes_from_utility));
+fn current_primary_host_id(ui: Ui) -> Option<String> {
+    ui.snapshot.with_untracked(|s| s.primary_host_id.clone())
+}
+
+fn current_primary_host_name(hosts: &[HostSummary], ui: Ui) -> String {
+    let configured = current_primary_host_id(ui);
+    if let Some(id) = configured.as_deref()
+        && let Some(h) = hosts.iter().find(|h| h.id == id)
+    {
+        return h.name.clone();
+    }
+    hosts
+        .iter()
+        .find(|h| h.is_local)
+        .or_else(|| hosts.first())
+        .map(|h| h.name.clone())
+        .unwrap_or_else(|| "Local".to_owned())
+}
+
+/// Bottom sheet for choosing the Primary Host (`* Chief` execution machine).
+pub(crate) fn primary_host_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
+    let hosts_memo = computed(move || mobile_hosts(ui));
+    let current_id = computed(move || ui.snapshot.with(|s| s.primary_host_id.clone()));
+    let force_failover = signal(false);
 
     dynamic(move || {
-        let cur = current.get();
-        let rows: Vec<AnyElement> = CUTOFF_OPTIONS
+        let hosts = hosts_memo.get();
+        let cur_id = current_id.get();
+        if hosts.is_empty() {
+            return empty_state(Icon::Server, Tone::Neutral, "No hosts", "", None).into_element();
+        }
+
+        let current_primary = cur_id.clone().or_else(|| {
+            hosts
+                .iter()
+                .find(|h| h.is_local)
+                .or_else(|| hosts.first())
+                .map(|h| h.id.clone())
+        });
+
+        let rows: Vec<AnyElement> = hosts
             .iter()
-            .map(|&(mins, label_text)| {
-                let is_sel = mins == cur;
+            .map(|host| {
+                let is_sel = current_primary.as_deref() == Some(host.id.as_str());
+                let target_id = host.id.clone();
+                let target_name = host.name.clone();
+                let from_id = current_primary.clone();
+                let online = matches!(host.connection, HostConnectionState::Connected { .. });
                 press_target()
                     .w_full()
-                    .min_h(px(50.))
+                    .min_h(px(54.))
                     .px_4()
                     .py_2p5()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_3()
+                    .disabled(move || !online || ui.is_method_pending("host.set_primary"))
+                    .disabled_style(|s| s.opacity(0.45))
                     .active(|s| s.opacity(0.72))
                     .child(
-                        text(label_text)
-                            .text_size(px(MOBILE_BODY))
-                            .font_weight(if is_sel {
-                                FontWeight::SEMIBOLD
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_0p5()
+                            .child(
+                                text(host.name.clone())
+                                    .text_size(px(MOBILE_BODY))
+                                    .font_weight(if is_sel {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_sel { ACCENT } else { TEXT })
+                                    .truncate(),
+                            )
+                            .child(mobile_footnote(if online {
+                                "Connected"
                             } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if is_sel { ACCENT } else { TEXT }),
+                                "Offline"
+                            })),
                     )
                     .children(
                         is_sel.then(|| icon_tinted(Icon::Check, ACCENT).w(px(18.)).h(px(18.))),
                     )
                     .on_press(move |_: &()| {
+                        if is_sel {
+                            state.close_sheet();
+                            return;
+                        }
                         trigger_haptic(Haptic::Selection);
-                        if !crate::backend::is_connected() {
-                            ui.utility.update(|v| {
-                                v["preferences"]["inbox_cutoff_minutes"] = json!(mins);
+                        let force = force_failover.get_untracked();
+                        if let Some(backend) = crate::backend::get()
+                            && let Some(remote) = backend.remote_client()
+                            && let Some(ref old_host) = from_id
+                        {
+                            let old_h = old_host.clone();
+                            let new_h = target_id.clone();
+                            let new_name = target_name.clone();
+                            ui.spawn(async move {
+                                match remote.migrate_chief_async(&old_h, &new_h, force).await {
+                                    Ok(_) => {
+                                        ui.notify(format!("Primary Host: {new_name}"));
+                                        crate::presenter::refresh(ui);
+                                    }
+                                    Err(err) => {
+                                        ui.operation_error.set(err.to_string());
+                                    }
+                                }
                             });
                         } else {
-                            crate::utilities::configure_preferences(
+                            dispatch(
                                 ui,
-                                json!({ "inbox_cutoff_minutes": mins }),
+                                "host.set_primary",
+                                json!({
+                                    "primary_host_id": target_id,
+                                    "force": force,
+                                }),
                             );
+                            ui.notify(format!("Primary Host: {target_name}"));
                         }
-                        ui.notify(format!("Cutoff {}", format_cutoff(mins)));
                         state.close_sheet();
                     })
                     .into_element()
             })
             .collect();
-        hairline_list(rows)
+
+        view()
+            .w_full()
+            .gap_3()
+            .child(hairline_list(rows))
+            .child(
+                view()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(text("Force failover").text_size(px(14.5)).text_color(TEXT))
+                    .child(mobile_switch(
+                        move || force_failover.get(),
+                        "Force failover",
+                        move |v| force_failover.set(v),
+                    )),
+            )
+            .into_element()
     })
 }
 

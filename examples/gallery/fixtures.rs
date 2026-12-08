@@ -6173,10 +6173,533 @@ pub fn website_showcase(ui: canban_ui::presenter::Ui, scene: &str) {
             ui.show_search(false);
         }
         _ => {
-            ui.page.set("inbox".into());
+            option_c_chats(ui, false);
+            ui.page.set("chats".into());
         }
     }
 }
+
+/// Option C Desktop & Mobile `Chats` fixture: pinned `* Chief` with `[All | Needs You | Briefings]`,
+/// project bot `@canban`, specialist bot `@qa`, streaming/rich `ChatMessage` parts, inline
+/// `ActionCard`s (including an offline remote host action), and a Card Chat-First thread.
+pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
+    use canban_types::{
+        AcpSessionState, ActionCard, ActionCardOption, Bot, BotScope, CHIEF_BOT_ID,
+        CHIEF_THREAD_ID, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
+        ChatThreadSummary, DiffFileStat, EmbedField, PendingAction, PendingActionStatus,
+        PermissionPolicy, PlanStep, ResourceRef, RichEmbed, SourceTrust, ThreadOwner,
+        bot_thread_id, resource_thread_id,
+    };
+
+    let now_ms = canban_types::now();
+    let (mut snap, hosts) = multi_host_workspace(false);
+    snap.chief_conflict = chief_conflict;
+
+    let chief = Bot::default_chief(now_ms.saturating_sub(86_400_000));
+    let project_bot = Bot::default_project_bot(
+        "bot-proj-canban",
+        "canban",
+        "remote-linux-core",
+        "Canban Core",
+        now_ms.saturating_sub(43_200_000),
+    );
+    let qa_bot = Bot {
+        id: "bot-spec-qa".into(),
+        slug: "qa".into(),
+        name: "QA Triage".into(),
+        scope: BotScope::Specialist,
+        scope_id: None,
+        profile_id: "reviewer".into(),
+        role_instruction: "Verify regressions and summarize failing simulation seeds.".into(),
+        enabled_toolsets: vec!["core".into(), "kanban".into(), "git".into()],
+        permission_policy: PermissionPolicy::default(),
+        briefing_schedule: None,
+        external_bindings: std::collections::BTreeMap::new(),
+        enabled: true,
+        created_at: now_ms.saturating_sub(21_600_000),
+        updated_at: now_ms.saturating_sub(3_600_000),
+    };
+    snap.bots = vec![chief, project_bot.clone(), qa_bot.clone()];
+
+    let project_thread_id = bot_thread_id(&project_bot.id);
+    let qa_thread_id = bot_thread_id(&qa_bot.id);
+    let card_thread_id = resource_thread_id("card", "card-1");
+
+    let chief_messages = vec![
+        ChatMessage {
+            id: "msg-chief-1".into(),
+            thread_id: CHIEF_THREAD_ID.into(),
+            sequence: 1,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: CHIEF_BOT_ID.into(),
+            profile_id: Some("planner".into()),
+            parts: vec![
+                ChatContentPart::Text {
+                    text: "Morning briefing: 2 cards ready for review, 1 scheduled nightly run completed on Home Linux.".into(),
+                },
+                ChatContentPart::RichEmbed(RichEmbed {
+                    kind: "briefing".into(),
+                    title: "Daily Engineering Briefing".into(),
+                    subtitle: Some("Home Linux · 09:00".into()),
+                    status: Some("ready".into()),
+                    fields: vec![
+                        EmbedField {
+                            label: "Open Actions".into(),
+                            value: "2".into(),
+                        },
+                        EmbedField {
+                            label: "Active Hosts".into(),
+                            value: "2 connected".into(),
+                        },
+                    ],
+                    resource_ref: None,
+                    payload: json!({}),
+                }),
+            ],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms.saturating_sub(1_800_000),
+            updated_at: now_ms.saturating_sub(1_800_000),
+        },
+        ChatMessage {
+            id: "msg-chief-2".into(),
+            thread_id: CHIEF_THREAD_ID.into(),
+            sequence: 2,
+            client_request_key: Some("req-chief-2".into()),
+            sender_kind: ChatSenderKind::User,
+            sender_id: "user".into(),
+            profile_id: None,
+            parts: vec![ChatContentPart::Text {
+                text: "Check the PR review queue and dispatch @canban to prepare the release notes.".into(),
+            }],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms.saturating_sub(600_000),
+            updated_at: now_ms.saturating_sub(600_000),
+        },
+        ChatMessage {
+            id: "msg-chief-3".into(),
+            thread_id: CHIEF_THREAD_ID.into(),
+            sequence: 3,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: CHIEF_BOT_ID.into(),
+            profile_id: Some("planner".into()),
+            parts: vec![
+                ChatContentPart::Thinking {
+                    text: "Checking open pull requests across connected hosts and verifying routing policy.".into(),
+                },
+                ChatContentPart::Plan {
+                    steps: vec![
+                        PlanStep {
+                            label: "Inspect open review gates".into(),
+                            status: "completed".into(),
+                        },
+                        PlanStep {
+                            label: "Request approval to dispatch release notes card".into(),
+                            status: "in_progress".into(),
+                        },
+                    ],
+                },
+                ChatContentPart::ToolCall {
+                    id: "tc-1".into(),
+                    name: "canban_list_cards".into(),
+                    arguments: json!({ "stage": "review" }),
+                    status: "completed".into(),
+                    output: Some(json!({ "count": 2 })),
+                    error: None,
+                },
+                ChatContentPart::DiffSummary {
+                    summary: "feat/option-c-chats".into(),
+                    files_changed: 4,
+                    insertions: 182,
+                    deletions: 29,
+                    files: vec![
+                        DiffFileStat {
+                            path: "crates/ui/src/chats/view.rs".into(),
+                            insertions: 140,
+                            deletions: 12,
+                        },
+                        DiffFileStat {
+                            path: "crates/ui/src/rail.rs".into(),
+                            insertions: 42,
+                            deletions: 17,
+                        },
+                    ],
+                },
+                ChatContentPart::ActionCard(ActionCard {
+                    action_id: "act-chief-dispatch".into(),
+                    kind: "card_proposal".into(),
+                    title: "Create Card: Prepare v0.12 release notes".into(),
+                    body: "Assign to @developer in Canban Core.".into(),
+                    status: "open".into(),
+                    options: vec![
+                        ActionCardOption {
+                            id: "approve".into(),
+                            label: "Approve".into(),
+                            style: Some("primary".into()),
+                        },
+                        ActionCardOption {
+                            id: "reject".into(),
+                            label: "Dismiss".into(),
+                            style: Some("secondary".into()),
+                        },
+                    ],
+                    resource_ref: Some(ResourceRef {
+                        kind: "project".into(),
+                        id: "remote-linux-core".into(),
+                        scope_id: Some("remote-linux-core".into()),
+                    }),
+                    payload: json!({
+                        "project_id": "remote-linux-core",
+                        "title": "Prepare v0.12 release notes",
+                    }),
+                }),
+            ],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms.saturating_sub(120_000),
+            updated_at: now_ms.saturating_sub(120_000),
+        },
+    ];
+
+    let project_messages = vec![ChatMessage {
+        id: "msg-proj-1".into(),
+        thread_id: project_thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: project_bot.id.clone(),
+        profile_id: Some("planner".into()),
+        parts: vec![ChatContentPart::Text {
+            text: "Canban Core board has 3 active cards. Ready to triage or start a workflow."
+                .into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms.saturating_sub(900_000),
+        updated_at: now_ms.saturating_sub(900_000),
+    }];
+
+    let qa_messages = vec![ChatMessage {
+        id: "msg-qa-1".into(),
+        thread_id: qa_thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: qa_bot.id.clone(),
+        profile_id: Some("reviewer".into()),
+        parts: vec![ChatContentPart::Text {
+            text: "All 25 DST corpus seeds passed with deterministic digests.".into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms.saturating_sub(420_000),
+        updated_at: now_ms.saturating_sub(420_000),
+    }];
+
+    snap.chat_threads = vec![
+        ChatThreadSummary {
+            id: CHIEF_THREAD_ID.into(),
+            owner: ThreadOwner::Bot {
+                bot_id: CHIEF_BOT_ID.into(),
+            },
+            scope_id: None,
+            bot_id: Some(CHIEF_BOT_ID.into()),
+            title: "Chief".into(),
+            pinned: true,
+            last_message_at: now_ms.saturating_sub(120_000),
+            last_sequence: 3,
+            last_read_sequence: 2,
+            unread_count: 1,
+            last_preview: Some("Create Card: Prepare v0.12 release notes".into()),
+            active_acp_state: Some(AcpSessionState::Idle),
+            archived: false,
+            created_at: now_ms.saturating_sub(86_400_000),
+        },
+        ChatThreadSummary {
+            id: project_thread_id.clone(),
+            owner: ThreadOwner::Bot {
+                bot_id: project_bot.id.clone(),
+            },
+            scope_id: Some("remote-linux-core".into()),
+            bot_id: Some(project_bot.id.clone()),
+            title: "Canban Core".into(),
+            pinned: false,
+            last_message_at: now_ms.saturating_sub(900_000),
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: Some("Canban Core board has 3 active cards.".into()),
+            active_acp_state: Some(AcpSessionState::Idle),
+            archived: false,
+            created_at: now_ms.saturating_sub(43_200_000),
+        },
+        ChatThreadSummary {
+            id: qa_thread_id.clone(),
+            owner: ThreadOwner::Bot {
+                bot_id: qa_bot.id.clone(),
+            },
+            scope_id: None,
+            bot_id: Some(qa_bot.id.clone()),
+            title: "QA Triage".into(),
+            pinned: false,
+            last_message_at: now_ms.saturating_sub(420_000),
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: Some("All 25 DST corpus seeds passed.".into()),
+            active_acp_state: Some(AcpSessionState::Idle),
+            archived: false,
+            created_at: now_ms.saturating_sub(21_600_000),
+        },
+    ];
+
+    snap.pending_actions = vec![
+        PendingAction {
+            id: "act-chief-dispatch".into(),
+            host_id: "local".into(),
+            kind: "card_proposal".into(),
+            status: PendingActionStatus::Open,
+            thread_id: CHIEF_THREAD_ID.into(),
+            message_id: Some("msg-chief-3".into()),
+            bot_id: Some(CHIEF_BOT_ID.into()),
+            scope_id: Some("remote-linux-core".into()),
+            resource_ref: Some(ResourceRef {
+                kind: "project".into(),
+                id: "remote-linux-core".into(),
+                scope_id: Some("remote-linux-core".into()),
+            }),
+            acp_session_id: None,
+            source_trust: SourceTrust::TrustedOwner,
+            title: "Create Card: Prepare v0.12 release notes".into(),
+            payload: json!({
+                "project_id": "remote-linux-core",
+                "title": "Prepare v0.12 release notes",
+            }),
+            expires_at: None,
+            created_at: now_ms.saturating_sub(120_000),
+            resolved_at: None,
+            resolved_by: None,
+            resolution_request_key: None,
+            resolution: None,
+            host_offline: false,
+        },
+        PendingAction {
+            id: "act-remote-perm".into(),
+            host_id: "home-linux".into(),
+            kind: "permission".into(),
+            status: PendingActionStatus::Open,
+            thread_id: card_thread_id,
+            message_id: None,
+            bot_id: None,
+            scope_id: Some("remote-linux-core".into()),
+            resource_ref: Some(ResourceRef {
+                kind: "card".into(),
+                id: "card-1".into(),
+                scope_id: Some("remote-linux-core".into()),
+            }),
+            acp_session_id: Some("acp-remote-1".into()),
+            source_trust: SourceTrust::TrustedOwner,
+            title: "Allow `cargo test` on Home Linux".into(),
+            payload: json!({ "command": "cargo test" }),
+            expires_at: None,
+            created_at: now_ms.saturating_sub(60_000),
+            resolved_at: None,
+            resolved_by: None,
+            resolution_request_key: None,
+            resolution: None,
+            host_offline: true,
+        },
+    ];
+
+    ui.hosts.set(hosts);
+    ui.snapshot.set(snap);
+    ui.chats.selected_thread.set(CHIEF_THREAD_ID.into());
+    ui.chats.threads.update(|map| {
+        map.insert(
+            CHIEF_THREAD_ID.into(),
+            canban_ui::chats::state::ThreadMessagesState {
+                messages: chief_messages,
+                loading: false,
+                initialized: true,
+                highwater_sequence: 3,
+                error: String::new(),
+            },
+        );
+        map.insert(
+            project_thread_id,
+            canban_ui::chats::state::ThreadMessagesState {
+                messages: project_messages,
+                loading: false,
+                initialized: true,
+                highwater_sequence: 1,
+                error: String::new(),
+            },
+        );
+        map.insert(
+            qa_thread_id,
+            canban_ui::chats::state::ThreadMessagesState {
+                messages: qa_messages,
+                loading: false,
+                initialized: true,
+                highwater_sequence: 1,
+                error: String::new(),
+            },
+        );
+    });
+}
+
+/// Seeds a Card Chat-First `ChatThread` with role-attributed ACP messages and an inline `ActionCard`.
+pub fn seed_card_chat(ui: canban_ui::presenter::Ui, card_id: &str) {
+    use canban_types::{
+        AcpSessionState, ActionCard, ActionCardOption, ChatContentPart, ChatMessage,
+        ChatMessageStatus, ChatSenderKind, ChatThreadSummary, DiffFileStat, PendingAction,
+        PendingActionStatus, ResourceRef, SourceTrust, ThreadOwner, resource_thread_id,
+    };
+
+    let now_ms = canban_types::now();
+    let tid = resource_thread_id("card", card_id);
+    let messages = vec![
+        ChatMessage {
+            id: format!("msg-{card_id}-1"),
+            thread_id: tid.clone(),
+            sequence: 1,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Agent,
+            sender_id: "planner".into(),
+            profile_id: Some("planner".into()),
+            parts: vec![ChatContentPart::Text {
+                text: "Scoped the search context preservation fix to `crates/ui/src/presenter.rs` and `crates/sim`.".into(),
+            }],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms.saturating_sub(900_000),
+            updated_at: now_ms.saturating_sub(900_000),
+        },
+        ChatMessage {
+            id: format!("msg-{card_id}-2"),
+            thread_id: tid.clone(),
+            sequence: 2,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Agent,
+            sender_id: "developer".into(),
+            profile_id: Some("developer".into()),
+            parts: vec![
+                ChatContentPart::ToolCall {
+                    id: "tc-card-1".into(),
+                    name: "canban_git_diff".into(),
+                    arguments: json!({ "card_id": card_id }),
+                    status: "completed".into(),
+                    output: Some(json!({ "files": 2 })),
+                    error: None,
+                },
+                ChatContentPart::DiffSummary {
+                    summary: "Preserve active search context".into(),
+                    files_changed: 2,
+                    insertions: 64,
+                    deletions: 11,
+                    files: vec![DiffFileStat {
+                        path: "crates/ui/src/presenter.rs".into(),
+                        insertions: 64,
+                        deletions: 11,
+                    }],
+                },
+                ChatContentPart::ActionCard(ActionCard {
+                    action_id: format!("act-{card_id}-review"),
+                    kind: "review_gate".into(),
+                    title: "Approve Review Gate".into(),
+                    body: "All checks and DST corpus seeds passed.".into(),
+                    status: "open".into(),
+                    options: vec![
+                        ActionCardOption {
+                            id: "approve".into(),
+                            label: "Approve".into(),
+                            style: Some("primary".into()),
+                        },
+                        ActionCardOption {
+                            id: "rework".into(),
+                            label: "Request Rework".into(),
+                            style: Some("secondary".into()),
+                        },
+                    ],
+                    resource_ref: Some(ResourceRef {
+                        kind: "card".into(),
+                        id: card_id.into(),
+                        scope_id: Some("gallery-project".into()),
+                    }),
+                    payload: json!({ "card_id": card_id }),
+                }),
+            ],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms.saturating_sub(240_000),
+            updated_at: now_ms.saturating_sub(240_000),
+        },
+    ];
+
+    ui.snapshot.update(|snap| {
+        if !snap.chat_threads.iter().any(|t| t.id == tid) {
+            snap.chat_threads.push(ChatThreadSummary {
+                id: tid.clone(),
+                owner: ThreadOwner::Resource(ResourceRef {
+                    kind: "card".into(),
+                    id: card_id.into(),
+                    scope_id: Some("gallery-project".into()),
+                }),
+                scope_id: Some("gallery-project".into()),
+                bot_id: None,
+                title: format!("Card {card_id}"),
+                pinned: false,
+                last_message_at: now_ms.saturating_sub(240_000),
+                last_sequence: 2,
+                last_read_sequence: 1,
+                unread_count: 1,
+                last_preview: Some("Approve Review Gate".into()),
+                active_acp_state: Some(AcpSessionState::Idle),
+                archived: false,
+                created_at: now_ms.saturating_sub(900_000),
+            });
+        }
+        let act_id = format!("act-{card_id}-review");
+        if !snap.pending_actions.iter().any(|a| a.id == act_id) {
+            snap.pending_actions.push(PendingAction {
+                id: act_id,
+                host_id: "local".into(),
+                kind: "review_gate".into(),
+                status: PendingActionStatus::Open,
+                thread_id: tid.clone(),
+                message_id: Some(format!("msg-{card_id}-2")),
+                bot_id: None,
+                scope_id: Some("gallery-project".into()),
+                resource_ref: Some(ResourceRef {
+                    kind: "card".into(),
+                    id: card_id.into(),
+                    scope_id: Some("gallery-project".into()),
+                }),
+                acp_session_id: None,
+                source_trust: SourceTrust::TrustedOwner,
+                title: "Approve Review Gate".into(),
+                payload: json!({ "card_id": card_id }),
+                expires_at: None,
+                created_at: now_ms.saturating_sub(240_000),
+                resolved_at: None,
+                resolved_by: None,
+                resolution_request_key: None,
+                resolution: None,
+                host_offline: false,
+            });
+        }
+    });
+
+    ui.chats.threads.update(|map| {
+        map.insert(
+            tid,
+            canban_ui::chats::state::ThreadMessagesState {
+                messages,
+                loading: false,
+                initialized: true,
+                highwater_sequence: 2,
+                error: String::new(),
+            },
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

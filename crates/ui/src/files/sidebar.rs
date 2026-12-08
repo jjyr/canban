@@ -1,17 +1,96 @@
-//! Window-owned source editor and workspace split.
+//! Unified window-owned collapsible right workbench: `[Board | Diff | Files | >_]`.
+//!
+//! Owns the single `canban_ui_kit::split::horizontal_group` split and deterministic `Cmd+J`
+//! focus handoff between the active chat composer (`sidebar_focused = false`) and the pure
+//! human auxiliary shell PTY (`sidebar_focused = true`).
 use super::*;
+use crate::presenter::dispatch_complete;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkbenchTab {
+    Board,
+    Diff,
+    #[default]
+    Files,
+    Shell,
+}
+
+impl WorkbenchTab {
+    pub const ALL: [Self; 4] = [Self::Board, Self::Diff, Self::Files, Self::Shell];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Board => "Board",
+            Self::Diff => "Diff",
+            Self::Files => "Files",
+            Self::Shell => ">_",
+        }
+    }
+}
 
 pub(crate) fn toggle(ui: Ui) {
     let open = !ui.files.sidebar_open.get_untracked();
-    ui.files.sidebar_open.set(open);
-    if !open {
+    if open {
+        open_tab(ui, ui.files.workbench_tab.get_untracked());
+    } else {
+        close(ui);
+    }
+}
+
+pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
+    batch(move || {
+        ui.files.workbench_tab.set(tab);
+        ui.files.sidebar_open.set(true);
+        ui.files.sidebar_focused.set(true);
+        if tab == WorkbenchTab::Shell {
+            ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+        }
+    });
+}
+
+pub fn close(ui: Ui) {
+    batch(move || {
+        ui.files.sidebar_open.set(false);
         ui.files.sidebar_focused.set(false);
         ui.files.open_epoch.update(|epoch| *epoch += 1);
+        let focused = ui.focused_pane();
+        match focused.page.get_untracked().as_str() {
+            "chats" => {
+                focused
+                    .chats
+                    .composer_focus
+                    .update(|n| *n = n.wrapping_add(1));
+            }
+            "card" => {
+                focused.editor_focus.update(|n| *n = n.wrapping_add(1));
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Deterministic `Cmd+J` toggle for the auxiliary shell `[>_]` tab:
+/// - Opening focuses the shell (`sidebar_focused = true`, bumps `terminal_focus`).
+/// - Closing restores focus to the active chat composer (`sidebar_focused = false`).
+pub(crate) fn toggle_shell(ui: Ui) {
+    let open = ui.files.sidebar_open.get_untracked();
+    let tab = ui.files.workbench_tab.get_untracked();
+    if open && tab == WorkbenchTab::Shell {
+        close(ui);
+    } else {
+        open_tab(ui, WorkbenchTab::Shell);
     }
 }
 
 pub(crate) fn button(ui: Ui) -> impl IntoElement {
-    chrome_button(Icon::Sidebar, "Toggle Editor Sidebar", move |_| toggle(ui))
+    chrome_button(
+        Icon::Sidebar,
+        format!(
+            "Toggle Workbench · {}",
+            crate::commands::shortcuts::CARD_TERMINAL_DISPLAY
+        ),
+        move |_| toggle(ui),
+    )
 }
 
 pub(super) fn picker(ui: Ui) {
@@ -29,7 +108,7 @@ pub(super) fn picker(ui: Ui) {
 }
 
 pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
-    const MIN_EDITOR: f32 = 240.;
+    const MIN_WORKBENCH: f32 = 280.;
     let total = signal(0_f32);
     let preferred = signal(None::<f32>);
     let open = ui.files.sidebar_open;
@@ -37,46 +116,33 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
     effect(move || {
         if open.get() && total.get() > 0. && preferred.get_untracked().is_none() {
             mounted.set(true);
-            preferred.set(Some(total.get() / 3.));
+            preferred.set(Some((total.get() / 3.).max(360.)));
+        } else if open.get() && !mounted.get_untracked() {
+            mounted.set(true);
         }
     });
-    let min_editor = move || {
+    let min_workbench = move || {
         if open.get() {
-            MIN_EDITOR.min(total.get() / 2.)
+            MIN_WORKBENCH.min(total.get() / 2.)
         } else {
             0.
         }
     };
-    let max_editor = move || {
+    let max_workbench = move || {
         if !open.get() {
             return 0.;
         }
-        // Reserve the left column and the middle viewer's minimum width.
-        let workspace = match ui.page.get().as_str() {
-            "card" if ui.card_terminal_open.get() => {
-                56. + ui.card_terminal_width.get().max(540.) + 340.
-            }
-            "terminals" if ui.terminal_sidebar.get() => 56. + ui.terminal_width.get() + 300.,
-            _ => 376.,
-        };
-        // Once the workspace needs its compact layout, let the divider use
-        // the space freed by that layout as well.
-        let available = total.get() - min_editor();
-        let minimum = if workspace > available {
-            376.
-        } else {
-            workspace
-        };
-        (total.get() - minimum).max(min_editor())
+        let min_main = 376.;
+        (total.get() - min_main).max(min_workbench())
     };
     let width = move || {
         px(preferred
             .get()
-            .unwrap_or_default()
-            .clamp(min_editor(), max_editor()))
+            .unwrap_or(380.)
+            .clamp(min_workbench(), max_workbench()))
     };
-    let editor_ref = element_ref();
-    editor_ref.on_focus_in(move || ui.files.sidebar_focused.set(true));
+    let workbench_ref = element_ref();
+    workbench_ref.on_focus_in(move || ui.files.sidebar_focused.set(true));
     view()
         .flex_1()
         .min_h(px(0.))
@@ -89,7 +155,7 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
             }
         })
         .child(
-            canban_ui_kit::split::horizontal_group("Resize Editor Sidebar")
+            canban_ui_kit::split::horizontal_group("Resize Workbench")
                 .disabled(move || !open.get())
                 .handle_class(move || {
                     Some(SharedString::from(if open.get() {
@@ -108,7 +174,7 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
                 .child(
                     nsh_base::resizable_panel()
                         .size(move || px(total.get()) - width())
-                        .min_size(move || px(total.get() - max_editor()))
+                        .min_size(move || px(total.get() - max_workbench()))
                         .child(
                             view()
                                 .flex_1()
@@ -121,12 +187,12 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
                 .child(
                     nsh_base::resizable_panel()
                         .size(width)
-                        .min_size(move || px(min_editor()))
-                        .max_size(move || px(max_editor()))
+                        .min_size(move || px(min_workbench()))
+                        .max_size(move || px(max_workbench()))
                         .fixed(move || !open.get())
                         .child(
                             view()
-                                .element_ref(&editor_ref)
+                                .element_ref(&workbench_ref)
                                 .flex_1()
                                 .min_w(px(0.))
                                 .min_h(px(0.))
@@ -135,30 +201,492 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
                                 .accessibility_elements_hidden(move || !open.get())
                                 .on_press_down(move || ui.files.sidebar_focused.set(true))
                                 .bg(BACKGROUND)
-                                .child(when(move || mounted.get(), move || editor(ui))),
+                                .child(when(move || mounted.get(), move || workbench_panel(ui))),
                         ),
                 ),
         )
 }
 
-fn editor(ui: Ui) -> impl IntoElement {
+fn workbench_panel(ui: Ui) -> impl IntoElement {
+    let tab = computed(move || ui.files.workbench_tab.get());
+    let mut tabs = view().flex_row().items_center().gap_1();
+    for item in WorkbenchTab::ALL {
+        tabs = tabs.child(compact_segment(
+            item.label(),
+            None,
+            move || tab.get() == item,
+            move |_| open_tab(ui, item),
+        ));
+    }
+
     view()
         .flex_1()
         .min_w(px(0.))
+        .min_h(px(0.))
+        .flex_col()
         .child(
             view()
                 .h(px(42.))
+                .px_2p5()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .bg(SURFACE)
+                .border_b_1()
+                .border_color(BORDER)
+                .child(tabs)
+                .child(chrome_button(Icon::Close, "Close Workbench", move |_| {
+                    close(ui)
+                })),
+        )
+        .child(dynamic(move || match tab.get() {
+            WorkbenchTab::Board => workbench_board(ui).into_element(),
+            WorkbenchTab::Diff => workbench_diff(ui).into_element(),
+            WorkbenchTab::Files => workbench_files(ui).into_element(),
+            WorkbenchTab::Shell => workbench_shell(ui).into_element(),
+        }))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MiniCardRow {
+    id: String,
+    number: u64,
+    title: String,
+    stage: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MiniBoardModel {
+    project_name: String,
+    cards: Vec<MiniCardRow>,
+}
+
+fn workbench_board(ui: Ui) -> impl IntoElement {
+    let model = computed(move || {
+        let active_pid = ui.focused_pane().project.get();
+        let chat_pid = if ui.focused_pane().page.get() == "chats" {
+            let tid = ui.focused_pane().chats.selected_thread.get();
+            ui.snapshot
+                .with(|s| crate::chats::state::thread_scope_project_id(s, &tid))
+        } else {
+            None
+        };
+        let pid = chat_pid.unwrap_or(active_pid);
+        ui.snapshot.with(|s| {
+            let resolved_pid = if pid.is_empty() {
+                s.projects.first().map(|p| p.id.clone()).unwrap_or_default()
+            } else {
+                pid
+            };
+            let project_name = if resolved_pid.is_empty() {
+                "Board".to_owned()
+            } else {
+                s.project_display_name(&resolved_pid)
+            };
+            let cards = s
+                .cards
+                .iter()
+                .filter(|c| {
+                    c.project_id == resolved_pid
+                        && c.removed_at.is_none()
+                        && c.archived_at.is_none()
+                })
+                .take(40)
+                .map(|c| MiniCardRow {
+                    id: c.id.clone(),
+                    number: c.number,
+                    title: c.title.clone(),
+                    stage: c.stage.clone(),
+                })
+                .collect();
+            MiniBoardModel {
+                project_name,
+                cards,
+            }
+        })
+    });
+
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex_col()
+        .child(
+            view()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    label(move || model.with(|m| m.project_name.clone()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(12.5))
+                        .truncate(),
+                )
+                .child(compact_action("Full Board", Variant::Quiet, move |_| {
+                    ui.focused_pane().open_board();
+                })),
+        )
+        .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
+            let m = model.get();
+            if m.cards.is_empty() {
+                return view()
+                    .p_5()
+                    .items_center()
+                    .child(muted("No cards").text_size(px(12.5)))
+                    .into_element();
+            }
+            let mut list = view().px_2().py_1().gap_0();
+            for card in m.cards {
+                let cid = card.id.clone();
+                list = list.child(
+                    press_target()
+                        .w_full()
+                        .px_2()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .hover(|s| s.bg(INSET))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_press(move || {
+                            let pane = ui.focused_pane();
+                            pane.open_card(cid.clone());
+                        })
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .child(muted(format!("#{}", card.number)).text_size(px(11.5)))
+                                .child(
+                                    label(card.title)
+                                        .text_size(px(12.5))
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                ),
+                        )
+                        .child(status(card.stage, Tone::Neutral)),
+                );
+            }
+            list.into_element()
+        })))
+}
+
+fn workbench_diff(ui: Ui) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex_col()
+        .child(
+            view()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(muted("Diff").text_size(px(12.)))
+                .child(compact_action("Open Git", Variant::Quiet, move |_| {
+                    crate::review::open_compare(ui.focused_pane());
+                })),
+        )
+        .child(crate::review::screen(ui))
+}
+
+fn workbench_files(ui: Ui) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .flex_col()
+        .child(
+            view()
+                .h(px(36.))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .border_b_1()
                 .border_color(BORDER)
-                .child(chrome(ui))
-                .child(chrome_button(
-                    Icon::Close,
-                    "Hide Editor Sidebar",
-                    move |_| toggle(ui),
-                )),
+                .child(chrome(ui)),
         )
         .child(screen(ui))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShellTabRow {
+    id: String,
+    title: String,
+}
+
+fn create_auxiliary_shell(ui: Ui) {
+    let pane = ui.focused_pane();
+    let project_id = pane.project.get_untracked();
+    let card_id = if pane.page.get_untracked() == "card" {
+        pane.card.get_untracked()
+    } else {
+        String::new()
+    };
+    let cwd = if !card_id.is_empty() {
+        pane.current_card()
+            .and_then(|c| c.workspace.map(|w| w.path))
+            .unwrap_or_default()
+    } else {
+        pane.current_project()
+            .map(|p| p.directory)
+            .unwrap_or_default()
+    };
+    let mut params = json!({});
+    if !project_id.is_empty() {
+        params["project_id"] = json!(project_id);
+    }
+    if !card_id.is_empty() {
+        params["card_id"] = json!(card_id);
+    }
+    if !cwd.is_empty() {
+        params["cwd"] = json!(cwd);
+    }
+    dispatch_complete(ui, "terminal.create", params, move |res| {
+        if let Ok(val) = res
+            && let Some(id) = val["terminal"]["id"]
+                .as_str()
+                .or_else(|| val["id"].as_str())
+        {
+            let _ = ui.files.shell_terminal_id.try_set(id.to_owned());
+            if let Some(n) = ui.terminal_focus.try_get() {
+                let _ = ui.terminal_focus.try_set(n.wrapping_add(1));
+            }
+        }
+    });
+}
+
+fn workbench_shell(ui: Ui) -> impl IntoElement {
+    let shells = computed(move || {
+        ui.terminal_entries.with(|entries| {
+            entries
+                .iter()
+                .filter(|e| {
+                    e.listed()
+                        && e.saved.agent.is_none()
+                        && !ui.closing_terminals.with(|c| c.contains(&e.saved.id))
+                })
+                .map(|e| ShellTabRow {
+                    id: e.saved.id.clone(),
+                    title: {
+                        let t = e.saved.title();
+                        if t.trim().is_empty() {
+                            "Shell".to_owned()
+                        } else {
+                            t.to_owned()
+                        }
+                    },
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let selected_id = computed(move || {
+        let preferred = ui.files.shell_terminal_id.get();
+        let list = shells.get();
+        if !preferred.is_empty() && list.iter().any(|s| s.id == preferred) {
+            preferred
+        } else {
+            list.first().map(|s| s.id.clone()).unwrap_or_default()
+        }
+    });
+
+    let active_entry = computed(move || {
+        if !ui.files.sidebar_open.get() || ui.files.workbench_tab.get() != WorkbenchTab::Shell {
+            return None;
+        }
+        let id = selected_id.get();
+        if id.is_empty() {
+            return None;
+        }
+        ui.terminal_entries
+            .with(|rows| rows.iter().find(|e| e.saved.id == id).cloned())
+    });
+
+    let target = computed(move || {
+        active_entry.get().and_then(|e| {
+            let b = e.binding()?;
+            Some((
+                b["id"].as_str().unwrap_or("").to_owned(),
+                b["core_id"].as_str().unwrap_or("").to_owned(),
+                b["terminal"].as_str().unwrap_or("").to_owned(),
+                b["read_only"] == true,
+                b["input_status"].as_str().unwrap_or("").to_owned(),
+                e.canvas_notice_status().to_owned(),
+            ))
+        })
+    });
+
+    let binding_key = computed(move || {
+        target.with(|t| {
+            t.as_ref().map(|(entry_id, core_id, terminal, _, _, _)| {
+                (entry_id.clone(), core_id.clone(), terminal.clone())
+            })
+        })
+    });
+    let has_live_target = computed(move || binding_key.with(Option::is_some));
+
+    let focus_req = move || canban_terminal::FocusRequest {
+        ticket: ui.terminal_focus.get(),
+        enabled: ui.files.sidebar_open.get()
+            && ui.files.sidebar_focused.get()
+            && ui.files.workbench_tab.get() == WorkbenchTab::Shell
+            && has_live_target.get()
+            && !ui.quick_open.get()
+            && ui.utility_popup.get().is_empty()
+            && !ui.native_modal.get(),
+    };
+    let status_fn = move || {
+        target.with(|t| {
+            t.as_ref()
+                .map(|(_, _, _, _, status, _)| status.clone())
+                .unwrap_or_default()
+        })
+    };
+    let notice_fn = move || {
+        target.with(|t| {
+            t.as_ref()
+                .map(|(_, _, _, _, _, notice)| notice.clone())
+                .unwrap_or_default()
+        })
+    };
+
+    let terminal_el = if !crate::backend::is_connected() {
+        canban_terminal::TerminalView::preview(
+            "Auxiliary shell preview\r\n".to_owned(),
+            crate::utilities::terminal_theme,
+            move || crate::utilities::terminal_font(ui),
+            focus_req,
+        )
+        .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+        .read_only(|| true)
+        .input_status(status_fn)
+        .notice_status(notice_fn)
+        .hidden(move || !has_live_target.get())
+    } else {
+        canban_terminal::TerminalView::live(
+            move || {
+                binding_key.with(|t| {
+                    t.as_ref().map(|(entry_id, core_id, terminal)| {
+                        let host_id = ui
+                            .snapshot
+                            .with_untracked(|s| s.terminal_host(entry_id).to_owned());
+                        canban_terminal::LiveBinding {
+                            session_epoch: crate::terminals::host_connect_epoch(ui, &host_id),
+                            host_id: host_id.clone(),
+                            config: crate::config_for_host(&host_id),
+                            core_id: core_id.clone(),
+                            terminal: terminal.clone(),
+                            transport: crate::backend::terminal_transport(&host_id),
+                        }
+                    })
+                })
+            },
+            crate::utilities::terminal_theme,
+            move || crate::utilities::terminal_font(ui),
+            focus_req,
+        )
+        .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+        .on_focus(move || ui.files.sidebar_focused.set(true))
+        .on_file_link(move |link| {
+            if let Some(entry) = active_entry.get_untracked() {
+                crate::files::open_terminal_link(ui, crate::files::entry_scope(&entry, true), link);
+            }
+        })
+        .read_only(move || target.with(|t| t.as_ref().is_none_or(|(_, _, _, ro, _, _)| *ro)))
+        .input_status(status_fn)
+        .notice_status(notice_fn)
+        .hidden(move || !has_live_target.get())
+    };
+
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex_col()
+        .child(
+            view()
+                .h(px(36.))
+                .px_2p5()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(
+                    scroll()
+                        .horizontal()
+                        .scrollbar(false)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(dynamic(move || {
+                            let list = shells.get();
+                            let active = selected_id.get();
+                            let mut row = view().flex_row().items_center().gap_1();
+                            for item in list {
+                                let id = item.id.clone();
+                                let is_sel = active == item.id;
+                                row = row.child(compact_segment(
+                                    item.title,
+                                    None,
+                                    move || is_sel,
+                                    move |_| {
+                                        ui.files.shell_terminal_id.set(id.clone());
+                                        ui.files.sidebar_focused.set(true);
+                                        ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+                                    },
+                                ));
+                            }
+                            row.into_element()
+                        })),
+                )
+                .child(
+                    compact_action("+ Shell", Variant::Quiet, move |_| {
+                        create_auxiliary_shell(ui);
+                    })
+                    .disabled(move || ui.is_method_pending("terminal.create")),
+                ),
+        )
+        .child(
+            view()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .bg(crate::utilities::terminal_bg_color)
+                .child(terminal_el)
+                .child(when(
+                    move || !has_live_target.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .bg(crate::utilities::terminal_bg_color)
+                            .p_5()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(compact_action("New Shell", Variant::Secondary, move |_| {
+                                create_auxiliary_shell(ui);
+                            }))
+                    },
+                )),
+        )
 }

@@ -10,12 +10,12 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 
 pub const SCENES: &[(&str, &str)] = &[
-    ("mobile-inbox", "Mobile · Inbox"),
-    ("mobile-github-pr", "Mobile · GitHub PR"),
+    ("mobile-chats", "Mobile · Chats"),
+    ("mobile-chat-thread", "Mobile · Chat Thread"),
     ("mobile-board", "Mobile · Board"),
     ("mobile-card-conversation", "Mobile · Card"),
-    ("mobile-terminal", "Mobile · Terminal"),
-    ("mobile-terminals-tab", "Mobile · Terminals"),
+    ("mobile-schedules", "Mobile · Schedules"),
+    ("mobile-terminal", "Mobile · Shell"),
     ("mobile-diff", "Mobile · Diff"),
     ("mobile-settings", "Mobile · Settings"),
     ("mobile-pairing", "Mobile · Pairing"),
@@ -27,47 +27,22 @@ pub fn apply_scene(ui: Ui, state: MobileState, name: &str) {
     state.close_sheet();
     state.force_onboarding.set(false);
     state.stack.set(Vec::new());
+    state
+        .tab_stacks
+        .set([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
     state.board_stage.set(String::new());
     state.terminal_fullscreen.set(false);
-    ui.inbox.drawer.set("today".into());
-    ui.inbox.focus_filter.set(String::new());
-    ui.inbox.undo_banner.set(None);
     ui.sync_preview.set(Vec::new());
 
     match name {
-        "mobile-inbox" => {
-            let (_, hosts) = fixtures::multi_host_workspace(false);
-            ui.hosts.set(hosts);
-            fixtures::daily_inbox(ui, false);
-            state.tab.set(MobileTab::Inbox);
+        "mobile-chats" => {
+            fixtures::option_c_chats(ui, false);
+            state.tab.set(MobileTab::Chats);
         }
-        "mobile-github-pr" => {
-            let (_, hosts) = fixtures::multi_host_workspace(false);
-            ui.hosts.set(hosts);
-            fixtures::daily_inbox(ui, false);
-            state.tab.set(MobileTab::Inbox);
-            let gh_item = ui.daily_inbox.with_untracked(|inbox| {
-                inbox
-                    .needs_you
-                    .iter()
-                    .find_map(|n| match &n.kind {
-                        canban_notifications::NeedsYouKind::GitHub { item, .. } => {
-                            Some((**item).clone())
-                        }
-                        _ => None,
-                    })
-                    .or_else(|| {
-                        inbox
-                            .github_stacks
-                            .iter()
-                            .flat_map(|s| s.items.iter())
-                            .next()
-                            .cloned()
-                    })
-            });
-            if let Some(item) = gh_item {
-                state.push_github_item(item);
-            }
+        "mobile-chat-thread" => {
+            fixtures::option_c_chats(ui, false);
+            state.tab.set(MobileTab::Chats);
+            state.push_chat(canban_types::CHIEF_THREAD_ID.into());
         }
         "mobile-board" => {
             let (snap, hosts) = fixtures::multi_host_workspace(false);
@@ -82,25 +57,26 @@ pub fn apply_scene(ui: Ui, state: MobileState, name: &str) {
             let (snap, events) = fixtures::conversation();
             ui.snapshot.set(snap);
             fixtures::seed_ui_timelines(ui, &events);
+            fixtures::seed_card_chat(ui, "card-1");
             ui.select_project("gallery-project".into());
             state.tab.set(MobileTab::Board);
             state.push_card("card-1".into(), CardSegment::Conversation);
+        }
+        "mobile-schedules" => {
+            let (snap, hosts) = fixtures::multi_host_workspace(false);
+            ui.hosts.set(hosts);
+            ui.snapshot.set(snap);
+            ui.select_project("remote-linux-core".into());
+            state.tab.set(MobileTab::Schedules);
         }
         "mobile-terminal" => {
             let (_, hosts) = fixtures::multi_host_workspace(false);
             ui.hosts.set(hosts);
             ui.snapshot.set(fixtures::terminal_workspace());
             ui.select_project("gallery-project".into());
-            state.tab.set(MobileTab::Terminals);
+            state.tab.set(MobileTab::Board);
             let tid = canban_types::Conversation::key("overview-card-2", "developer");
             state.push_terminal(tid);
-        }
-        "mobile-terminals-tab" => {
-            let (_, hosts) = fixtures::multi_host_workspace(false);
-            ui.hosts.set(hosts);
-            ui.snapshot.set(fixtures::terminal_workspace());
-            ui.select_project("gallery-project".into());
-            state.tab.set(MobileTab::Terminals);
         }
         "mobile-diff" => {
             let (_, hosts) = fixtures::multi_host_workspace(false);
@@ -110,6 +86,7 @@ pub fn apply_scene(ui: Ui, state: MobileState, name: &str) {
             snap.cards[0].branch = Some("feat/mobile-diff".into());
             ui.snapshot.set(snap);
             fixtures::seed_ui_timelines(ui, &events);
+            fixtures::seed_card_chat(ui, "card-1");
             ui.review_state.compare_data.set(fixtures::git_compare());
             ui.select_project("gallery-project".into());
             state.tab.set(MobileTab::Board);
@@ -179,20 +156,19 @@ pub fn apply_website_showcase(ui: Ui, state: MobileState, name: &str) {
     state.close_sheet();
     state.force_onboarding.set(false);
     state.stack.set(Vec::new());
+    state
+        .tab_stacks
+        .set([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
     state.board_stage.set(String::new());
     state.terminal_fullscreen.set(false);
-    ui.inbox.drawer.set("today".into());
-    ui.inbox.focus_filter.set(String::new());
-    ui.inbox.undo_banner.set(None);
     ui.sync_preview.set(Vec::new());
 
-    let (_, hosts) = fixtures::multi_host_workspace(false);
-    ui.hosts.set(hosts);
-    fixtures::website_showcase(ui, "website-inbox");
+    fixtures::option_c_chats(ui, false);
 
     match name {
-        "website-mobile-inbox" => {
-            state.tab.set(MobileTab::Inbox);
+        "website-mobile-chats" | "website-mobile-inbox" => {
+            state.tab.set(MobileTab::Chats);
+            state.push_chat(canban_types::CHIEF_THREAD_ID.into());
         }
         "website-mobile-board" => {
             fixtures::website_showcase(ui, "website-board");
@@ -200,11 +176,12 @@ pub fn apply_website_showcase(ui: Ui, state: MobileState, name: &str) {
             state.board_stage.set("develop".into());
         }
         "website-mobile-terminal" => {
-            state.tab.set(MobileTab::Terminals);
+            fixtures::website_showcase(ui, "website-terminals");
+            state.tab.set(MobileTab::Board);
             state.push_terminal("showcase-claude-1".into());
         }
         _ => {
-            state.tab.set(MobileTab::Inbox);
+            state.tab.set(MobileTab::Chats);
         }
     }
 }

@@ -166,6 +166,7 @@ pub(crate) fn grouped_card(rows: Vec<AnyElement>) -> View {
 /// Native-thread horizontal swipeable row for Inbox triage (swipe left = Done, swipe right = Defer).
 /// Uses NSH's `PanActivation::horizontal` + `pan_values` + `bind_translate_x` so vertical scrolling
 /// stays completely uninterrupted and horizontal drags track at 60/120fps on the UI thread.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn swipe_row(
     content: impl IntoElement,
@@ -285,76 +286,6 @@ pub(crate) fn swipe_row(
         .bg(BACKGROUND)
         .child(backdrop)
         .child(foreground)
-}
-
-/// Floating bottom Undo toast bound to `ui.inbox.undo_banner` (auto-dismissed after 4s by `inbox::state`).
-pub(crate) fn undo_toast(ui: Ui) -> impl IntoElement {
-    when(
-        move || ui.inbox.undo_banner.with(Option::is_some),
-        move || {
-            let label_str = move || {
-                ui.inbox
-                    .undo_banner
-                    .with(|b| b.as_ref().map(|u| u.label.clone()).unwrap_or_default())
-            };
-            view()
-                .absolute()
-                .bottom(move || {
-                    px(if is_mobile_os() {
-                        safe_area().bottom.0 + 78.0
-                    } else {
-                        72.0
-                    })
-                })
-                .left(px(16.))
-                .right(px(16.))
-                .items_center()
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(360.))
-                        .px_4()
-                        .py_2p5()
-                        .rounded(px(12.))
-                        .bg(SURFACE)
-                        .border_1()
-                        .border_color(BORDER)
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            text(label_str)
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(TEXT)
-                                .truncate()
-                                .flex_1()
-                                .min_w(px(0.)),
-                        )
-                        .child(
-                            press_target()
-                                .min_h(px(32.))
-                                .px_2p5()
-                                .rounded(px(8.))
-                                .bg(SELECTED)
-                                .items_center()
-                                .justify_center()
-                                .active(|s| s.opacity(0.7))
-                                .child(
-                                    text("Undo")
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ACCENT),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    crate::inbox::state::undo_last(ui);
-                                }),
-                        ),
-                )
-        },
-    )
 }
 
 /// `32×32` rounded tinted icon medallion matching iOS Settings / Material 3 leading icons.
@@ -703,32 +634,32 @@ fn offline_sync_banner_inner(
 /// - Desktop Gallery: phone-frame styled tab bar.
 pub(crate) fn mobile_tab_bar(
     tab: Signal<super::MobileTab>,
-    inbox_badge: impl Fn() -> usize + Copy + 'static,
+    chats_badge: impl Fn() -> usize + Copy + 'static,
     hidden: impl Fn() -> bool + Copy + 'static,
     on_select: impl Fn(super::MobileTab) + Clone + 'static,
 ) -> View {
     if is_mobile_os() {
-        let (inbox_icon, board_icon, term_icon, settings_icon) = if is_ios() {
+        let (chats_icon, board_icon, schedules_icon, settings_icon) = if is_ios() {
             (
-                "tray.fill",
+                "bubble.left.and.bubble.right.fill",
                 "rectangle.3.group.fill",
-                "terminal.fill",
+                "clock.fill",
                 "gearshape.fill",
             )
         } else {
-            ("tab_inbox", "tab_board", "tab_terminals", "tab_settings")
+            ("tab_chats", "tab_board", "tab_schedules", "tab_settings")
         };
         let items = move || {
-            let count = inbox_badge();
+            let count = chats_badge();
             let badge_val = (count > 0).then(|| count.to_string());
-            let mut inbox_item = TabBarItem::new("Inbox").icon(inbox_icon);
+            let mut chats_item = TabBarItem::new("Chats").icon(chats_icon);
             if let Some(b) = badge_val {
-                inbox_item = inbox_item.badge(b);
+                chats_item = chats_item.badge(b);
             }
             vec![
-                inbox_item,
+                chats_item,
                 TabBarItem::new("Board").icon(board_icon),
-                TabBarItem::new("Terminals").icon(term_icon),
+                TabBarItem::new("Schedules").icon(schedules_icon),
                 TabBarItem::new("Settings").icon(settings_icon),
             ]
         };
@@ -756,9 +687,9 @@ pub(crate) fn mobile_tab_bar(
         move || !hidden(),
         move || {
             let tabs = [
-                (super::MobileTab::Inbox, "Inbox", Icon::Inbox),
+                (super::MobileTab::Chats, "Chats", Icon::MessageSquare),
                 (super::MobileTab::Board, "Board", Icon::Board),
-                (super::MobileTab::Terminals, "Terminals", Icon::Terminal),
+                (super::MobileTab::Schedules, "Schedules", Icon::Clock),
                 (super::MobileTab::Settings, "Settings", Icon::Settings),
             ];
             view()
@@ -775,7 +706,7 @@ pub(crate) fn mobile_tab_bar(
                     let value = on_select.clone();
                     move |(t, title, ic)| {
                         let on_sel = value.clone();
-                        let is_badge_tab = t == super::MobileTab::Inbox;
+                        let is_badge_tab = t == super::MobileTab::Chats;
                         press_target()
                             .flex_1()
                             .h_full()
@@ -799,7 +730,7 @@ pub(crate) fn mobile_tab_bar(
                                     }))
                                     .children(is_badge_tab.then(|| {
                                         when(
-                                            move || inbox_badge() > 0,
+                                            move || chats_badge() > 0,
                                             move || {
                                                 view()
                                                     .ml_1()
@@ -807,7 +738,7 @@ pub(crate) fn mobile_tab_bar(
                                                     .rounded_full()
                                                     .bg(ACCENT)
                                                     .child(
-                                                        text(move || inbox_badge().to_string())
+                                                        text(move || chats_badge().to_string())
                                                             .text_size(px(10.))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(ON_ACCENT)

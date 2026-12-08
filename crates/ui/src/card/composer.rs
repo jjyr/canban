@@ -8,34 +8,62 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     editor.restore_after(
         computed(move || ui.quick_open.get() || !ui.utility_popup.get().is_empty()),
         computed(move || {
-            (ui.page.get() == "review"
-                || ui.page.get() == "card" && !(ui.narrow.get() && ui.card_terminal_open.get()))
+            matches!(ui.page.get().as_str(), "review" | "card")
                 && ui.card_id() == ui.card.get()
                 && ui.editing_comment.get().is_none()
-                && !ui.card_terminal_focused.get()
+                && !ui.files.sidebar_focused.get()
         }),
     );
     reading.editor.replace(Some(editor));
     let card = untracked(|| ui.card_id());
     let key = format!("card:{card}");
+
+    let initial_role = untracked(|| {
+        ui.current_card()
+            .and_then(|c| c.assignee)
+            .or_else(|| {
+                ui.profiles
+                    .with(|ps| ps.iter().find(|p| p.enabled).map(|p| p.id.clone()))
+            })
+            .unwrap_or_default()
+    });
+    let selected_role: Signal<String> = signal(initial_role);
+    let send_seq = stored(0u64);
+
+    let role_options = computed(move || {
+        ui.profiles.with(|ps| {
+            ps.iter()
+                .filter(|p| p.enabled)
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let streaming = computed({
+        let cid = card.clone();
+        move || super::chat::card_thread_streaming(ui, &cid)
+    });
+
     editor.on_submit(
         move || {
-            (ui.page.get() == "review"
-                || ui.page.get() == "card" && !(ui.narrow.get() && ui.card_terminal_open.get()))
+            matches!(ui.page.get().as_str(), "review" | "card")
                 && ui.card_id() == ui.card.get()
                 && ui.editing_comment.get().is_none()
-                && !ui.card_terminal_focused.get()
+                && !ui.files.sidebar_focused.get()
                 && !ui.quick_open.get()
                 && ui.utility_popup.get().is_empty()
         },
         move || ui.comment_submit.update(|n| *n += 1),
     );
+
     let enabled = computed(move || {
-        !ui.is_method_pending("comment.add")
+        !ui.is_method_pending("chat.send")
+            && !ui.is_method_pending("comment.add")
             && !comment.get().trim().is_empty()
             && !super::attachments::busy(draft, true)
             && ui.current_card().is_some_and(|c| c.archived_at.is_none())
     });
+
     let seen = stored(ui.comment_submit.get_untracked());
     effect(move || {
         let ticket = ui.comment_submit.get();
@@ -48,48 +76,101 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         }
         let body = comment.get_untracked();
         let current_draft = draft.get_untracked();
+        let role = selected_role.get_untracked();
+        let profile_id = (!role.trim().is_empty()).then_some(role.clone());
         let assignee = ui.current_card().and_then(|c| c.assignee);
         let mentions = crate::profiles::active_recipients_with_assignee(
             &[&body],
             &current_draft.recipients,
-            assignee.as_deref(),
+            profile_id.as_deref().or(assignee.as_deref()),
             &current_draft.suppressed_recipients,
             &ui.profiles.get_untracked(),
         );
         let submitted_mentions = mentions.clone();
         let card = card.clone();
         let key = key.clone();
-        dispatch_complete(
-            ui,
-            "comment.add",
-            json!({"card_id":card,"body":body,"mentions":mentions}),
-            move |result| {
+        let thread_id = super::chat::resolve_card_thread_id(ui, &card);
+        let req_num = send_seq.get().wrapping_add(1);
+        send_seq.replace(req_num);
+        let client_request_key = format!("ui-card:{card}:{req_num}");
+
+        let payload = json!({
+            "thread_id": thread_id,
+            "text": body,
+            "profile_id": profile_id,
+            "client_request_key": client_request_key,
+        });
+
+        let body_fallback = body.clone();
+        let card_fallback = card.clone();
+        let key_fallback = key.clone();
+        let mentions_fallback = mentions.clone();
+        let submitted_fallback = submitted_mentions.clone();
+
+        dispatch_complete(ui, "chat.send", payload, move |result| match result {
+            Ok(_) => {
                 let mut value = draft.try_get().unwrap_or_else(|| {
                     ui.drafts.with(|m| m.get(&key).cloned().unwrap_or_default())
                 });
-                match result {
-                    Ok(_) => {
-                        if value.comment == body
-                            && value
-                                .recipients
-                                .iter()
-                                .all(|id| submitted_mentions.contains(id))
-                        {
-                            value.comment.clear();
-                            value.recipients.clear();
-                            value.suppressed_recipients.clear();
-                            value.uploads.retain(|a| !a.is_comment());
-                        }
-                        value.comment_error.clear();
-                        reading.latest();
-                    }
-                    Err(error) => value.comment_error = error,
+                if value.comment == body {
+                    value.comment.clear();
+                    value.recipients.clear();
+                    value.suppressed_recipients.clear();
+                    value.uploads.retain(|a| !a.is_comment());
                 }
+                value.comment_error.clear();
                 crate::drafts::put(ui, key, value.clone());
                 draft.try_set(value);
-            },
-        );
+                reading.latest();
+            }
+            Err(error) if error.contains("Chat thread not found") => {
+                dispatch_complete(
+                    ui,
+                    "comment.add",
+                    json!({
+                        "card_id": card_fallback,
+                        "body": body_fallback,
+                        "mentions": mentions_fallback,
+                    }),
+                    move |fallback_res| {
+                        let mut value = draft.try_get().unwrap_or_else(|| {
+                            ui.drafts
+                                .with(|m| m.get(&key_fallback).cloned().unwrap_or_default())
+                        });
+                        match fallback_res {
+                            Ok(_) => {
+                                if value.comment == body_fallback
+                                    && value
+                                        .recipients
+                                        .iter()
+                                        .all(|id| submitted_fallback.contains(id))
+                                {
+                                    value.comment.clear();
+                                    value.recipients.clear();
+                                    value.suppressed_recipients.clear();
+                                    value.uploads.retain(|a| !a.is_comment());
+                                }
+                                value.comment_error.clear();
+                                reading.latest();
+                            }
+                            Err(err) => value.comment_error = err,
+                        }
+                        crate::drafts::put(ui, key_fallback, value.clone());
+                        draft.try_set(value);
+                    },
+                );
+            }
+            Err(error) => {
+                let mut value = draft.try_get().unwrap_or_else(|| {
+                    ui.drafts.with(|m| m.get(&key).cloned().unwrap_or_default())
+                });
+                value.comment_error = error;
+                crate::drafts::put(ui, key, value.clone());
+                draft.try_set(value);
+            }
+        });
     });
+
     editor.on_paste_files({
         let card = untracked(|| ui.card_id());
         move |files, uris| {
@@ -103,18 +184,16 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             );
         }
     });
+
     let (source, reference_error) = crate::references::attach(
         ui,
         editor,
-        editor.source(
-            comment,
-            "Card comment",
-            "Write a comment… @Agent, #Card or #tag",
-        ),
+        editor.source(comment, "Message", "Message @role, #Card, or #tag…"),
         comment,
         computed(move || ui.current_card().map(|c| c.project_id).unwrap_or_default()),
         crate::references::ReferenceFormat::Markdown,
         Some(std::rc::Rc::new(move |id| {
+            selected_role.set(id.clone());
             draft.update(|d| {
                 d.suppressed_recipients.retain(|p| p != &id);
                 if !d.recipients.contains(&id) {
@@ -123,11 +202,13 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             });
         })),
     );
+
+    let cancel_card = untracked(|| ui.card_id());
     view()
         .element_ref(&reading.composer)
         .on_touch(move |e: &TouchEvent| {
-            if e.phase == TouchPhase::Start && ui.card_terminal_focused.get_untracked() {
-                ui.card_terminal_focused.set(false);
+            if e.phase == TouchPhase::Start && ui.files.sidebar_focused.get_untracked() {
+                ui.files.sidebar_focused.set(false);
             }
         })
         .on_file_drop({
@@ -146,15 +227,43 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         .border_t_1()
         .border_color(BORDER)
         .p_2()
-        .gap_1()
+        .gap_1p5()
         .flex_shrink_0()
-        .child(when(
-            move || {
-                ui.current_card()
-                    .is_some_and(|c| c.github_issue().is_some() || c.pull_request.is_some())
-            },
-            || muted("Local discussion · not posted to GitHub"),
-        ))
+        .child(dynamic(move || {
+            let roles = role_options.get();
+            if roles.is_empty() {
+                return view().into_element();
+            }
+            let current = selected_role.get();
+            let mut bar = view().flex_row().flex_wrap().items_center().gap_1();
+            for role in roles {
+                let is_sel = role == current;
+                let r_click = role.clone();
+                bar = bar.child(
+                    press_target()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(10.))
+                        .bg(if is_sel { SELECTED } else { CLEAR })
+                        .hover(|s| s.bg(INSET))
+                        .child(
+                            text(format!("@{role}"))
+                                .text_size(px(11.5))
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_sel { ACCENT } else { MUTED }),
+                        )
+                        .on_press(move |_: &()| {
+                            selected_role.set(r_click.clone());
+                            editor.focus();
+                        }),
+                );
+            }
+            bar.into_element()
+        }))
         .child(editor.render_with_preview(
             comment,
             source,
@@ -165,26 +274,6 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         .child(when(
             move || !reference_error.get().is_empty(),
             move || notice(move || reference_error.get(), Tone::Attention),
-        ))
-        .child(crate::editor::recipient_chips_with_assignee(
-            ui,
-            vec![comment],
-            move || draft.with(|d| d.recipients.clone()),
-            move || ui.current_card().and_then(|c| c.assignee),
-            move || draft.with(|d| d.suppressed_recipients.clone()),
-            move |id, still_in_prose| {
-                let is_assignee = ui
-                    .current_card()
-                    .and_then(|c| c.assignee)
-                    .is_some_and(|a| a == id);
-                draft.update(|d| {
-                    d.recipients.retain(|p| p != &id);
-                    if (still_in_prose || is_assignee) && !d.suppressed_recipients.contains(&id) {
-                        d.suppressed_recipients.push(id);
-                    }
-                });
-                editor.focus();
-            },
         ))
         .child(when(
             move || draft.with(|d| !d.comment_error.is_empty()),
@@ -207,17 +296,24 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             untracked(|| ui.card_id()),
                         )),
                 )
+                .child(when(
+                    move || streaming.get(),
+                    move || {
+                        let cid = cancel_card.clone();
+                        action("Cancel", Variant::Quiet, move |_| {
+                            let tid = super::chat::resolve_card_thread_id(ui, &cid);
+                            dispatch(ui, "chat.cancel", json!({ "thread_id": tid }));
+                        })
+                        .disabled(move || ui.is_method_pending("chat.cancel"))
+                    },
+                ))
                 .child(
                     action("Send", Variant::Primary, move |_| {
                         ui.comment_submit.update(|n| *n += 1)
                     })
                     .accessibility_label(|| {
                         Some(
-                            format!(
-                                "Send comment · {}",
-                                crate::commands::shortcuts::SUBMIT_DISPLAY
-                            )
-                            .into(),
+                            format!("Send · {}", crate::commands::shortcuts::SUBMIT_DISPLAY).into(),
                         )
                     })
                     .disabled(move || !enabled.get()),

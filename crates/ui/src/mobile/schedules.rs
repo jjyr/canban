@@ -1,0 +1,260 @@
+//! Mobile Schedules root tab: configured schedules and recent scheduled runs.
+use super::{
+    CardSegment, MobileState,
+    chrome::{
+        empty_state, hairline_divider, hairline_list_inset, mobile_footnote, mobile_inline_button,
+        mobile_title, offline_sync_banner, section_header, tab_scroll_bottom_pad, trigger_haptic,
+    },
+};
+use crate::presenter::*;
+use canban_ui_kit::{tokens::*, *};
+use nsh_core::{Haptic, prelude::*};
+use serde_json::json;
+
+#[derive(Clone, PartialEq)]
+struct ScheduleRowModel {
+    id: String,
+    project_name: String,
+    workflow_name: String,
+    rule_id: String,
+    cron: String,
+    enabled: bool,
+    last_scheduled_at: Option<u64>,
+}
+
+#[derive(Clone, PartialEq)]
+struct ScheduledRunRowModel {
+    id: String,
+    workflow_name: String,
+    rule_id: String,
+    state: String,
+    card_id: Option<String>,
+    created_at: u64,
+}
+
+#[derive(Clone, PartialEq)]
+struct SchedulesModel {
+    schedules: Vec<ScheduleRowModel>,
+    recent_runs: Vec<ScheduledRunRowModel>,
+}
+
+fn build_schedules_model(ui: Ui) -> SchedulesModel {
+    ui.snapshot.with(|s| {
+        let project_name = |pid: &str| -> String {
+            s.projects
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Global".to_owned())
+        };
+
+        let mut schedules: Vec<ScheduleRowModel> = s
+            .schedule_states
+            .iter()
+            .map(|st| ScheduleRowModel {
+                id: st.id.clone(),
+                project_name: project_name(&st.project_id),
+                workflow_name: st.workflow_name.clone(),
+                rule_id: st.rule_id.clone(),
+                cron: st.cron.clone(),
+                enabled: st.enabled,
+                last_scheduled_at: st.last_scheduled_at,
+            })
+            .collect();
+        schedules.sort_by(|a, b| {
+            b.enabled
+                .cmp(&a.enabled)
+                .then_with(|| a.workflow_name.cmp(&b.workflow_name))
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
+        });
+
+        let mut recent_runs: Vec<ScheduledRunRowModel> = s
+            .scheduled_runs
+            .iter()
+            .map(|r| ScheduledRunRowModel {
+                id: r.id.clone(),
+                workflow_name: r.workflow_name.clone(),
+                rule_id: r.rule_id.clone(),
+                state: r.state.clone(),
+                card_id: r.card_id.clone(),
+                created_at: r.updated_at,
+            })
+            .collect();
+        recent_runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        recent_runs.truncate(20);
+
+        SchedulesModel {
+            schedules,
+            recent_runs,
+        }
+    })
+}
+
+fn status_pill(label_text: impl Into<SharedString>, tone: Tone) -> View {
+    let (bg, fg) = tone_colors(tone);
+    view().px_1p5().py_0p5().rounded_full().bg(bg).child(
+        text(label_text.into())
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg),
+    )
+}
+
+fn run_tone(state: &str) -> Tone {
+    match state {
+        "completed" => Tone::Success,
+        "failed" | "blocked" => Tone::Danger,
+        "running" | "starting" | "queued" => Tone::Info,
+        _ => Tone::Neutral,
+    }
+}
+
+/// Root `Schedules` tab screen.
+pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
+    let model = computed(move || build_schedules_model(ui));
+
+    scroll()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .bg(BACKGROUND)
+        .child(
+            view()
+                .w_full()
+                .pt_2()
+                .pb(px(tab_scroll_bottom_pad()))
+                .gap_5()
+                .child(offline_sync_banner(ui, state, None))
+                .child(dynamic(move || {
+                    let m = model.get();
+                    if m.schedules.is_empty() && m.recent_runs.is_empty() {
+                        return empty_state(Icon::Clock, Tone::Neutral, "No schedules", "", None)
+                            .into_element();
+                    }
+
+                    let mut col = view().w_full().gap_5();
+
+                    if !m.schedules.is_empty() {
+                        let rows: Vec<AnyElement> = m
+                            .schedules
+                            .into_iter()
+                            .map(|row| {
+                                let sid = row.id.clone();
+                                let meta = format!("{} · {}", row.project_name, row.cron);
+                                view()
+                                    .w_full()
+                                    .px_4()
+                                    .py_3()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .gap_0p5()
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        mobile_title(format!(
+                                                            "{} · {}",
+                                                            row.workflow_name, row.rule_id
+                                                        ))
+                                                        .truncate(),
+                                                    )
+                                                    .children((!row.enabled).then(|| {
+                                                        status_pill("Paused", Tone::Neutral)
+                                                    })),
+                                            )
+                                            .child(mobile_footnote(meta).truncate()),
+                                    )
+                                    .child(
+                                        mobile_inline_button("Run", Variant::Quiet, move |_| {
+                                            trigger_haptic(Haptic::Selection);
+                                            dispatch(
+                                                ui,
+                                                "schedule.run",
+                                                json!({ "schedule_id": sid }),
+                                            );
+                                        })
+                                        .disabled(move || ui.is_method_pending("schedule.run")),
+                                    )
+                                    .into_element()
+                            })
+                            .collect();
+
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .gap_1()
+                                .child(view().px_3().child(section_header("SCHEDULES", None)))
+                                .child(hairline_divider())
+                                .child(hairline_list_inset(rows, 16.0))
+                                .child(hairline_divider()),
+                        );
+                    }
+
+                    if !m.recent_runs.is_empty() {
+                        let rows: Vec<AnyElement> = m
+                            .recent_runs
+                            .into_iter()
+                            .map(|run| {
+                                let cid = run.card_id.clone();
+                                let age = crate::components::activity::compact_duration(
+                                    canban_types::now().saturating_sub(run.created_at),
+                                );
+                                let title = format!("{} · {}", run.workflow_name, run.rule_id);
+                                let tone = run_tone(&run.state);
+                                press_target()
+                                    .w_full()
+                                    .px_4()
+                                    .py_2p5()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .active(|s| s.bg(INSET))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .gap_0p5()
+                                            .child(
+                                                text(title)
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(TEXT)
+                                                    .truncate(),
+                                            )
+                                            .child(mobile_footnote(age)),
+                                    )
+                                    .child(status_pill(run.state, tone))
+                                    .on_press(move |_: &()| {
+                                        if let Some(card_id) = cid.clone() {
+                                            trigger_haptic(Haptic::Selection);
+                                            state.push_card(card_id, CardSegment::Conversation);
+                                        }
+                                    })
+                                    .into_element()
+                            })
+                            .collect();
+
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .gap_1()
+                                .child(view().px_3().child(section_header("RECENT RUNS", None)))
+                                .child(hairline_divider())
+                                .child(hairline_list_inset(rows, 16.0))
+                                .child(hairline_divider()),
+                        );
+                    }
+
+                    col.into_element()
+                })),
+        )
+}

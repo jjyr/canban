@@ -90,9 +90,8 @@ enum ChromeMode {
 fn route_chrome(ui: Ui) -> impl IntoElement {
     let mode = computed(move || {
         let p = ui.page.get();
-        let full_card = p == "card"
-            && (ui.card_standalone.get() || ui.narrow.get() || ui.card_terminal_open.get());
-        if matches!(p.as_str(), "board" | "new-card" | "terminals") || (p == "card" && !full_card) {
+        let full_card = p == "card" && (ui.card_standalone.get() || ui.narrow.get());
+        if matches!(p.as_str(), "board" | "new-card") || (p == "card" && !full_card) {
             ChromeMode::Board
         } else if full_card {
             ChromeMode::FullCard
@@ -144,11 +143,13 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                 .child(view().flex_1().h_full().window_drag(true))
                 .into_element(),
             ChromeMode::Subpage(p) => match p.as_str() {
+                "chats" | "inbox" | "terminals" | "terminal" => {
+                    crate::chats::chrome_bar(ui).into_element()
+                }
                 "insights" => crate::insights::chrome_bar(ui).into_element(),
-                "inbox" => crate::inbox::chrome_bar(ui).into_element(),
                 "schedules" => crate::schedules::chrome_bar(ui).into_element(),
                 "github-account" => {
-                    subpage_chrome(ui, Some(("← Inbox", "inbox")), "GitHub / Account & access")
+                    subpage_chrome(ui, Some(("← Chats", "chats")), "GitHub / Account & access")
                         .into_element()
                 }
                 "github-repository" => {
@@ -268,7 +269,8 @@ fn is_workspace_page(page: &str) -> bool {
     matches!(page, "board" | "card" | "new-card")
         || !matches!(
             page,
-            "agent-setup"
+            "chats"
+                | "agent-setup"
                 | "project-agents"
                 | "workflows"
                 | "project-location"
@@ -291,21 +293,8 @@ fn is_workspace_page(page: &str) -> bool {
 
 fn pane_screen(ui: Ui) -> View {
     let left = ui.pane_side == crate::panes::Side::Left;
-    let in_terminals = computed(move || matches!(ui.page.get().as_str(), "terminals" | "terminal"));
     let is_workspace = computed(move || is_workspace_page(&ui.page.get()));
     let is_settings = computed(move || ui.page.get() == "settings");
-    let shell_mounted = signal(!in_terminals.get_untracked());
-    effect(move || {
-        if !in_terminals.get() && !shell_mounted.get_untracked() {
-            shell_mounted.set(true);
-        }
-    });
-    let terminals_mounted = signal(in_terminals.get_untracked());
-    effect(move || {
-        if in_terminals.get() && !terminals_mounted.get_untracked() {
-            terminals_mounted.set(true);
-        }
-    });
     let settings_mounted = signal(is_settings.get_untracked());
     effect(move || {
         if is_settings.get() && !settings_mounted.get_untracked() {
@@ -320,13 +309,17 @@ fn pane_screen(ui: Ui) -> View {
     });
     let subpage_route = computed(move || {
         let page = ui.page.get();
-        if matches!(page.as_str(), "terminals" | "terminal" | "settings")
-            || is_workspace_page(&page)
-        {
+        if page == "settings" || is_workspace_page(&page) {
             None
         } else if matches!(
             page.as_str(),
-            "agent-setup" | "new-project" | "github-account" | "inbox"
+            "chats"
+                | "agent-setup"
+                | "new-project"
+                | "github-account"
+                | "inbox"
+                | "terminals"
+                | "terminal"
         ) {
             Some((page, String::new(), String::new()))
         } else {
@@ -334,15 +327,7 @@ fn pane_screen(ui: Ui) -> View {
         }
     });
     effect(move || {
-        let breakpoint = if ui.files.sidebar_open.get() {
-            match ui.page.get().as_str() {
-                "card" if ui.card_terminal_open.get() => 56. + 540. + 340.,
-                "terminals" => 56. + ui.terminal_width.get() + 300.,
-                _ => 950.,
-            }
-        } else {
-            950.
-        };
+        let breakpoint = 950.;
         ui.narrow.set(ui.window_size.get().0 + 0.5 < breakpoint);
     });
     view()
@@ -356,141 +341,110 @@ fn pane_screen(ui: Ui) -> View {
                 ui.window_size.set(next);
             }
         })
-        .child(when(
-            move || terminals_mounted.get(),
-            move || {
-                view()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
-                    .style_when(move || !in_terminals.get(), |s| s.hidden())
-                    .accessibility_elements_hidden(move || !in_terminals.get())
-                    .pointer_events(move || {
-                        if in_terminals.get() {
-                            PointerEvents::Auto
-                        } else {
-                            PointerEvents::None
-                        }
-                    })
-                    .child(terminals::pane_screen(ui, left))
-            },
-        ))
-        .child(when(
-            move || shell_mounted.get(),
-            move || {
-                view()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .style_when(move || in_terminals.get(), |s| s.hidden())
-                    .accessibility_elements_hidden(move || in_terminals.get())
-                    .pointer_events(move || {
-                        if in_terminals.get() {
-                            PointerEvents::None
-                        } else {
-                            PointerEvents::Auto
-                        }
-                    })
-                    .child(
-                        view()
-                            .h(px(42.))
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .bg(canban_ui_kit::tokens::SURFACE)
-                            .border_b_1()
-                            .border_color(canban_ui_kit::tokens::BORDER)
-                            .window_drag(true)
-                            .pl(move || px(if left { chrome_left_padding() } else { 8. }))
-                            .pr(move || px(if left { chrome_right_padding() } else { 8. }))
-                            .child(crate::navigation::controls(ui))
-                            .child(crate::panes::compact_switch(ui))
-                            .on_press_down(move || ui.focus_pane())
-                            .child(route_chrome(ui))
-                            .children(left.then(|| crate::files::sidebar::button(ui)))
-                            .children(left.then(|| crate::hosts::trigger_pill(ui)))
-                            .children(left.then(|| crate::overview::trigger_pill(ui)))
-                            .children((!left).then(|| crate::panes::close_button(ui))),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .flex_row()
-                            .children(left.then(|| sidebar(ui)))
-                            .child(crate::panes::focused(
-                                ui,
-                                view()
-                                    .flex_1()
-                                    .min_h(px(0.))
-                                    .min_w(px(0.))
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_h(px(0.))
-                                            .min_w(px(0.))
-                                            .child(when(
-                                                move || workspace_mounted.get(),
-                                                move || {
-                                                    view()
-                                                        .flex_1()
-                                                        .min_h(px(0.))
-                                                        .min_w(px(0.))
-                                                        .style_when(
-                                                            move || !is_workspace.get(),
-                                                            |s| s.hidden(),
-                                                        )
-                                                        .accessibility_elements_hidden(move || {
-                                                            !is_workspace.get()
-                                                        })
-                                                        .pointer_events(move || {
-                                                            if is_workspace.get() {
-                                                                PointerEvents::Auto
-                                                            } else {
-                                                                PointerEvents::None
-                                                            }
-                                                        })
-                                                        .child(crate::workspace::screen(ui))
-                                                },
-                                            ))
-                                            .child(when(
-                                                move || settings_mounted.get(),
-                                                move || {
-                                                    view()
-                                                        .flex_1()
-                                                        .min_h(px(0.))
-                                                        .min_w(px(0.))
-                                                        .style_when(
-                                                            move || !is_settings.get(),
-                                                            |s| s.hidden(),
-                                                        )
-                                                        .accessibility_elements_hidden(move || {
-                                                            !is_settings.get()
-                                                        })
-                                                        .pointer_events(move || {
-                                                            if is_settings.get() {
-                                                                PointerEvents::Auto
-                                                            } else {
-                                                                PointerEvents::None
-                                                            }
-                                                        })
-                                                        .child(crate::settings::screen(ui))
-                                                },
-                                            ))
-                                            .child(dynamic(move || {
-                                                let Some((page, _, _)) = subpage_route.get() else {
-                                                    return view().into_element();
-                                                };
-                                                untracked(|| screens::screen(ui, &page))
-                                            })),
-                                    )
-                                    .child(backend_notice(ui))
-                                    .children(left.then(|| crate::utilities::bar(ui)))
-                                    .into_element(),
-                            )),
-                    )
-            },
-        ))
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .child(
+                    view()
+                        .h(px(42.))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .bg(canban_ui_kit::tokens::SURFACE)
+                        .border_b_1()
+                        .border_color(canban_ui_kit::tokens::BORDER)
+                        .window_drag(true)
+                        .pl(move || px(if left { chrome_left_padding() } else { 8. }))
+                        .pr(move || px(if left { chrome_right_padding() } else { 8. }))
+                        .child(crate::navigation::controls(ui))
+                        .child(crate::panes::compact_switch(ui))
+                        .on_press_down(move || ui.focus_pane())
+                        .child(route_chrome(ui))
+                        .children(left.then(|| crate::files::sidebar::button(ui)))
+                        .children(left.then(|| crate::hosts::trigger_pill(ui)))
+                        .children(left.then(|| crate::overview::trigger_pill(ui)))
+                        .children((!left).then(|| crate::panes::close_button(ui))),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .flex_row()
+                        .children(left.then(|| sidebar(ui)))
+                        .child(crate::panes::focused(
+                            ui,
+                            view()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_h(px(0.))
+                                        .min_w(px(0.))
+                                        .child(when(
+                                            move || workspace_mounted.get(),
+                                            move || {
+                                                view()
+                                                    .flex_1()
+                                                    .min_h(px(0.))
+                                                    .min_w(px(0.))
+                                                    .style_when(
+                                                        move || !is_workspace.get(),
+                                                        |s| s.hidden(),
+                                                    )
+                                                    .accessibility_elements_hidden(move || {
+                                                        !is_workspace.get()
+                                                    })
+                                                    .pointer_events(move || {
+                                                        if is_workspace.get() {
+                                                            PointerEvents::Auto
+                                                        } else {
+                                                            PointerEvents::None
+                                                        }
+                                                    })
+                                                    .child(crate::workspace::screen(ui))
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || settings_mounted.get(),
+                                            move || {
+                                                view()
+                                                    .flex_1()
+                                                    .min_h(px(0.))
+                                                    .min_w(px(0.))
+                                                    .style_when(
+                                                        move || !is_settings.get(),
+                                                        |s| s.hidden(),
+                                                    )
+                                                    .accessibility_elements_hidden(move || {
+                                                        !is_settings.get()
+                                                    })
+                                                    .pointer_events(move || {
+                                                        if is_settings.get() {
+                                                            PointerEvents::Auto
+                                                        } else {
+                                                            PointerEvents::None
+                                                        }
+                                                    })
+                                                    .child(crate::settings::screen(ui))
+                                            },
+                                        ))
+                                        .child(dynamic(move || {
+                                            let Some((page, _, _)) = subpage_route.get() else {
+                                                return view().into_element();
+                                            };
+                                            untracked(|| screens::screen(ui, &page))
+                                        })),
+                                )
+                                .child(backend_notice(ui))
+                                .children(left.then(|| crate::utilities::bar(ui)))
+                                .into_element(),
+                        )),
+                ),
+        )
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {

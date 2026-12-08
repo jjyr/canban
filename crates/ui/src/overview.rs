@@ -249,8 +249,8 @@ fn live_pulse_summary(ui: Ui) -> (usize, usize, usize, usize) {
             (urgent_cards.len() + standalone_urgent, running, queued)
         })
     });
-    let inbox_actionable = ui.daily_inbox.with(|i| i.actionable_count);
-    (urgent, running, queued, inbox_actionable)
+    let chats_actionable = ui.snapshot.with(crate::chats::needs_you_count);
+    (urgent, running, queued, chats_actionable)
 }
 
 pub fn trigger_pill(ui: Ui) -> impl IntoElement {
@@ -262,23 +262,23 @@ pub fn trigger_pill(ui: Ui) -> impl IntoElement {
         .window_drag(false)
         .tooltip(
             hint_tooltip(move || {
-                let (urgent, running, queued, inbox_rem) = stats.get();
+                let (urgent, running, queued, needs_you) = stats.get();
                 if queued > 0 {
                     format!(
-                        "Live Activity · {}\n{} running · {} queued · {} blocked/urgent\nInbox remaining: {}",
+                        "Live Activity · {}\n{} running · {} queued · {} blocked/urgent\nNeeds You: {}",
                         crate::commands::shortcuts::NOTIFICATIONS_DISPLAY,
                         running,
                         queued,
                         urgent,
-                        inbox_rem
+                        needs_you
                     )
                 } else {
                     format!(
-                        "Live Activity · {}\n{} running · {} blocked/urgent\nInbox remaining: {}",
+                        "Live Activity · {}\n{} running · {} blocked/urgent\nNeeds You: {}",
                         crate::commands::shortcuts::NOTIFICATIONS_DISPLAY,
                         running,
                         urgent,
-                        inbox_rem
+                        needs_you
                     )
                 }
             })
@@ -567,11 +567,11 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                     urgent_list = urgent_list.child(
                                         view().pt_1p5().flex_row().justify_end().child(
                                             compact_action(
-                                                format!("+{extra} more in Inbox →"),
+                                                format!("+{extra} more in Chats →"),
                                                 Variant::Quiet,
                                                 move |_| {
                                                     close(ui);
-                                                    ui.navigate("inbox");
+                                                    ui.navigate("chats");
                                                 },
                                             ),
                                         ),
@@ -603,11 +603,14 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                         .count(running_count)
                                         .tone(Tone::Info)
                                         .trailing(compact_action(
-                                            "Terminals ↗",
+                                            "Shell ↗",
                                             Variant::Quiet,
                                             move |_| {
                                                 close(ui);
-                                                ui.navigate("terminals");
+                                                crate::files::sidebar::open_tab(
+                                                    ui,
+                                                    crate::files::sidebar::WorkbenchTab::Shell,
+                                                );
                                             },
                                         ))
                                         .child(run_list),
@@ -650,19 +653,19 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                     muted(move || {
                                         let actionable = stats.get().3;
                                         if actionable == 0 {
-                                            "Daily Briefing: nothing blocked ✓".into()
+                                            "* Chief: nothing blocked ✓".into()
                                         } else {
-                                            format!("{actionable} waiting in Daily Briefing")
+                                            format!("{actionable} waiting in * Chief")
                                         }
                                     })
                                     .text_size(px(12.)),
                                 )
                                 .child(compact_action(
-                                    "Open Inbox →",
+                                    "Open Chats →",
                                     Variant::Secondary,
                                     move |_| {
                                         close(ui);
-                                        ui.navigate("inbox");
+                                        ui.navigate("chats");
                                     },
                                 )),
                         ),

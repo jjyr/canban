@@ -1,5 +1,5 @@
-//! Pushed mobile Card workspace: horizontally swipeable `Conversation | Terminal | Diff`
-//! (`Carousel` synced with top `SegmentedControl`), flat hairline context & timeline,
+//! Pushed mobile Card workspace: horizontally swipeable `Conversation | Diff | Shell`
+//! (`Carousel` synced with top `SegmentedControl`), flat hairline context & chat thread,
 //! Workflow Retry, Edit Card sheet, `@agent` quick-mention composer, and Rework sheet.
 use super::{
     CardSegment, MobileSheet, MobileState,
@@ -228,6 +228,26 @@ fn conversation_view(
         move || {
             let raw = card_events(ui, &cid);
             timeline_entries(&raw)
+        }
+    });
+
+    let open_actions_memo = computed({
+        let cid = card_id.clone();
+        let expected_tid = canban_types::resource_thread_id("card", &card_id);
+        move || {
+            ui.snapshot.with(|s| {
+                s.pending_actions
+                    .iter()
+                    .filter(|a| {
+                        a.status.is_open()
+                            && (a.thread_id == expected_tid
+                                || a.resource_ref
+                                    .as_ref()
+                                    .is_some_and(|r| r.kind == "card" && r.id == cid))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
         }
     });
 
@@ -531,14 +551,39 @@ fn conversation_view(
                     ctx = ctx.child(hairline_divider());
                     col = col.child(ctx);
 
+                    let open_actions = open_actions_memo.get();
+                    for act in &open_actions {
+                        let synthetic = canban_types::ActionCard {
+                            action_id: act.id.clone(),
+                            kind: act.kind.clone(),
+                            title: act.title.clone(),
+                            body: act
+                                .payload
+                                .get("body")
+                                .or_else(|| act.payload.get("summary"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            status: act.status.as_str().to_owned(),
+                            options: super::chats::pending_action_options(act),
+                            resource_ref: act.resource_ref.clone(),
+                            payload: act.payload.clone(),
+                        };
+                        col = col.child(super::chats::render_mobile_action_card(
+                            ui,
+                            &synthetic,
+                            Some(act),
+                        ));
+                    }
+
                     let rows = events_memo.get();
-                    if rows.is_empty() {
+                    if rows.is_empty() && open_actions.is_empty() {
                         col = col.child(
                             view()
                                 .w_full()
                                 .py_6()
                                 .items_center()
-                                .child(mobile_footnote("No replies yet").text_center()),
+                                .child(mobile_footnote("No messages").text_center()),
                         );
                     } else {
                         for (ev, _) in rows {
@@ -1226,21 +1271,21 @@ pub(crate) fn pushed_page(
         .flex_shrink_0()
         .child(conversation_view(ui, state, cid_conv, model));
 
-    let term_slide = carousel_item()
-        .accessibility_label(Some(SharedString::from("Terminal")))
-        .w(move || px(pager_width.get()))
-        .h_full()
-        .flex_shrink_0()
-        .child(card_terminal_view(ui, state, cid_term, model, move || {
-            segment_sig.get() == CardSegment::Terminal
-        }));
-
     let diff_slide = carousel_item()
         .accessibility_label(Some(SharedString::from("Diff")))
         .w(move || px(pager_width.get()))
         .h_full()
         .flex_shrink_0()
         .child(diff::segment_view(ui, state, cid_diff));
+
+    let shell_slide = carousel_item()
+        .accessibility_label(Some(SharedString::from("Shell")))
+        .w(move || px(pager_width.get()))
+        .h_full()
+        .flex_shrink_0()
+        .child(card_terminal_view(ui, state, cid_term, model, move || {
+            segment_sig.get() == CardSegment::Shell
+        }));
 
     page.child(
         view()
@@ -1258,7 +1303,7 @@ pub(crate) fn pushed_page(
                         .py_2()
                         .bg(BACKGROUND)
                         .child(mobile_segmented_control(
-                            &["Conversation", "Terminal", "Diff"],
+                            &["Conversation", "Diff", "Shell"],
                             move || segment_sig.get().index(),
                             move |idx| {
                                 if let Some(next) = CardSegment::from_index(idx) {
@@ -1301,8 +1346,8 @@ pub(crate) fn pushed_page(
                                     .size_full()
                                     .flex_row()
                                     .child(conv_slide)
-                                    .child(term_slide)
-                                    .child(diff_slide),
+                                    .child(diff_slide)
+                                    .child(shell_slide),
                             ),
                     ),
             ),

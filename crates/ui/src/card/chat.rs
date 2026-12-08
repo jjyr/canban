@@ -1,0 +1,1003 @@
+//! Unified Chat-First Card thread (`ThreadOwner::Resource { kind: "card", ... }`):
+//! deterministic read-only historical comment header for legacy pre-thread comments,
+//! streaming ACP messages with role attribution, collapsible Tool Calls, Diff summaries,
+//! and inline ActionCards (Permission / Review Gate).
+use super::*;
+use canban_types::{
+    AcpSessionState, ActionCard, ActionCardOption, ChatContentPart, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, Event, PendingAction, PendingActionStatus, resource_thread_id,
+};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn status_pill(label_text: impl Into<SharedString>, tone: Tone) -> View {
+    let (bg, fg) = tone_colors(tone);
+    view().px_1p5().py_0p5().rounded_full().bg(bg).child(
+        text(label_text.into())
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg),
+    )
+}
+
+fn compact_age(ts: u64) -> String {
+    crate::components::activity::compact_duration(canban_types::now().saturating_sub(ts))
+}
+
+#[derive(Clone, PartialEq)]
+struct CardThreadMeta {
+    thread_id: String,
+    thread_created_at: Option<u64>,
+    last_sequence: u64,
+    active_acp_state: Option<AcpSessionState>,
+    active_profile_id: Option<String>,
+    open_actions: Vec<PendingAction>,
+}
+
+/// Resolve the Card's canonical `ChatThread` id from `Snapshot.chat_threads` (supporting
+/// multi-host qualified IDs), falling back to `resource_thread_id("card", card_id)`.
+pub(super) fn resolve_card_thread_id(ui: Ui, card_id: &str) -> String {
+    let expected = resource_thread_id("card", card_id);
+    ui.snapshot.with_untracked(|s| {
+        s.chat_threads
+            .iter()
+            .find(|t| {
+                t.id == expected
+                    || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id)
+            })
+            .map(|t| t.id.clone())
+            .unwrap_or(expected)
+    })
+}
+
+/// Returns whether the Card's `ChatThread` currently has an active ACP turn.
+pub(super) fn card_thread_streaming(ui: Ui, card_id: &str) -> bool {
+    let expected = resource_thread_id("card", card_id);
+    ui.snapshot.with(|s| {
+        let tid = s
+            .chat_threads
+            .iter()
+            .find(|t| {
+                t.id == expected
+                    || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id)
+            })
+            .map(|t| t.id.as_str())
+            .unwrap_or(expected.as_str());
+        let thread_active = s
+            .chat_threads
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.active_acp_state)
+            .is_some_and(|st| st.is_active());
+        let session_active = s
+            .acp_sessions
+            .iter()
+            .any(|a| a.thread_id == tid && a.state.is_active());
+        thread_active || session_active
+    })
+}
+
+fn build_thread_meta(ui: Ui, card_id: &str) -> CardThreadMeta {
+    let expected = resource_thread_id("card", card_id);
+    ui.snapshot.with(|s| {
+        let thread = s.chat_threads.iter().find(|t| {
+            t.id == expected || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id)
+        });
+        let thread_id = thread
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| expected.clone());
+        let active_session = s
+            .acp_sessions
+            .iter()
+            .find(|a| a.thread_id == thread_id && a.state.is_active());
+        let active_acp_state = active_session
+            .map(|a| a.state)
+            .or_else(|| thread.and_then(|t| t.active_acp_state));
+        let active_profile_id = active_session.map(|a| a.profile_id.clone());
+        let open_actions = s
+            .pending_actions
+            .iter()
+            .filter(|a| {
+                a.status.is_open()
+                    && (a.thread_id == thread_id
+                        || a.resource_ref
+                            .as_ref()
+                            .is_some_and(|r| r.kind == "card" && r.id == card_id))
+            })
+            .cloned()
+            .collect();
+        CardThreadMeta {
+            thread_id,
+            thread_created_at: thread.map(|t| t.created_at),
+            last_sequence: thread.map(|t| t.last_sequence).unwrap_or(0),
+            active_acp_state,
+            active_profile_id,
+            open_actions,
+        }
+    })
+}
+
+fn is_legacy_comment_event(e: &Event) -> bool {
+    matches!(
+        e.kind.as_str(),
+        "comment.created"
+            | "comment.replied"
+            | "github.comment"
+            | "github.pr.commented"
+            | "github.pr.reviewed"
+            | "execution.reported"
+    )
+}
+
+fn legacy_comment_body(e: &Event) -> String {
+    for key in ["body", "projected_body", "report", "summary"] {
+        if let Some(s) = e.data.get(key).and_then(serde_json::Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.to_owned();
+        }
+    }
+    e.message.clone()
+}
+
+pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
+    let card_id = untracked(|| ui.card_id());
+    let meta = computed({
+        let cid = card_id.clone();
+        move || build_thread_meta(ui, &cid)
+    });
+
+    let messages: Signal<Vec<ChatMessage>> = signal(Vec::new());
+    let loading = signal(false);
+    let load_error = signal(String::new());
+    let history_open = signal(false);
+    let expanded_tools: Signal<BTreeSet<String>> = signal(BTreeSet::new());
+    let expanded_thinking: Signal<BTreeSet<String>> = signal(BTreeSet::new());
+    let fetch_epoch = stored(0u64);
+
+    // Fetch paginated chat messages whenever thread_id or last_sequence advances.
+    effect(move || {
+        let m = meta.get();
+        let tid = m.thread_id.clone();
+        let seq = m.last_sequence;
+        let ticket = fetch_epoch.get().wrapping_add(1);
+        fetch_epoch.replace(ticket);
+
+        if !crate::backend::is_connected() {
+            return;
+        }
+        if messages.with_untracked(Vec::is_empty) {
+            loading.set(true);
+        }
+        ui.spawn(async move {
+            let tid_req = tid.clone();
+            let result = blocking(move || {
+                crate::backend::call_routed(
+                    "chat.messages.list",
+                    json!({ "thread_id": tid_req, "limit": 200 }),
+                    None,
+                )
+            })
+            .await;
+            if fetch_epoch.get() != ticket {
+                return;
+            }
+            loading.set(false);
+            match result {
+                Ok(Ok(val)) => {
+                    let parsed: Vec<ChatMessage> = val
+                        .get("messages")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    let last_seq = parsed.last().map(|msg| msg.sequence).unwrap_or(seq);
+                    messages.set(parsed);
+                    load_error.set(String::new());
+                    if last_seq > 0 {
+                        let tid_read = tid.clone();
+                        let _ = blocking(move || {
+                            crate::backend::call_routed(
+                                "chat.mark_read",
+                                json!({ "thread_id": tid_read, "sequence": last_seq }),
+                                None,
+                            )
+                        })
+                        .await;
+                    }
+                    if reading.follow.get_untracked() {
+                        reading.latest();
+                    }
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    // Thread may not be materialized yet on cards that only have legacy comments.
+                    if !msg.contains("Chat thread not found") {
+                        load_error.set(msg);
+                    }
+                }
+                Err(err) => {
+                    load_error.set(err.to_string());
+                }
+            }
+        });
+    });
+
+    // Deterministic read-only historical comments created before the Card's ChatThread.
+    let legacy_comments = computed({
+        let cid = card_id.clone();
+        move || {
+            let cutoff = meta.with(|m| m.thread_created_at);
+            let mut events: Vec<Event> = ui
+                .card_timelines
+                .with(|m| m.get(&cid).map(|st| st.events.clone()).unwrap_or_default())
+                .into_iter()
+                .filter(|e| {
+                    is_legacy_comment_event(e)
+                        && cutoff.is_none_or(|created| e.created_at <= created)
+                })
+                .collect();
+            events.sort_by_key(|e| (e.sequence, e.created_at));
+            events
+        }
+    });
+
+    let cid_for_actions = card_id.clone();
+    view()
+        .w_full()
+        .gap_3()
+        .child(render_legacy_header(
+            ui,
+            legacy_comments,
+            history_open,
+            reading,
+        ))
+        .child(when(
+            move || !load_error.with(String::is_empty),
+            move || notice(move || load_error.get(), Tone::Danger),
+        ))
+        .child(dynamic(move || {
+            let m = meta.get();
+            let msgs = messages.get();
+            let is_loading = loading.get();
+            let has_legacy = legacy_comments.with(|v| !v.is_empty());
+
+            let action_map: BTreeMap<String, PendingAction> = m
+                .open_actions
+                .iter()
+                .map(|a| (a.id.clone(), a.clone()))
+                .collect();
+            let mut rendered_action_ids = BTreeSet::new();
+
+            let mut col = view().w_full().gap_2();
+
+            if is_loading && msgs.is_empty() {
+                return col.child(muted("Loading thread…")).into_element();
+            }
+
+            if msgs.is_empty() && m.open_actions.is_empty() {
+                if has_legacy {
+                    return col.into_element();
+                }
+                return col
+                    .py_4()
+                    .items_center()
+                    .child(muted("No messages"))
+                    .into_element();
+            }
+
+            for msg in &msgs {
+                for part in &msg.parts {
+                    if let ChatContentPart::ActionCard(card) = part {
+                        rendered_action_ids.insert(card.action_id.clone());
+                    }
+                }
+                col = col.child(render_message_row(
+                    ui,
+                    msg,
+                    &action_map,
+                    expanded_tools,
+                    expanded_thinking,
+                    &cid_for_actions,
+                ));
+            }
+
+            // Surface any open PendingActions bound to this card not yet embedded in a message.
+            for act in &m.open_actions {
+                if rendered_action_ids.contains(&act.id) {
+                    continue;
+                }
+                let synthetic = ActionCard {
+                    action_id: act.id.clone(),
+                    kind: act.kind.clone(),
+                    title: act.title.clone(),
+                    body: act
+                        .payload
+                        .get("body")
+                        .or_else(|| act.payload.get("summary"))
+                        .or_else(|| act.payload.get("description"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    status: act.status.as_str().to_owned(),
+                    options: action_options_from_pending(act),
+                    resource_ref: act.resource_ref.clone(),
+                    payload: act.payload.clone(),
+                };
+                col = col.child(render_action_card(ui, &synthetic, Some(act)));
+            }
+
+            // Streaming status bar when an ACP session is active.
+            if let Some(state) = m.active_acp_state.filter(|s| s.is_active()) {
+                let role_label = m
+                    .active_profile_id
+                    .as_deref()
+                    .map(|p| format!("@{p}"))
+                    .unwrap_or_else(|| "Agent".to_owned());
+                let state_text = match state {
+                    AcpSessionState::Starting => format!("{role_label} starting…"),
+                    AcpSessionState::WaitingPermission => {
+                        format!("{role_label} awaiting approval")
+                    }
+                    _ => format!("{role_label} responding…"),
+                };
+                let tid_cancel = m.thread_id.clone();
+                col = col.child(
+                    view()
+                        .w_full()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(BORDER)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(live_dot(ACCENT))
+                                .child(muted(state_text).text_size(px(12.))),
+                        )
+                        .child(compact_action("Cancel", Variant::Quiet, move |_| {
+                            dispatch(ui, "chat.cancel", json!({ "thread_id": tid_cancel }));
+                        })),
+                );
+            }
+
+            col.into_element()
+        }))
+}
+
+fn render_legacy_header(
+    ui: Ui,
+    legacy_comments: Memo<Vec<Event>>,
+    history_open: Signal<bool>,
+    reading: Reading,
+) -> impl IntoElement {
+    dynamic(move || {
+        let items = legacy_comments.get();
+        if items.is_empty() {
+            return view().into_element();
+        }
+        let open = history_open.get();
+        let count = items.len();
+        let mut container = view()
+            .w_full()
+            .pb_2()
+            .border_b_1()
+            .border_color(BORDER)
+            .gap_2()
+            .child(
+                press_target()
+                    .w_full()
+                    .py_1()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                icon_tinted(
+                                    if open {
+                                        Icon::ChevronDown
+                                    } else {
+                                        Icon::Forward
+                                    },
+                                    MUTED,
+                                )
+                                .w(px(13.))
+                                .h(px(13.)),
+                            )
+                            .child(
+                                muted(format!("Historical comments ({count})"))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM),
+                            ),
+                    )
+                    .on_press(move |_: &()| {
+                        reading.pause_follow();
+                        history_open.update(|v| *v = !*v);
+                    }),
+            );
+
+        if open {
+            for ev in items {
+                let body = legacy_comment_body(&ev);
+                let seq = ev.sequence;
+                let row_ref = element_ref();
+                let actor = if ev.actor.trim().is_empty() {
+                    "System".to_owned()
+                } else {
+                    ev.actor.clone()
+                };
+                container = container.child(
+                    view()
+                        .element_ref(&row_ref)
+                        .on_layout(move |_: &Bounds<Points>| {
+                            let target = row_ref;
+                            ui.spawn(async move {
+                                if let Some(bounds) = reading.bounds(target).await {
+                                    reading.reader.row(ui, seq, bounds);
+                                }
+                            });
+                        })
+                        .w_full()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(BORDER)
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    label(actor)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(MUTED),
+                                )
+                                .child(muted(compact_age(ev.created_at)).text_size(px(11.))),
+                        )
+                        .child(super::markdown(ui, move || body.clone())),
+                );
+            }
+        }
+        container.into_element()
+    })
+}
+
+fn sender_display(msg: &ChatMessage) -> (String, ThemeColor) {
+    match msg.sender_kind {
+        ChatSenderKind::User => ("You".to_owned(), TEXT),
+        ChatSenderKind::Agent | ChatSenderKind::Bot => {
+            if let Some(prof) = msg.profile_id.as_deref().filter(|p| !p.is_empty()) {
+                (format!("@{prof}"), ACCENT)
+            } else if !msg.sender_id.trim().is_empty() {
+                (format!("@{}", msg.sender_id), ACCENT)
+            } else {
+                ("Agent".to_owned(), ACCENT)
+            }
+        }
+        ChatSenderKind::System => ("System".to_owned(), MUTED),
+    }
+}
+
+fn render_message_row(
+    ui: Ui,
+    msg: &ChatMessage,
+    action_map: &BTreeMap<String, PendingAction>,
+    expanded_tools: Signal<BTreeSet<String>>,
+    expanded_thinking: Signal<BTreeSet<String>>,
+    card_id: &str,
+) -> View {
+    let (sender_label, sender_color) = sender_display(msg);
+    let status_badge: Option<(&'static str, Tone)> = match msg.status {
+        ChatMessageStatus::Streaming => Some(("Streaming", Tone::Info)),
+        ChatMessageStatus::Interrupted => Some(("Interrupted", Tone::Attention)),
+        ChatMessageStatus::Failed => Some(("Failed", Tone::Danger)),
+        ChatMessageStatus::Completed => None,
+    };
+
+    let header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    label(sender_label)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(sender_color),
+                )
+                .children(status_badge.map(|(text_val, tone)| status_pill(text_val, tone))),
+        )
+        .child(muted(compact_age(msg.created_at)).text_size(px(11.)));
+
+    let mut row = view()
+        .w_full()
+        .pt_2p5()
+        .border_t_1()
+        .border_color(BORDER)
+        .gap_2()
+        .child(header);
+
+    for (idx, part) in msg.parts.iter().enumerate() {
+        match part {
+            ChatContentPart::Text { text } => {
+                if !text.trim().is_empty() {
+                    let body = text.clone();
+                    row = row.child(super::markdown(ui, move || body.clone()));
+                }
+            }
+            ChatContentPart::Thinking { text } => {
+                if !text.trim().is_empty() {
+                    let key = format!("{}:think:{idx}", msg.id);
+                    let body = text.clone();
+                    row = row.child(render_collapsible_thinking(key, body, expanded_thinking));
+                }
+            }
+            ChatContentPart::Plan { steps } => {
+                if !steps.is_empty() {
+                    let mut list = view()
+                        .w_full()
+                        .pl_2()
+                        .border_l(px(2.))
+                        .border_color(BORDER)
+                        .gap_1();
+                    for step in steps {
+                        let glyph = match step.status.as_str() {
+                            "completed" | "done" => "✓",
+                            "in_progress" | "running" => "●",
+                            _ => "○",
+                        };
+                        let tone = match step.status.as_str() {
+                            "completed" | "done" => SUCCESS,
+                            "in_progress" | "running" => ACCENT,
+                            _ => MUTED,
+                        };
+                        list = list.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(text(glyph).text_size(px(11.5)).text_color(tone))
+                                .child(label(step.label.clone()).text_size(px(12.5))),
+                        );
+                    }
+                    row = row.child(list);
+                }
+            }
+            ChatContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+                status,
+                output,
+                error,
+            } => {
+                let key = if id.is_empty() {
+                    format!("{}:tool:{idx}", msg.id)
+                } else {
+                    format!("{}:{}", msg.id, id)
+                };
+                row = row.child(render_collapsible_tool_call(
+                    key,
+                    name.clone(),
+                    status.clone(),
+                    arguments.clone(),
+                    output.clone(),
+                    error.clone(),
+                    expanded_tools,
+                ));
+            }
+            ChatContentPart::DiffSummary {
+                summary,
+                files_changed,
+                insertions,
+                deletions,
+                files,
+            } => {
+                let cid = card_id.to_owned();
+                let mut diff_box = view()
+                    .w_full()
+                    .pl_2p5()
+                    .py_1p5()
+                    .border_l(px(2.))
+                    .border_color(ACCENT)
+                    .gap_1()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        label(if summary.trim().is_empty() {
+                                            format!("{files_changed} files changed")
+                                        } else {
+                                            summary.clone()
+                                        })
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(
+                                        text(format!("+{insertions}"))
+                                            .text_size(px(11.5))
+                                            .text_color(SUCCESS)
+                                            .tabular_nums(),
+                                    )
+                                    .child(
+                                        text(format!("-{deletions}"))
+                                            .text_size(px(11.5))
+                                            .text_color(DANGER)
+                                            .tabular_nums(),
+                                    ),
+                            )
+                            .child(compact_action("Diff", Variant::Quiet, move |_| {
+                                crate::review::open_card_pr(ui, &cid);
+                            })),
+                    );
+                for f in files.iter().take(6) {
+                    diff_box = diff_box.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(muted(f.path.clone()).text_size(px(11.5)).truncate())
+                            .child(
+                                muted(format!("+{} -{}", f.insertions, f.deletions))
+                                    .text_size(px(11.))
+                                    .tabular_nums(),
+                            ),
+                    );
+                }
+                row = row.child(diff_box);
+            }
+            ChatContentPart::RichEmbed(embed) => {
+                let mut block = view()
+                    .w_full()
+                    .pl_2p5()
+                    .py_1()
+                    .border_l(px(2.))
+                    .border_color(BORDER)
+                    .gap_1()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                label(embed.title.clone())
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .children(
+                                embed
+                                    .status
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| status_pill(s.to_owned(), Tone::Neutral)),
+                            ),
+                    );
+                if let Some(sub) = embed.subtitle.as_deref().filter(|s| !s.is_empty()) {
+                    block = block.child(muted(sub.to_owned()).text_size(px(12.)));
+                }
+                for field in &embed.fields {
+                    block = block.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(muted(field.label.clone()).text_size(px(11.5)))
+                            .child(label(field.value.clone()).text_size(px(11.5))),
+                    );
+                }
+                row = row.child(block);
+            }
+            ChatContentPart::ActionCard(card) => {
+                let live_action = action_map.get(&card.action_id);
+                row = row.child(render_action_card(ui, card, live_action));
+            }
+        }
+    }
+
+    row
+}
+
+fn render_collapsible_thinking(
+    key: String,
+    body: String,
+    expanded: Signal<BTreeSet<String>>,
+) -> impl IntoElement {
+    let key_check = key.clone();
+    let is_open = computed(move || expanded.with(|set| set.contains(&key_check)));
+    dynamic(move || {
+        let open = is_open.get();
+        let k = key.clone();
+        let mut col = view().w_full().gap_1().child(
+            press_target()
+                .py_0p5()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    icon_tinted(
+                        if open {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::Forward
+                        },
+                        MUTED,
+                    )
+                    .w(px(12.))
+                    .h(px(12.)),
+                )
+                .child(muted("Thinking").text_size(px(11.5)))
+                .on_press(move |_: &()| {
+                    expanded.update(|set| {
+                        if !set.remove(&k) {
+                            set.insert(k.clone());
+                        }
+                    });
+                }),
+        );
+        if open {
+            col = col.child(
+                view()
+                    .w_full()
+                    .pl_2p5()
+                    .border_l(px(2.))
+                    .border_color(BORDER)
+                    .child(muted(body.clone()).text_size(px(12.)).select_text()),
+            );
+        }
+        col
+    })
+}
+
+fn render_collapsible_tool_call(
+    key: String,
+    name: String,
+    status: String,
+    arguments: serde_json::Value,
+    output: Option<serde_json::Value>,
+    error: Option<String>,
+    expanded: Signal<BTreeSet<String>>,
+) -> impl IntoElement {
+    let key_check = key.clone();
+    let is_open = computed(move || expanded.with(|set| set.contains(&key_check)));
+    dynamic(move || {
+        let open = is_open.get();
+        let k = key.clone();
+        let tone = match status.as_str() {
+            "completed" | "ok" | "success" => Tone::Success,
+            "failed" | "error" => Tone::Danger,
+            "running" | "pending" => Tone::Info,
+            _ => Tone::Neutral,
+        };
+        let mut col = view().w_full().gap_1().child(
+            press_target()
+                .w_full()
+                .py_1()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w(px(0.))
+                        .child(
+                            icon_tinted(
+                                if open {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::Forward
+                                },
+                                MUTED,
+                            )
+                            .w(px(12.))
+                            .h(px(12.)),
+                        )
+                        .child(
+                            label(name.clone())
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                        ),
+                )
+                .children((!status.is_empty()).then(|| status_pill(status.clone(), tone)))
+                .on_press(move |_: &()| {
+                    expanded.update(|set| {
+                        if !set.remove(&k) {
+                            set.insert(k.clone());
+                        }
+                    });
+                }),
+        );
+
+        if open {
+            let mut detail = view()
+                .w_full()
+                .pl_2p5()
+                .border_l(px(2.))
+                .border_color(BORDER)
+                .gap_1();
+            if !arguments.is_null() {
+                let pretty = serde_json::to_string_pretty(&arguments).unwrap_or_default();
+                if !pretty.is_empty() && pretty != "{}" {
+                    detail = detail.child(muted(pretty).text_size(px(11.5)).select_text());
+                }
+            }
+            if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
+                detail = detail.child(
+                    text(err.to_owned())
+                        .text_size(px(11.5))
+                        .text_color(DANGER)
+                        .select_text(),
+                );
+            } else if let Some(out) = output.as_ref().filter(|v| !v.is_null()) {
+                let pretty = match out.as_str() {
+                    Some(s) => s.to_owned(),
+                    None => serde_json::to_string_pretty(out).unwrap_or_default(),
+                };
+                if !pretty.is_empty() {
+                    detail = detail.child(muted(pretty).text_size(px(11.5)).select_text());
+                }
+            }
+            col = col.child(detail);
+        }
+        col
+    })
+}
+
+fn action_options_from_pending(act: &PendingAction) -> Vec<ActionCardOption> {
+    if let Some(arr) = act
+        .payload
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+    {
+        let parsed: Vec<ActionCardOption> = arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    vec![
+        ActionCardOption {
+            id: "approve".to_owned(),
+            label: "Approve".to_owned(),
+            style: Some("primary".to_owned()),
+        },
+        ActionCardOption {
+            id: "deny".to_owned(),
+            label: "Deny".to_owned(),
+            style: Some("danger".to_owned()),
+        },
+    ]
+}
+
+fn render_action_card(ui: Ui, card: &ActionCard, live_action: Option<&PendingAction>) -> View {
+    let effective_status = live_action
+        .map(|a| a.status)
+        .unwrap_or_else(|| PendingActionStatus::from_str_lossy(&card.status));
+    let host_offline = live_action.is_some_and(|a| a.host_offline);
+    let is_open = effective_status.is_open();
+    let accent = if is_open { ACCENT } else { BORDER };
+
+    let mut block = view()
+        .w_full()
+        .pl_3()
+        .py_2()
+        .border_l(px(2.))
+        .border_color(accent)
+        .bg(if is_open { SELECTED } else { INSET })
+        .rounded(px(RADIUS))
+        .gap_1p5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    label(card.title.clone())
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(if host_offline {
+                    status_pill("Host offline", Tone::Attention)
+                } else if !is_open {
+                    status_pill(effective_status.as_str(), Tone::Neutral)
+                } else {
+                    status_pill("Needs You", Tone::Info)
+                }),
+        );
+
+    if !card.body.trim().is_empty() {
+        block = block.child(muted(card.body.clone()).text_size(px(12.)));
+    }
+
+    if is_open {
+        let options = if card.options.is_empty() {
+            vec![
+                ActionCardOption {
+                    id: "approve".to_owned(),
+                    label: "Approve".to_owned(),
+                    style: Some("primary".to_owned()),
+                },
+                ActionCardOption {
+                    id: "deny".to_owned(),
+                    label: "Deny".to_owned(),
+                    style: Some("danger".to_owned()),
+                },
+            ]
+        } else {
+            card.options.clone()
+        };
+
+        let mut btn_row = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .pt_1();
+        for opt in options {
+            let aid = card.action_id.clone();
+            let opt_id = opt.id.clone();
+            let variant = match opt.style.as_deref() {
+                Some("primary") => Variant::Primary,
+                Some("danger") => Variant::Danger,
+                _ => Variant::Quiet,
+            };
+            btn_row = btn_row.child(
+                compact_action(opt.label.clone(), variant, move |_| {
+                    let req_key = format!("ui-act:{aid}:{opt_id}");
+                    let approved = matches!(
+                        opt_id.as_str(),
+                        "approve" | "allow" | "allow_once" | "allow_always" | "dispatch"
+                    );
+                    dispatch(
+                        ui,
+                        "action.resolve",
+                        json!({
+                            "action_id": aid,
+                            "resolution_request_key": req_key,
+                            "option_id": opt_id,
+                            "decision": opt_id,
+                            "choice": opt_id,
+                            "approved": approved,
+                        }),
+                    );
+                })
+                .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
+            );
+        }
+        block = block.child(btn_row);
+    }
+
+    block
+}

@@ -147,11 +147,11 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         id: "open-editor",
-        title: "Toggle Editor Sidebar",
+        title: "Toggle Workbench",
         key: "",
         display: "",
         context: "Global",
-        keywords: "files source tabs",
+        keywords: "workbench files board diff shell sidebar",
     },
     Command {
         id: "open-other-pane",
@@ -178,12 +178,12 @@ pub const CATALOG: &[Command] = &[
         keywords: "commands palette >",
     },
     Command {
-        id: "toggle-card-terminal",
-        title: "Toggle Card Live Terminal",
+        id: "toggle-workbench-shell",
+        title: "Toggle Auxiliary Shell",
         key: shortcuts::CARD_TERMINAL_KEY,
         display: shortcuts::CARD_TERMINAL_DISPLAY,
-        context: "Card",
-        keywords: "split cli side-by-side discuss conversation",
+        context: "Global",
+        keywords: "shell terminal workbench pty aux",
     },
     Command {
         id: "new-terminal",
@@ -250,6 +250,14 @@ pub const CATALOG: &[Command] = &[
         keywords: "notifications clear unread overview",
     },
     Command {
+        id: "go-chats",
+        title: "Go to Chats",
+        key: "",
+        display: "Chats",
+        context: "Navigation",
+        keywords: "chief bots messages chat",
+    },
+    Command {
         id: "go-board",
         title: "Go to Board",
         key: "",
@@ -283,11 +291,11 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         id: "go-terminals",
-        title: "Go to Terminals",
+        title: "Open Auxiliary Shell",
         key: "",
-        display: "Terminals",
+        display: ">_",
         context: "Navigation",
-        keywords: "shell cli",
+        keywords: "shell cli workbench",
     },
     Command {
         id: "go-review",
@@ -899,6 +907,7 @@ pub fn execute(ui: Ui, id: &str) {
             ui.quick_open.set(true);
         }
         "mark-all-read" => crate::overview::mark_all_read(ui, None),
+        "go-chats" => ui.navigate("chats"),
         "go-board" => ui.open_board(),
         "clear-board-filters" => {
             crate::github::filters::reset(ui);
@@ -912,9 +921,11 @@ pub fn execute(ui: Ui, id: &str) {
             ui.navigate("board");
             crate::github::filters::open_more(ui, ui.project.get_untracked());
         }
-        "go-terminals" => ui.navigate("terminals"),
+        "go-terminals" => {
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell)
+        }
         "go-review" => crate::review::open_compare(ui),
-        "go-inbox" => ui.navigate("inbox"),
+        "go-inbox" => ui.navigate("chats"),
         "inbox-defer-all" => {
             ui.navigate("inbox");
             crate::inbox::defer_remaining_all(ui);
@@ -1157,14 +1168,8 @@ pub fn execute(ui: Ui, id: &str) {
         "go-github-account" => ui.navigate("github-account"),
         "new-project" => ui.navigate("new-project"),
         "switch-project" => ui.show_search(true),
-        "toggle-card-terminal" => {
-            if ui.page.get_untracked() == "card" && !ui.card.get_untracked().is_empty() {
-                crate::card::terminal::toggle(ui);
-            } else if let Some(c) = ui.current_card() {
-                crate::terminals::open_card_quick(ui, &c.id);
-            } else {
-                ui.notify("Open a Card first to toggle its Live Terminal");
-            }
+        "toggle-workbench-shell" | "toggle-card-terminal" => {
+            crate::files::sidebar::toggle_shell(ui);
         }
         "popout-card-terminal" => {
             if !ui.card_id().is_empty() {
@@ -1688,24 +1693,6 @@ pub(crate) fn pane_bindings(ui: Ui) {
                 move |_| {
                     ui.card_submit.update(|n| *n += 1);
                 },
-            );
-        }
-    });
-    effect(move || {
-        if ui.pane_is_active()
-            && ui.page.get() == "card"
-            && !ui.card.get().is_empty()
-            && !ui.quick_open.get()
-            && ui.utility_popup.get().is_empty()
-            && !ui.native_modal.get()
-        {
-            on_key_with(
-                shortcuts::CARD_TERMINAL_KEY,
-                KeyOptions {
-                    when: When::Always,
-                    ..Default::default()
-                },
-                move |_| crate::card::terminal::toggle(ui),
             );
         }
     });

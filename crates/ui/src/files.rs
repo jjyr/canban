@@ -1,6 +1,6 @@
 //! Host-scoped file picker and source documents shared by both panes.
 mod find;
-pub(crate) mod sidebar;
+pub mod sidebar;
 use crate::presenter::Ui;
 use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave};
 use canban_ui_kit::{tokens::*, *};
@@ -43,6 +43,8 @@ struct Document {
 pub(crate) struct State {
     pub sidebar_open: Signal<bool>,
     pub sidebar_focused: Signal<bool>,
+    pub workbench_tab: Signal<sidebar::WorkbenchTab>,
+    pub shell_terminal_id: Signal<String>,
     docs: Signal<BTreeMap<Key, Document>>,
     tabs: Signal<Vec<Key>>,
     pub(crate) selected: Signal<Option<Key>>,
@@ -60,6 +62,8 @@ impl State {
         Self {
             sidebar_open: signal(false),
             sidebar_focused: signal(false),
+            workbench_tab: signal(sidebar::WorkbenchTab::Files),
+            shell_terminal_id: signal(String::new()),
             docs: signal(BTreeMap::new()),
             tabs: signal(Vec::new()),
             selected: signal(None),
@@ -548,6 +552,7 @@ fn select_tab(ui: Ui, key: Key) {
         }
     });
     ui.files.selected.set(Some(key));
+    ui.files.workbench_tab.set(sidebar::WorkbenchTab::Files);
     ui.files.sidebar_open.set(true);
 }
 
@@ -773,6 +778,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     effect(move || {
         if !ui.files.sidebar_open.get()
             || !ui.files.sidebar_focused.get()
+            || ui.files.workbench_tab.get() != sidebar::WorkbenchTab::Files
             || ui.focused_pane().quick_open.get()
         {
             return;

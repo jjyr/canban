@@ -1,6 +1,7 @@
 //! Compact Card reader: two-row header, scrolling context/conversation, fixed composer.
 pub(crate) mod attachments;
 pub(crate) mod changes;
+mod chat;
 mod composer;
 mod details;
 mod header;
@@ -32,6 +33,7 @@ pub(super) struct Reading {
     composer_height: Signal<f32>,
     editor: Stored<Option<canban_ui_kit::markdown::MarkdownInput>>,
     reader: crate::reminders::Reader,
+    #[allow(dead_code)]
     revealed_request: Stored<String>,
     jump_ready: Signal<bool>,
 }
@@ -133,7 +135,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         let _ = ui.reminders.get();
         let _ = crate::reminders::foreground();
         let page = ui.page.get();
-        let _ = ui.card_terminal_open.get();
+        let _ = ui.files.sidebar_open.get();
         let _ = ui.narrow.get();
         let _ = ui.quick_open.get();
         let _ = ui.utility_popup.get();
@@ -205,12 +207,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             }
         }
     });
-    let show_terminal = computed(move || {
-        ui.page.get() == "card" && ui.card_terminal_open.get() && ui.card_id() == ui.card.get()
-    });
-    let scroll_key_for_column = scroll_key;
-    let reader_column = move || {
-        let scroll_key = scroll_key_for_column.clone();
+    let reader_column = {
         view()
             .on_layout(move |b: &Bounds<Points>| {
                 reading
@@ -219,8 +216,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             })
             .on_touch(move |event: &TouchEvent| {
                 if event.phase == TouchPhase::Start {
-                    if ui.card_terminal_focused.get_untracked() {
-                        ui.card_terminal_focused.set(false);
+                    if ui.files.sidebar_focused.get_untracked() {
+                        ui.files.sidebar_focused.set(false);
                     }
                     if let Some(root) = reading.composer.node()
                         && event
@@ -316,7 +313,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                                 .child(crate::components::git_workspace::panel(ui))
                                         },
                                     ))
-                                    .child(timeline::render(ui, reading)),
+                                    .child(chat::render(ui, reading)),
                             ),
                     )
                     .child(when(
@@ -339,18 +336,9 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                     .child(workflow::render(ui))
                     .child(composer::render(ui, draft, reading)),
             )
-            .into_element()
     };
 
-    let is_narrow = computed(move || ui.narrow.get());
-    canban_ui_kit::split::reveal_split(
-        reader_column(),
-        move || terminal::pane(ui).into_element(),
-        ui.card_terminal_width,
-        is_narrow,
-        show_terminal,
-    )
-    .into_element()
+    reader_column.into_element()
 }
 
 pub(crate) fn title_proxy(draft: Signal<Draft>) -> Signal<String> {

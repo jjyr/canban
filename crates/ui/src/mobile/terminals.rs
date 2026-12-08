@@ -28,6 +28,7 @@ use nsh_core::{
 };
 use serde_json::json;
 
+#[allow(dead_code)]
 #[derive(Clone, PartialEq)]
 struct TerminalListRow {
     id: String,
@@ -41,6 +42,7 @@ struct TerminalListRow {
     status_color: ThemeColor,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, PartialEq, Default)]
 struct TerminalsTabModel {
     card_agents: Vec<TerminalListRow>,
@@ -74,7 +76,7 @@ fn close_terminal_confirmed(
         "Terminate this terminal process.",
         "Close",
         move || {
-            crate::inbox::state::close_terminal_from_inbox(ui, tid.clone(), title.clone());
+            dispatch(ui, "terminal.close", json!({ "terminal_id": tid }));
             if let Some(cb) = &on_closed {
                 cb();
             }
@@ -82,22 +84,16 @@ fn close_terminal_confirmed(
     );
 }
 
+#[allow(dead_code)]
 fn to_row(e: &Entry) -> TerminalListRow {
-    let (icon, provider_name) = e
-        .provider()
-        .or_else(|| {
-            e.saved
-                .active_agent_engine()
-                .map(|eng| (crate::inbox::engine_icon(Some(eng)), eng.to_owned()))
-        })
-        .unwrap_or((
-            if e.agent.is_some() {
-                Icon::Agent
-            } else {
-                Icon::Terminal
-            },
-            String::new(),
-        ));
+    let (icon, provider_name) = e.provider().unwrap_or((
+        if e.agent.is_some() {
+            Icon::Agent
+        } else {
+            Icon::Terminal
+        },
+        String::new(),
+    ));
 
     let mark = status_mark_kind(e);
     let (status_word, status_color) = sidebar_status_spec(e)
@@ -146,6 +142,7 @@ fn to_row(e: &Entry) -> TerminalListRow {
     }
 }
 
+#[allow(dead_code)]
 fn build_terminals_model(ui: Ui) -> TerminalsTabModel {
     ui.terminal_entries.with(|entries| {
         let mut out = TerminalsTabModel::default();
@@ -165,6 +162,7 @@ fn build_terminals_model(ui: Ui) -> TerminalsTabModel {
     })
 }
 
+#[allow(dead_code)]
 fn render_terminal_row(ui: Ui, row: TerminalListRow, state: MobileState) -> AnyElement {
     let tid = row.id.clone();
     let tid_menu = row.id.clone();
@@ -267,6 +265,7 @@ fn render_terminal_row(ui: Ui, row: TerminalListRow, state: MobileState) -> AnyE
         .into_element()
 }
 
+#[allow(dead_code)]
 fn render_group(
     ui: Ui,
     title: &'static str,
@@ -288,6 +287,7 @@ fn render_group(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let scroll_ref = element_ref();
     let refreshing = signal(false);

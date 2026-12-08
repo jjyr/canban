@@ -2733,7 +2733,31 @@ pub fn Gallery() -> impl IntoElement {
 
     if matches!(
         scene_env.as_str(),
-        "website-mobile-inbox" | "website-mobile-board" | "website-mobile-terminal"
+        "chats" | "chats-needs-you" | "chats-conflict" | "chats-workbench"
+    ) {
+        fixtures::option_c_chats(ui, scene_env == "chats-conflict");
+        ui.chats
+            .chief_filter
+            .set(if scene_env == "chats-needs-you" {
+                canban_ui::chats::state::ChiefFilter::NeedsYou
+            } else {
+                canban_ui::chats::state::ChiefFilter::All
+            });
+        if scene_env == "chats-workbench" {
+            canban_ui::files::sidebar::open_tab(ui, canban_ui::files::sidebar::WorkbenchTab::Board);
+        } else {
+            canban_ui::files::sidebar::close(ui);
+        }
+        ui.page.set("chats".into());
+        return canban_ui::frame::screen(ui).into_element();
+    }
+
+    if matches!(
+        scene_env.as_str(),
+        "website-mobile-chats"
+            | "website-mobile-inbox"
+            | "website-mobile-board"
+            | "website-mobile-terminal"
     ) {
         mobile::apply_website_showcase(ui, mobile_state, &scene_env);
         return view()
@@ -3163,6 +3187,39 @@ pub fn Gallery() -> impl IntoElement {
                 .gap_2()
                 .bg(SURFACE)
                 .child(label("Canban Gallery"))
+                .child(action("Chats (* Chief)", Variant::Primary, move |_| {
+                    scene.set("workspace".into());
+                    fixtures::option_c_chats(ui, false);
+                    ui.chats
+                        .chief_filter
+                        .set(canban_ui::chats::state::ChiefFilter::All);
+                    canban_ui::files::sidebar::close(ui);
+                    ui.page.set("chats".into());
+                }))
+                .child(action("Chats · Needs You", Variant::Secondary, move |_| {
+                    scene.set("workspace".into());
+                    fixtures::option_c_chats(ui, false);
+                    ui.chats
+                        .chief_filter
+                        .set(canban_ui::chats::state::ChiefFilter::NeedsYou);
+                    canban_ui::files::sidebar::close(ui);
+                    ui.page.set("chats".into());
+                }))
+                .child(action("Chats · Workbench", Variant::Secondary, move |_| {
+                    scene.set("workspace".into());
+                    fixtures::option_c_chats(ui, false);
+                    canban_ui::files::sidebar::open_tab(
+                        ui,
+                        canban_ui::files::sidebar::WorkbenchTab::Board,
+                    );
+                    ui.page.set("chats".into());
+                }))
+                .child(action("Chats · Conflict", Variant::Secondary, move |_| {
+                    scene.set("workspace".into());
+                    fixtures::option_c_chats(ui, true);
+                    canban_ui::files::sidebar::close(ui);
+                    ui.page.set("chats".into());
+                }))
                 .child(action("Board workspace", Variant::Secondary, move |_| {
                     scene.set("workspace".into());
                     ui.snapshot.set(fixtures::workspace());
@@ -3199,6 +3256,7 @@ pub fn Gallery() -> impl IntoElement {
                     let (snap, events) = fixtures::conversation();
                     ui.snapshot.set(snap);
                     fixtures::seed_ui_timelines(ui, &events);
+                    fixtures::seed_card_chat(ui, "card-1");
                     ui.open_card("card-1".into());
                 }))
                 .child(action("Card Terminals", Variant::Secondary, move |_| {
