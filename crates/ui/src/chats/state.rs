@@ -133,6 +133,7 @@ pub struct NewBotDraft {
 #[derive(Clone, Copy)]
 pub struct State {
     pub selected_thread: Signal<String>,
+    pub sidebar_collapsed: Signal<bool>,
     pub chief_filter: Signal<ChiefFilter>,
     pub needs_you_collapsed: Signal<bool>,
     pub draft: Signal<String>,
@@ -162,6 +163,7 @@ impl State {
     pub fn new() -> Self {
         Self {
             selected_thread: signal(CHIEF_THREAD_ID.to_owned()),
+            sidebar_collapsed: signal(false),
             chief_filter: signal(ChiefFilter::All),
             needs_you_collapsed: signal(false),
             draft: signal(String::new()),
@@ -191,6 +193,7 @@ impl State {
     pub(crate) fn for_pane(self) -> Self {
         Self {
             selected_thread: signal(self.selected_thread.get_untracked()),
+            sidebar_collapsed: signal(false),
             chief_filter: signal(ChiefFilter::All),
             needs_you_collapsed: signal(false),
             draft: signal(String::new()),
@@ -500,7 +503,25 @@ pub fn open_thread(ui: Ui, thread_id: String) {
     load_thread_messages(ui, thread_id, false);
 }
 
+pub fn toggle_sidebar(ui: Ui) {
+    ui.chats.sidebar_collapsed.update(|c| *c = !*c);
+}
+
 pub fn init(ui: Ui) {
+    // Auto-collapse channel sidebar on narrow windows or when the right workbench opens,
+    // while keeping manual toggles working in either state.
+    let prev_auto = stored((false, false));
+    effect(move || {
+        let narrow = ui.narrow.get();
+        let workbench = ui.files.sidebar_open.get();
+        let (was_narrow, was_workbench) = prev_auto.replace((narrow, workbench));
+        if (narrow && !was_narrow) || (workbench && !was_workbench) {
+            ui.chats.sidebar_collapsed.set(true);
+        } else if !narrow && !workbench && (was_narrow || was_workbench) {
+            ui.chats.sidebar_collapsed.set(false);
+        }
+    });
+
     // Keep per-thread draft map synchronized with the active thread's draft.
     effect(move || {
         let tid = ui.chats.selected_thread.get();

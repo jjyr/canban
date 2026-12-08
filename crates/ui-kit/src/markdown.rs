@@ -124,12 +124,25 @@ fn split_markdown_segments(source: &str) -> Vec<MarkdownSegment> {
     segments
 }
 
+const CODE_COLLAPSE_LINE_LIMIT: usize = 25;
+
 fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'static) -> View {
     let lang_label = if language.is_empty() {
         "text".to_owned()
     } else {
         language
     };
+    let lines: Vec<&str> = code.lines().collect();
+    let total_lines = lines.len();
+    let collapsible = total_lines > CODE_COLLAPSE_LINE_LIMIT;
+    let remaining_lines = total_lines.saturating_sub(CODE_COLLAPSE_LINE_LIMIT);
+    let collapsed_preview = if collapsible {
+        lines[..CODE_COLLAPSE_LINE_LIMIT].join("\n")
+    } else {
+        String::new()
+    };
+    let expanded = signal(false);
+
     let code_copy = code.clone();
     let copied = signal(false);
     let epoch = signal(0_u64);
@@ -164,12 +177,7 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
                     .gap_1()
                     .pointer_events(PointerEvents::None)
                     .child(
-                        super::icon_tinted(super::Icon::Check, SUCCESS)
-                            .w(px(12.))
-                            .h(px(12.)),
-                    )
-                    .child(
-                        text("Copied")
+                        text("✓ Copied")
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(SUCCESS),
@@ -193,6 +201,36 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
                     )
             }
         }));
+
+    let code_body = if collapsible {
+        let full_code = code;
+        let preview_code = collapsed_preview;
+        text(move || {
+            if expanded.get() {
+                SharedString::from(full_code.clone())
+            } else {
+                SharedString::from(preview_code.clone())
+            }
+        })
+        .font_family(MONO_FONT)
+        .text_size(px(12.5))
+        .line_height(px(18.5))
+        .text_color(TEXT)
+        .select_text()
+    } else {
+        text(code)
+            .font_family(MONO_FONT)
+            .text_size(px(12.5))
+            .line_height(px(18.5))
+            .text_color(TEXT)
+            .select_text()
+    };
+
+    let expand_label = if remaining_lines == 1 {
+        "Expand 1 line".to_owned()
+    } else {
+        format!("Expand {remaining_lines} lines")
+    };
 
     view()
         .w_full()
@@ -223,17 +261,50 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
                 .child(copy_btn),
         )
         .child(
-            scroll().horizontal().w_full().min_w(px(0.)).child(
-                view().px_3().py_2p5().child(
-                    text(code)
-                        .font_family(MONO_FONT)
-                        .text_size(px(12.5))
-                        .line_height(px(18.5))
-                        .text_color(TEXT)
-                        .select_text(),
-                ),
-            ),
+            scroll()
+                .horizontal()
+                .w_full()
+                .min_w(px(0.))
+                .child(view().px_3().py_2p5().child(code_body)),
         )
+        .children(collapsible.then(move || {
+            let expand_text = expand_label.clone();
+            let a11y_expand = expand_label;
+            crate::press_target()
+                .w_full()
+                .h(px(28.))
+                .px_3()
+                .bg(SURFACE)
+                .border_t_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(INSET))
+                .accessibility_label(move || {
+                    Some(if expanded.get() {
+                        "Collapse code block".into()
+                    } else {
+                        a11y_expand.clone().into()
+                    })
+                })
+                .on_press(move |_: &()| {
+                    expanded.update(|e| *e = !*e);
+                })
+                .child(
+                    text(move || {
+                        if expanded.get() {
+                            SharedString::from("Collapse")
+                        } else {
+                            SharedString::from(expand_text.clone())
+                        }
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(MUTED)
+                    .pointer_events(PointerEvents::None),
+                )
+        }))
 }
 
 /// Rich read-only Markdown: renders prose (headings, inline code, lists, blockquotes, tables)
@@ -597,6 +668,54 @@ impl MarkdownInput {
             .border_1()
             .border_color(move || if self.focused.get() { ACCENT } else { BORDER })
             .bg(INSET)
+            .overflow_hidden()
+            .child(
+                view()
+                    .h(move || px(height.get()))
+                    .overflow_hidden()
+                    .child(source),
+            )
+    }
+    /// Borderless write-only editor for embedding inside a unified outer composer container.
+    pub fn render_embedded(
+        self,
+        value: Signal<String>,
+        source: impl IntoElement,
+        compact: bool,
+        max_height: Signal<f32>,
+    ) -> View {
+        let root = element_ref();
+        root.on_focus_in(move || self.active.set(true));
+        root.on_focus_out(move || {
+            if !self.held.get_untracked() {
+                self.active.set(false);
+            }
+        });
+        let expanded = computed(move || {
+            !compact || self.active.get() || self.held.get() || value.with(|v| !v.is_empty())
+        });
+        let height = computed(move || {
+            if !expanded.get() {
+                return 40.;
+            }
+            if !compact {
+                return max_height.get().max(120.);
+            }
+            let lines = value.with(|v| v.lines().count());
+            (56. + lines.saturating_sub(2) as f32 * 20.).min(max_height.get().max(56.))
+        });
+        let previous_size = stored(None::<(bool, f32)>);
+        effect(move || {
+            let next = (expanded.get(), height.get());
+            if let Some(before) = previous_size.replace(Some(next))
+                && (before.0 != next.0 || (before.1 - next.1).abs() > 0.5)
+            {
+                super::motion::layout(root, super::motion::COMPOSER);
+            }
+        });
+        view()
+            .element_ref(&root)
+            .min_w(px(0.))
             .overflow_hidden()
             .child(
                 view()

@@ -13,6 +13,17 @@ use std::time::Duration;
 
 const FEED_MAX_WIDTH: f32 = 780.;
 const SIDEBAR_WIDTH: f32 = 224.;
+const GROUP_WINDOW_MS: u64 = 300_000;
+
+#[cfg(target_os = "macos")]
+const SIDEBAR_TOGGLE_KEY: &str = "mod+\\";
+#[cfg(not(target_os = "macos"))]
+const SIDEBAR_TOGGLE_KEY: &str = "ctrl+\\";
+
+#[cfg(target_os = "macos")]
+const SIDEBAR_TOGGLE_TOOLTIP: &str = "Toggle channels · ⌘\\";
+#[cfg(not(target_os = "macos"))]
+const SIDEBAR_TOGGLE_TOOLTIP: &str = "Toggle channels · Ctrl+\\";
 
 #[derive(Clone, PartialEq, Eq)]
 struct ChannelRow {
@@ -282,6 +293,7 @@ fn ai_profile_pill(ui: Ui, pill: Option<String>) -> impl IntoElement {
 
 pub fn chrome_bar(ui: Ui) -> impl IntoElement {
     let header = computed(move || build_header_model(ui));
+    let collapsed = computed(move || ui.chats.sidebar_collapsed.get());
     view()
         .flex_1()
         .min_w(px(0.))
@@ -289,41 +301,66 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
         .flex_row()
         .items_center()
         .window_drag(true)
+        .child(when(
+            move || !collapsed.get(),
+            move || {
+                // Left section aligned flush with channel_sidebar's right edge on both macOS and Linux.
+                view()
+                    .w(move || px(crate::frame::chrome_sidebar_column_width(ui, SIDEBAR_WIDTH)))
+                    .h_full()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .border_r_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .window_drag(false)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .min_w(px(0.))
+                            .child(chrome_button(
+                                Icon::Sidebar,
+                                SIDEBAR_TOGGLE_TOOLTIP,
+                                move |_| state::toggle_sidebar(ui),
+                            ))
+                            .child(
+                                label("Chats")
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(13.))
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            ),
+                    )
+                    .child(compact_action("+", Variant::Quiet, move |_| {
+                        state::open_new_bot_modal(ui);
+                    }))
+            },
+        ))
         .child(
-            // Left section aligned to 224px directly above channel_sidebar.
-            view()
-                .w(px(SIDEBAR_WIDTH))
-                .h_full()
-                .flex_shrink_0()
-                .px_2p5()
-                .border_r_1()
-                .border_color(BORDER)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .window_drag(false)
-                .child(
-                    label("Chats")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(13.))
-                        .truncate(),
-                )
-                .child(compact_action("+", Variant::Quiet, move |_| {
-                    state::open_new_bot_modal(ui);
-                })),
-        )
-        .child(
-            // Right section aligned flush with main chat area: Channel Name + compact AI Engine pill + subtle settings icon.
+            // Right section aligned flush with main chat area: optional sidebar toggle + Channel Name + compact AI Engine pill + subtle settings icon.
             view()
                 .flex_1()
                 .min_w(px(0.))
                 .h_full()
-                .px_3()
+                .pl(move || px(if collapsed.get() { 4. } else { 12. }))
+                .pr_3()
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .window_drag(true)
+                .child(when(
+                    move || collapsed.get(),
+                    move || {
+                        chrome_button(Icon::Sidebar, SIDEBAR_TOGGLE_TOOLTIP, move |_| {
+                            state::toggle_sidebar(ui)
+                        })
+                    },
+                ))
                 .child(dynamic(move || {
                     let h = header.get();
                     let channel_name = if h.is_chief || h.handle.is_empty() {
@@ -373,6 +410,26 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
+    effect(move || {
+        let active = ui.page.get() == "chats"
+            && ui.pane_is_active()
+            && !ui.quick_open.get()
+            && ui.utility_popup.get().is_empty()
+            && !ui.chats.new_bot_open.get();
+        if !active {
+            return;
+        }
+        on_key_with(
+            SIDEBAR_TOGGLE_KEY,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| state::toggle_sidebar(ui),
+        );
+    });
+
     let conflict = computed(move || {
         let busy = ui.chats.conflict_busy.get();
         let (has_conflict, chief_name) = ui
@@ -430,7 +487,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .flex_row()
-                .child(channel_sidebar(ui))
+                .child(when(
+                    move || !ui.chats.sidebar_collapsed.get(),
+                    move || channel_sidebar(ui),
+                ))
                 .child(
                     view()
                         .flex_1()
@@ -1077,9 +1137,9 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                             } else {
                                 let now_ms = ui.now_ms();
                                 let mut last_user_text: Option<String> = None;
-                                for msg in f.messages.iter().cloned() {
+                                for (msg_idx, msg) in f.messages.iter().enumerate() {
                                     if msg.sender_kind == ChatSenderKind::User {
-                                        let text = state::extract_message_copy_text(&msg);
+                                        let text = state::extract_message_copy_text(msg);
                                         if !text.trim().is_empty() {
                                             last_user_text = Some(text);
                                         }
@@ -1088,7 +1148,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         ChatMessageStatus::Failed
                                         | ChatMessageStatus::Interrupted => {
                                             if msg.sender_kind == ChatSenderKind::User {
-                                                Some(state::extract_message_copy_text(&msg))
+                                                Some(state::extract_message_copy_text(msg))
                                             } else {
                                                 last_user_text.clone()
                                             }
@@ -1096,15 +1156,19 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         }
                                         _ => None,
                                     };
+                                    let grouped = msg_idx > 0
+                                        && is_grouped_with_prev(&f.messages[msg_idx - 1], msg);
                                     container = container.child(render_message(
                                         ui,
-                                        msg,
+                                        msg.clone(),
                                         &f.bot_names,
                                         &f.chief_name,
                                         &f.pending_actions,
                                         f.streaming_phase.as_ref(),
                                         retry_prompt,
                                         now_ms,
+                                        msg_idx == 0,
+                                        grouped,
                                     ));
                                 }
                             }
@@ -1322,6 +1386,22 @@ fn empty_thread_state(ui: Ui, f: &FeedModel) -> impl IntoElement {
         .child(view().pt_1().child(chips))
 }
 
+fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {
+    if prev.sender_kind != curr.sender_kind
+        || prev.sender_id != curr.sender_id
+        || prev.profile_id != curr.profile_id
+    {
+        return false;
+    }
+    if curr.status != ChatMessageStatus::Completed {
+        return false;
+    }
+    if prev.created_at == 0 || curr.created_at == 0 {
+        return false;
+    }
+    curr.created_at.saturating_sub(prev.created_at) <= GROUP_WINDOW_MS
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_message(
     ui: Ui,
@@ -1332,6 +1412,8 @@ fn render_message(
     streaming_phase: Option<&(String, u64)>,
     retry_prompt: Option<String>,
     now_ms: u64,
+    is_first: bool,
+    grouped: bool,
 ) -> impl IntoElement {
     let is_user = msg.sender_kind == ChatSenderKind::User;
     let is_streaming_msg = msg.status == ChatMessageStatus::Streaming;
@@ -1357,31 +1439,6 @@ fn render_message(
 
     let timestamp = state::format_message_timestamp(msg.created_at, now_ms);
     let copy_text = state::extract_message_copy_text(&msg);
-
-    let mut left_meta = view().flex_row().items_center().gap_2().child(
-        label(sender_label)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(12.5))
-            .text_color(if is_user { ACCENT } else { TEXT }),
-    );
-    if !timestamp.is_empty() {
-        left_meta = left_meta.child(muted(timestamp).text_size(px(11.)));
-    }
-    match msg.status {
-        ChatMessageStatus::Streaming => {
-            let (phase, started_at) = streaming_phase
-                .cloned()
-                .unwrap_or_else(|| ("Thinking…".to_owned(), msg.created_at));
-            left_meta = left_meta.child(streaming_indicator_pill(ui, phase, started_at));
-        }
-        ChatMessageStatus::Interrupted => {
-            left_meta = left_meta.child(status("Interrupted", Tone::Attention));
-        }
-        ChatMessageStatus::Failed => {
-            left_meta = left_meta.child(status("Failed", Tone::Attention));
-        }
-        ChatMessageStatus::Completed => {}
-    }
 
     let hovered = signal(false);
     let always_show_retry = retry_prompt.is_some();
@@ -1436,33 +1493,41 @@ fn render_message(
         );
     }
 
-    let header = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(left_meta)
-        .child(right_actions);
-
     let last_text_idx = msg
         .parts
         .iter()
         .rposition(|p| matches!(p, ChatContentPart::Text { .. }));
-    let mut body = view().gap_2().min_w(px(0.));
-    for (idx, part) in msg.parts.iter().enumerate() {
-        let part_key = format!("{}:{idx}", msg.id);
-        let is_streaming_tail = is_streaming_msg && last_text_idx == Some(idx);
-        body = body.child(render_part(
-            ui,
-            &part_key,
-            part,
-            pending_actions,
-            is_streaming_tail,
-        ));
+    let mut body_parts = view().gap_2().min_w(px(0.));
+    let mut idx = 0usize;
+    while idx < msg.parts.len() {
+        if matches!(msg.parts[idx], ChatContentPart::ToolCall { .. }) {
+            let start = idx;
+            while idx < msg.parts.len()
+                && matches!(msg.parts[idx], ChatContentPart::ToolCall { .. })
+            {
+                idx += 1;
+            }
+            body_parts = body_parts.child(render_tool_call_group(
+                ui,
+                &msg.id,
+                start,
+                &msg.parts[start..idx],
+            ));
+        } else {
+            let part_key = format!("{}:{idx}", msg.id);
+            let is_streaming_tail = is_streaming_msg && last_text_idx == Some(idx);
+            body_parts = body_parts.child(render_part(
+                ui,
+                &part_key,
+                &msg.parts[idx],
+                pending_actions,
+                is_streaming_tail,
+            ));
+            idx += 1;
+        }
     }
     if is_streaming_msg && last_text_idx.is_none() {
-        body = body.child(
+        body_parts = body_parts.child(
             view()
                 .flex_row()
                 .items_center()
@@ -1471,17 +1536,353 @@ fn render_message(
         );
     }
 
-    view()
+    let body = if is_user {
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .bg(INSET)
+            .rounded(px(10.))
+            .px_3p5()
+            .py_2p5()
+            .child(body_parts)
+    } else {
+        body_parts
+    };
+
+    let mut row = view()
+        .relative()
         .w_full()
-        .py_4()
-        .border_b_1()
-        .border_color(BORDER)
-        .gap_2()
         .min_w(px(0.))
+        .gap_2()
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
-        .child(header)
-        .child(body)
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false));
+
+    row = if is_first {
+        row.pt_0()
+    } else if grouped {
+        row.pt_1p5()
+    } else {
+        row.pt_3()
+    };
+
+    if grouped {
+        row.child(body).child(
+            view()
+                .absolute()
+                .top(px(6.))
+                .right(px(6.))
+                .child(right_actions),
+        )
+    } else {
+        let mut left_meta = view().flex_row().items_center().gap_2().child(
+            label(sender_label)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.5))
+                .text_color(if is_user { ACCENT } else { TEXT }),
+        );
+        if !timestamp.is_empty() {
+            left_meta = left_meta.child(muted(timestamp).text_size(px(11.)));
+        }
+        match msg.status {
+            ChatMessageStatus::Streaming => {
+                let (phase, started_at) = streaming_phase
+                    .cloned()
+                    .unwrap_or_else(|| ("Thinking…".to_owned(), msg.created_at));
+                left_meta = left_meta.child(streaming_indicator_pill(ui, phase, started_at));
+            }
+            ChatMessageStatus::Interrupted => {
+                left_meta = left_meta.child(status("Interrupted", Tone::Attention));
+            }
+            ChatMessageStatus::Failed => {
+                left_meta = left_meta.child(status("Failed", Tone::Attention));
+            }
+            ChatMessageStatus::Completed => {}
+        }
+
+        let header = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(left_meta)
+            .child(right_actions);
+
+        row.child(header).child(body)
+    }
+}
+
+fn is_tool_done(status: &str) -> bool {
+    matches!(status, "completed" | "ok" | "done" | "failed" | "error")
+}
+
+fn is_tool_failed(status: &str) -> bool {
+    matches!(status, "failed" | "error")
+}
+
+fn render_tool_call_group(
+    ui: Ui,
+    msg_id: &str,
+    start_idx: usize,
+    parts: &[ChatContentPart],
+) -> AnyElement {
+    let count = parts.len();
+    let group_key = format!("{msg_id}:tool-group:{start_idx}");
+    let toggle_key = group_key.clone();
+    let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&group_key)));
+
+    let mut running_tool: Option<String> = None;
+    let mut any_failed = false;
+    let mut single_name = String::new();
+    for part in parts {
+        if let ChatContentPart::ToolCall { name, status, .. } = part {
+            let trimmed = name.trim();
+            if count == 1 {
+                single_name = trimmed.to_owned();
+            }
+            if !is_tool_done(status) {
+                running_tool = Some(if trimmed.is_empty() {
+                    "tool".to_owned()
+                } else {
+                    trimmed.to_owned()
+                });
+            }
+            if is_tool_failed(status) {
+                any_failed = true;
+            }
+        }
+    }
+
+    let summary_text = if let Some(active) = &running_tool {
+        if count == 1 {
+            format!("Running {active}")
+        } else {
+            format!("Running {active} · {count} tools")
+        }
+    } else if count == 1 {
+        if single_name.is_empty() {
+            "Ran 1 tool".to_owned()
+        } else {
+            single_name
+        }
+    } else {
+        format!("Ran {count} tools")
+    };
+
+    let is_running = running_tool.is_some();
+    let owned_parts: Vec<(usize, ChatContentPart)> = parts
+        .iter()
+        .enumerate()
+        .map(|(offset, part)| (start_idx + offset, part.clone()))
+        .collect();
+    let msg_id_owned = msg_id.to_owned();
+
+    let mut summary_btn = press_target()
+        .self_start()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .py_0p5()
+        .px_1p5()
+        .rounded(px(5.))
+        .hover(|s| s.bg(INSET))
+        .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()));
+
+    summary_btn = if is_running {
+        summary_btn.child(live_dot(ACCENT))
+    } else if any_failed {
+        summary_btn.child(
+            text("×")
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ATTENTION)
+                .flex_shrink_0(),
+        )
+    } else {
+        summary_btn.child(
+            text("✓")
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(SUCCESS)
+                .flex_shrink_0(),
+        )
+    };
+
+    summary_btn = summary_btn
+        .child(
+            label(summary_text)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_running { TEXT } else { MUTED }),
+        )
+        .child(muted(move || if expanded.get() { "▾" } else { "▸" }).text_size(px(11.)));
+
+    view()
+        .pl_2p5()
+        .border_l(px(2.))
+        .border_color(if is_running {
+            ACCENT
+        } else if any_failed {
+            ATTENTION
+        } else {
+            BORDER
+        })
+        .gap_1()
+        .child(summary_btn)
+        .child(when(
+            move || expanded.get(),
+            move || {
+                if owned_parts.len() == 1 {
+                    let (_, part) = &owned_parts[0];
+                    render_single_tool_details(part).into_element()
+                } else {
+                    let mut list = view().gap_1().pt_0p5().pl_2();
+                    for (part_idx, part) in &owned_parts {
+                        let key = format!("{msg_id_owned}:{part_idx}");
+                        list = list.child(render_single_tool_row(ui, &key, part));
+                    }
+                    list.into_element()
+                }
+            },
+        ))
+        .into_element()
+}
+
+fn render_single_tool_details(part: &ChatContentPart) -> View {
+    let ChatContentPart::ToolCall {
+        arguments,
+        status,
+        output,
+        error,
+        ..
+    } = part
+    else {
+        return view();
+    };
+    let args_text = state::format_json_compact(arguments);
+    let out_text = output
+        .as_ref()
+        .map(state::format_json_compact)
+        .unwrap_or_default();
+    let err_text = error.clone().unwrap_or_default();
+    let tone = match status.as_str() {
+        "failed" | "error" => Tone::Attention,
+        "completed" | "ok" | "done" => Tone::Success,
+        _ => Tone::Info,
+    };
+    let status_text = if status.is_empty() {
+        "running".to_owned()
+    } else {
+        status.clone()
+    };
+    let mut details = view().gap_1p5().pt_1().pl_2().child(
+        view()
+            .self_start()
+            .child(canban_ui_kit::status(status_text, tone)),
+    );
+    if !args_text.is_empty() {
+        details = details
+            .child(muted("Arguments").text_size(px(11.)))
+            .child(label(args_text).text_size(px(11.5)).select_text());
+    }
+    if !out_text.is_empty() {
+        details = details
+            .child(muted("Output").text_size(px(11.)))
+            .child(label(out_text).text_size(px(11.5)).select_text());
+    }
+    if !err_text.is_empty() {
+        details = details.child(
+            label(err_text)
+                .text_size(px(11.5))
+                .text_color(ATTENTION)
+                .select_text(),
+        );
+    }
+    details
+}
+
+fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> AnyElement {
+    let ChatContentPart::ToolCall {
+        id,
+        name,
+        arguments,
+        status,
+        output,
+        error,
+    } = part
+    else {
+        return view().into_element();
+    };
+    let key = if id.is_empty() {
+        part_key.to_owned()
+    } else {
+        id.clone()
+    };
+    let toggle_key = key.clone();
+    let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&key)));
+    let args_text = state::format_json_compact(arguments);
+    let out_text = output
+        .as_ref()
+        .map(state::format_json_compact)
+        .unwrap_or_default();
+    let err_text = error.clone().unwrap_or_default();
+    let tone = match status.as_str() {
+        "failed" | "error" => Tone::Attention,
+        "completed" | "ok" | "done" => Tone::Success,
+        _ => Tone::Info,
+    };
+    let tool_name = name.clone();
+    let status_text = if status.is_empty() {
+        "running".to_owned()
+    } else {
+        status.clone()
+    };
+    view()
+        .pl_2p5()
+        .py_1()
+        .border_l(px(2.))
+        .border_color(BORDER)
+        .gap_1()
+        .child(
+            press_target()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
+                .child(muted(move || if expanded.get() { "▾" } else { "▸" }).text_size(px(11.5)))
+                .child(
+                    label(tool_name)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .child(canban_ui_kit::status(status_text, tone)),
+        )
+        .child(when(
+            move || expanded.get(),
+            move || {
+                let mut details = view().gap_1p5().pt_1().pl_3();
+                if !args_text.is_empty() {
+                    details = details
+                        .child(muted("Arguments").text_size(px(11.)))
+                        .child(label(args_text.clone()).text_size(px(11.5)).select_text());
+                }
+                if !out_text.is_empty() {
+                    details = details
+                        .child(muted("Output").text_size(px(11.)))
+                        .child(label(out_text.clone()).text_size(px(11.5)).select_text());
+                }
+                if !err_text.is_empty() {
+                    details = details.child(
+                        label(err_text.clone())
+                            .text_size(px(11.5))
+                            .text_color(ATTENTION)
+                            .select_text(),
+                    );
+                }
+                details
+            },
+        ))
+        .into_element()
 }
 
 pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &str) -> View {
@@ -1594,88 +1995,7 @@ fn render_part(
             }
             col.into_element()
         }
-        ChatContentPart::ToolCall {
-            id,
-            name,
-            arguments,
-            status,
-            output,
-            error,
-        } => {
-            let key = if id.is_empty() {
-                part_key.to_owned()
-            } else {
-                id.clone()
-            };
-            let toggle_key = key.clone();
-            let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&key)));
-            let args_text = state::format_json_compact(arguments);
-            let out_text = output
-                .as_ref()
-                .map(state::format_json_compact)
-                .unwrap_or_default();
-            let err_text = error.clone().unwrap_or_default();
-            let tone = match status.as_str() {
-                "failed" | "error" => Tone::Attention,
-                "completed" | "ok" | "done" => Tone::Success,
-                _ => Tone::Info,
-            };
-            let tool_name = name.clone();
-            let status_text = if status.is_empty() {
-                "running".to_owned()
-            } else {
-                status.clone()
-            };
-            view()
-                .pl_2p5()
-                .py_1()
-                .border_l(px(2.))
-                .border_color(BORDER)
-                .gap_1()
-                .child(
-                    press_target()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
-                        .child(
-                            muted(move || if expanded.get() { "▾" } else { "▸" })
-                                .text_size(px(11.5)),
-                        )
-                        .child(
-                            label(tool_name)
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM),
-                        )
-                        .child(canban_ui_kit::status(status_text, tone)),
-                )
-                .child(when(
-                    move || expanded.get(),
-                    move || {
-                        let mut details = view().gap_1p5().pt_1().pl_3();
-                        if !args_text.is_empty() {
-                            details = details
-                                .child(muted("Arguments").text_size(px(11.)))
-                                .child(label(args_text.clone()).text_size(px(11.5)).select_text());
-                        }
-                        if !out_text.is_empty() {
-                            details = details
-                                .child(muted("Output").text_size(px(11.)))
-                                .child(label(out_text.clone()).text_size(px(11.5)).select_text());
-                        }
-                        if !err_text.is_empty() {
-                            details = details.child(
-                                label(err_text.clone())
-                                    .text_size(px(11.5))
-                                    .text_color(ATTENTION)
-                                    .select_text(),
-                            );
-                        }
-                        details
-                    },
-                ))
-                .into_element()
-        }
+        ChatContentPart::ToolCall { .. } => render_single_tool_row(ui, part_key, part),
         ChatContentPart::DiffSummary {
             summary,
             files_changed,
@@ -1979,9 +2299,7 @@ fn render_pending_action_row(ui: Ui, act: PendingAction) -> impl IntoElement {
         payload: act.payload.clone(),
     };
     view()
-        .py_2()
-        .border_b_1()
-        .border_color(BORDER)
+        .pt_3()
         .child(render_action_card(ui, &card, Some(&act)))
 }
 
@@ -2184,10 +2502,9 @@ fn composer(ui: Ui) -> impl IntoElement {
         .w_full()
         .flex_shrink_0()
         .px_5()
-        .py_3()
-        .border_t_1()
-        .border_color(BORDER)
-        .bg(SURFACE)
+        .pt_1()
+        .pb_3()
+        .bg(BACKGROUND)
         .items_center()
         .on_file_drop(move |e: &nsh_core::element::FileDropEvent| {
             state::attach_pasted_and_paths(ui, Vec::new(), parse_file_uris(&e.uris));
@@ -2201,7 +2518,14 @@ fn composer(ui: Ui) -> impl IntoElement {
             view()
                 .w_full()
                 .max_w(px(FEED_MAX_WIDTH))
-                .gap_2()
+                .rounded(px(10.))
+                .bg(SURFACE)
+                .border_1()
+                .border_color(move || if editor.focused.get() { ACCENT } else { BORDER })
+                .overflow_hidden()
+                .px_3()
+                .py_2()
+                .gap_1p5()
                 .child(dynamic(move || {
                     let (tid, items) = queued_for_thread.get();
                     if items.is_empty() {
@@ -2299,7 +2623,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                     }
                     row.into_element()
                 }))
-                .child(editor.render_write_only(ui.chats.draft, source, true, max_height))
+                .child(editor.render_embedded(ui.chats.draft, source, true, max_height))
                 .child(when(
                     move || !reference_error.get().is_empty(),
                     move || notice(move || reference_error.get(), Tone::Attention),
