@@ -954,6 +954,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.insights_and_activity",
     "client_pages.remote_last_project_preference",
     "client_pages.cross_host_entity_scoping",
+    "client_pages.remote_agent_terminal_host_routing",
     "client_pages.assignee_picker_projection",
     "herdr.overview_saved_output_and_activity_rules",
     // Card #180: card agent assignee & workflow default_agent/override

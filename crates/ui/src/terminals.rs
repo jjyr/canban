@@ -11,7 +11,7 @@ pub mod worktrees;
 use crate::presenter::*;
 use canban_notifications::OverviewRow;
 use canban_ui_kit::{tokens::*, *};
-pub use entries::{Entry, entries};
+pub use entries::{Entry, LiveBindingTarget, entries};
 use nsh_core::prelude::*;
 use serde_json::json;
 pub fn terminal_toolbar(ui: Ui) -> impl IntoElement {
