@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use canban_exec::{CommandRunner, CommandSpec, HERDR_TERMINAL_SCOPE_ENV_KEYS};
@@ -12,6 +17,7 @@ use tokio::{
 };
 
 use crate::{
+    codex_app_server::CodexAppServerSession,
     protocol::{
         AcpEvent, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpMcpServerConfig,
         AcpMcpServerEnv, AcpPermissionResponse, AcpSessionCancelParams, AcpSessionLoadParams,
@@ -55,7 +61,7 @@ impl AcpBackendKind {
     pub fn default_program(self) -> &'static str {
         match self {
             Self::Agy => "agy",
-            Self::Codex => "codex-acp",
+            Self::Codex => "codex",
             Self::Pi => "pi-acp",
         }
     }
@@ -63,7 +69,7 @@ impl AcpBackendKind {
     pub fn default_args(self) -> &'static [&'static str] {
         match self {
             Self::Agy => &["acp", "--stdio"],
-            Self::Codex => &[],
+            Self::Codex => &["app-server"],
             Self::Pi => &[],
         }
     }
@@ -185,13 +191,32 @@ impl AcpLaunchConfig {
             .unwrap_or_else(|| self.backend.default_program())
     }
 
+    /// Returns `true` when this launch targets OpenAI's native `codex app-server` protocol
+    /// rather than standard ACP stdio (e.g. an explicit `codex-acp` override).
+    pub fn uses_codex_app_server(&self) -> bool {
+        if self.backend != AcpBackendKind::Codex {
+            return false;
+        }
+        let stem = Path::new(self.program())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        !stem.eq_ignore_ascii_case("codex-acp")
+    }
+
     /// Builds the sanitized [`CommandSpec`] for spawning the ACP backend subprocess.
     ///
     /// Guarantees that `CANBAN_HOME`, `CANBAN_ENDPOINT`, `CANBAN_CLI`, `CANBAN_MCP_TOKEN`,
     /// `CANBAN_MCP_ENDPOINT`, and Herdr terminal scope keys are stripped from the subprocess env.
     pub fn to_command_spec(&self) -> CommandSpec {
+        let default_args: &[&str] =
+            if self.backend == AcpBackendKind::Codex && !self.uses_codex_app_server() {
+                &[]
+            } else {
+                self.backend.default_args()
+            };
         let mut spec = CommandSpec::new(self.program())
-            .args(self.backend.default_args().iter().copied())
+            .args(default_args.iter().copied())
             .args(self.extra_args.iter().cloned())
             .cwd(self.cwd.clone());
 
@@ -252,9 +277,16 @@ fn is_stripped_acp_env_key(key: &str) -> bool {
     STRIPPED_ACP_ENV_KEYS.contains(&key) || HERDR_TERMINAL_SCOPE_ENV_KEYS.contains(&key)
 }
 
-/// Live ACP session backed by a spawned child process and [`AcpStdioClient`].
+#[derive(Debug)]
+enum SpawnedClient {
+    Acp(AcpStdioClient<ChildStdout, ChildStdin>),
+    CodexAppServer(CodexAppServerSession<ChildStdout, ChildStdin>),
+}
+
+/// Live ACP session backed by a spawned child process and either [`AcpStdioClient`] or
+/// [`CodexAppServerSession`].
 pub struct SpawnedAcpSession {
-    client: AcpStdioClient<ChildStdout, ChildStdin>,
+    client: SpawnedClient,
     child: Mutex<Child>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: Option<JoinHandle<()>>,
@@ -277,8 +309,11 @@ impl Drop for SpawnedAcpSession {
 }
 
 impl SpawnedAcpSession {
-    pub fn client(&self) -> &AcpStdioClient<ChildStdout, ChildStdin> {
-        &self.client
+    pub fn client(&self) -> Option<&AcpStdioClient<ChildStdout, ChildStdin>> {
+        match &self.client {
+            SpawnedClient::Acp(c) => Some(c),
+            SpawnedClient::CodexAppServer(_) => None,
+        }
     }
 
     /// Returns the bounded stderr bytes captured from the child process so far.
@@ -302,32 +337,47 @@ impl StructuredSession for SpawnedAcpSession {
         &self,
         params: AcpInitializeParams,
     ) -> BoxFuture<'_, Result<AcpInitializeResult>> {
-        Box::pin(self.client.initialize(params))
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.initialize(params)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.initialize(params)),
+        }
     }
 
     fn session_new(
         &self,
         params: AcpSessionNewParams,
     ) -> BoxFuture<'_, Result<AcpSessionNewResult>> {
-        Box::pin(self.client.session_new(params))
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.session_new(params)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.session_new(params)),
+        }
     }
 
     fn session_load(
         &self,
         params: AcpSessionLoadParams,
     ) -> BoxFuture<'_, Result<AcpSessionLoadResult>> {
-        Box::pin(self.client.session_load(params))
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.session_load(params)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.session_load(params)),
+        }
     }
 
     fn session_prompt(
         &self,
         params: AcpSessionPromptParams,
     ) -> BoxFuture<'_, Result<AcpSessionPromptResult>> {
-        Box::pin(self.client.session_prompt(params))
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.session_prompt(params)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.session_prompt(params)),
+        }
     }
 
     fn session_cancel(&self, params: AcpSessionCancelParams) -> BoxFuture<'_, Result<()>> {
-        Box::pin(self.client.session_cancel(params))
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.session_cancel(params)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.session_cancel(params)),
+        }
     }
 
     fn respond_permission(
@@ -335,15 +385,26 @@ impl StructuredSession for SpawnedAcpSession {
         request_id: AcpJsonRpcId,
         response: AcpPermissionResponse,
     ) -> BoxFuture<'_, Result<()>> {
-        Box::pin(self.client.respond_permission(request_id, response))
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.respond_permission(request_id, response)),
+            SpawnedClient::CodexAppServer(c) => {
+                Box::pin(c.respond_permission(request_id, response))
+            }
+        }
     }
 
     fn next_event(&self) -> BoxFuture<'_, Option<AcpEvent>> {
-        Box::pin(self.client.next_event())
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.next_event()),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.next_event()),
+        }
     }
 
     fn try_next_event(&self) -> Option<AcpEvent> {
-        self.client.try_next_event()
+        match &self.client {
+            SpawnedClient::Acp(c) => c.try_next_event(),
+            SpawnedClient::CodexAppServer(c) => c.try_next_event(),
+        }
     }
 }
 
@@ -435,7 +496,11 @@ impl AcpProcessTransport {
             })
         });
 
-        let client = AcpStdioClient::new(stdout, stdin);
+        let client = if config.uses_codex_app_server() {
+            SpawnedClient::CodexAppServer(CodexAppServerSession::new(stdout, stdin))
+        } else {
+            SpawnedClient::Acp(AcpStdioClient::new(stdout, stdin))
+        };
         Ok(SpawnedAcpSession {
             client,
             child: Mutex::new(child),

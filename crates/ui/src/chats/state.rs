@@ -1523,6 +1523,36 @@ pub fn load_bot_memory(ui: Ui, bot_id: String) {
     });
 }
 
+pub fn select_bot_profile(ui: Ui, profile_id: String) {
+    let trimmed = profile_id.trim().to_owned();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+    ui.chats.bot_settings.update(|s| {
+        s.profile_id = trimmed.clone();
+        s.error.clear();
+    });
+    if bot_id.is_empty() {
+        return;
+    }
+    let params = json!({
+        "bot_id": bot_id,
+        "profile_id": trimmed,
+    });
+    dispatch_complete(ui, "bot.update", params, move |res| match res {
+        Ok(_) => {
+            ui.notify("AI profile updated");
+        }
+        Err(err) => {
+            if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                s.error = err.to_string();
+                let _ = ui.chats.bot_settings.try_set(s);
+            }
+        }
+    });
+}
+
 pub fn save_bot_settings(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
     if draft.bot_id.is_empty() || draft.saving {

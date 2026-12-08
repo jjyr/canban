@@ -4,10 +4,13 @@
 //! and deterministic simulation (`tokio::io::duplex`) execute the exact same wire framing,
 //! partial-line buffering, request/response correlation, and interleaved event routing.
 
+pub mod codex_app_server;
 pub mod launch;
 pub mod protocol;
 pub mod stdio;
 pub mod transport;
+
+pub use codex_app_server::CodexAppServerSession;
 
 pub use launch::{
     AcpBackendKind, AcpLaunchConfig, AcpProcessTransport, McpBridgeConfig, STRIPPED_ACP_ENV_KEYS,

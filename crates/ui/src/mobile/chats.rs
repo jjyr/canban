@@ -585,6 +585,7 @@ fn profile_picker_list(
     state: MobileState,
     selected_profile: Signal<String>,
     on_configure: Rc<dyn Fn()>,
+    on_select: Option<Rc<dyn Fn(String)>>,
 ) -> View {
     let profiles = computed(move || {
         ui.profiles
@@ -630,6 +631,7 @@ fn profile_picker_list(
                 let is_sel = current == pid;
                 let title = p.name.clone().unwrap_or_else(|| p.id.clone());
                 let detail = format_profile_summary(&p);
+                let on_select = on_select.clone();
                 press_target()
                     .w_full()
                     .min_h(px(52.))
@@ -659,6 +661,9 @@ fn profile_picker_list(
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
                         selected_profile.set(pid.clone());
+                        if let Some(cb) = &on_select {
+                            cb(pid.clone());
+                        }
                     })
                     .into_element()
             })
@@ -807,6 +812,7 @@ fn new_bot_sheet_body(ui: Ui, state: MobileState, open: Signal<bool>) -> impl In
                     state,
                     profile_sig,
                     Rc::new(move || open.set(false)),
+                    None,
                 )),
         )
         .child(
@@ -1211,6 +1217,37 @@ fn bot_settings_sheet_body(
                     state,
                     profile_sig,
                     close_all.clone(),
+                    Some(Rc::new({
+                        let bid = bot_id.clone();
+                        move |pid: String| {
+                            let trimmed = pid.trim().to_owned();
+                            if trimmed.is_empty() {
+                                return;
+                            }
+                            err_sig.set(String::new());
+                            if !crate::backend::is_connected() {
+                                let bid_local = bid.clone();
+                                ui.snapshot.update(|s| {
+                                    if let Some(b) = s.bots.iter_mut().find(|b| b.id == bid_local) {
+                                        b.profile_id = trimmed.clone();
+                                    }
+                                });
+                                return;
+                            }
+                            dispatch_complete(
+                                ui,
+                                "bot.update",
+                                json!({
+                                    "bot_id": bid,
+                                    "profile_id": trimmed,
+                                }),
+                                move |res| match res {
+                                    Ok(_) => ui.notify("AI profile updated"),
+                                    Err(err) => err_sig.set(err),
+                                },
+                            );
+                        }
+                    })),
                 )),
         )
         .child(

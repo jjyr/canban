@@ -12,9 +12,9 @@ use std::{
 
 use anyhow::Result;
 use canban_acp::{
-    ACP_PROTOCOL_VERSION, AcpJsonRpcId, AcpLaunchConfig, AcpMcpServerConfig, AcpPermissionOption,
-    AcpPermissionOutcome, AcpPermissionResponse, AcpStdioClient, AgentTransport, BoxFuture,
-    JSONRPC_VERSION, StructuredSession,
+    ACP_PROTOCOL_VERSION, AcpJsonRpcId, AcpLaunchConfig, AcpMcpServerConfig, AcpMcpServerEnv,
+    AcpPermissionOption, AcpPermissionOutcome, AcpPermissionResponse, AcpStdioClient,
+    AgentTransport, BoxFuture, CodexAppServerSession, JSONRPC_VERSION, StructuredSession,
 };
 use canban_types::{Clock, Failpoints, IdGen};
 use serde_json::{Value, json};
@@ -221,6 +221,39 @@ impl SimAcpTransport {
 
         Arc::new(AcpStdioClient::new(client_rx, client_tx))
     }
+
+    /// Connects a fresh [`CodexAppServerSession<DuplexStream, DuplexStream>`] speaking native
+    /// `codex app-server` JSON-RPC 2.0 over `tokio::io::duplex`.
+    pub fn connect_codex_duplex(
+        &self,
+        config: &AcpLaunchConfig,
+    ) -> Arc<CodexAppServerSession<DuplexStream, DuplexStream>> {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.connections += 1;
+            st.launched_configs.push(config.clone());
+        }
+        let (client_rx, agent_tx) = tokio::io::duplex(self.duplex_capacity);
+        let (agent_rx, client_tx) = tokio::io::duplex(self.duplex_capacity);
+
+        let clock = Arc::clone(&self.clock);
+        let id_gen = Arc::clone(&self.id_gen);
+        let failpoints = Arc::clone(&self.failpoints);
+        let state = Arc::clone(&self.state);
+        let backend_name = self.backend_name.clone();
+
+        tokio::spawn(run_sim_codex_app_server_agent(
+            agent_rx,
+            agent_tx,
+            backend_name,
+            clock,
+            id_gen,
+            failpoints,
+            state,
+        ));
+
+        Arc::new(CodexAppServerSession::new(client_rx, client_tx))
+    }
 }
 
 impl AgentTransport for SimAcpTransport {
@@ -232,8 +265,13 @@ impl AgentTransport for SimAcpTransport {
         &self,
         config: &AcpLaunchConfig,
     ) -> BoxFuture<'_, Result<Arc<dyn StructuredSession>>> {
-        let client = self.connect_duplex(config);
-        Box::pin(async move { Ok(client as Arc<dyn StructuredSession>) })
+        if config.uses_codex_app_server() {
+            let session = self.connect_codex_duplex(config);
+            Box::pin(async move { Ok(session as Arc<dyn StructuredSession>) })
+        } else {
+            let client = self.connect_duplex(config);
+            Box::pin(async move { Ok(client as Arc<dyn StructuredSession>) })
+        }
     }
 }
 
@@ -728,6 +766,611 @@ fn record_inbound_permission_response(
     let result_val = msg.get("result")?.clone();
     let req_id: AcpJsonRpcId = serde_json::from_value(id_val).ok()?;
     let resp: AcpPermissionResponse = serde_json::from_value(result_val).ok()?;
+    state
+        .lock()
+        .unwrap()
+        .received_permission_responses
+        .push((req_id.clone(), resp.clone()));
+    Some((req_id, resp))
+}
+
+async fn run_sim_codex_app_server_agent(
+    agent_rx: DuplexStream,
+    mut agent_tx: DuplexStream,
+    backend_name: String,
+    clock: Arc<dyn Clock>,
+    id_gen: Arc<dyn IdGen>,
+    failpoints: Arc<Failpoints>,
+    state: Arc<Mutex<SimAcpState>>,
+) {
+    let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Value>();
+    let reader_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(agent_rx);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                        && inbound_tx.send(val).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    while let Some(msg) = inbound_rx.recv().await {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            record_codex_approval_response(&msg, &state);
+            continue;
+        };
+        let id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+        state
+            .lock()
+            .unwrap()
+            .received_requests
+            .push((method.to_owned(), params.clone()));
+
+        match method {
+            "initialize" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {
+                            "userAgent": format!("{backend_name}-codex-sim/1.0"),
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "initialized" => {}
+            "thread/start" => {
+                if let Some(req_id) = id {
+                    let thread_id = format!("thr-sim-{}", id_gen.next_id());
+                    let cwd = params
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let mcp_servers = extract_codex_mcp_servers(&params);
+                    let now_ms = clock.now_ms();
+                    state.lock().unwrap().sessions.insert(
+                        thread_id.clone(),
+                        SimAcpSessionRecord {
+                            session_id: thread_id.clone(),
+                            cwd,
+                            mcp_servers,
+                            meta: None,
+                            prompt_history: Vec::new(),
+                            image_blocks: Vec::new(),
+                            load_count: 0,
+                            cancelled: false,
+                            created_at_ms: now_ms,
+                            last_active_ms: now_ms,
+                        },
+                    );
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {
+                            "thread": { "id": thread_id }
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "thread/resume" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    if failpoints.check(FP_ACP_LOAD_UNSUPPORTED).is_err() {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "thread/resume not supported by simulated codex backend"
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let thread_id = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let now_ms = clock.now_ms();
+                    let found = {
+                        let mut st = state.lock().unwrap();
+                        if let Some(rec) = st.sessions.get_mut(&thread_id) {
+                            rec.load_count += 1;
+                            rec.cancelled = false;
+                            rec.last_active_ms = now_ms;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if found {
+                        let resp = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": { "thread": { "id": thread_id } }
+                        });
+                        if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32002,
+                                "message": format!("unknown threadId '{thread_id}'")
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            "turn/interrupt" => {
+                if let Some(tid) = params.get("threadId").and_then(Value::as_str) {
+                    record_cancel(&state, tid, clock.now_ms());
+                }
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {}
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "turn/start" => {
+                let Some(req_id) = id else {
+                    continue;
+                };
+                let thread_id = params
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let turn_id = format!("turn-sim-{}", id_gen.next_id());
+                let prompt_text = extract_codex_prompt_text(&params);
+                let prompt_images = extract_codex_prompt_images(&params);
+                let turn = {
+                    let mut st = state.lock().unwrap();
+                    if !prompt_images.is_empty() {
+                        st.received_image_blocks
+                            .extend(prompt_images.iter().cloned());
+                    }
+                    if let Some(rec) = st.sessions.get_mut(&thread_id) {
+                        rec.prompt_history.push(prompt_text);
+                        rec.image_blocks.extend(prompt_images);
+                        rec.cancelled = false;
+                        rec.last_active_ms = clock.now_ms();
+                    }
+                    st.scripted_turns.pop_front().unwrap_or_default()
+                };
+
+                let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);
+                let inject_malformed =
+                    turn.inject_malformed_line || failpoints.check(FP_ACP_MALFORMED_JSON).is_err();
+                let inject_eof =
+                    turn.inject_mid_stream_eof || failpoints.check(FP_ACP_MID_STREAM_EOF).is_err();
+                let inject_cancel_race =
+                    turn.cancel_race_yields > 0 || failpoints.check(FP_ACP_CANCEL_RACE).is_err();
+                let perm_spec = turn.permission_request.or_else(|| {
+                    (failpoints.check(FP_ACP_INTERLEAVE_PERMISSION).is_err())
+                        .then(SimAcpPermissionSpec::default)
+                });
+
+                // Respond immediately to `turn/start` with `inProgress` turn metadata.
+                let start_resp = json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": req_id,
+                    "result": {
+                        "turn": {
+                            "id": turn_id,
+                            "status": "inProgress",
+                        }
+                    }
+                });
+                if write_json_line(&mut agent_tx, &start_resp, chunk)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+
+                let mut cancelled = false;
+                let item_id = format!("item-sim-{}", id_gen.next_id());
+
+                if let Some(first_update) = turn.updates.first()
+                    && let Some(note) =
+                        codex_notification_from_update(&thread_id, &turn_id, &item_id, first_update)
+                    && write_json_line(&mut agent_tx, &note, chunk).await.is_err()
+                {
+                    break;
+                }
+
+                if inject_eof {
+                    break;
+                }
+
+                if inject_malformed
+                    && write_wire_bytes(&mut agent_tx, b"{malformed-codex-json-line\n", chunk)
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+
+                if inject_cancel_race {
+                    let yields = turn.cancel_race_yields.max(4);
+                    for _ in 0..yields {
+                        tokio::task::yield_now().await;
+                        while let Ok(next_msg) = inbound_rx.try_recv() {
+                            if is_codex_interrupt_for(&next_msg, &thread_id) {
+                                cancelled = true;
+                                record_cancel(&state, &thread_id, clock.now_ms());
+                                if let Some(int_id) = next_msg.get("id") {
+                                    let _ = write_json_line(
+                                        &mut agent_tx,
+                                        &json!({ "jsonrpc": JSONRPC_VERSION, "id": int_id, "result": {} }),
+                                        chunk,
+                                    )
+                                    .await;
+                                }
+                            } else {
+                                record_codex_approval_response(&next_msg, &state);
+                            }
+                        }
+                        if cancelled {
+                            break;
+                        }
+                    }
+                }
+
+                if !cancelled && let Some(perm) = perm_spec {
+                    let perm_id = AcpJsonRpcId::String(format!("codex-perm-{}", id_gen.next_id()));
+                    let cmd = perm
+                        .tool_call
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Run workspace command");
+                    let perm_req = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": perm_id,
+                        "method": "item/commandExecution/requestApproval",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": perm.tool_call.get("toolCallId").and_then(Value::as_str).unwrap_or("tc-codex-1"),
+                            "command": cmd,
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &perm_req, chunk)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+
+                    loop {
+                        let Some(next_msg) = inbound_rx.recv().await else {
+                            reader_task.abort();
+                            return;
+                        };
+                        if is_codex_interrupt_for(&next_msg, &thread_id) {
+                            cancelled = true;
+                            record_cancel(&state, &thread_id, clock.now_ms());
+                            if let Some(int_id) = next_msg.get("id") {
+                                let _ = write_json_line(
+                                    &mut agent_tx,
+                                    &json!({ "jsonrpc": JSONRPC_VERSION, "id": int_id, "result": {} }),
+                                    chunk,
+                                )
+                                .await;
+                            }
+                            break;
+                        }
+                        if let Some((resp_id, outcome)) =
+                            record_codex_approval_response(&next_msg, &state)
+                            && resp_id == perm_id
+                        {
+                            if matches!(outcome.outcome, AcpPermissionOutcome::Cancelled) {
+                                cancelled = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if !cancelled {
+                    for update in turn.updates.iter().skip(1) {
+                        if let Some(note) =
+                            codex_notification_from_update(&thread_id, &turn_id, &item_id, update)
+                            && write_json_line(&mut agent_tx, &note, chunk).await.is_err()
+                        {
+                            reader_task.abort();
+                            return;
+                        }
+                    }
+                }
+
+                let status = if cancelled || turn.stop_reason == "cancelled" {
+                    "interrupted"
+                } else {
+                    "completed"
+                };
+                let completed = json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": thread_id,
+                        "turn": {
+                            "id": turn_id,
+                            "status": status,
+                            "usage": { "inputTokens": 42, "outputTokens": 18 },
+                        }
+                    }
+                });
+                if write_json_line(&mut agent_tx, &completed, chunk)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            other => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let err = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("method '{other}' not found in SimAcpTransport (codex app-server)")
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    reader_task.abort();
+}
+
+fn codex_notification_from_update(
+    thread_id: &str,
+    turn_id: &str,
+    default_item_id: &str,
+    update: &Value,
+) -> Option<Value> {
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "agent_message_chunk" => {
+            let delta = update
+                .get("content")
+                .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
+                .or_else(|| update.get("text").and_then(Value::as_str))?;
+            Some(json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": default_item_id,
+                    "delta": delta,
+                }
+            }))
+        }
+        "agent_thought_chunk" => {
+            let delta = update
+                .get("content")
+                .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
+                .or_else(|| update.get("text").and_then(Value::as_str))?;
+            Some(json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "method": "item/reasoning/summaryTextDelta",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": format!("{default_item_id}-reason"),
+                    "delta": delta,
+                }
+            }))
+        }
+        "tool_call" => {
+            let call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or(default_item_id);
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Run command");
+            Some(json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "method": "item/started",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {
+                        "type": "commandExecution",
+                        "id": call_id,
+                        "command": title,
+                    }
+                }
+            }))
+        }
+        "tool_call_update" => {
+            let call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or(default_item_id);
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let output = update
+                .get("output")
+                .or_else(|| update.get("rawOutput"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Some(json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "method": "item/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {
+                        "type": "commandExecution",
+                        "id": call_id,
+                        "status": status,
+                        "aggregatedOutput": output,
+                    }
+                }
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn extract_codex_mcp_servers(params: &Value) -> Vec<AcpMcpServerConfig> {
+    let Some(map) = params
+        .get("config")
+        .and_then(|c| c.get("mcp_servers"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    map.iter()
+        .map(|(name, cfg)| {
+            let command = cfg
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let args = cfg
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env = cfg
+                .get("env")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| {
+                            Some(AcpMcpServerEnv {
+                                name: k.clone(),
+                                value: v.as_str()?.to_owned(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            AcpMcpServerConfig {
+                name: name.clone(),
+                command,
+                args,
+                env,
+            }
+        })
+        .collect()
+}
+
+fn extract_codex_prompt_text(params: &Value) -> String {
+    params
+        .get("input")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn extract_codex_prompt_images(params: &Value) -> Vec<(String, String)> {
+    params
+        .get("input")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+                .filter_map(|b| {
+                    let url = b.get("url").and_then(Value::as_str)?;
+                    let rest = url.strip_prefix("data:")?;
+                    let (mime, data) = rest.split_once(";base64,")?;
+                    Some((mime.to_owned(), data.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_codex_interrupt_for(msg: &Value, thread_id: &str) -> bool {
+    msg.get("method").and_then(Value::as_str) == Some("turn/interrupt")
+        && msg
+            .get("params")
+            .and_then(|p| p.get("threadId"))
+            .and_then(Value::as_str)
+            == Some(thread_id)
+}
+
+fn record_codex_approval_response(
+    msg: &Value,
+    state: &Arc<Mutex<SimAcpState>>,
+) -> Option<(AcpJsonRpcId, AcpPermissionResponse)> {
+    let id_val = msg.get("id")?.clone();
+    let decision = msg.get("result")?.get("decision")?.as_str()?;
+    let req_id: AcpJsonRpcId = serde_json::from_value(id_val).ok()?;
+    let resp = match decision {
+        "cancel" => AcpPermissionResponse::cancelled(),
+        "decline" => AcpPermissionResponse::selected("reject_once"),
+        "acceptForSession" => AcpPermissionResponse::selected("allow_always"),
+        _ => AcpPermissionResponse::selected("allow_once"),
+    };
     state
         .lock()
         .unwrap()

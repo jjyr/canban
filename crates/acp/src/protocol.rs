@@ -321,12 +321,19 @@ impl AcpPermissionResponse {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermissionWireFormat {
+    Acp,
+    CodexApproval,
+}
+
 /// One-shot handle allowing a consumer to reply directly to an incoming
-/// `session/request_permission` server-to-client JSON-RPC request.
+/// `session/request_permission` (or Codex approval) server-to-client JSON-RPC request.
 #[derive(Debug)]
 pub struct PermissionResponder {
     request_id: AcpJsonRpcId,
     outbound_tx: mpsc::Sender<Vec<u8>>,
+    wire_format: PermissionWireFormat,
     responded: AtomicBool,
 }
 
@@ -335,6 +342,19 @@ impl PermissionResponder {
         Self {
             request_id,
             outbound_tx,
+            wire_format: PermissionWireFormat::Acp,
+            responded: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn new_codex_approval(
+        request_id: AcpJsonRpcId,
+        outbound_tx: mpsc::Sender<Vec<u8>>,
+    ) -> Self {
+        Self {
+            request_id,
+            outbound_tx,
+            wire_format: PermissionWireFormat::CodexApproval,
             responded: AtomicBool::new(false),
         }
     }
@@ -343,7 +363,7 @@ impl PermissionResponder {
         &self.request_id
     }
 
-    /// Sends the JSON-RPC response for this permission request over the ACP wire.
+    /// Sends the JSON-RPC response for this permission request over the wire.
     pub async fn respond(&self, response: AcpPermissionResponse) -> Result<()> {
         if self.responded.swap(true, Ordering::AcqRel) {
             bail!(
@@ -351,12 +371,36 @@ impl PermissionResponder {
                 self.request_id
             );
         }
-        let frame = encode_jsonrpc_response(&self.request_id, serde_json::to_value(response)?)?;
+        let payload = match self.wire_format {
+            PermissionWireFormat::Acp => serde_json::to_value(response)?,
+            PermissionWireFormat::CodexApproval => encode_codex_approval_result(&response),
+        };
+        let frame = encode_jsonrpc_response(&self.request_id, payload)?;
         self.outbound_tx
             .send(frame)
             .await
             .map_err(|_| anyhow::anyhow!("ACP outbound writer channel is closed"))
     }
+}
+
+pub(crate) fn encode_codex_approval_result(response: &AcpPermissionResponse) -> Value {
+    let decision = match &response.outcome {
+        AcpPermissionOutcome::Cancelled => "cancel",
+        AcpPermissionOutcome::Selected { option_id } => {
+            let lower = option_id.to_ascii_lowercase();
+            if lower.contains("always") || lower.contains("session") {
+                "acceptForSession"
+            } else if lower.contains("reject")
+                || lower.contains("decline")
+                || lower.contains("deny")
+            {
+                "decline"
+            } else {
+                "accept"
+            }
+        }
+    };
+    json!({ "decision": decision })
 }
 
 /// Incoming `session/request_permission` event paired with its responder handle.

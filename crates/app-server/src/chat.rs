@@ -356,7 +356,7 @@ impl AppServer {
                     ThreadOwner::Resource(_) => None,
                 });
                 let _ = thread_scope_id;
-                if let Ok(Some(aid)) = server_arc.spawn_acp_turn(AcpTurnRequest {
+                assistant_message_id = server_arc.spawn_acp_turn(AcpTurnRequest {
                     thread_id: thread_id.clone(),
                     prompt_text,
                     prompt_blocks,
@@ -366,9 +366,7 @@ impl AppServer {
                     source_trust,
                     force_new_context: false,
                     extra_system_prompt: None,
-                }) {
-                    assistant_message_id = Some(aid);
-                }
+                })?;
             }
         }
 

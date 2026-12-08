@@ -362,6 +362,22 @@ impl AppServer {
         self.acp_runtime.set_transport(transport);
     }
 
+    /// Resolves a profile ID strictly against configured profiles and `canban_profiles::resolve_engine`,
+    /// without ever silently falling back to `config.default_agent` or `config.profiles.first()`.
+    fn resolve_acp_profile(&self, config: &Config, profile_id: &str) -> Result<Profile> {
+        let trimmed = profile_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Profile not found: {profile_id}");
+        }
+        if let Some(profile) = config.profiles.iter().find(|p| p.id == trimmed) {
+            return Ok(profile.clone());
+        }
+        if let Ok(profile) = canban_profiles::resolve_engine(config, trimmed, Some(&self.home)) {
+            return Ok(profile);
+        }
+        anyhow::bail!("Profile not found: {trimmed}");
+    }
+
     /// Resolves the ACP backend and launch configuration for a profile + cwd + optional MCP bridge.
     fn build_acp_launch_config(
         &self,
@@ -376,11 +392,24 @@ impl AppServer {
         let mut launch = AcpLaunchConfig::new(backend, PathBuf::from(cwd));
         launch.mcp_bridge = Some(mcp_bridge);
         launch.system_prompt_append = compacted_context;
-        if let Some(acp_cfg) = canban_profiles::resolve_acp_profile_config(profile)
+        if backend == AcpBackendKind::Codex
+            && profile.command_name().eq_ignore_ascii_case("codex-acp")
+        {
+            launch.program_override = Some(profile.command_name());
+        } else if let Some(acp_cfg) = canban_profiles::resolve_acp_profile_config(profile)
             && !acp_cfg.binary.trim().is_empty()
             && acp_cfg.binary != backend.default_program()
         {
             launch.program_override = Some(acp_cfg.binary);
+        }
+        let program = launch.program().to_owned();
+        let empty_env = BTreeMap::new();
+        if let Some(found) = canban_profiles::find_local_executable_with_runner(
+            &program,
+            &empty_env,
+            self.exec_runner.as_ref(),
+        ) {
+            launch.program_override = Some(found.to_string_lossy().into_owned());
         }
         (backend, launch)
     }
@@ -516,22 +545,18 @@ impl AppServer {
             };
             let resolved_profile_id = req
                 .profile_id
-                .clone()
-                .or_else(|| bot_opt.as_ref().map(|b| b.profile_id.clone()))
-                .unwrap_or_else(|| config.default_agent.clone());
-            let profile = config
-                .profiles
-                .iter()
-                .find(|p| p.id == resolved_profile_id)
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    config
-                        .profiles
-                        .iter()
-                        .find(|p| p.id == config.default_agent)
+                    bot_opt
+                        .as_ref()
+                        .map(|b| b.profile_id.trim())
+                        .filter(|s| !s.is_empty())
                 })
-                .or_else(|| config.profiles.first())
-                .cloned()
-                .with_context(|| format!("Profile not found: {resolved_profile_id}"))?;
+                .map(str::to_owned)
+                .unwrap_or_else(|| config.default_agent.clone());
+            let profile = self.resolve_acp_profile(&config, &resolved_profile_id)?;
             let backend_kind = canban_profiles::acp_backend_for_profile(&profile)
                 .map(map_profile_backend)
                 .unwrap_or(AcpBackendKind::Agy);
@@ -766,13 +791,7 @@ impl AppServer {
                 );
 
                 let config = self.config();
-                let profile = config
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == profile_id)
-                    .or_else(|| config.profiles.first())
-                    .cloned()
-                    .with_context(|| format!("Profile not found: {profile_id}"))?;
+                let profile = self.resolve_acp_profile(&config, &profile_id)?;
                 let (_, launch_cfg) = self.build_acp_launch_config(
                     &profile,
                     &cwd,

@@ -117,6 +117,7 @@ fn is_transient_chaos_err(err: &anyhow::Error) -> bool {
         "stopped",
         "not found",
         "409 conflict",
+        "concurrency budget",
     ]
     .iter()
     .any(|needle| msg.contains(needle))

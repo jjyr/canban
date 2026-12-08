@@ -2237,6 +2237,7 @@ fn profile_selector_list(
 
 fn bot_drawer(ui: Ui) -> impl IntoElement {
     let tab = computed(move || ui.chats.drawer_tab.get());
+    let saving = computed(move || ui.chats.bot_settings.with(|s| s.saving));
     view()
         .w(px(320.))
         .h_full()
@@ -2287,10 +2288,29 @@ fn bot_drawer(ui: Ui) -> impl IntoElement {
                     DrawerTab::Memory => bot_memory_panel(ui).into_element(),
                 })),
         )
+        .child(when(
+            move || tab.get() == DrawerTab::Settings,
+            move || {
+                view()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .bg(SURFACE)
+                    .flex_row()
+                    .justify_end()
+                    .child(
+                        compact_action("Save", Variant::Primary, move |_| {
+                            state::save_bot_settings(ui);
+                        })
+                        .disabled(move || saving.get()),
+                    )
+            },
+        ))
 }
 
 fn bot_settings_panel(ui: Ui) -> impl IntoElement {
-    let saving = computed(move || ui.chats.bot_settings.with(|s| s.saving));
     let err = computed(move || ui.chats.bot_settings.with(|s| s.error.clone()));
     let policy = computed(move || ui.chats.bot_settings.with(|s| s.permission_policy.clone()));
 
@@ -2321,10 +2341,7 @@ fn bot_settings_panel(ui: Ui) -> impl IntoElement {
             ui,
             move || ui.chats.bot_settings.with(|s| s.profile_id.clone()),
             move |pid| {
-                ui.chats.bot_settings.update(|s| {
-                    s.profile_id = pid;
-                    s.dirty = true;
-                });
+                state::select_bot_profile(ui, pid);
             },
         ))
         .child(
@@ -2413,14 +2430,6 @@ fn bot_settings_panel(ui: Ui) -> impl IntoElement {
                         });
                     },
                 )),
-        )
-        .child(
-            view().pt_2().flex_row().justify_end().child(
-                compact_action("Save", Variant::Primary, move |_| {
-                    state::save_bot_settings(ui);
-                })
-                .disabled(move || saving.get()),
-            ),
         )
 }
 

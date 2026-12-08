@@ -1,0 +1,1029 @@
+//! Native OpenAI `codex app-server` JSON-RPC 2.0 stdio client implementing [`StructuredSession`].
+//!
+//! Generic over any `AsyncRead + AsyncWrite` so production child processes (`codex app-server`)
+//! and deterministic simulation (`tokio::io::duplex`) execute the exact same wire framing,
+//! partial-line buffering, request/response correlation, turn lifecycle translation, streaming
+//! notification mapping, and approval handling.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Map, Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{Mutex, mpsc, oneshot},
+    task::JoinHandle,
+};
+
+use crate::{
+    protocol::{
+        ACP_PROTOCOL_VERSION, AcpContentBlock, AcpEvent, AcpImplementationInfo,
+        AcpInitializeParams, AcpInitializeResult, AcpJsonRpcError, AcpJsonRpcId,
+        AcpMcpServerConfig, AcpPermissionOption, AcpPermissionRequest, AcpPermissionRequestParams,
+        AcpPermissionResponse, AcpSessionCancelParams, AcpSessionLoadParams, AcpSessionLoadResult,
+        AcpSessionNewParams, AcpSessionNewResult, AcpSessionPromptParams, AcpSessionPromptResult,
+        AcpSessionUpdateParams, PermissionResponder, encode_codex_approval_result,
+        encode_jsonrpc_error_response, encode_jsonrpc_notification, encode_jsonrpc_request,
+        encode_jsonrpc_response,
+    },
+    transport::{BoxFuture, StructuredSession},
+};
+
+const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
+const EVENT_CHANNEL_CAPACITY: usize = 512;
+const READ_CHUNK_SIZE: usize = 8192;
+const ERR_METHOD_NOT_FOUND: i64 = -32601;
+const ERR_STREAM_CLOSED: i64 = -32099;
+
+type PendingMap =
+    BTreeMap<AcpJsonRpcId, oneshot::Sender<std::result::Result<Value, AcpJsonRpcError>>>;
+
+struct ActiveTurn {
+    thread_id: String,
+    turn_id: Option<String>,
+    done_tx: oneshot::Sender<Result<AcpSessionPromptResult>>,
+}
+
+/// Native `codex app-server` JSON-RPC 2.0 client over stdio (`AsyncRead` / `AsyncWrite`).
+pub struct CodexAppServerSession<R, W>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    next_id: AtomicI64,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    pending: Arc<Mutex<PendingMap>>,
+    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    event_rx: Mutex<mpsc::Receiver<AcpEvent>>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+    _io: PhantomData<fn() -> (R, W)>,
+}
+
+impl<R, W> std::fmt::Debug for CodexAppServerSession<R, W>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexAppServerSession")
+            .field("next_id", &self.next_id.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R, W> Drop for CodexAppServerSession<R, W>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
+}
+
+impl<R, W> CodexAppServerSession<R, W>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    /// Starts background reader and writer tasks over `(reader, writer)`.
+    pub fn new(reader: R, writer: W) -> Self {
+        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CHANNEL_CAPACITY);
+        let (event_tx, event_rx) = mpsc::channel::<AcpEvent>(EVENT_CHANNEL_CAPACITY);
+        let pending = Arc::new(Mutex::new(PendingMap::new()));
+        let active_turn = Arc::new(Mutex::new(None));
+
+        let writer_pending = Arc::clone(&pending);
+        let writer_active_turn = Arc::clone(&active_turn);
+        let writer_task = tokio::spawn(run_writer(
+            writer,
+            outbound_rx,
+            writer_pending,
+            writer_active_turn,
+        ));
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_active_turn = Arc::clone(&active_turn);
+        let reader_outbound = outbound_tx.clone();
+        let reader_task = tokio::spawn(run_reader(
+            reader,
+            reader_pending,
+            reader_active_turn,
+            reader_outbound,
+            event_tx,
+        ));
+
+        Self {
+            next_id: AtomicI64::new(1),
+            outbound_tx,
+            pending,
+            active_turn,
+            event_rx: Mutex::new(event_rx),
+            reader_task,
+            writer_task,
+            _io: PhantomData,
+        }
+    }
+
+    /// Sends a JSON-RPC 2.0 request and awaits the correlated response.
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = AcpJsonRpcId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let frame = encode_jsonrpc_request(&id, method, params)?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().await;
+            map.insert(id.clone(), tx);
+        }
+        if self.outbound_tx.send(frame).await.is_err() {
+            let mut map = self.pending.lock().await;
+            map.remove(&id);
+            bail!("codex app-server outbound writer closed before sending '{method}'");
+        }
+        match rx.await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(rpc_err)) => Err(rpc_err.into()),
+            Err(_) => {
+                bail!("codex app-server connection closed while awaiting response for '{method}'")
+            }
+        }
+    }
+
+    /// Sends a JSON-RPC 2.0 notification (no response expected).
+    pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        let frame = encode_jsonrpc_notification(method, params)?;
+        self.outbound_tx.send(frame).await.map_err(|_| {
+            anyhow!("codex app-server outbound writer closed before sending '{method}'")
+        })
+    }
+
+    pub async fn initialize(&self, params: AcpInitializeParams) -> Result<AcpInitializeResult> {
+        let client_info = params.client_info.unwrap_or(AcpImplementationInfo {
+            name: "canban".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        });
+        let value = self
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": client_info.name,
+                        "version": client_info.version,
+                    }
+                }),
+            )
+            .await?;
+        let _ = self.notify("initialized", json!({})).await;
+        let version = value
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .unwrap_or("codex-app-server")
+            .to_owned();
+        Ok(AcpInitializeResult {
+            protocol_version: ACP_PROTOCOL_VERSION,
+            agent_capabilities: value,
+            agent_info: Some(AcpImplementationInfo {
+                name: "codex".to_owned(),
+                version,
+            }),
+            auth_methods: Vec::new(),
+        })
+    }
+
+    pub async fn session_new(&self, params: AcpSessionNewParams) -> Result<AcpSessionNewResult> {
+        let mut req = Map::new();
+        if !params.cwd.trim().is_empty() {
+            req.insert("cwd".to_owned(), Value::String(params.cwd));
+        }
+        if let Some(mcp_map) = build_codex_mcp_servers_config(&params.mcp_servers) {
+            req.insert("config".to_owned(), json!({ "mcp_servers": mcp_map }));
+        }
+        let value = self.request("thread/start", Value::Object(req)).await?;
+        let thread_id = extract_thread_id(&value)
+            .context("codex app-server thread/start result missing thread.id")?;
+        Ok(AcpSessionNewResult {
+            session_id: thread_id,
+            modes: None,
+            models: None,
+        })
+    }
+
+    pub async fn session_load(&self, params: AcpSessionLoadParams) -> Result<AcpSessionLoadResult> {
+        let requested_id = params.session_id.clone();
+        let mut req = Map::new();
+        req.insert("threadId".to_owned(), Value::String(params.session_id));
+        if !params.cwd.trim().is_empty() {
+            req.insert("cwd".to_owned(), Value::String(params.cwd));
+        }
+        if let Some(mcp_map) = build_codex_mcp_servers_config(&params.mcp_servers) {
+            req.insert("config".to_owned(), json!({ "mcp_servers": mcp_map }));
+        }
+        let value = self.request("thread/resume", Value::Object(req)).await?;
+        let thread_id = extract_thread_id(&value).unwrap_or(requested_id);
+        Ok(AcpSessionLoadResult {
+            session_id: thread_id,
+        })
+    }
+
+    pub async fn session_prompt(
+        &self,
+        params: AcpSessionPromptParams,
+    ) -> Result<AcpSessionPromptResult> {
+        let thread_id = params.session_id;
+        let input = build_codex_turn_inputs(&params.prompt);
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let mut active = self.active_turn.lock().await;
+            *active = Some(ActiveTurn {
+                thread_id: thread_id.clone(),
+                turn_id: None,
+                done_tx,
+            });
+        }
+
+        let start_res = self
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": thread_id,
+                    "input": input,
+                }),
+            )
+            .await;
+
+        let start_val = match start_res {
+            Ok(val) => val,
+            Err(err) => {
+                let mut active = self.active_turn.lock().await;
+                *active = None;
+                return Err(err);
+            }
+        };
+
+        let turn_id = extract_turn_id(&start_val);
+        if let Some(tid) = turn_id {
+            let mut active = self.active_turn.lock().await;
+            if let Some(current) = active.as_mut()
+                && current.thread_id == thread_id
+            {
+                current.turn_id = Some(tid);
+            }
+        }
+
+        // If `turn/start` already returned a terminal status (unusual, e.g. synchronous stub),
+        // complete immediately if `turn/completed` has not already done so.
+        if let Some(status) = start_val
+            .get("turn")
+            .and_then(|t| t.get("status"))
+            .and_then(Value::as_str)
+            && matches!(status, "completed" | "interrupted" | "cancelled" | "failed")
+        {
+            let mut active = self.active_turn.lock().await;
+            if let Some(current) = active.take() {
+                let _ = current.done_tx.send(build_turn_result(&start_val));
+            }
+        }
+
+        match done_rx.await {
+            Ok(result) => result,
+            Err(_) => bail!("codex app-server closed before turn/completed arrived"),
+        }
+    }
+
+    /// Sends a structured `turn/start` request with arbitrary content blocks (text, image, resource).
+    pub async fn session_prompt_blocks(
+        &self,
+        session_id: impl Into<String>,
+        blocks: Vec<AcpContentBlock>,
+    ) -> Result<AcpSessionPromptResult> {
+        self.session_prompt(AcpSessionPromptParams {
+            session_id: session_id.into(),
+            prompt: blocks,
+            meta: None,
+        })
+        .await
+    }
+
+    pub async fn session_cancel(&self, params: AcpSessionCancelParams) -> Result<()> {
+        let (thread_id, turn_id) = {
+            let active = self.active_turn.lock().await;
+            match active.as_ref() {
+                Some(current) => (current.thread_id.clone(), current.turn_id.clone()),
+                None => (params.session_id.clone(), None),
+            }
+        };
+        let mut req = Map::new();
+        req.insert("threadId".to_owned(), Value::String(thread_id));
+        if let Some(tid) = turn_id {
+            req.insert("turnId".to_owned(), Value::String(tid));
+        }
+        let _ = self.request("turn/interrupt", Value::Object(req)).await;
+        Ok(())
+    }
+
+    pub async fn respond_permission(
+        &self,
+        request_id: AcpJsonRpcId,
+        response: AcpPermissionResponse,
+    ) -> Result<()> {
+        let payload = encode_codex_approval_result(&response);
+        let frame = encode_jsonrpc_response(&request_id, payload)?;
+        self.outbound_tx
+            .send(frame)
+            .await
+            .map_err(|_| anyhow!("codex app-server outbound writer is closed"))
+    }
+
+    pub async fn next_event(&self) -> Option<AcpEvent> {
+        let mut rx = self.event_rx.lock().await;
+        rx.recv().await
+    }
+
+    pub fn try_next_event(&self) -> Option<AcpEvent> {
+        let mut rx = self.event_rx.try_lock().ok()?;
+        rx.try_recv().ok()
+    }
+}
+
+impl<R, W> StructuredSession for CodexAppServerSession<R, W>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    fn initialize(
+        &self,
+        params: AcpInitializeParams,
+    ) -> BoxFuture<'_, Result<AcpInitializeResult>> {
+        Box::pin(CodexAppServerSession::initialize(self, params))
+    }
+
+    fn session_new(
+        &self,
+        params: AcpSessionNewParams,
+    ) -> BoxFuture<'_, Result<AcpSessionNewResult>> {
+        Box::pin(CodexAppServerSession::session_new(self, params))
+    }
+
+    fn session_load(
+        &self,
+        params: AcpSessionLoadParams,
+    ) -> BoxFuture<'_, Result<AcpSessionLoadResult>> {
+        Box::pin(CodexAppServerSession::session_load(self, params))
+    }
+
+    fn session_prompt(
+        &self,
+        params: AcpSessionPromptParams,
+    ) -> BoxFuture<'_, Result<AcpSessionPromptResult>> {
+        Box::pin(CodexAppServerSession::session_prompt(self, params))
+    }
+
+    fn session_cancel(&self, params: AcpSessionCancelParams) -> BoxFuture<'_, Result<()>> {
+        Box::pin(CodexAppServerSession::session_cancel(self, params))
+    }
+
+    fn respond_permission(
+        &self,
+        request_id: AcpJsonRpcId,
+        response: AcpPermissionResponse,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(CodexAppServerSession::respond_permission(
+            self, request_id, response,
+        ))
+    }
+
+    fn next_event(&self) -> BoxFuture<'_, Option<AcpEvent>> {
+        Box::pin(CodexAppServerSession::next_event(self))
+    }
+
+    fn try_next_event(&self) -> Option<AcpEvent> {
+        CodexAppServerSession::try_next_event(self)
+    }
+}
+
+fn build_codex_mcp_servers_config(servers: &[AcpMcpServerConfig]) -> Option<Value> {
+    if servers.is_empty() {
+        return None;
+    }
+    let mut map = Map::new();
+    for server in servers {
+        let mut env_obj = Map::new();
+        for entry in &server.env {
+            env_obj.insert(entry.name.clone(), Value::String(entry.value.clone()));
+        }
+        let mut entry = Map::new();
+        entry.insert("command".to_owned(), Value::String(server.command.clone()));
+        entry.insert(
+            "args".to_owned(),
+            Value::Array(server.args.iter().cloned().map(Value::String).collect()),
+        );
+        if !env_obj.is_empty() {
+            entry.insert("env".to_owned(), Value::Object(env_obj));
+        }
+        map.insert(server.name.clone(), Value::Object(entry));
+    }
+    Some(Value::Object(map))
+}
+
+fn build_codex_turn_inputs(blocks: &[AcpContentBlock]) -> Vec<Value> {
+    blocks
+        .iter()
+        .map(|block| match block {
+            AcpContentBlock::Text { text } => json!({
+                "type": "text",
+                "text": text,
+            }),
+            AcpContentBlock::Image { data, mime_type } => json!({
+                "type": "image",
+                "url": format!("data:{mime_type};base64,{data}"),
+            }),
+            AcpContentBlock::Resource { uri, text, .. } => json!({
+                "type": "text",
+                "text": text.as_deref().unwrap_or(uri.as_str()),
+            }),
+        })
+        .collect()
+}
+
+fn extract_thread_id(val: &Value) -> Option<String> {
+    val.get("thread")
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| val.get("threadId").and_then(Value::as_str))
+        .or_else(|| val.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_turn_id(val: &Value) -> Option<String> {
+    val.get("turn")
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| val.get("turnId").and_then(Value::as_str))
+        .or_else(|| val.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn build_turn_result(params: &Value) -> Result<AcpSessionPromptResult> {
+    let turn = params.get("turn").unwrap_or(params);
+    let status = turn
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    if status == "failed" {
+        let message = turn
+            .get("error")
+            .and_then(|e| {
+                e.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| e.as_str())
+            })
+            .unwrap_or("codex app-server turn failed");
+        bail!("{message}");
+    }
+    let stop_reason = match status {
+        "completed" => "end_turn".to_owned(),
+        "interrupted" | "cancelled" => "cancelled".to_owned(),
+        other => other.to_owned(),
+    };
+    let usage = turn.get("usage").or_else(|| params.get("usage")).cloned();
+    Ok(AcpSessionPromptResult {
+        stop_reason,
+        usage,
+        meta: None,
+    })
+}
+
+async fn run_writer<W: AsyncWrite + Unpin + Send + 'static>(
+    mut writer: W,
+    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+    pending: Arc<Mutex<PendingMap>>,
+    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+) {
+    while let Some(frame) = outbound_rx.recv().await {
+        if let Err(err) = writer.write_all(&frame).await {
+            let msg = format!("codex app-server write failed: {err}");
+            fail_all_pending(&pending, &active_turn, msg).await;
+            return;
+        }
+        if let Err(err) = writer.flush().await {
+            let msg = format!("codex app-server flush failed: {err}");
+            fail_all_pending(&pending, &active_turn, msg).await;
+            return;
+        }
+    }
+}
+
+async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    pending: Arc<Mutex<PendingMap>>,
+    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    event_tx: mpsc::Sender<AcpEvent>,
+) {
+    let mut line_buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE);
+    let mut chunk = [0u8; READ_CHUNK_SIZE];
+    let mut streamed_text_items: BTreeSet<String> = BTreeSet::new();
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => {
+                if !line_buf.is_empty() {
+                    let trailing = std::mem::take(&mut line_buf);
+                    handle_raw_line(
+                        &trailing,
+                        &pending,
+                        &active_turn,
+                        &outbound_tx,
+                        &event_tx,
+                        &mut streamed_text_items,
+                    )
+                    .await;
+                }
+                fail_all_pending(
+                    &pending,
+                    &active_turn,
+                    "codex app-server stdio stream closed (EOF)".to_owned(),
+                )
+                .await;
+                let _ = event_tx.send(AcpEvent::Closed { reason: None }).await;
+                return;
+            }
+            Ok(n) => {
+                line_buf.extend_from_slice(&chunk[..n]);
+                while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                    let mut raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
+                    raw_line.pop();
+                    if raw_line.last() == Some(&b'\r') {
+                        raw_line.pop();
+                    }
+                    handle_raw_line(
+                        &raw_line,
+                        &pending,
+                        &active_turn,
+                        &outbound_tx,
+                        &event_tx,
+                        &mut streamed_text_items,
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                let reason = format!("codex app-server stdio read error: {err}");
+                fail_all_pending(&pending, &active_turn, reason.clone()).await;
+                let _ = event_tx
+                    .send(AcpEvent::Closed {
+                        reason: Some(reason),
+                    })
+                    .await;
+                return;
+            }
+        }
+    }
+}
+
+async fn handle_raw_line(
+    raw_bytes: &[u8],
+    pending: &Arc<Mutex<PendingMap>>,
+    active_turn: &Arc<Mutex<Option<ActiveTurn>>>,
+    outbound_tx: &mpsc::Sender<Vec<u8>>,
+    event_tx: &mpsc::Sender<AcpEvent>,
+    streamed_text_items: &mut BTreeSet<String>,
+) {
+    let line = match std::str::from_utf8(raw_bytes) {
+        Ok(s) => s.trim(),
+        Err(err) => {
+            let _ = event_tx
+                .send(AcpEvent::ProtocolError {
+                    message: format!("non-UTF-8 codex app-server frame: {err}"),
+                    raw_line: Some(String::from_utf8_lossy(raw_bytes).into_owned()),
+                })
+                .await;
+            return;
+        }
+    };
+
+    if line.is_empty() {
+        return;
+    }
+
+    let value: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = event_tx
+                .send(AcpEvent::ProtocolError {
+                    message: format!("malformed codex app-server JSON frame: {err}"),
+                    raw_line: Some(line.to_owned()),
+                })
+                .await;
+            return;
+        }
+    };
+
+    let Some(obj) = value.as_object() else {
+        let _ = event_tx
+            .send(AcpEvent::ProtocolError {
+                message: "codex app-server JSON-RPC frame must be an object".to_owned(),
+                raw_line: Some(line.to_owned()),
+            })
+            .await;
+        return;
+    };
+
+    let method = obj.get("method").and_then(Value::as_str);
+    let parsed_id: Option<AcpJsonRpcId> = obj
+        .get("id")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    match (method, parsed_id) {
+        // Server-to-client approval requests.
+        (Some(method), Some(id)) => {
+            let params = obj.get("params").cloned().unwrap_or(Value::Null);
+            if let Some(perm_params) = translate_codex_approval_request(method, &params) {
+                let responder =
+                    PermissionResponder::new_codex_approval(id.clone(), outbound_tx.clone());
+                let _ = event_tx
+                    .send(AcpEvent::PermissionRequest(AcpPermissionRequest {
+                        id,
+                        params: perm_params,
+                        responder,
+                    }))
+                    .await;
+            } else if let Ok(frame) = encode_jsonrpc_error_response(
+                &id,
+                ERR_METHOD_NOT_FOUND,
+                &format!("unsupported codex client method '{method}'"),
+            ) {
+                let _ = outbound_tx.send(frame).await;
+            }
+        }
+        // Server-to-client notifications.
+        (Some(method), None) => {
+            let params = obj.get("params").cloned().unwrap_or(Value::Null);
+            if method == "turn/completed" {
+                streamed_text_items.clear();
+                let turn_result = build_turn_result(&params);
+                let mut guard = active_turn.lock().await;
+                if let Some(current) = guard.take() {
+                    let _ = current.done_tx.send(turn_result);
+                }
+                return;
+            }
+            if method == "error" {
+                let message = params
+                    .get("error")
+                    .and_then(|e| {
+                        e.get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| e.as_str())
+                    })
+                    .or_else(|| params.get("message").and_then(Value::as_str))
+                    .unwrap_or("codex app-server error")
+                    .to_owned();
+                let _ = event_tx
+                    .send(AcpEvent::ProtocolError {
+                        message,
+                        raw_line: Some(line.to_owned()),
+                    })
+                    .await;
+                return;
+            }
+            if let Some(update) = translate_codex_notification(method, &params, streamed_text_items)
+            {
+                let _ = event_tx.send(AcpEvent::SessionUpdate(update)).await;
+            } else {
+                let _ = event_tx
+                    .send(AcpEvent::Notification {
+                        method: method.to_owned(),
+                        params,
+                    })
+                    .await;
+            }
+        }
+        // Response to an earlier client request.
+        (None, Some(id)) => {
+            let sender = {
+                let mut map = pending.lock().await;
+                map.remove(&id)
+            };
+            let Some(sender) = sender else {
+                let _ = event_tx
+                    .send(AcpEvent::ProtocolError {
+                        message: format!("unmatched codex app-server response id {id:?}"),
+                        raw_line: Some(line.to_owned()),
+                    })
+                    .await;
+                return;
+            };
+            if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+                let rpc_err = serde_json::from_value::<AcpJsonRpcError>(err_val.clone())
+                    .unwrap_or_else(|_| AcpJsonRpcError {
+                        code: -32603,
+                        message: err_val.to_string(),
+                        data: None,
+                    });
+                let _ = sender.send(Err(rpc_err));
+            } else {
+                let result = obj.get("result").cloned().unwrap_or(Value::Null);
+                let _ = sender.send(Ok(result));
+            }
+        }
+        (None, None) => {
+            let _ = event_tx
+                .send(AcpEvent::ProtocolError {
+                    message: "codex app-server frame missing both 'method' and 'id'".to_owned(),
+                    raw_line: Some(line.to_owned()),
+                })
+                .await;
+        }
+    }
+}
+
+fn translate_codex_approval_request(
+    method: &str,
+    params: &Value,
+) -> Option<AcpPermissionRequestParams> {
+    let (default_title, kind) = match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let cmd = params
+                .get("command")
+                .and_then(Value::as_str)
+                .map(|c| format!("Run `{c}`"))
+                .unwrap_or_else(|| "Run shell command".to_owned());
+            (cmd, "execute")
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Apply file changes")
+                .to_owned();
+            (reason, "edit")
+        }
+        _ => return None,
+    };
+
+    let session_id = params
+        .get("threadId")
+        .or_else(|| params.get("conversationId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let tool_call_id = params
+        .get("itemId")
+        .or_else(|| params.get("callId"))
+        .and_then(Value::as_str)
+        .unwrap_or("codex-approval")
+        .to_owned();
+
+    Some(AcpPermissionRequestParams {
+        session_id,
+        tool_call: json!({
+            "toolCallId": tool_call_id,
+            "title": default_title,
+            "kind": kind,
+            "rawInput": params,
+        }),
+        options: vec![
+            AcpPermissionOption {
+                option_id: "allow_once".to_owned(),
+                name: "Allow once".to_owned(),
+                kind: "allow_once".to_owned(),
+            },
+            AcpPermissionOption {
+                option_id: "allow_always".to_owned(),
+                name: "Allow for session".to_owned(),
+                kind: "allow_always".to_owned(),
+            },
+            AcpPermissionOption {
+                option_id: "reject_once".to_owned(),
+                name: "Decline".to_owned(),
+                kind: "reject_once".to_owned(),
+            },
+        ],
+    })
+}
+
+fn translate_codex_notification(
+    method: &str,
+    params: &Value,
+    streamed_text_items: &mut BTreeSet<String>,
+) -> Option<AcpSessionUpdateParams> {
+    let session_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    match method {
+        "item/agentMessage/delta" => {
+            let delta = params.get("delta").and_then(Value::as_str)?;
+            if delta.is_empty() {
+                return None;
+            }
+            if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
+                streamed_text_items.insert(item_id.to_owned());
+            }
+            Some(AcpSessionUpdateParams {
+                session_id,
+                update: json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": delta },
+                }),
+            })
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            let delta = params.get("delta").and_then(Value::as_str)?;
+            if delta.is_empty() {
+                return None;
+            }
+            Some(AcpSessionUpdateParams {
+                session_id,
+                update: json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": delta },
+                }),
+            })
+        }
+        "item/started" => {
+            let item = params.get("item")?;
+            let item_type = item.get("type").and_then(Value::as_str)?;
+            let item_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("codex-item");
+            let (title, raw_input) = match item_type {
+                "commandExecution" => (
+                    item.get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Run command")
+                        .to_owned(),
+                    item.clone(),
+                ),
+                "fileChange" => ("Edit files".to_owned(), item.clone()),
+                "mcpToolCall" => (
+                    item.get("tool")
+                        .or_else(|| item.get("server"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP tool")
+                        .to_owned(),
+                    item.get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| item.clone()),
+                ),
+                _ => return None,
+            };
+            Some(AcpSessionUpdateParams {
+                session_id,
+                update: json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": item_id,
+                    "title": title,
+                    "status": "running",
+                    "rawInput": raw_input,
+                }),
+            })
+        }
+        "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+            let item_id = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .unwrap_or("codex-item");
+            let delta = params.get("delta").and_then(Value::as_str)?;
+            if delta.is_empty() {
+                return None;
+            }
+            Some(AcpSessionUpdateParams {
+                session_id,
+                update: json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": item_id,
+                    "status": "running",
+                    "rawOutput": delta,
+                }),
+            })
+        }
+        "item/completed" => {
+            let item = params.get("item")?;
+            let item_type = item.get("type").and_then(Value::as_str)?;
+            let item_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("codex-item");
+            match item_type {
+                "agentMessage" => {
+                    if streamed_text_items.contains(item_id) {
+                        return None;
+                    }
+                    let text = item.get("text").and_then(Value::as_str)?;
+                    if text.is_empty() {
+                        return None;
+                    }
+                    Some(AcpSessionUpdateParams {
+                        session_id,
+                        update: json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": text },
+                        }),
+                    })
+                }
+                "commandExecution" | "fileChange" | "mcpToolCall" => {
+                    let status = match item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed")
+                    {
+                        "failed" | "declined" | "error" => "failed",
+                        _ => "completed",
+                    };
+                    let output = item
+                        .get("aggregatedOutput")
+                        .or_else(|| item.get("result"))
+                        .or_else(|| item.get("changes"))
+                        .cloned();
+                    let error = item
+                        .get("error")
+                        .and_then(|e| {
+                            e.get("message")
+                                .and_then(Value::as_str)
+                                .or_else(|| e.as_str())
+                        })
+                        .map(str::to_owned);
+                    let mut upd = json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": item_id,
+                        "status": status,
+                    });
+                    if let Some(out) = output {
+                        upd["rawOutput"] = out;
+                    }
+                    if let Some(err) = error {
+                        upd["error"] = Value::String(err);
+                    }
+                    Some(AcpSessionUpdateParams {
+                        session_id,
+                        update: upd,
+                    })
+                }
+                _ => None,
+            }
+        }
+        "turn/plan/updated" => {
+            let entries: Vec<Value> = params
+                .get("plan")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(|step| {
+                    let content = step.get("step").and_then(Value::as_str)?;
+                    let status = step
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending");
+                    Some(json!({ "content": content, "status": status }))
+                })
+                .collect();
+            Some(AcpSessionUpdateParams {
+                session_id,
+                update: json!({
+                    "sessionUpdate": "plan",
+                    "entries": entries,
+                }),
+            })
+        }
+        _ => None,
+    }
+}
+
+async fn fail_all_pending(
+    pending: &Arc<Mutex<PendingMap>>,
+    active_turn: &Arc<Mutex<Option<ActiveTurn>>>,
+    message: String,
+) {
+    let drained: Vec<_> = {
+        let mut map = pending.lock().await;
+        std::mem::take(&mut *map).into_values().collect()
+    };
+    for tx in drained {
+        let _ = tx.send(Err(AcpJsonRpcError {
+            code: ERR_STREAM_CLOSED,
+            message: message.clone(),
+            data: None,
+        }));
+    }
+    let mut turn_guard = active_turn.lock().await;
+    if let Some(current) = turn_guard.take() {
+        let _ = current.done_tx.send(Err(anyhow!("{message}")));
+    }
+}

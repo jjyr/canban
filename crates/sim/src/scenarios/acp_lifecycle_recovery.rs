@@ -12,6 +12,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use canban_acp::{AcpBackendKind, STRIPPED_ACP_ENV_KEYS};
 use canban_bots::{
     AcpSessionState, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatMessage, ChatMessageStatus,
 };
@@ -654,6 +655,239 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|t| t.id == CHIEF_THREAD_ID && t.title == renamed),
             "expected Chief chat_threads.title updated to {renamed}"
         );
+
+        // 6. Explicit `agy` profile resolution (zero silent fallback to `codex`) +
+        //    native `codex app-server` wire framing, streaming, image input & env isolation.
+        // 6a. Unknown explicit profile_id MUST error cleanly instead of silently falling back.
+        let bad_bot = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "MissingProfileBot",
+                "slug": format!("missing-prof-{seed}"),
+                "scope": "specialist",
+                "profile_id": "nonexistent-profile-xyz",
+            }),
+        )?;
+        let bad_thread_id = bad_bot["thread"]["id"]
+            .as_str()
+            .context("bot.create must return thread.id")?
+            .to_owned();
+        let bad_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": bad_thread_id,
+                "client_request_key": format!("acp-bad-prof-{seed}"),
+                "text": "Should fail with Profile not found",
+            }),
+        );
+        ensure!(
+            bad_send.as_ref().err().is_some_and(|e| e
+                .to_string()
+                .contains("Profile not found: nonexistent-profile-xyz")),
+            "unknown explicit profile_id must return Profile not found error, got: {bad_send:?}"
+        );
+
+        // Explicit `profile_id = "agy"` must launch `AcpBackendKind::Agy` (never silently `codex`).
+        let agy_bot = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "AgyBot",
+                "slug": format!("agy-bot-{seed}"),
+                "scope": "specialist",
+                "profile_id": "agy",
+            }),
+        )?;
+        let agy_thread_id = agy_bot["thread"]["id"]
+            .as_str()
+            .context("agy bot.create must return thread.id")?
+            .to_owned();
+        let launches_before_agy = acp.state().lock().unwrap().launched_configs.len();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Agy ACP turn succeeded." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let agy_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "client_request_key": format!("acp-agy-explicit-{seed}"),
+                "text": "Verify explicit agy profile",
+            }),
+        )?;
+        let agy_aid = agy_send["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for agy turn")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": agy_thread_id, "limit": 20 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == agy_aid && m.status == ChatMessageStatus::Completed))
+        })?;
+        {
+            let st = acp.state().lock().unwrap();
+            let agy_cfg = st
+                .launched_configs
+                .get(launches_before_agy)
+                .context("expected AcpLaunchConfig for explicit agy turn")?;
+            ensure!(
+                agy_cfg.backend == AcpBackendKind::Agy && !agy_cfg.uses_codex_app_server(),
+                "explicit profile_id='agy' must launch AcpBackendKind::Agy, got: {agy_cfg:?}"
+            );
+        }
+        world.hit("acp.agy_profile_resolution_no_fallback");
+
+        // 6b. Native `codex app-server` wire framing, streaming deltas, image input, and env stripping.
+        let codex_bot = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "CodexBot",
+                "slug": format!("codex-bot-{seed}"),
+                "scope": "specialist",
+                "profile_id": "codex",
+            }),
+        )?;
+        let codex_thread_id = codex_bot["thread"]["id"]
+            .as_str()
+            .context("codex bot.create must return thread.id")?
+            .to_owned();
+        let launches_before_codex = acp.state().lock().unwrap().launched_configs.len();
+        let reqs_before_codex = acp.state().lock().unwrap().received_requests.len();
+        let imgs_before_codex = acp.state().lock().unwrap().received_image_blocks.len();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Reasoning over codex app-server..." }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-codex-1",
+                    "title": "cargo check",
+                    "status": "running",
+                }),
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-codex-1",
+                    "status": "completed",
+                    "output": "codex ok",
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Native codex app-server reply." }
+                }),
+            ],
+            partial_chunk_bytes: Some(7),
+            ..SimAcpScriptedTurn::default()
+        });
+        let codex_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": codex_thread_id,
+                "client_request_key": format!("acp-codex-native-{seed}"),
+                "text": "Run via native codex app-server",
+                "images": [{
+                    "name": "codex.png",
+                    "mime_type": "image/png",
+                    "data_base64": TEST_PNG_B64,
+                }],
+            }),
+        )?;
+        let codex_aid = codex_send["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for codex turn")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": codex_thread_id, "limit": 20 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == codex_aid && m.status == ChatMessageStatus::Completed))
+        })?;
+        {
+            let st = acp.state().lock().unwrap();
+            let codex_cfg = st
+                .launched_configs
+                .get(launches_before_codex)
+                .context("expected AcpLaunchConfig for codex app-server turn")?;
+            ensure!(
+                codex_cfg.backend == AcpBackendKind::Codex && codex_cfg.uses_codex_app_server(),
+                "profile_id='codex' must use native codex app-server, got: {codex_cfg:?}"
+            );
+            let spec = codex_cfg.to_command_spec();
+            ensure!(
+                spec.args == vec!["app-server".to_owned()],
+                "codex app-server CommandSpec args must be ['app-server'], got: {:?}",
+                spec.args
+            );
+            for key in STRIPPED_ACP_ENV_KEYS {
+                ensure!(
+                    spec.env_remove.iter().any(|k| k == key),
+                    "codex app-server CommandSpec must strip env key {key}"
+                );
+            }
+            let new_methods: Vec<&str> = st.received_requests[reqs_before_codex..]
+                .iter()
+                .map(|(m, _)| m.as_str())
+                .collect();
+            ensure!(
+                new_methods.contains(&"thread/start") && new_methods.contains(&"turn/start"),
+                "expected native codex app-server RPCs thread/start and turn/start, got: {new_methods:?}"
+            );
+            ensure!(
+                st.received_image_blocks[imgs_before_codex..]
+                    .iter()
+                    .any(|(mime, data)| mime == "image/png" && data == TEST_PNG_B64),
+                "codex app-server turn/start must deliver image input block"
+            );
+        }
+        let codex_msgs: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": codex_thread_id, "limit": 20 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let codex_assistant = codex_msgs
+            .iter()
+            .find(|m| m.id == codex_aid)
+            .context("codex assistant message missing")?;
+        ensure!(
+            codex_assistant
+                .parts
+                .iter()
+                .any(|p| matches!(p, ChatContentPart::Thinking { text } if text.contains("codex app-server")))
+                && codex_assistant
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, ChatContentPart::ToolCall { .. }))
+                && codex_assistant
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, ChatContentPart::Text { text } if text.contains("Native codex app-server reply"))),
+            "codex app-server assistant message missing translated parts: {:?}",
+            codex_assistant.parts
+        );
+        world.hit("acp.codex_app_server_framing");
 
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;

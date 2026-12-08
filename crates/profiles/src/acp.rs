@@ -55,7 +55,7 @@ impl AcpBackendKind {
 pub fn acp_binary_for_backend(backend: AcpBackendKind) -> &'static str {
     match backend {
         AcpBackendKind::Agy => "agy",
-        AcpBackendKind::Codex => "codex-acp",
+        AcpBackendKind::Codex => "codex",
         AcpBackendKind::Pi => "pi-acp",
     }
 }
@@ -64,7 +64,8 @@ pub fn acp_binary_for_backend(backend: AcpBackendKind) -> &'static str {
 pub fn acp_args_for_backend(backend: AcpBackendKind) -> Vec<String> {
     match backend {
         AcpBackendKind::Agy => vec!["acp".into(), "--stdio".into()],
-        AcpBackendKind::Codex | AcpBackendKind::Pi => Vec::new(),
+        AcpBackendKind::Codex => vec!["app-server".into()],
+        AcpBackendKind::Pi => Vec::new(),
     }
 }
 
