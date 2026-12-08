@@ -697,7 +697,7 @@ fn new_bot_sheet_body(ui: Ui, state: MobileState, open: Signal<bool>) -> impl In
         err_sig.set(String::new());
 
         if !crate::backend::is_connected() {
-            let now_ms = canban_types::now();
+            let now_ms = ui.now_ms();
             let safe_slug = if slug.is_empty() {
                 name.to_ascii_lowercase()
                     .chars()
@@ -1448,6 +1448,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         height: None,
                     });
                 }
+                let now_ms = ui.now_ms();
                 let local_msg = ChatMessage {
                     id: format!("local-{req_num}"),
                     thread_id: tid_base.clone(),
@@ -1458,8 +1459,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     profile_id: None,
                     parts,
                     status: ChatMessageStatus::Completed,
-                    created_at: canban_types::now(),
-                    updated_at: canban_types::now(),
+                    created_at: now_ms,
+                    updated_at: now_ms,
                 };
                 messages.update(|list| list.push(local_msg));
                 if clear_composer {

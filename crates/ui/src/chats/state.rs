@@ -21,7 +21,7 @@ pub const ALL_BOT_TOOLSETS: &[&str] = &[
     "permission",
 ];
 
-const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChiefFilter {
@@ -1100,7 +1100,7 @@ pub fn attach_pasted_and_paths(ui: Ui, files: Vec<nsh_core::PastedFile>, paths: 
     for file in files {
         if file.data.len() > MAX_IMAGE_BYTES {
             ui.operation_error
-                .set(format!("{} exceeds 16 MiB image limit", file.name));
+                .set(format!("{} exceeds 8 MiB image limit", file.name));
             continue;
         }
         let mime = if file.mime.starts_with("image/") {
@@ -1148,7 +1148,7 @@ pub fn attach_pasted_and_paths(ui: Ui, files: Vec<nsh_core::PastedFile>, paths: 
                         }
                     };
                     if meta.len() as usize > MAX_IMAGE_BYTES {
-                        out.push(Err(format!("{name} exceeds 16 MiB image limit")));
+                        out.push(Err(format!("{name} exceeds 8 MiB image limit")));
                         continue;
                     }
                     let data = match std::fs::read(&path) {
