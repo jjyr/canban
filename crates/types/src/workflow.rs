@@ -121,7 +121,12 @@ pub struct BotAskOption {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkflowStep {
     Agent {
-        #[serde(default, alias = "profile", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "profile",
+            alias = "bot",
+            skip_serializing_if = "Option::is_none"
+        )]
         default_agent: Option<String>,
         #[serde(default, rename = "override", skip_serializing_if = "Option::is_none")]
         override_agent: Option<String>,

@@ -7,6 +7,93 @@ use canban_bots::{
     allocate_project_bot_slug, bot_thread_id, is_valid_bot_slug, sanitize_bot_slug,
 };
 
+/// Standard built-in engineering role IDs synced into first-class `Specialist` Bots.
+const STANDARD_ROLE_BOT_IDS: &[&str] = &["developer", "reviewer", "planner", "merger"];
+
+fn role_bot_display_name(profile: &Profile) -> String {
+    if let Some(name) = profile
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    let mut chars = profile.id.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => "Specialist".to_owned(),
+    }
+}
+
+/// Idempotently seeds first-class `Specialist` Bots for enabled identity profiles
+/// (including standard engineering roles `developer`, `reviewer`, `planner`, `merger`)
+/// when not already present in the `bots` table, preserving any existing user customizations.
+pub(crate) fn sync_role_bots_in_tx(db: Db<'_>, config: &Config, now_ms: u64) -> Result<usize> {
+    let mut used_slugs = db.list_bot_slugs()?;
+    let mut created = 0usize;
+    for profile in &config.profiles {
+        if !profile.enabled {
+            continue;
+        }
+        let is_standard_role = STANDARD_ROLE_BOT_IDS.contains(&profile.id.as_str());
+        if !profile.identity && !is_standard_role {
+            continue;
+        }
+        let slug = sanitize_bot_slug(&profile.id);
+        if slug.is_empty() || slug == CHIEF_BOT_SLUG || !is_valid_bot_slug(&slug) {
+            continue;
+        }
+        if db.get_bot(&profile.id)?.is_some() || used_slugs.contains(&slug) {
+            continue;
+        }
+        let bot = Bot {
+            id: profile.id.clone(),
+            slug: slug.clone(),
+            name: role_bot_display_name(profile),
+            scope: BotScope::Specialist,
+            scope_id: None,
+            profile_id: profile.id.clone(),
+            role_instruction: profile.role_instruction.clone(),
+            enabled_toolsets: DEFAULT_PROJECT_TOOLSETS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            permission_policy: PermissionPolicy::default(),
+            briefing_schedule: None,
+            external_bindings: Default::default(),
+            enabled: true,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        db.save_bot(&bot)?;
+        db.save_bot_memory(&BotMemory {
+            bot_id: bot.id.clone(),
+            content: String::new(),
+            revision: 1,
+            updated_at: now_ms,
+        })?;
+        let thread = ChatThread {
+            id: bot_thread_id(&bot.id),
+            owner: ThreadOwner::Bot {
+                bot_id: bot.id.clone(),
+            },
+            scope_id: None,
+            bot_id: Some(bot.id.clone()),
+            title: bot.name.clone(),
+            pinned: false,
+            last_message_at: now_ms,
+            last_sequence: 0,
+            archived: false,
+            created_at: now_ms,
+        };
+        db.save_chat_thread(&thread)?;
+        used_slugs.insert(slug);
+        created += 1;
+    }
+    Ok(created)
+}
+
 /// Deterministically provisions a deduplicated Project Bot, its initial `BotMemory`,
 /// and its primary `ChatThread` inside an active write transaction.
 ///

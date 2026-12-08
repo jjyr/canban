@@ -4,8 +4,8 @@ use super::*;
 use crate::acp_runtime::AcpTurnRequest;
 use canban_acp::AcpContentBlock;
 use canban_bots::{
-    ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, PendingActionStatus,
-    SourceTrust, ThreadOwner,
+    ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, EmbedField,
+    PendingActionStatus, ResourceRef, RichEmbed, SourceTrust, ThreadOwner,
 };
 use canban_storage::ResolvePendingActionOutcome;
 use serde::Deserialize;
@@ -148,6 +148,25 @@ fn parse_chat_message_parts(
     Ok((text, parts, prompt_blocks))
 }
 
+fn derive_promoted_card_title(body: &str) -> String {
+    let first_line = body
+        .lines()
+        .map(str::trim)
+        .map(|line| line.trim_start_matches(['#', '>', '-', '*', ' ']).trim())
+        .find(|line| !line.is_empty())
+        .unwrap_or("Promoted from chat");
+    let mut out = String::new();
+    for ch in first_line.chars().take(120) {
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "Promoted from chat".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 impl AppServer {
     pub(super) fn chat_threads_list_rpc(&self, p: Value) -> Result<Value> {
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
@@ -234,6 +253,12 @@ impl AppServer {
             .to_owned();
         let profile_override = p
             .get("profile_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let bot_override = p
+            .get("bot_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -351,7 +376,7 @@ impl AppServer {
                 } else {
                     saved_msg.preview_text(4000).unwrap_or_default()
                 };
-                let bot_id_for_turn = thread_bot_id.or(match thread_owner {
+                let bot_id_for_turn = bot_override.or(thread_bot_id).or(match thread_owner {
                     ThreadOwner::Bot { bot_id } => Some(bot_id),
                     ThreadOwner::Resource(_) => None,
                 });
@@ -422,6 +447,155 @@ impl AppServer {
         })?;
         self.emit("chat", None);
         Ok(json!({ "read_cursor": cursor }))
+    }
+
+    /// One-click `chat.promote_to_card`: creates a Kanban `Card` from any chat message
+    /// (defaulting to the thread's `scope_id` project when scoped, or an explicit `project_id`)
+    /// and appends a live `RichEmbed` (`kind: "card"`, `resource_ref: Card`) into the source thread.
+    pub(super) fn chat_promote_to_card_rpc(&self, p: Value) -> Result<Value> {
+        let thread_id = strp(&p, "thread_id")?.to_owned();
+        let message_id = strp(&p, "message_id")?.to_owned();
+        let explicit_project_id = p
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let explicit_title = p
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let explicit_stage = p
+            .get("stage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let (thread, source_msg, target_project_id) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let thread = db
+                .get_chat_thread(&thread_id)?
+                .with_context(|| format!("Chat thread not found: {thread_id}"))?;
+            let source_msg = db
+                .get_chat_message(&message_id)?
+                .with_context(|| format!("Chat message not found: {message_id}"))?;
+            ensure!(
+                source_msg.thread_id == thread.id,
+                "Chat message '{message_id}' does not belong to thread '{thread_id}'"
+            );
+            let target_project_id = if let Some(ref raw_pid) = explicit_project_id {
+                super::resolve_project_id(db, raw_pid)?
+            } else if let Some(ref scope_pid) = thread.scope_id {
+                super::resolve_project_id(db, scope_pid)?
+            } else {
+                let mut active: Vec<Project> = db.list::<Project>()?;
+                active.sort_by(|a, b| a.id.cmp(&b.id));
+                match active.len() {
+                    0 => bail!("No active project available; specify project_id"),
+                    1 => active[0].id.clone(),
+                    _ => bail!(
+                        "project_id is required when promoting from an unscoped thread with multiple projects"
+                    ),
+                }
+            };
+            (thread, source_msg, target_project_id)
+        };
+
+        let body_parts: Vec<&str> = source_msg
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ChatContentPart::Text { text } => {
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                }
+                _ => None,
+            })
+            .collect();
+        let body = if !body_parts.is_empty() {
+            body_parts.join("\n\n")
+        } else {
+            source_msg.preview_text(4000).unwrap_or_default()
+        };
+
+        let title = explicit_title.unwrap_or_else(|| derive_promoted_card_title(&body));
+
+        let mut create_params = json!({
+            "project_id": target_project_id,
+            "title": title,
+            "body": body,
+            "view": "full",
+        });
+        if let Some(stage) = explicit_stage
+            && let Some(obj) = create_params.as_object_mut()
+        {
+            obj.insert("stage".to_owned(), json!(stage));
+        }
+
+        let card_val = self.call("card.create", create_params)?;
+        let card: Card = serde_json::from_value(card_val.clone())
+            .context("card.create returned invalid Card")?;
+
+        let embed = RichEmbed {
+            kind: "card".to_owned(),
+            title: card.title.clone(),
+            subtitle: Some(format!("#{} · {}", card.number, card.stage)),
+            status: Some(card.stage.clone()),
+            resource_ref: Some(ResourceRef::new(
+                "card",
+                card.id.clone(),
+                Some(card.project_id.clone()),
+            )),
+            fields: vec![
+                EmbedField {
+                    label: "Card".to_owned(),
+                    value: format!("#{}", card.number),
+                },
+                EmbedField {
+                    label: "Stage".to_owned(),
+                    value: card.stage.clone(),
+                },
+            ],
+            payload: json!({
+                "card_id": card.id,
+                "card_number": card.number,
+                "project_id": card.project_id,
+                "stage": card.stage,
+                "source_message_id": source_msg.id,
+            }),
+        };
+
+        let now_ms = self.now_ms();
+        let embed_msg = self.store.lock().unwrap().write_topic("chat", |db| {
+            let msg = ChatMessage {
+                id: format!("msg-{}", self.next_id()),
+                thread_id: thread.id.clone(),
+                sequence: 0,
+                client_request_key: None,
+                sender_kind: ChatSenderKind::System,
+                sender_id: "system".to_owned(),
+                profile_id: None,
+                parts: vec![ChatContentPart::RichEmbed(embed)],
+                status: ChatMessageStatus::Completed,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            let (inserted, _) = db.append_chat_message(&msg)?;
+            Ok(inserted)
+        })?;
+
+        self.emit_chat_delta(&thread.id, &embed_msg);
+        self.emit("chat", None);
+
+        Ok(json!({
+            "card": card_val,
+            "message": embed_msg,
+            "thread_id": thread.id,
+        }))
     }
 
     pub(super) fn action_list_rpc(&self, p: Value) -> Result<Value> {

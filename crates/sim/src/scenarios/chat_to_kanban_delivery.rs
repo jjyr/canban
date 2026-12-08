@@ -66,6 +66,29 @@ steps:
     uses: complete
 "#;
 
+const BOT_ALIAS_WORKFLOW_YAML: &str = r#"schema: 14
+id: bot-agent-flow
+name: Bot Alias Agent Flow
+workspace:
+  create_worktree: false
+  sync_base: false
+on:
+  start:
+    event: manual
+    start_at: implement
+steps:
+  - id: implement
+    stage: develop
+    uses: agent
+    with:
+      bot: developer
+      instruction: Implement the promoted card using the unified developer bot.
+    next: finish
+  - id: finish
+    stage: develop
+    uses: complete
+"#;
+
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "chat_to_kanban_delivery");
     cfg.extra_clients = vec!["ui-client-2".into()];
@@ -124,7 +147,39 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
 
-        // Apply the review-gate + delivery workflow to the project.
+        // Verify standard engineering role bots (`developer`, `reviewer`, `planner`, `merger`)
+        // are auto-seeded on startup as first-class Specialist Bots.
+        let specialist_bots =
+            world.server_call("local-server", "bot.list", json!({ "scope": "specialist" }))?;
+        let specialist_ids: Vec<&str> = specialist_bots["bots"]
+            .as_array()
+            .context("specialist bots array missing")?
+            .iter()
+            .filter_map(|b| b["id"].as_str())
+            .collect();
+        for required_role in ["developer", "reviewer", "planner", "merger"] {
+            ensure!(
+                specialist_ids.contains(&required_role),
+                "expected standard engineering role bot '{required_role}' to be seeded, got: {specialist_ids:?}"
+            );
+        }
+
+        // Customize `@developer` Bot's engine (`agy`) and long-term `BotMemory`, and verify
+        // those customizations are picked up automatically during Card sub-conversations.
+        let dev_mem_note = format!("Developer Bot Memory seed={seed}: preserve invariants");
+        world.server_call(
+            "local-server",
+            "bot.memory.update",
+            json!({ "bot_id": "developer", "content": dev_mem_note }),
+        )?;
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": "developer", "profile_id": "agy" }),
+        )?;
+
+        // Apply the review-gate + delivery workflow and the `uses: agent` (`with: { bot: developer }`)
+        // workflow to the project.
         let wf_sources = world.server_call(
             "local-server",
             "workflow.sources",
@@ -137,10 +192,16 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "project_id": pid,
                 "revision": wf_rev,
-                "sources": [{
-                    "filename": "chat-delivery.yaml",
-                    "source": DELIVERY_GATE_WORKFLOW_YAML,
-                }],
+                "sources": [
+                    {
+                        "filename": "chat-delivery.yaml",
+                        "source": DELIVERY_GATE_WORKFLOW_YAML,
+                    },
+                    {
+                        "filename": "bot-agent-flow.yaml",
+                        "source": BOT_ALIAS_WORKFLOW_YAML,
+                    },
+                ],
             }),
         )?;
 
@@ -284,6 +345,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "thread_id": card_thread,
                 "client_request_key": format!("card-subconv-{seed}"),
+                "profile_id": "developer",
                 "text": "Implement the feature in this card sub-conversation",
             }),
             None,
@@ -394,6 +456,159 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .any(|m| m.id == card_aid && m.status == ChatMessageStatus::Completed))
         })?;
+
+        // Verify (a): `@developer` Bot's updated engine (`agy`) and `BotMemory` were picked up
+        // on the Card sub-conversation even though `bot_id` was omitted in `chat.send`.
+        {
+            let acp_state = acp.state().lock().unwrap();
+            let matched_launch = acp_state.launched_configs.iter().any(|cfg| {
+                cfg.backend == canban_acp::AcpBackendKind::Agy
+                    && cfg
+                        .system_prompt_append
+                        .as_deref()
+                        .is_some_and(|s| s.contains(&dev_mem_note))
+            });
+            ensure!(
+                matched_launch,
+                "expected Card sub-conversation targeting `developer` to inherit Bot engine `agy` and BotMemory `{dev_mem_note}`, launched: {:?}",
+                acp_state.launched_configs
+            );
+        }
+        let card_msgs_after: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": card_thread, "limit": 50 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let assistant_card_msg = card_msgs_after
+            .iter()
+            .find(|m| m.id == card_aid)
+            .context("assistant card message missing")?;
+        ensure!(
+            assistant_card_msg.sender_id == "developer"
+                && assistant_card_msg.profile_id.as_deref() == Some("agy"),
+            "expected assistant card message to attribute sender=developer and profile=agy, got: {assistant_card_msg:?}"
+        );
+        world.hit("chat_delivery.unified_role_bot_card_turn");
+
+        // Verify (b): One-click `chat.promote_to_card` from a Project Bot chat message creates
+        // a real Card in the thread's scoped project and appends a live `kind: "card"` RichEmbed.
+        let promote_src = world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": proj_thread_id,
+                "client_request_key": format!("promote-src-{seed}"),
+                "text": "# Ship unified Engine + Bot UX\nPromote this chat message directly into a Kanban card.",
+                "trigger_turn": false,
+            }),
+            None,
+        )?;
+        let promote_src_msg_id = promote_src["message"]["id"]
+            .as_str()
+            .context("promote source message id missing")?
+            .to_owned();
+        let promoted = world.client_call(
+            "chat.promote_to_card",
+            json!({
+                "thread_id": proj_thread_id,
+                "message_id": promote_src_msg_id,
+            }),
+            None,
+        )?;
+        let promoted_card_id = promoted["card"]["id"]
+            .as_str()
+            .context("promoted card id missing")?
+            .to_owned();
+        ensure!(
+            promoted["card"]["project_id"].as_str() == Some(pid.as_str()),
+            "promoted card must default to thread's scoped project, got: {promoted}"
+        );
+        ensure!(
+            promoted["card"]["title"].as_str() == Some("Ship unified Engine + Bot UX"),
+            "promoted card title mismatch: {promoted}"
+        );
+        ensure!(
+            promoted["card"]["body"].as_str().is_some_and(
+                |b| b.contains("Promote this chat message directly into a Kanban card.")
+            ),
+            "promoted card body mismatch: {promoted}"
+        );
+        let proj_msgs_after_promote: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": proj_thread_id, "limit": 50 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let expected_card_ref =
+            ResourceRef::new("card", promoted_card_id.clone(), Some(pid.clone()));
+        let has_promoted_embed = proj_msgs_after_promote.iter().any(|m| {
+            m.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    ChatContentPart::RichEmbed(embed)
+                        if embed.kind == "card"
+                            && embed.resource_ref.as_ref() == Some(&expected_card_ref)
+                )
+            })
+        });
+        ensure!(
+            has_promoted_embed,
+            "expected live kind='card' RichEmbed referencing promoted card {promoted_card_id} in source thread"
+        );
+        world.hit("chat_delivery.chat_message_promoted_to_card");
+
+        // Verify (c): Workflow YAML v14 `uses: agent` with `with: { bot: developer }` compiles
+        // and runs cleanly to completion on the promoted Card.
+        let bot_run_val = world.server_call(
+            "local-server",
+            "workflow.start",
+            json!({
+                "card_id": promoted_card_id,
+                "workflow_id": "bot-agent-flow",
+                "entry": "start",
+            }),
+        )?;
+        let bot_run_id = bot_run_val["id"]
+            .as_str()
+            .context("bot-agent-flow run_id missing")?
+            .to_owned();
+        let mut bot_agent_tid = String::new();
+        world.wait_until(15_000, |w| {
+            let snap = w.server("local-server").unwrap().snapshot()?;
+            if let Some(term) = snap.terminals.iter().find(|t| {
+                t.agent.as_ref().is_some_and(|a| {
+                    a.card_id == promoted_card_id
+                        && a.profile.id == "developer"
+                        && a.state == "running"
+                })
+            }) {
+                bot_agent_tid = term.id.clone();
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        world.server_call(
+            "local-server",
+            "execution.report",
+            json!({
+                "terminal_id": bot_agent_tid,
+                "request_key": format!("bot-alias-report-{seed}"),
+                "state": "completed",
+                "summary": "Implemented promoted card via unified developer bot.",
+            }),
+        )?;
+        world.wait_until(15_000, |w| {
+            let snap = w.server("local-server").unwrap().snapshot()?;
+            Ok(snap
+                .workflow_runs
+                .iter()
+                .any(|r| r.id == bot_run_id && r.state == "completed"))
+        })?;
+        world.hit("chat_delivery.workflow_agent_bot_alias");
 
         // 7. Review gate -> merge via workflow.start -> workflow.decide(approve) -> deliver!
         let run_val = world.server_call(

@@ -521,14 +521,16 @@ impl Document {
             if kind == "agent" {
                 ensure!(
                     !args.contains_key("profile"),
-                    "Step {} (`uses: agent`) uses `default_agent` or `override` instead of `profile`",
+                    "Step {} (`uses: agent`) uses `bot`, `default_agent`, or `override` instead of `profile`",
                     step.id
                 );
+                let has_bot = matches!(args.get("bot"), Some(v) if !v.is_null());
                 let has_default = matches!(args.get("default_agent"), Some(v) if !v.is_null());
                 let has_override = matches!(args.get("override"), Some(v) if !v.is_null());
                 ensure!(
-                    !(has_default && has_override),
-                    "Step {} cannot specify both `default_agent` and `override`",
+                    usize::from(has_bot) + usize::from(has_default) + usize::from(has_override)
+                        <= 1,
+                    "Step {} cannot specify more than one of `bot`, `default_agent`, and `override`",
                     step.id
                 );
                 if let Some(raw) = args.remove("default_agent") {
@@ -544,6 +546,18 @@ impl Document {
                             "Step {} `with.default_agent` must be a string or null",
                             step.id
                         ),
+                    }
+                }
+                if let Some(raw) = args.remove("bot") {
+                    match raw {
+                        Value::Null => {}
+                        Value::String(s) => {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                args.insert("default_agent".into(), json!(t));
+                            }
+                        }
+                        _ => bail!("Step {} `with.bot` must be a string or null", step.id),
                     }
                 }
                 if let Some(raw) = args.remove("override") {
@@ -1136,7 +1150,7 @@ pub fn instantiate_collection(
         }
         for step in &mut doc.steps {
             if step.kind() == "agent" {
-                for key in ["default_agent", "override", "profile"] {
+                for key in ["bot", "default_agent", "override", "profile"] {
                     if step
                         .with
                         .get(key)
@@ -1710,6 +1724,7 @@ fn set_backlog_flow(doc: &mut Document, analyze: bool, auto_develop: bool) {
                 .with
                 .get("override")
                 .or_else(|| s.with.get("default_agent"))
+                .or_else(|| s.with.get("bot"))
                 .or_else(|| s.with.get("profile"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("developer")

@@ -538,24 +538,57 @@ impl AppServer {
             let thread = db
                 .get_chat_thread(&req.thread_id)?
                 .with_context(|| format!("Chat thread not found: {}", req.thread_id))?;
-            let bot_id = req.bot_id.as_deref().or(thread.bot_id.as_deref());
-            let bot_opt = match bot_id {
-                Some(bid) => db.get_bot(bid)?,
-                None => None,
-            };
-            let resolved_profile_id = req
-                .profile_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    bot_opt
-                        .as_ref()
-                        .map(|b| b.profile_id.trim())
+            let explicit_bot_id = req.bot_id.as_deref().or(thread.bot_id.as_deref());
+            let (bot_opt, matched_via_role_alias) = match explicit_bot_id {
+                Some(bid) => {
+                    let found = db.get_bot(bid)?.or(db.get_bot_by_slug(bid)?);
+                    (found, false)
+                }
+                None => {
+                    let candidate = req
+                        .profile_id
+                        .as_deref()
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
-                })
-                .map(str::to_owned)
-                .unwrap_or_else(|| config.default_agent.clone());
+                        .unwrap_or(config.default_agent.as_str());
+                    let found = if candidate.is_empty() {
+                        None
+                    } else {
+                        db.get_bot(candidate)?
+                            .or(db.get_bot_by_slug(candidate)?)
+                            .filter(|b| b.enabled)
+                    };
+                    let matched = found.is_some();
+                    (found, matched)
+                }
+            };
+            let resolved_profile_id = if matched_via_role_alias {
+                bot_opt
+                    .as_ref()
+                    .map(|b| b.profile_id.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        req.profile_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| config.default_agent.clone())
+            } else {
+                req.profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        bot_opt
+                            .as_ref()
+                            .map(|b| b.profile_id.trim())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| config.default_agent.clone())
+            };
             let profile = self.resolve_acp_profile(&config, &resolved_profile_id)?;
             let backend_kind = canban_profiles::acp_backend_for_profile(&profile)
                 .map(map_profile_backend)

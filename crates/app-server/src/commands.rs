@@ -2070,6 +2070,7 @@ impl AppServer {
             "chat.cancel" => self.chat_cancel_rpc(p),
             "chat.new_context" => self.chat_new_context_rpc(p),
             "chat.mark_read" => self.chat_mark_read_rpc(p),
+            "chat.promote_to_card" => self.chat_promote_to_card_rpc(p),
             "action.list" => self.action_list_rpc(p),
             "action.resolve" => self.resolve_action_rpc(p),
             "chief.export" => self.chief_export_rpc(p),
