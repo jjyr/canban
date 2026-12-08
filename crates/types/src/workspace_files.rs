@@ -19,3 +19,10 @@ pub enum WorkspaceFileSave {
     Saved { revision: String },
     Changed { file: WorkspaceFile },
 }
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WorkspaceFileSaveAs {
+    Saved { file: WorkspaceFile },
+    Exists { path: String },
+}

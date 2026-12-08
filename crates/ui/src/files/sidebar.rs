@@ -4,8 +4,8 @@ use super::*;
 pub(crate) fn toggle(ui: Ui) {
     let open = !ui.files.sidebar_open.get_untracked();
     ui.files.sidebar_open.set(open);
+    ui.files.sidebar_focused.set(open);
     if !open {
-        ui.files.sidebar_focused.set(false);
         ui.files.open_epoch.update(|epoch| *epoch += 1);
     }
 }

@@ -84,16 +84,27 @@ Reopening or widening the window restores the preferred editor width when it fit
 **Open File…** in Quick Open searches the selected machine and worktree. A query
 such as `>Open File src/main.rs:42:3` passes the path and position directly.
 File links use the emitting Terminal's machine. The Editor loads UTF-8 source
-files on demand, and explicit saves include the last-read revision. If the disk
-version changed, the draft remains open and the disk version can be inspected.
-With the Editor focused, Command+S saves the active draft and Command+F opens
-Find in File. Linux uses Ctrl+S and Ctrl+F. Find works in both reading and
-editing mode. Enter in Find selects the next match, Shift+Enter the previous
-match, and Escape returns focus to the file. In edit mode, Option+Command+F
-(Ctrl+H on Linux) opens Replace. Enter in the replacement field previews the
-first match if none is selected, then replaces one match at a time. An empty
-replacement deletes matched text. Replace All edits only the current draft and
-undoes in one step. Command+Z (Ctrl+Z on Linux) undoes in the focused field
+files on demand and opens them directly editable (an optional `Read-Only` toggle
+lives in the `⋯` menu). The document header keeps `Save`, `Find`, and `⋯`
+(`More Actions`) accessible alongside tab-strip controls (`New File`,
+`Open File`) and tab context menus (`Save`, `Save As…`, `Save All`, `New File`,
+`Revert Changes`, `Reload from Disk`, `Copy Path`, local host `Reveal` /
+`Open in Default App`, `Close Tab`, `Close Other Tabs`, and `Close All Tabs`).
+Explicit saves include the last-read revision; if the disk version changed, the
+draft remains open and the disk version can be inspected. **Save As…** (`⇧⌘S` on
+macOS, `Ctrl+Shift+S` on Linux) opens the native save dialog on the local host
+or an in-app path input dialog with overwrite confirmation on remote hosts (without
+auto-creating missing parent directories), retargeting the current tab cleanly.
+Closing a dirty tab (`×` or `⌘W` / `Ctrl+W`) opens a `Save` / `Discard` / `Cancel`
+confirmation dialog. With the Editor focused, Command+S saves the active draft,
+Shift+Command+S saves as, Command+W closes the active tab, and Command+F opens
+Find in File. Linux uses Ctrl+S, Ctrl+Shift+S, Ctrl+W, and Ctrl+F. Find works in
+both read-only and editable mode. Enter in Find selects the next match,
+Shift+Enter the previous match, and Escape returns focus to the file. When writable,
+Option+Command+F (Ctrl+H on Linux) opens Replace. Enter in the replacement field
+previews the first match if none is selected, then replaces one match at a time.
+An empty replacement deletes matched text. Replace All edits only the current draft
+and undoes in one step. Command+Z (Ctrl+Z on Linux) undoes in the focused field
 or document.
 
 ## NSH reuse boundary

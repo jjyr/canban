@@ -64,7 +64,7 @@ pub(super) struct FindBar {
     replace_input: ElementRef,
     search_focused: Signal<bool>,
     editor: ComponentRef<Editor>,
-    editing: Signal<bool>,
+    read_only: Signal<bool>,
     disk_view: Signal<bool>,
 }
 
@@ -84,7 +84,7 @@ impl FindBar {
             replace_input: element_ref(),
             search_focused,
             editor: doc.editor,
-            editing: doc.editing,
+            read_only: doc.read_only,
             disk_view: doc.disk_view,
         }
     }
@@ -97,8 +97,12 @@ impl FindBar {
         self.results.set(result.clone());
     }
 
-    fn writable(self) -> bool {
-        self.editing.get() && !self.disk_view.get()
+    pub(super) fn writable(self) -> bool {
+        !self.read_only.get() && !self.disk_view.get()
+    }
+
+    pub(super) fn writable_untracked(self) -> bool {
+        !self.read_only.get_untracked() && !self.disk_view.get_untracked()
     }
 
     pub(super) fn show(self, replace: bool) {

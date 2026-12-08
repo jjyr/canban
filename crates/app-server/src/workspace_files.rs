@@ -1,13 +1,13 @@
 use crate::{AppServer, strp};
 use anyhow::{Context, Result, ensure};
 use canban_context::{FsDurability, digest};
-use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave};
+use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave, WorkspaceFileSaveAs};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -212,5 +212,111 @@ impl AppServer {
             publish?
         };
         Ok(serde_json::to_value(receipt)?)
+    }
+
+    pub(super) fn workspace_file_save_as(&self, p: Value) -> Result<Value> {
+        let raw_path = strp(&p, "path")?;
+        let directory = p["directory"].as_str().unwrap_or_default();
+        let text = p["text"].as_str().context("Missing file text")?;
+        let overwrite = p["overwrite"].as_bool().unwrap_or(false);
+        ensure!(text.len() <= MAX_FILE_BYTES, "File exceeds 1 MiB");
+        ensure!(!text.contains('\0'), "The file contains binary data");
+        ensure!(
+            !raw_path.ends_with('/') && !raw_path.ends_with('\\'),
+            "A regular file path is required"
+        );
+
+        let target = absolute_target(directory, raw_path)?;
+        ensure!(
+            matches!(target.components().next_back(), Some(Component::Normal(_))),
+            "A regular file path is required"
+        );
+        let file_name = target
+            .file_name()
+            .context("A regular file path is required")?;
+        let parent = target
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .context("The file has no parent directory")?;
+        let canonical_parent = parent
+            .canonicalize()
+            .with_context(|| format!("Parent directory does not exist: {}", parent.display()))?;
+        ensure!(
+            canonical_parent.is_dir(),
+            "Parent path is not a directory: {}",
+            canonical_parent.display()
+        );
+        let resolved = canonical_parent.join(file_name);
+
+        let _write = self.workspace_file_writes.lock().unwrap();
+        let existing_meta = match fs::symlink_metadata(&resolved) {
+            Ok(_) => {
+                let followed = resolved
+                    .metadata()
+                    .with_context(|| format!("Cannot inspect target {}", resolved.display()))?;
+                ensure!(
+                    followed.is_file(),
+                    "The target path does not identify a regular file"
+                );
+                Some(followed)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let final_path = if existing_meta.is_some() {
+            resolved.canonicalize()?
+        } else {
+            resolved
+        };
+        let final_path_str = final_path
+            .to_str()
+            .context("The file path is not UTF-8")?
+            .to_owned();
+        if existing_meta.is_some() && !overwrite {
+            return Ok(serde_json::to_value(WorkspaceFileSaveAs::Exists {
+                path: final_path_str,
+            })?);
+        }
+
+        let publish_parent = final_path
+            .parent()
+            .context("The file has no parent directory")?;
+        let staged = publish_parent.join(format!(".canban-save-{}", self.next_id()));
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        let revision = digest(text.as_bytes());
+        let publish = (|| -> Result<WorkspaceFileSaveAs> {
+            if let Some(meta) = &existing_meta {
+                output.set_permissions(meta.permissions())?;
+            }
+            output.write_all(text.as_bytes())?;
+            if self.fs_durability == FsDurability::Full {
+                output.sync_all()?;
+            }
+            drop(output);
+            self.check_failpoint("workspace.files.before_replace")?;
+            if !overwrite && final_path.try_exists()? {
+                return Ok(WorkspaceFileSaveAs::Exists {
+                    path: final_path_str.clone(),
+                });
+            }
+            fs::rename(&staged, &final_path)?;
+            if self.fs_durability == FsDurability::Full {
+                File::open(publish_parent)?.sync_all()?;
+            }
+            Ok(WorkspaceFileSaveAs::Saved {
+                file: WorkspaceFile {
+                    path: final_path_str,
+                    text: text.to_owned(),
+                    revision,
+                },
+            })
+        })();
+        if !matches!(publish, Ok(WorkspaceFileSaveAs::Saved { .. })) {
+            let _ = fs::remove_file(&staged);
+        }
+        Ok(serde_json::to_value(publish?)?)
     }
 }

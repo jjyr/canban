@@ -1548,6 +1548,7 @@ pub fn bindings(ui: Ui) {
             || ui.worktree_remove_confirm.get().is_some()
             || ui.project_archive_confirm.get().is_some()
             || ui.project_restore_modal.get().is_some()
+            || ui.files.has_modal_open()
             || !ui.utility_popup.get().is_empty()
         {
             return;
