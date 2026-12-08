@@ -58,33 +58,33 @@ pub enum BotChaosOp {
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
-    match rng.random_range(0..8) {
+    match rng.random_range(0..9) {
         0 => BotChaosOp::CreateSpecialistBot { tag },
         1 => BotChaosOp::UpdateBotMemory {
             bot_pick: rng.random_range(0..16),
             tag,
         },
-        2 => BotChaosOp::ChatSendIdempotent {
+        2 | 3 => BotChaosOp::ChatSendIdempotent {
             thread_pick: rng.random_range(0..16),
             trigger_turn: rng.random_bool(0.55),
             with_permission: rng.random_bool(0.35),
             tag,
         },
-        3 => BotChaosOp::ChatSteer {
+        4 => BotChaosOp::ChatSteer {
             thread_pick: rng.random_range(0..16),
             with_image: rng.random_bool(0.50),
             tag,
         },
-        4 => BotChaosOp::ChatCancelOrNewContext {
+        5 => BotChaosOp::ChatCancelOrNewContext {
             thread_pick: rng.random_range(0..16),
             new_context: rng.random_bool(0.50),
         },
-        5 => BotChaosOp::McpToolCall {
+        6 => BotChaosOp::McpToolCall {
             untrusted: rng.random_bool(0.45),
             tool_pick: rng.random_range(0..4),
             tag,
         },
-        6 => BotChaosOp::ResolveOpenActionCas {
+        7 => BotChaosOp::ResolveOpenActionCas {
             action_pick: rng.random_range(0..16),
             approve: rng.random_bool(0.75),
             tag,

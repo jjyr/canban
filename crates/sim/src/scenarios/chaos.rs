@@ -553,7 +553,7 @@ impl ChaosProfile {
                 weights[33] += 8; // WorkflowHotUpdate (workflow.apply)
                 weights[39] += 2; // ResolveReopenCard
                 weights[43] += 5; // GitHubPollingOp (when github faults enabled)
-                weights[44] += 6; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
+                weights[44] += 10; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
             }
             ChaosSubProfile::AuthMultiClientBlackhole => {
                 weights[0] += 4; // CreateCard
@@ -586,6 +586,7 @@ impl ChaosProfile {
                 weights[32] += 14; // AgentSessionOp (agent.open/@mention/reply/interrupt/end/adopt)
                 weights[38] += 5; // DualWriteFailpoint (FP#1/FP#2)
                 weights[39] += 3; // ResolveReopenCard
+                weights[44] += 6; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
             }
             ChaosSubProfile::BundleGitHubPartition => {
                 weights[0] += 4; // CreateCard
@@ -632,7 +633,7 @@ impl ChaosProfile {
                 weights[39] += 3; // ResolveReopenCard
                 weights[42] += 3; // AppFocus
                 weights[43] += 6; // GitHubPollingOp
-                weights[44] += 8; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
+                weights[44] += 12; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
             }
         }
 
