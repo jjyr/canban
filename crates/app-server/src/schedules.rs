@@ -4,8 +4,8 @@
 
 use super::*;
 use canban_scheduler::timers::{
-    ScheduleAction, compute_next_run_at, evaluate_schedules, next_schedule_deadline,
-    next_scheduled_run_at,
+    ScheduleAction, compute_next_run_at, evaluate_schedules, next_pending_action_deadline,
+    next_scheduled_run_at, next_timer_deadline,
 };
 use canban_types::cron::CronTimeZone;
 use std::collections::{BTreeMap, BTreeSet};
@@ -602,13 +602,25 @@ fn record_skipped_overlap(
 }
 
 impl AppServer {
-    /// Returns the earliest wakeup deadline across enabled schedules and settling Cardless PTYs.
+    /// Returns the earliest wakeup deadline across enabled schedules, open `PendingAction`
+    /// expirations, and settling Cardless PTYs.
     pub(super) fn schedule_deadline(&self, snapshot: &Snapshot) -> Option<u64> {
         let now_ms = self.now_ms();
-        let mut earliest = next_schedule_deadline(&snapshot.schedule_states);
+        let mut earliest = next_timer_deadline(snapshot);
         let mut consider = |at: u64| {
             earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
         };
+        if snapshot.pending_actions.is_empty()
+            && let Ok(open_actions) = self
+                .store
+                .lock()
+                .unwrap()
+                .db()
+                .list_pending_actions(Some(PendingActionStatus::Open), 200)
+            && let Some(at) = next_pending_action_deadline(&open_actions)
+        {
+            consider(at);
+        }
         for run in &snapshot.scheduled_runs {
             if run.creates_card {
                 continue;
@@ -1332,6 +1344,79 @@ impl AppServer {
     }
 }
 
+/// Handles timeout expiration for a cardless `ScheduledRun` paused in `waiting_bot_ask`.
+/// Mirrors `canban_workflow_engine::runtime::timeout_bot_ask_at`:
+/// 1. `default_choice` -> record default choice and re-queue at `next`.
+/// 2. `on_timeout` -> jump to `on_timeout` and re-queue.
+/// 3. Otherwise fail the scheduled run cleanly.
+pub(super) fn timeout_scheduled_bot_ask_db(db: Db<'_>, run_id: &str, now_ms: u64) -> Result<bool> {
+    let Ok(mut run) = db.get::<ScheduledRun>(run_id) else {
+        return Ok(false);
+    };
+    if run.creates_card || run.state != "waiting_bot_ask" {
+        return Ok(false);
+    }
+    let rev = super::workflow::published(db, &run.workflow_id)?;
+    let Some(step_id) = run.current_step.clone() else {
+        return Ok(false);
+    };
+    let (default_choice, on_timeout, next) = match rev.definition.steps.get(&step_id) {
+        Some(WorkflowStep::BotAsk {
+            default_choice,
+            on_timeout,
+            next,
+            ..
+        }) => (default_choice.clone(), on_timeout.clone(), next.clone()),
+        _ => return Ok(false),
+    };
+    if let Some(choice) = default_choice {
+        if let Some(last) = run
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.step_id == step_id && s.kind == "bot_ask")
+        {
+            last.state = "completed".into();
+            last.summary = Some(format!("Timed out; using default choice `{choice}`"));
+        }
+        run.current_step = next;
+        run.state = "queued".into();
+        run.updated_at = now_ms;
+        db.save(&run)?;
+    } else if let Some(timeout_step) = on_timeout {
+        if let Some(last) = run
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.step_id == step_id && s.kind == "bot_ask")
+        {
+            last.state = "completed".into();
+            last.summary = Some(format!("Timed out; jumping to `{timeout_step}`"));
+        }
+        run.current_step = Some(timeout_step);
+        run.state = "queued".into();
+        run.updated_at = now_ms;
+        db.save(&run)?;
+    } else {
+        let err = format!("BotAsk step `{step_id}` timed out");
+        if let Some(last) = run
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.step_id == step_id && s.kind == "bot_ask")
+        {
+            last.state = "failed".into();
+            last.summary = Some(err.clone());
+        }
+        run.state = "failed".into();
+        run.error = Some(err);
+        run.completed_at = Some(now_ms);
+        run.updated_at = now_ms;
+        db.save(&run)?;
+    }
+    Ok(true)
+}
+
 impl AppServer {
     fn launch_queued_cardless_schedules(&self) -> Result<()> {
         let snapshot = self.snapshot()?;
@@ -1360,6 +1445,11 @@ impl AppServer {
                 Some(db.get(&run.project_id)?)
             };
             let rev: WorkflowRevision = super::workflow::published(db, &run.workflow_id)?;
+            let schedule_bot = db
+                .list::<WorkflowSource>()?
+                .into_iter()
+                .find(|s| s.workflow_id == run.workflow_id)
+                .and_then(|s| s.rules.get(&run.rule_id).and_then(|r| r.bot.clone()));
             run.state = "starting".into();
             if run.started_at.is_none() {
                 run.started_at = Some(now_ms);
@@ -1374,13 +1464,18 @@ impl AppServer {
                 rt.connection = "connecting".into();
                 db.save(&entry)?;
             }
-            Ok(Some((run, project_opt, rev)))
+            Ok(Some((run, project_opt, rev, schedule_bot)))
         })?;
-        let Some((mut run, project_opt, rev)) = admitted else {
+        let Some((mut run, project_opt, rev, schedule_bot)) = admitted else {
             return Ok(());
         };
 
-        if let Err(e) = self.execute_cardless_scheduled_run(&mut run, project_opt.as_ref(), &rev) {
+        if let Err(e) = self.execute_cardless_scheduled_run(
+            &mut run,
+            project_opt.as_ref(),
+            &rev,
+            schedule_bot.as_deref(),
+        ) {
             let receipt_uncertain = e.downcast_ref::<crate::LaunchReceiptUncertain>().is_some();
             let err_msg = format!("{e:#}");
             self.store.lock().unwrap().write(|db| {
@@ -1423,6 +1518,7 @@ impl AppServer {
         run: &mut ScheduledRun,
         project: Option<&Project>,
         rev: &WorkflowRevision,
+        schedule_bot: Option<&str>,
     ) -> Result<()> {
         let directory = project
             .map(|p| p.directory.clone())
@@ -1446,6 +1542,12 @@ impl AppServer {
         };
         let mut step_cursor = run.current_step.clone().or_else(|| run.start_step.clone());
         let mut visited_failure = BTreeSet::<String>::new();
+        let scope_id = project.map(|p| p.id.clone());
+        let run_resource_ref = Some(ResourceRef::new(
+            "scheduled_run",
+            run.id.clone(),
+            scope_id.clone(),
+        ));
 
         for _ in 0..32 {
             let Some(step_id) = step_cursor.clone() else {
@@ -1454,6 +1556,27 @@ impl AppServer {
                 } else {
                     script_notes.join("; ")
                 };
+                if let Some(target_bot) = schedule_bot
+                    && !run.steps.iter().any(|s| s.kind == "bot_post")
+                {
+                    let now_ms = self.now_ms();
+                    self.store.lock().unwrap().write(|db| {
+                        super::workflow::post_bot_message_db(
+                            db,
+                            self.id_gen.as_ref(),
+                            Some(target_bot),
+                            Some(run.project_id.as_str()),
+                            Some(&format!("{} #{}", run.workflow_name, run.number)),
+                            &summary,
+                            None,
+                            run_resource_ref.clone(),
+                            Some(format!("sched:{}:summary", run.id)),
+                            now_ms,
+                        )?;
+                        Ok(())
+                    })?;
+                    self.emit("chat", None);
+                }
                 self.complete_script_only_scheduled_run(run, "completed", Some(summary), None)?;
                 return Ok(());
             };
@@ -1469,6 +1592,27 @@ impl AppServer {
                     } else {
                         script_notes.join("; ")
                     };
+                    if let Some(target_bot) = schedule_bot
+                        && !run.steps.iter().any(|s| s.kind == "bot_post")
+                    {
+                        let now_ms = self.now_ms();
+                        self.store.lock().unwrap().write(|db| {
+                            super::workflow::post_bot_message_db(
+                                db,
+                                self.id_gen.as_ref(),
+                                Some(target_bot),
+                                Some(run.project_id.as_str()),
+                                Some(&format!("{} #{}", run.workflow_name, run.number)),
+                                &summary,
+                                None,
+                                run_resource_ref.clone(),
+                                Some(format!("sched:{}:summary", run.id)),
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                        self.emit("chat", None);
+                    }
                     self.complete_script_only_scheduled_run(run, "completed", Some(summary), None)?;
                     return Ok(());
                 }
@@ -1482,6 +1626,129 @@ impl AppServer {
                         ..Default::default()
                     });
                     step_cursor = next.clone();
+                }
+                WorkflowStep::BotPost {
+                    bot,
+                    message,
+                    title,
+                    embed,
+                    next,
+                } => {
+                    let now_ms = self.now_ms();
+                    let target_bot = if !bot.trim().is_empty() {
+                        Some(bot.as_str())
+                    } else {
+                        schedule_bot
+                    };
+                    let step_idx = run.steps.len();
+                    self.store.lock().unwrap().write(|db| {
+                        super::workflow::post_bot_message_db(
+                            db,
+                            self.id_gen.as_ref(),
+                            target_bot,
+                            Some(run.project_id.as_str()),
+                            title.as_deref(),
+                            message,
+                            embed.as_ref(),
+                            run_resource_ref.clone(),
+                            Some(format!(
+                                "sched:{}:bot_post:{}:{}",
+                                run.id, step_id, step_idx
+                            )),
+                            now_ms,
+                        )?;
+                        Ok(())
+                    })?;
+                    script_notes.push(message.clone());
+                    run.steps.push(ScheduledStepRecord {
+                        step_id: step_id.clone(),
+                        kind: "bot_post".into(),
+                        state: "completed".into(),
+                        summary: Some(title.clone().unwrap_or_else(|| message.clone())),
+                        ..Default::default()
+                    });
+                    self.emit("chat", None);
+                    self.emit("schedules", None);
+                    step_cursor = next.clone();
+                }
+                WorkflowStep::BotAsk {
+                    bot,
+                    title,
+                    message,
+                    options,
+                    timeout_seconds,
+                    on_timeout,
+                    default_choice,
+                    next,
+                } => {
+                    let now_ms = self.now_ms();
+                    let target_bot = if !bot.trim().is_empty() {
+                        Some(bot.as_str())
+                    } else {
+                        schedule_bot
+                    };
+                    let expires_at =
+                        timeout_seconds.map(|s| now_ms.saturating_add(s.saturating_mul(1000)));
+                    let step_idx = run.steps.len();
+                    let action_id = format!("bot_ask:sched:{}:{}:{}", run.id, step_id, step_idx);
+                    run.steps.push(ScheduledStepRecord {
+                        step_id: step_id.clone(),
+                        kind: "bot_ask".into(),
+                        state: "waiting_bot_ask".into(),
+                        summary: Some(title.clone()),
+                        ..Default::default()
+                    });
+                    let steps_snapshot = run.steps.clone();
+                    let output_path = run.output_path.clone();
+                    let payload = json!({
+                        "scheduled_run_id": run.id,
+                        "step": step_id,
+                        "message": message,
+                        "options": options,
+                        "default_choice": default_choice,
+                        "on_timeout": on_timeout,
+                        "next": next,
+                    });
+                    self.store.lock().unwrap().write(|db| {
+                        super::workflow::create_bot_ask_action_db(
+                            db,
+                            self.id_gen.as_ref(),
+                            action_id,
+                            target_bot,
+                            Some(run.project_id.as_str()),
+                            title,
+                            message,
+                            options,
+                            expires_at,
+                            SourceTrust::TrustedOwner,
+                            run_resource_ref.clone(),
+                            payload,
+                            Some(format!("sched:{}:bot_ask:{}:{}", run.id, step_id, step_idx)),
+                            now_ms,
+                        )?;
+                        let mut cur: ScheduledRun = db.get(&run.id)?;
+                        cur.state = "waiting_bot_ask".into();
+                        cur.current_step = Some(step_id.clone());
+                        cur.steps = steps_snapshot;
+                        if output_path.is_some() {
+                            cur.output_path = output_path;
+                        }
+                        cur.updated_at = now_ms;
+                        db.save(&cur)?;
+                        *run = cur;
+                        Ok(())
+                    })?;
+                    let _ = canban_context::atomic(
+                        &handoff_path,
+                        &serde_json::to_vec(&json!({
+                            "env": shared_env,
+                            "notes": script_notes,
+                        }))?,
+                    );
+                    self.emit("chat", None);
+                    self.emit("actions", None);
+                    self.emit("schedules", None);
+                    return Ok(());
                 }
                 WorkflowStep::Script {
                     run: body,

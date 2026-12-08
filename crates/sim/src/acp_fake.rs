@@ -1,0 +1,710 @@
+//! Wire-level deterministic ACP agent fake driving real [`canban_acp::AcpStdioClient`]
+//! over `tokio::io::duplex`.
+//!
+//! Because both production subprocesses and `SimAcpTransport` run through `AcpStdioClient`,
+//! DST exercises the exact same newline-delimited JSON-RPC 2.0 wire parser, partial-line
+//! buffer, request/response correlator, interleaved `session/update` + `session/request_permission`
+//! router, `session/cancel` race handling, malformed-line recovery, and mid-stream EOF handling.
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
+use anyhow::Result;
+use canban_acp::{
+    ACP_PROTOCOL_VERSION, AcpJsonRpcId, AcpLaunchConfig, AcpMcpServerConfig, AcpPermissionOption,
+    AcpPermissionOutcome, AcpPermissionResponse, AcpStdioClient, AgentTransport, BoxFuture,
+    JSONRPC_VERSION, StructuredSession,
+};
+use canban_types::{Clock, Failpoints, IdGen};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    sync::mpsc,
+};
+
+/// Failpoint: split outbound ACP JSON-RPC lines into small partial byte chunks before `\n`.
+pub const FP_ACP_PARTIAL_CHUNKS: &str = "acp.partial_chunks";
+/// Failpoint: interleave `session/update` notifications and a `session/request_permission`
+/// server-to-client request inside `session/prompt`.
+pub const FP_ACP_INTERLEAVE_PERMISSION: &str = "acp.interleave_permission";
+/// Failpoint: yield during `session/prompt` so a racing `session/cancel` notification can
+/// interrupt the turn cleanly with `stopReason: "cancelled"`.
+pub const FP_ACP_CANCEL_RACE: &str = "acp.cancel_race";
+/// Failpoint: emit a malformed JSON line mid-stream before continuing with valid frames.
+pub const FP_ACP_MALFORMED_JSON: &str = "acp.malformed_json";
+/// Failpoint: emit a partial streaming chunk and abruptly drop the duplex stream (EOF/crash).
+pub const FP_ACP_MID_STREAM_EOF: &str = "acp.mid_stream_eof";
+/// Failpoint: reject `session/load` with JSON-RPC `-32601` to exercise `session/new` fallback.
+pub const FP_ACP_LOAD_UNSUPPORTED: &str = "acp.load_unsupported";
+
+const DEFAULT_DUPLEX_CAPACITY: usize = 4096;
+const DEFAULT_PARTIAL_CHUNK_BYTES: usize = 11;
+
+/// Recorded state of a simulated ACP session persisted across reconnects for `session/load`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimAcpSessionRecord {
+    pub session_id: String,
+    pub cwd: String,
+    pub mcp_servers: Vec<AcpMcpServerConfig>,
+    pub meta: Option<Value>,
+    pub prompt_history: Vec<String>,
+    pub load_count: usize,
+    pub cancelled: bool,
+    pub created_at_ms: u64,
+    pub last_active_ms: u64,
+}
+
+/// Optional permission prompt injected during a scripted ACP turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimAcpPermissionSpec {
+    pub tool_call: Value,
+    pub options: Vec<AcpPermissionOption>,
+}
+
+impl Default for SimAcpPermissionSpec {
+    fn default() -> Self {
+        Self {
+            tool_call: json!({
+                "toolCallId": "tc-sim-1",
+                "title": "Run workspace tool",
+                "kind": "execute",
+            }),
+            options: vec![
+                AcpPermissionOption {
+                    option_id: "allow_once".to_owned(),
+                    name: "Allow once".to_owned(),
+                    kind: "allow_once".to_owned(),
+                },
+                AcpPermissionOption {
+                    option_id: "reject_once".to_owned(),
+                    name: "Reject".to_owned(),
+                    kind: "reject_once".to_owned(),
+                },
+            ],
+        }
+    }
+}
+
+/// Scripted behavior for a single `session/prompt` turn on [`SimAcpTransport`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimAcpScriptedTurn {
+    pub updates: Vec<Value>,
+    pub permission_request: Option<SimAcpPermissionSpec>,
+    pub stop_reason: String,
+    pub inject_malformed_line: bool,
+    pub inject_mid_stream_eof: bool,
+    pub partial_chunk_bytes: Option<usize>,
+    pub cancel_race_yields: usize,
+}
+
+impl Default for SimAcpScriptedTurn {
+    fn default() -> Self {
+        Self {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Simulated ACP response." }
+            })],
+            permission_request: None,
+            stop_reason: "end_turn".to_owned(),
+            inject_malformed_line: false,
+            inject_mid_stream_eof: false,
+            partial_chunk_bytes: None,
+            cancel_race_yields: 0,
+        }
+    }
+}
+
+/// Inspectable shared state for [`SimAcpTransport`].
+#[derive(Debug, Default)]
+pub struct SimAcpState {
+    pub sessions: BTreeMap<String, SimAcpSessionRecord>,
+    pub scripted_turns: VecDeque<SimAcpScriptedTurn>,
+    pub connections: usize,
+    pub launched_configs: Vec<AcpLaunchConfig>,
+    pub received_requests: Vec<(String, Value)>,
+    pub received_cancels: Vec<String>,
+    pub received_permission_responses: Vec<(AcpJsonRpcId, AcpPermissionResponse)>,
+}
+
+/// Wire-level deterministic [`AgentTransport`] driving real [`AcpStdioClient`] over
+/// `tokio::io::duplex` with injected [`Clock`], [`IdGen`], and [`Failpoints`].
+#[derive(Clone)]
+pub struct SimAcpTransport {
+    backend_name: String,
+    clock: Arc<dyn Clock>,
+    id_gen: Arc<dyn IdGen>,
+    failpoints: Arc<Failpoints>,
+    state: Arc<Mutex<SimAcpState>>,
+    duplex_capacity: usize,
+}
+
+impl std::fmt::Debug for SimAcpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimAcpTransport")
+            .field("backend_name", &self.backend_name)
+            .field("duplex_capacity", &self.duplex_capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SimAcpTransport {
+    pub fn new(
+        backend_name: impl Into<String>,
+        clock: Arc<dyn Clock>,
+        id_gen: Arc<dyn IdGen>,
+        failpoints: Arc<Failpoints>,
+    ) -> Self {
+        Self {
+            backend_name: backend_name.into(),
+            clock,
+            id_gen,
+            failpoints,
+            state: Arc::new(Mutex::new(SimAcpState::default())),
+            duplex_capacity: DEFAULT_DUPLEX_CAPACITY,
+        }
+    }
+
+    pub fn with_duplex_capacity(mut self, bytes: usize) -> Self {
+        self.duplex_capacity = bytes.max(64);
+        self
+    }
+
+    pub fn failpoints(&self) -> &Arc<Failpoints> {
+        &self.failpoints
+    }
+
+    pub fn state(&self) -> &Arc<Mutex<SimAcpState>> {
+        &self.state
+    }
+
+    /// Enqueues a scripted turn that will be consumed by the next `session/prompt` request.
+    pub fn enqueue_turn(&self, turn: SimAcpScriptedTurn) {
+        self.state.lock().unwrap().scripted_turns.push_back(turn);
+    }
+
+    /// Returns a snapshot of a known session record by `session_id`.
+    pub fn session_record(&self, session_id: &str) -> Option<SimAcpSessionRecord> {
+        self.state.lock().unwrap().sessions.get(session_id).cloned()
+    }
+
+    /// Connects a fresh [`AcpStdioClient<DuplexStream, DuplexStream>`] directly (concrete type).
+    pub fn connect_duplex(
+        &self,
+        config: &AcpLaunchConfig,
+    ) -> Arc<AcpStdioClient<DuplexStream, DuplexStream>> {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.connections += 1;
+            st.launched_configs.push(config.clone());
+        }
+        let (client_rx, agent_tx) = tokio::io::duplex(self.duplex_capacity);
+        let (agent_rx, client_tx) = tokio::io::duplex(self.duplex_capacity);
+
+        let clock = Arc::clone(&self.clock);
+        let id_gen = Arc::clone(&self.id_gen);
+        let failpoints = Arc::clone(&self.failpoints);
+        let state = Arc::clone(&self.state);
+        let backend_name = self.backend_name.clone();
+
+        tokio::spawn(run_sim_acp_agent(
+            agent_rx,
+            agent_tx,
+            backend_name,
+            clock,
+            id_gen,
+            failpoints,
+            state,
+        ));
+
+        Arc::new(AcpStdioClient::new(client_rx, client_tx))
+    }
+}
+
+impl AgentTransport for SimAcpTransport {
+    fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    fn connect(
+        &self,
+        config: &AcpLaunchConfig,
+    ) -> BoxFuture<'_, Result<Arc<dyn StructuredSession>>> {
+        let client = self.connect_duplex(config);
+        Box::pin(async move { Ok(client as Arc<dyn StructuredSession>) })
+    }
+}
+
+async fn write_wire_bytes(
+    writer: &mut DuplexStream,
+    bytes: &[u8],
+    chunk_bytes: Option<usize>,
+) -> Result<()> {
+    if let Some(step) = chunk_bytes.filter(|&n| n > 0 && n < bytes.len()) {
+        for slice in bytes.chunks(step) {
+            writer.write_all(slice).await?;
+            writer.flush().await?;
+            tokio::task::yield_now().await;
+        }
+    } else {
+        writer.write_all(bytes).await?;
+        writer.flush().await?;
+    }
+    Ok(())
+}
+
+async fn write_json_line(
+    writer: &mut DuplexStream,
+    payload: &Value,
+    chunk_bytes: Option<usize>,
+) -> Result<()> {
+    let mut bytes = serde_json::to_vec(payload)?;
+    bytes.push(b'\n');
+    write_wire_bytes(writer, &bytes, chunk_bytes).await
+}
+
+fn active_chunk_bytes(failpoints: &Failpoints, scripted: Option<usize>) -> Option<usize> {
+    if scripted.is_some() {
+        return scripted;
+    }
+    if failpoints.check(FP_ACP_PARTIAL_CHUNKS).is_err() {
+        Some(DEFAULT_PARTIAL_CHUNK_BYTES)
+    } else {
+        None
+    }
+}
+
+async fn run_sim_acp_agent(
+    agent_rx: DuplexStream,
+    mut agent_tx: DuplexStream,
+    backend_name: String,
+    clock: Arc<dyn Clock>,
+    id_gen: Arc<dyn IdGen>,
+    failpoints: Arc<Failpoints>,
+    state: Arc<Mutex<SimAcpState>>,
+) {
+    let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Value>();
+    let reader_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(agent_rx);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                        && inbound_tx.send(val).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    while let Some(msg) = inbound_rx.recv().await {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            // Standalone response outside an active prompt turn: record if permission reply.
+            record_inbound_permission_response(&msg, &state);
+            continue;
+        };
+        let id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+        state
+            .lock()
+            .unwrap()
+            .received_requests
+            .push((method.to_owned(), params.clone()));
+
+        match method {
+            "initialize" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": ACP_PROTOCOL_VERSION,
+                            "agentCapabilities": { "loadSession": true },
+                            "agentInfo": {
+                                "name": backend_name,
+                                "version": "sim-1.0",
+                            },
+                            "authMethods": [],
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "session/new" => {
+                if let Some(req_id) = id {
+                    let session_id = format!("sim-acp-{}", id_gen.next_id());
+                    let cwd = params
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let mcp_servers: Vec<AcpMcpServerConfig> = params
+                        .get("mcpServers")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    let meta = params.get("_meta").cloned();
+                    let now_ms = clock.now_ms();
+                    state.lock().unwrap().sessions.insert(
+                        session_id.clone(),
+                        SimAcpSessionRecord {
+                            session_id: session_id.clone(),
+                            cwd,
+                            mcp_servers,
+                            meta,
+                            prompt_history: Vec::new(),
+                            load_count: 0,
+                            cancelled: false,
+                            created_at_ms: now_ms,
+                            last_active_ms: now_ms,
+                        },
+                    );
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": { "sessionId": session_id }
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "session/load" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    if failpoints.check(FP_ACP_LOAD_UNSUPPORTED).is_err() {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "session/load not supported by simulated backend"
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let session_id = params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let now_ms = clock.now_ms();
+                    let found = {
+                        let mut st = state.lock().unwrap();
+                        if let Some(rec) = st.sessions.get_mut(&session_id) {
+                            rec.load_count += 1;
+                            rec.cancelled = false;
+                            rec.last_active_ms = now_ms;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if found {
+                        let note = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": {
+                                    "sessionUpdate": "session_loaded",
+                                    "timestampMs": now_ms,
+                                }
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                            break;
+                        }
+                        let resp = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": { "sessionId": session_id }
+                        });
+                        if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32002,
+                                "message": format!("unknown sessionId '{session_id}'")
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            "session/cancel" => {
+                if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                    let mut st = state.lock().unwrap();
+                    st.received_cancels.push(sid.to_owned());
+                    if let Some(rec) = st.sessions.get_mut(sid) {
+                        rec.cancelled = true;
+                        rec.last_active_ms = clock.now_ms();
+                    }
+                }
+            }
+            "session/prompt" => {
+                let Some(req_id) = id else {
+                    continue;
+                };
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let prompt_text = extract_prompt_text(&params);
+                let turn = {
+                    let mut st = state.lock().unwrap();
+                    if let Some(rec) = st.sessions.get_mut(&session_id) {
+                        rec.prompt_history.push(prompt_text);
+                        rec.cancelled = false;
+                        rec.last_active_ms = clock.now_ms();
+                    }
+                    st.scripted_turns.pop_front().unwrap_or_default()
+                };
+
+                let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);
+                let inject_malformed =
+                    turn.inject_malformed_line || failpoints.check(FP_ACP_MALFORMED_JSON).is_err();
+                let inject_eof =
+                    turn.inject_mid_stream_eof || failpoints.check(FP_ACP_MID_STREAM_EOF).is_err();
+                let inject_cancel_race =
+                    turn.cancel_race_yields > 0 || failpoints.check(FP_ACP_CANCEL_RACE).is_err();
+                let perm_spec = turn.permission_request.or_else(|| {
+                    (failpoints.check(FP_ACP_INTERLEAVE_PERMISSION).is_err())
+                        .then(SimAcpPermissionSpec::default)
+                });
+
+                let mut cancelled = false;
+
+                // Emit first update (or all updates before permission/EOF).
+                if let Some(first_update) = turn.updates.first() {
+                    let note = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": first_update,
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                        break;
+                    }
+                }
+
+                if inject_eof {
+                    // Abruptly drop duplex writer mid-stream to simulate process crash / EOF.
+                    break;
+                }
+
+                if inject_malformed
+                    && write_wire_bytes(&mut agent_tx, b"{malformed-acp-json-line\n", chunk)
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+
+                if inject_cancel_race {
+                    let yields = turn.cancel_race_yields.max(4);
+                    for _ in 0..yields {
+                        tokio::task::yield_now().await;
+                        while let Ok(next_msg) = inbound_rx.try_recv() {
+                            if is_cancel_for(&next_msg, &session_id) {
+                                cancelled = true;
+                                record_cancel(&state, &session_id, clock.now_ms());
+                            } else {
+                                record_inbound_permission_response(&next_msg, &state);
+                            }
+                        }
+                        if cancelled {
+                            break;
+                        }
+                    }
+                }
+
+                if !cancelled && let Some(perm) = perm_spec {
+                    let perm_id = AcpJsonRpcId::String(format!("sim-perm-{}", id_gen.next_id()));
+                    let perm_req = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": perm_id,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": session_id,
+                            "toolCall": perm.tool_call,
+                            "options": perm.options,
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &perm_req, chunk)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+
+                    // Interleave a status update while awaiting the client's permission response.
+                    let interleaved = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "status": "waiting_permission",
+                            }
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &interleaved, chunk)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+
+                    // Await either the matching permission response or a racing `session/cancel`.
+                    loop {
+                        let Some(next_msg) = inbound_rx.recv().await else {
+                            reader_task.abort();
+                            return;
+                        };
+                        if is_cancel_for(&next_msg, &session_id) {
+                            cancelled = true;
+                            record_cancel(&state, &session_id, clock.now_ms());
+                            break;
+                        }
+                        if let Some((resp_id, outcome)) =
+                            record_inbound_permission_response(&next_msg, &state)
+                            && resp_id == perm_id
+                        {
+                            if matches!(outcome.outcome, AcpPermissionOutcome::Cancelled) {
+                                cancelled = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if !cancelled {
+                    for update in turn.updates.iter().skip(1) {
+                        let note = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": update,
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                            reader_task.abort();
+                            return;
+                        }
+                    }
+                }
+
+                let stop_reason = if cancelled {
+                    "cancelled".to_owned()
+                } else {
+                    turn.stop_reason
+                };
+                let resp = json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "id": req_id,
+                    "result": {
+                        "stopReason": stop_reason,
+                        "usage": { "inputTokens": 42, "outputTokens": 18 },
+                    }
+                });
+                if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                    break;
+                }
+            }
+            other => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let err = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("method '{other}' not found in SimAcpTransport")
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    reader_task.abort();
+}
+
+fn extract_prompt_text(params: &Value) -> String {
+    params
+        .get("prompt")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn is_cancel_for(msg: &Value, session_id: &str) -> bool {
+    msg.get("method").and_then(Value::as_str) == Some("session/cancel")
+        && msg
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(Value::as_str)
+            == Some(session_id)
+}
+
+fn record_cancel(state: &Arc<Mutex<SimAcpState>>, session_id: &str, now_ms: u64) {
+    let mut st = state.lock().unwrap();
+    st.received_cancels.push(session_id.to_owned());
+    if let Some(rec) = st.sessions.get_mut(session_id) {
+        rec.cancelled = true;
+        rec.last_active_ms = now_ms;
+    }
+}
+
+fn record_inbound_permission_response(
+    msg: &Value,
+    state: &Arc<Mutex<SimAcpState>>,
+) -> Option<(AcpJsonRpcId, AcpPermissionResponse)> {
+    let id_val = msg.get("id")?.clone();
+    let result_val = msg.get("result")?.clone();
+    let req_id: AcpJsonRpcId = serde_json::from_value(id_val).ok()?;
+    let resp: AcpPermissionResponse = serde_json::from_value(result_val).ok()?;
+    state
+        .lock()
+        .unwrap()
+        .received_permission_responses
+        .push((req_id.clone(), resp.clone()));
+    Some((req_id, resp))
+}

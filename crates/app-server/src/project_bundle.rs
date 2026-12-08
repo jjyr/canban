@@ -83,6 +83,16 @@ struct ProjectBundleRecords {
     source_observations: Vec<ExportedObservation>,
     #[serde(default)]
     activity_segments: Vec<ActivitySegment>,
+    #[serde(default)]
+    bots: Vec<canban_bots::Bot>,
+    #[serde(default)]
+    bot_memories: Vec<canban_bots::BotMemory>,
+    #[serde(default)]
+    chat_threads: Vec<canban_bots::ChatThread>,
+    #[serde(default)]
+    chat_messages: Vec<canban_bots::ChatMessage>,
+    #[serde(default)]
+    chat_reads: Vec<canban_bots::ChatReadCursor>,
 }
 
 fn expand_absolute_path(host: &Host, raw: &str, label: &str) -> Result<PathBuf> {
@@ -855,6 +865,53 @@ impl AppServer {
                 files: file_metas,
             };
 
+            let project_bots: Vec<canban_bots::Bot> = db
+                .list_bots()?
+                .into_iter()
+                .filter(|b| {
+                    b.scope == canban_bots::BotScope::Project
+                        && b.scope_id.as_deref() == Some(pid.as_str())
+                })
+                .collect();
+            let exported_bot_ids: HashSet<String> =
+                project_bots.iter().map(|b| b.id.clone()).collect();
+            let mut project_bot_memories = Vec::new();
+            for bot in &project_bots {
+                if let Some(mem) = db.get_bot_memory(&bot.id)? {
+                    project_bot_memories.push(mem);
+                }
+            }
+            let project_chat_threads: Vec<canban_bots::ChatThread> = db
+                .list_chat_threads(true)?
+                .into_iter()
+                .filter(|th| {
+                    th.scope_id.as_deref() == Some(pid.as_str())
+                        || th
+                            .bot_id
+                            .as_deref()
+                            .is_some_and(|bid| exported_bot_ids.contains(bid))
+                })
+                .collect();
+            let mut project_chat_messages = Vec::new();
+            let mut project_chat_reads = Vec::new();
+            for th in &project_chat_threads {
+                let mut after: Option<u64> = Some(0);
+                loop {
+                    let page = db.list_chat_messages_page(&th.id, None, after, 500)?;
+                    let count = page.len();
+                    if let Some(last) = page.last() {
+                        after = Some(last.sequence);
+                    }
+                    project_chat_messages.extend(page);
+                    if count < 500 {
+                        break;
+                    }
+                }
+                if let Some(cursor) = db.get_chat_read(&th.id)? {
+                    project_chat_reads.push(cursor);
+                }
+            }
+
             let records = ProjectBundleRecords {
                 project,
                 cards: exported_cards_vec,
@@ -878,6 +935,11 @@ impl AppServer {
                 note_events,
                 source_observations,
                 activity_segments,
+                bots: project_bots,
+                bot_memories: project_bot_memories,
+                chat_threads: project_chat_threads,
+                chat_messages: project_chat_messages,
+                chat_reads: project_chat_reads,
             };
 
             ExportData {
@@ -1382,6 +1444,55 @@ impl AppServer {
                 if !to_insert.is_empty() {
                     db.insert_activity_segments(&to_insert)?;
                 }
+            }
+
+            if records.bots.is_empty() {
+                let imported_project: Project = db.get(&pid)?;
+                crate::bots::provision_project_bot_in_tx(
+                    db,
+                    &imported_project,
+                    now_ms,
+                    self.id_gen.as_ref(),
+                )?;
+            } else {
+                let mut used_slugs = db.list_bot_slugs()?;
+                for bot in &records.bots {
+                    let mut imported = bot.clone();
+                    imported.scope = canban_bots::BotScope::Project;
+                    imported.scope_id = Some(pid.clone());
+                    if imported.slug == canban_bots::CHIEF_BOT_SLUG
+                        || used_slugs.contains(&imported.slug)
+                    {
+                        imported.slug = canban_bots::allocate_project_bot_slug(
+                            &imported.name,
+                            &pid,
+                            &mut used_slugs,
+                        );
+                    } else {
+                        used_slugs.insert(imported.slug.clone());
+                    }
+                    db.save_bot(&imported)?;
+                }
+                for mem in &records.bot_memories {
+                    db.save_bot_memory(mem)?;
+                }
+            }
+            for th in &records.chat_threads {
+                let mut imported = th.clone();
+                if imported.scope_id.is_none() {
+                    imported.scope_id = Some(pid.clone());
+                }
+                db.save_chat_thread(&imported)?;
+            }
+            for msg in &records.chat_messages {
+                let _ = db.append_chat_message(msg)?;
+            }
+            for cursor in &records.chat_reads {
+                let _ = db.mark_chat_read(
+                    &cursor.thread_id,
+                    cursor.last_read_sequence,
+                    cursor.updated_at,
+                )?;
             }
 
             Ok(json!({

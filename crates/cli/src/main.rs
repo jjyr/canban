@@ -114,6 +114,13 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run the built-in MCP JSON-RPC 2.0 stdio bridge forwarding to `mcp.sock`.
+    Mcp,
+    /// Manage host topology and Primary Host designation for `* Chief`.
+    Host {
+        #[command(subcommand)]
+        command: HostCmd,
+    },
     /// Manage paired remote devices and single-use pairing invites on this daemon.
     Device {
         #[command(subcommand)]
@@ -309,6 +316,18 @@ enum ServiceCmd {
     },
     /// Show background service installation and active status.
     Status,
+}
+#[derive(Subcommand)]
+enum HostCmd {
+    /// Designate which host runs `* Chief` (supports `--force` failover promotion/demotion).
+    SetPrimary {
+        /// Target host ID (`local` or a configured remote host ID).
+        #[arg(long)]
+        host: String,
+        /// Force failover without exporting from an unreachable old Primary Host.
+        #[arg(long)]
+        force: bool,
+    },
 }
 #[derive(Subcommand)]
 enum DeviceCmd {
@@ -744,6 +763,9 @@ fn run() -> Result<()> {
     };
     let home = args.home.unwrap_or(canban_app_server::default_home()?);
     let endpoint = args.endpoint.unwrap_or_else(|| home.join("app.sock"));
+    if matches!(command, Cmd::Mcp) {
+        return run_mcp_stdio_bridge(&home);
+    }
     if matches!(command, Cmd::BuildInfo) {
         println!(
             "{}",
@@ -1612,6 +1634,15 @@ fn run() -> Result<()> {
                 ("project.delete".into(), params)
             }
         },
+        Cmd::Host { command } => match command {
+            HostCmd::SetPrimary { host, force } => (
+                "host.set_primary".into(),
+                json!({
+                    "host_id": host,
+                    "force": force,
+                }),
+            ),
+        },
         Cmd::Device { command } => match command {
             DeviceCmd::List => ("device.list".into(), json!({})),
             DeviceCmd::Invite { ttl_secs } => (
@@ -1626,7 +1657,8 @@ fn run() -> Result<()> {
                 ("device.revoke".into(), json!({ "device_id": device_id }))
             }
         },
-        Cmd::Serve { .. }
+        Cmd::Mcp
+        | Cmd::Serve { .. }
         | Cmd::Pair { .. }
         | Cmd::Service { .. }
         | Cmd::BuildInfo
@@ -1746,5 +1778,90 @@ fn run() -> Result<()> {
         return Ok(());
     }
     println!("{}", output.encode(&result)?);
+    Ok(())
+}
+
+fn run_mcp_stdio_bridge(home: &std::path::Path) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let token = std::env::var("CANBAN_MCP_TOKEN")
+        .context("CANBAN_MCP_TOKEN environment variable is required for `canban mcp`")?;
+    anyhow::ensure!(
+        !token.trim().is_empty(),
+        "CANBAN_MCP_TOKEN must not be empty"
+    );
+    let mcp_socket = std::env::var_os("CANBAN_MCP_ENDPOINT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("mcp.sock"));
+
+    let mut sock_write = UnixStream::connect(&mcp_socket).with_context(|| {
+        format!(
+            "Failed to connect to Canban MCP socket at {}",
+            mcp_socket.display()
+        )
+    })?;
+    let mut sock_read = BufReader::new(sock_write.try_clone()?);
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut stdout_lock = stdout.lock();
+    let mut seq: u64 = 0;
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let inner_req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {err}") }
+                });
+                writeln!(stdout_lock, "{}", serde_json::to_string(&err_resp)?)?;
+                stdout_lock.flush()?;
+                continue;
+            }
+        };
+        seq = seq.saturating_add(1);
+        let envelope = json!({
+            "jsonrpc": "2.0",
+            "id": seq,
+            "method": "mcp.call",
+            "params": {
+                "token": token,
+                "request": inner_req,
+            }
+        });
+        let mut encoded = serde_json::to_vec(&envelope)?;
+        encoded.push(b'\n');
+        sock_write.write_all(&encoded)?;
+        sock_write.flush()?;
+
+        let mut resp_line = String::new();
+        let n = sock_read.read_line(&mut resp_line)?;
+        if n == 0 {
+            break;
+        }
+        let outer: Value = serde_json::from_str(resp_line.trim())?;
+        if let Some(err_obj) = outer.get("error") {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": inner_req.get("id").cloned().unwrap_or(Value::Null),
+                "error": err_obj,
+            });
+            writeln!(stdout_lock, "{}", serde_json::to_string(&err_resp)?)?;
+            stdout_lock.flush()?;
+        } else if let Some(inner_resp) = outer.get("result")
+            && !inner_resp.is_null()
+        {
+            writeln!(stdout_lock, "{}", serde_json::to_string(inner_resp)?)?;
+            stdout_lock.flush()?;
+        }
+    }
     Ok(())
 }

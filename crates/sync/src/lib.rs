@@ -57,6 +57,8 @@ pub fn classify_remote_mutation(method: &str, params: &Value) -> QueueDecision {
         "card.move" => QueueDecision::Queue(MutationKind::MoveCard),
         "comment.add" => QueueDecision::Queue(MutationKind::AddComment),
         "card.resolve" => QueueDecision::Queue(MutationKind::ResolveCard),
+        "chat.send" => QueueDecision::Queue(MutationKind::ChatSend),
+        "action.resolve" => QueueDecision::Queue(MutationKind::ActionResolve),
         _ => QueueDecision::NotQueueable,
     }
 }

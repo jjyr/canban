@@ -18,6 +18,16 @@ pub fn is_drop_target_changed_error(msg: &str) -> bool {
     msg.contains("Drop target changed")
 }
 
+/// Returns true when a server rejection indicates a `409 Conflict` on `action.resolve`
+/// (the pending action was already resolved concurrently by another client or request key).
+pub fn is_action_conflict_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("409")
+        || lower.contains("action_already_resolved")
+        || (lower.contains("conflict") && lower.contains("action"))
+        || lower.contains("already resolved")
+}
+
 /// Returns true when a non-connection replay error requires fetching a fresh host snapshot
 /// before deciding whether to rebuild, retry, or fail the mutation.
 pub fn needs_snapshot_refresh_on_error(msg: &str) -> bool {
@@ -82,6 +92,54 @@ fn prepare_params(op: &Mutation, snapshot: &Snapshot) -> PrepareResult {
         MutationKind::CreateCard => PrepareResult::Send(strip_host_and_force(op.params.clone())),
         MutationKind::AddComment => PrepareResult::Send(strip_host_and_force(op.params.clone())),
         MutationKind::SyncGlobalEnv => PrepareResult::Send(op.params.clone()),
+        MutationKind::ChatSend => {
+            let mut p = strip_host_and_force(op.params.clone());
+            if let Some(obj) = p.as_object_mut() {
+                let req_key = obj
+                    .get("client_request_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| op.id.clone());
+                obj.insert("client_request_key".into(), Value::String(req_key));
+            }
+            PrepareResult::Send(p)
+        }
+        MutationKind::ActionResolve => {
+            let action_id = op
+                .params
+                .get("action_id")
+                .or_else(|| op.params.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(op.card_id.as_str());
+            let req_key = op
+                .params
+                .get("resolution_request_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(op.id.as_str());
+            if !action_id.is_empty()
+                && let Some(existing) = snapshot
+                    .pending_actions
+                    .iter()
+                    .find(|pa| pa.id == action_id)
+                && !existing.status.is_open()
+            {
+                if existing.resolution_request_key.as_deref() == Some(req_key) {
+                    return PrepareResult::AlreadySatisfied;
+                }
+                return PrepareResult::Conflict(vec!["status".into()]);
+            }
+            let mut p = strip_host_and_force(op.params.clone());
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert(
+                    "resolution_request_key".into(),
+                    Value::String(req_key.to_owned()),
+                );
+            }
+            PrepareResult::Send(p)
+        }
         MutationKind::UpdateCard => {
             let Some(server) = snapshot.cards.iter().find(|c| c.id == op.card_id) else {
                 return PrepareResult::Failed("Card no longer exists on host".into());
@@ -190,6 +248,26 @@ fn prepare_params(op: &Mutation, snapshot: &Snapshot) -> PrepareResult {
 }
 
 fn card_already_matches_after_key_conflict(op: &Mutation, snapshot: &Snapshot) -> bool {
+    if op.kind == MutationKind::ActionResolve {
+        let action_id = op
+            .params
+            .get("action_id")
+            .or_else(|| op.params.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(op.card_id.as_str());
+        let req_key = op
+            .params
+            .get("resolution_request_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(op.id.as_str());
+        return snapshot.pending_actions.iter().any(|pa| {
+            pa.id == action_id
+                && !pa.status.is_open()
+                && pa.resolution_request_key.as_deref() == Some(req_key)
+        });
+    }
     let Some(card) = snapshot.cards.iter().find(|c| c.id == op.card_id) else {
         return false;
     };
@@ -222,7 +300,10 @@ fn card_already_matches_after_key_conflict(op: &Mutation, snapshot: &Snapshot) -
             .and_then(Value::as_str)
             .is_some_and(|s| card.stage == s),
         MutationKind::ResolveCard => card.resolved(),
-        MutationKind::AddComment | MutationKind::SyncGlobalEnv => false,
+        MutationKind::AddComment
+        | MutationKind::SyncGlobalEnv
+        | MutationKind::ChatSend
+        | MutationKind::ActionResolve => false,
     }
 }
 
@@ -348,11 +429,7 @@ pub fn prepare_next_step(
 ) -> StepAction {
     let mut idx = 0;
     while let Some(op) = outbox.ops.get(idx) {
-        let block_key = if op.kind == MutationKind::SyncGlobalEnv {
-            "__global_env__".to_owned()
-        } else {
-            op.card_id.clone()
-        };
+        let block_key = op.block_key();
         if blocked.contains(&block_key) {
             idx += 1;
             continue;
@@ -428,14 +505,36 @@ pub fn finish_step(
     let Some(pos) = outbox.ops.iter().position(|m| m.id == mutation_id) else {
         return FinishOutcome::Continue;
     };
-    let block_key = if outbox.ops[pos].kind == MutationKind::SyncGlobalEnv {
-        "__global_env__".to_owned()
-    } else {
-        outbox.ops[pos].card_id.clone()
-    };
+    let block_key = outbox.ops[pos].block_key();
     match result {
         Ok(reply) => {
-            upsert_card_into_snapshot(snapshot, &outbox.ops[pos], &reply);
+            if outbox.ops[pos].kind == MutationKind::ActionResolve {
+                let action_id = outbox.ops[pos]
+                    .params
+                    .get("action_id")
+                    .or_else(|| outbox.ops[pos].params.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(outbox.ops[pos].card_id.as_str())
+                    .to_owned();
+                let req_key = outbox.ops[pos]
+                    .params
+                    .get("resolution_request_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(outbox.ops[pos].id.as_str())
+                    .to_owned();
+                if let Some(pa) = snapshot
+                    .pending_actions
+                    .iter_mut()
+                    .find(|pa| pa.id == action_id)
+                {
+                    pa.status = canban_types::PendingActionStatus::Resolved;
+                    pa.resolution_request_key = Some(req_key);
+                }
+            } else {
+                upsert_card_into_snapshot(snapshot, &outbox.ops[pos], &reply);
+            }
             outbox.ops.remove(pos);
             let _ = outbox.save();
             report.applied += 1;
@@ -517,6 +616,16 @@ pub fn finish_step(
                     report.applied += 1;
                     return FinishOutcome::Continue;
                 }
+            }
+            if outbox.ops[pos].kind == MutationKind::ActionResolve && is_action_conflict_error(&msg)
+            {
+                outbox.ops[pos].state = MutationState::Conflict {
+                    fields: vec!["status".into()],
+                };
+                let _ = outbox.save();
+                blocked.insert(block_key);
+                report.conflicts += 1;
+                return FinishOutcome::Continue;
             }
             outbox.ops[pos].state = MutationState::Failed { message: msg };
             let _ = outbox.save();

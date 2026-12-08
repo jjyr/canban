@@ -110,6 +110,7 @@ impl AppServer {
             }
             Ok(())
         })?;
+        let _ = self.reconcile_startup_state()?;
         Ok(())
     }
 
@@ -263,9 +264,11 @@ impl AppServer {
                 },
             );
         }
+        let mcp_socket_path = self.spawn_mcp_socket_listener(runtime.handle())?;
         if let Err(err) = self.reconfigure_tcp_listeners(&listen_cfg) {
             self.trigger_stop();
             *self.runtime_handle.lock().unwrap() = None;
+            let _ = std::fs::remove_file(&mcp_socket_path);
             return Err(err);
         }
         self.migrate_exit_failures()?;
@@ -280,6 +283,7 @@ impl AppServer {
             server: self.clone(),
             runtime: Some(runtime),
             socket_path: socket,
+            mcp_socket_path,
             _lock: lock,
         })
     }
@@ -706,6 +710,17 @@ where
                             "params": {
                                 "seq": seq,
                                 "state": state,
+                            }
+                        }))
+                    }
+                    Ok(state::PushEvent::ChatDelta { seq, thread_id, message }) => {
+                        want_snapshot.then(|| json!({
+                            "jsonrpc": "2.0",
+                            "method": "chat.delta",
+                            "params": {
+                                "seq": seq,
+                                "thread_id": thread_id,
+                                "message": message,
                             }
                         }))
                     }
@@ -1728,6 +1743,111 @@ where
 }
 
 impl AppServer {
+    /// Evaluates overdue open `PendingAction` expirations via the scheduler's pure
+    /// `Clock`-driven timer evaluator, marks expired actions `"expired"`, and advances
+    /// any timed-out `waiting_bot_ask` `WorkflowRun` or cardless `ScheduledRun`.
+    pub(super) fn pump_pending_action_timeouts(&self) -> Result<bool> {
+        let now_ms = self.now_ms();
+        let open_actions = self
+            .store
+            .lock()
+            .unwrap()
+            .db()
+            .list_pending_actions(Some(PendingActionStatus::Open), 200)?;
+        if open_actions.is_empty() {
+            return Ok(false);
+        }
+        let snap = Snapshot {
+            pending_actions: open_actions,
+            ..Default::default()
+        };
+        let overdue = canban_scheduler::timers::evaluate_pending_action_timeouts_at(&snap, now_ms);
+        if overdue.is_empty() {
+            return Ok(false);
+        }
+
+        let config = self.config();
+        let (expired_any, affected_cards, touched_schedules) =
+            self.store.lock().unwrap().write(|db| {
+                let mut expired_any = false;
+                let mut affected_cards = Vec::new();
+                let mut touched_schedules = false;
+                for timeout in overdue {
+                    if !db.expire_pending_action(&timeout.action_id, now_ms)? {
+                        continue;
+                    }
+                    expired_any = true;
+                    let Some(action) = db.get_pending_action(&timeout.action_id)? else {
+                        continue;
+                    };
+                    if let Some(msg_id) = action.message_id.as_deref() {
+                        super::workflow::mark_action_card_status(
+                            db, msg_id, &action.id, "expired", now_ms,
+                        )?;
+                    }
+                    if action.kind != "bot_ask" {
+                        continue;
+                    }
+                    let wf_run_id = action
+                        .resource_ref
+                        .as_ref()
+                        .filter(|r| r.kind == "workflow_run")
+                        .map(|r| r.id.as_str())
+                        .or_else(|| action.payload["workflow_run_id"].as_str());
+                    if let Some(run_id) = wf_run_id {
+                        if let Ok(mut run) = db.get::<WorkflowRun>(run_id)
+                            && run.state == "waiting_bot_ask"
+                        {
+                            if let Some(card_id) = run.card_id.clone() {
+                                if let Ok(mut card) = db.get::<Card>(&card_id) {
+                                    let mut q = enqueue;
+                                    canban_workflow_engine::runtime::timeout_bot_ask_card_at(
+                                        db, &config, &mut card, &mut run, &mut q, now_ms,
+                                    )?;
+                                    affected_cards.push(card_id);
+                                }
+                            } else {
+                                canban_workflow_engine::runtime::timeout_bot_ask_at(
+                                    db, &mut run, now_ms,
+                                )?;
+                            }
+                            super::workflow::materialize_workflow_run_bot_outputs(
+                                db,
+                                self.id_gen.as_ref(),
+                                &mut run,
+                                now_ms,
+                            )?;
+                        }
+                        continue;
+                    }
+                    let sched_run_id = action
+                        .resource_ref
+                        .as_ref()
+                        .filter(|r| r.kind == "scheduled_run")
+                        .map(|r| r.id.as_str())
+                        .or_else(|| action.payload["scheduled_run_id"].as_str());
+                    if let Some(run_id) = sched_run_id
+                        && super::schedules::timeout_scheduled_bot_ask_db(db, run_id, now_ms)?
+                    {
+                        touched_schedules = true;
+                    }
+                }
+                Ok((expired_any, affected_cards, touched_schedules))
+            })?;
+
+        if expired_any {
+            self.emit("actions", None);
+            self.emit("chat", None);
+            if touched_schedules {
+                self.emit("schedules", None);
+            }
+            for card_id in affected_cards {
+                self.emit("application", Some(card_id));
+            }
+        }
+        Ok(expired_any)
+    }
+
     pub(super) fn tick(&self) -> Result<()> {
         if canban_updater::handoff::active(&self.home) {
             return Ok(());
@@ -1743,6 +1863,8 @@ impl AppServer {
             )?;
             Ok(db.conn.total_changes() != before)
         })?;
+        let _ = self.pump_workflow_bot_outputs();
+        let _ = self.pump_pending_action_timeouts();
         if events_changed || self.delivery_wake.lock().unwrap().is_none() {
             self.request_deliveries();
             self.request_scripts();

@@ -22,7 +22,8 @@ pub use connector::{
     TcpConnector,
 };
 pub use multi_host::{
-    ClientEvent, MultiHostClient, MultiHostClientOptions, RemoteClient, RemoteClientConfig,
+    ChiefMigrationReport, ClientEvent, MultiHostClient, MultiHostClientOptions, RemoteClient,
+    RemoteClientConfig,
 };
 pub use pairing::{
     AddrProbeResult, PairingInvite, format_pairing_uri, is_tailscale_ip, parse_pairing_invite,

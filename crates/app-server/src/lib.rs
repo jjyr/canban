@@ -59,6 +59,7 @@ pub struct ServerRuntimeEnv {
     pub storage_faults: Option<Arc<canban_storage::StorageFaultInjector>>,
     pub failpoints: Option<Arc<canban_types::Failpoints>>,
     pub noise_rng: Option<Arc<dyn canban_transport::NoiseRngFactory>>,
+    pub acp_transport: Option<Arc<dyn canban_acp::AgentTransport>>,
 }
 
 impl Default for ServerRuntimeEnv {
@@ -79,6 +80,7 @@ impl Default for ServerRuntimeEnv {
             storage_faults: None,
             failpoints: None,
             noise_rng: None,
+            acp_transport: None,
         }
     }
 }
@@ -194,6 +196,12 @@ pub struct AppServer {
     script_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
     contexts: Mutex<directory::ContextQueue>,
     context_notify: Arc<tokio::sync::Notify>,
+    acp_runtime: acp_runtime::AcpRuntime,
+    mcp_registry: Arc<mcp::McpSessionRegistry>,
+    mcp_dispatcher: Arc<canban_mcp::McpDispatcher>,
+    probed_agy_models: Mutex<Vec<canban_profiles::ModelOption>>,
+    model_probe_cache:
+        Mutex<std::collections::BTreeMap<String, (u64, Vec<canban_profiles::ModelOption>)>>,
     #[cfg(test)]
     pub(crate) runtime_worker_ticks: AtomicU64,
     #[cfg(test)]
@@ -211,6 +219,7 @@ pub struct Running {
     server: Arc<AppServer>,
     runtime: Option<tokio::runtime::Runtime>,
     socket_path: PathBuf,
+    mcp_socket_path: PathBuf,
     _lock: std::fs::File,
 }
 impl Drop for Running {
@@ -231,6 +240,7 @@ impl Drop for Running {
             }
         }
         let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_file(&self.mcp_socket_path);
         let _ = self.server.finish_agent_work();
         let _ = self.server._service_lock.unlock();
     }
@@ -713,6 +723,7 @@ impl AppServer {
             storage_faults,
             failpoints,
             noise_rng,
+            acp_transport,
         } = env;
         let development = if exec_runner.is_system() {
             instance::bundled()?
@@ -854,6 +865,7 @@ impl AppServer {
             }
             authoring::initialize_global(&home, db, &config, startup_now_ms)?;
             schedules::reconcile_startup(db, startup_now_ms)?;
+            acp_runtime::reconcile_startup_db(db, startup_now_ms)?;
             Ok(())
         })?;
         startup_progress.set(
@@ -933,6 +945,12 @@ impl AppServer {
                 let _ = usage_push_tx.send(state::PushEvent::UsageChanged { seq, state });
             });
         }
+
+        let acp_transport: Arc<dyn canban_acp::AgentTransport> = acp_transport
+            .unwrap_or_else(|| Arc::new(canban_acp::AcpProcessTransport::new(exec_runner.clone())));
+        let acp_runtime = acp_runtime::AcpRuntime::new(acp_transport);
+        let mcp_registry = Arc::new(mcp::McpSessionRegistry::new(clock.clone(), id_gen.clone()));
+        let mcp_dispatcher = Arc::new(mcp::build_mcp_dispatcher());
 
         let server = Arc::new(Self {
             _development: development
@@ -1034,6 +1052,11 @@ impl AppServer {
             script_wake: Mutex::new(None),
             contexts: Mutex::new(Default::default()),
             context_notify: Arc::new(tokio::sync::Notify::new()),
+            acp_runtime,
+            mcp_registry,
+            mcp_dispatcher,
+            probed_agy_models: Mutex::new(Vec::new()),
+            model_probe_cache: Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(test)]
             runtime_worker_ticks: AtomicU64::new(0),
             #[cfg(test)]
@@ -1481,6 +1504,16 @@ impl AppServer {
             state: self.herdr_install_snapshot(),
         });
     }
+    pub(crate) fn emit_chat_delta(&self, thread_id: &str, msg: &canban_bots::ChatMessage) {
+        if let Ok(message) = serde_json::to_value(msg) {
+            let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.push_tx.send(state::PushEvent::ChatDelta {
+                seq,
+                thread_id: thread_id.to_owned(),
+                message,
+            });
+        }
+    }
     pub(crate) fn track_merging<'a>(&'a self, card_id: &str) -> MergingCard<'a> {
         let id = card_id.to_owned();
         if self.merging_cards.lock().unwrap().insert(id.clone()) {
@@ -1836,6 +1869,9 @@ impl AppServer {
     }
 }
 
+pub mod acp_runtime;
+mod bots;
+mod chat;
 mod client;
 mod commands;
 mod delivery_gates;
@@ -1844,6 +1880,7 @@ mod drafts;
 mod env;
 mod github;
 pub mod hosts;
+pub mod mcp;
 pub mod network;
 pub mod representation;
 pub mod startup_progress;

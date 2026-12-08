@@ -194,8 +194,8 @@ pub fn run(seed: u64) -> Result<u64> {
             .and_then(|s| s["source"].as_str())
             .unwrap_or("");
         ensure!(
-            migrated_yaml.contains("schema: 13"),
-            "Expected schema: 1 workflow to migrate to schema: 13 on publish, got:\n{migrated_yaml}"
+            migrated_yaml.contains("schema: 14"),
+            "Expected schema: 1 workflow to migrate to schema: 14 on publish, got:\n{migrated_yaml}"
         );
         world.hit("workflow.schema_migrated_v1_to_v12");
 
@@ -687,10 +687,10 @@ steps:
                 .and_then(|s| s["source"].as_str())
                 .unwrap_or("");
             ensure!(
-                v12_yaml.contains("schema: 13")
+                v12_yaml.contains("schema: 14")
                     && v12_yaml.contains("default_agent: developer")
                     && v12_yaml.contains("override: reviewer"),
-                "Expected v12->v13 migration to preserve default_agent & override, got:\n{v12_yaml}"
+                "Expected v12->v14 migration to preserve default_agent & override, got:\n{v12_yaml}"
             );
 
             // Wait a moment & disable v12-migrate so only `assignee-precedence-flow` fires cleanly.

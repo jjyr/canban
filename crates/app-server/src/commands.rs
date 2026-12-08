@@ -766,6 +766,12 @@ impl AppServer {
                         explicit_workspace.as_ref(),
                         self.now_ms(),
                     )?;
+                    crate::bots::provision_project_bot_in_tx(
+                        db,
+                        &project,
+                        self.now_ms(),
+                        self.id_gen.as_ref(),
+                    )?;
                     let saved: Project = db.get(&project.id)?;
                     Ok(serde_json::to_value(saved)?)
                 })?;
@@ -2054,6 +2060,25 @@ impl AppServer {
             "card.resolve.preview" => self.resolve_card_preview(&p),
             "card.resolve" => self.resolve_card_action(&p),
             "card.reopen" => self.reopen_card_action(&p),
+            "bot.list" => self.bot_list_rpc(p),
+            "bot.get" => self.bot_get_rpc(p),
+            "bot.create" => self.bot_create_rpc(p),
+            "bot.update" => self.bot_update_rpc(p),
+            "bot.delete" => self.bot_delete_rpc(p),
+            "bot.memory.get" => self.bot_memory_get_rpc(p),
+            "bot.memory.update" => self.bot_memory_update_rpc(p),
+            "chat.threads.list" => self.chat_threads_list_rpc(p),
+            "chat.messages.list" => self.chat_messages_list_rpc(p),
+            "chat.send" => self.chat_send_rpc(p),
+            "chat.cancel" => self.chat_cancel_rpc(p),
+            "chat.new_context" => self.chat_new_context_rpc(p),
+            "chat.mark_read" => self.chat_mark_read_rpc(p),
+            "action.list" => self.action_list_rpc(p),
+            "action.resolve" => self.resolve_action_rpc(p),
+            "chief.export" => self.chief_export_rpc(p),
+            "chief.import" => self.chief_import_rpc(p),
+            "host.set_primary" => self.host_set_primary_rpc(p),
+            "mcp.call" => bail!("mcp.call is only accepted on dedicated mcp.sock"),
             _ => bail!("Unknown operation: {method}"),
         }
     }

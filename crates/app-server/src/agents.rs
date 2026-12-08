@@ -4,8 +4,7 @@ use super::*;
 use canban_profiles::ModelOption;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub(super) fn parse_codex_cached_models_json(
@@ -98,136 +97,7 @@ pub(super) fn parse_agy_models_output(text: &str) -> Vec<ModelOption> {
 }
 
 pub(super) const AGENT_MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const AGENT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
-
-type ModelCacheMap = BTreeMap<String, (Instant, Vec<ModelOption>)>;
-
-fn model_probe_cache() -> &'static Mutex<ModelCacheMap> {
-    static CACHE: OnceLock<Mutex<ModelCacheMap>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn probe_cli_models_with_timeout_hook_and_env(
-    cache_key: &str,
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-    defaults: &[ModelOption],
-    parser: fn(&str) -> Vec<ModelOption>,
-    on_live: Option<fn(&[ModelOption])>,
-    extra_env: &BTreeMap<String, String>,
-    unset_keys: &BTreeSet<String>,
-) -> Vec<ModelOption> {
-    let cache = model_probe_cache();
-    if let Ok(guard) = cache.lock()
-        && let Some((ts, cached)) = guard.get(cache_key)
-        && ts.elapsed() < AGENT_MODEL_CACHE_TTL
-        && !cached.is_empty()
-    {
-        if let Some(hook) = on_live {
-            hook(cached);
-        }
-        return cached.clone();
-    }
-
-    let key_owned = cache_key.to_owned();
-    let program_owned = program.to_owned();
-    let args_owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let extra_env_owned = extra_env.clone();
-    let unset_keys_owned = unset_keys.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let run_probe = move || {
-        let mut cmd = canban_exec::command(&program_owned);
-        for key in &unset_keys_owned {
-            cmd.env_remove(key);
-        }
-        if !extra_env_owned.is_empty() {
-            cmd.envs(&extra_env_owned);
-        }
-        cmd.args(&args_owned)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        let parsed = match cmd.output() {
-            Ok(output) if output.status.success() => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                parser(&text)
-            }
-            _ => Vec::new(),
-        };
-        if !parsed.is_empty() {
-            if let Some(hook) = on_live {
-                hook(&parsed);
-            }
-            if let Ok(mut guard) = model_probe_cache().lock() {
-                guard.insert(key_owned, (Instant::now(), parsed.clone()));
-            }
-        }
-        let _ = tx.send(parsed);
-    };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(run_probe);
-    } else {
-        std::thread::spawn(run_probe);
-    }
-
-    if let Ok(parsed) = rx.recv_timeout(timeout)
-        && !parsed.is_empty()
-    {
-        return parsed;
-    }
-
-    defaults.to_vec()
-}
-
-fn probe_agy_models(
-    agy_path: &str,
-    defaults: &[ModelOption],
-    env_fingerprint: &str,
-    extra_env: &BTreeMap<String, String>,
-    unset_keys: &BTreeSet<String>,
-) -> Vec<ModelOption> {
-    let cache_key = format!("agy:{agy_path}:{env_fingerprint}");
-    probe_cli_models_with_timeout_hook_and_env(
-        &cache_key,
-        agy_path,
-        &["models"],
-        AGENT_MODEL_PROBE_TIMEOUT,
-        defaults,
-        parse_agy_models_output,
-        Some(canban_profiles::update_probed_agy_models),
-        extra_env,
-        unset_keys,
-    )
-}
-
-fn models_for_entry(
-    entry: &canban_profiles::CatalogEntry,
-    installed_path: Option<&str>,
-    env_fingerprint: &str,
-    extra_env: &BTreeMap<String, String>,
-    unset_keys: &BTreeSet<String>,
-) -> Vec<ModelOption> {
-    match entry.id.as_str() {
-        "agy" => {
-            if let Some(path) = installed_path {
-                return probe_agy_models(
-                    path,
-                    &entry.default_models,
-                    env_fingerprint,
-                    extra_env,
-                    unset_keys,
-                );
-            }
-        }
-        "codex" => {
-            return probe_codex_cached_models(&entry.default_models);
-        }
-        _ => {}
-    }
-    entry.default_models.clone()
-}
+const AGENT_MODEL_CACHE_TTL_MS: u64 = 300_000;
 
 fn validate_profile_id(id: &str) -> Result<()> {
     ensure!(
@@ -286,6 +156,143 @@ fn profile_supports_orchestrator(profiles: &[Profile], prof: &Profile) -> bool {
 }
 
 impl AppServer {
+    /// Returns the instance-scoped cache of probed `agy` models for this `AppServer`.
+    pub fn probed_agy_models(&self) -> Vec<ModelOption> {
+        self.probed_agy_models
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_cli_models_with_timeout_and_env(
+        &self,
+        cache_key: &str,
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+        defaults: &[ModelOption],
+        parser: fn(&str) -> Vec<ModelOption>,
+        update_agy_cache: bool,
+        extra_env: &BTreeMap<String, String>,
+        unset_keys: &BTreeSet<String>,
+    ) -> Vec<ModelOption> {
+        let now_ms = self.now_ms();
+        if let Ok(guard) = self.model_probe_cache.lock()
+            && let Some((ts, cached)) = guard.get(cache_key)
+            && now_ms.saturating_sub(*ts) < AGENT_MODEL_CACHE_TTL_MS
+            && !cached.is_empty()
+        {
+            if update_agy_cache && let Ok(mut agy_guard) = self.probed_agy_models.lock() {
+                *agy_guard = cached.clone();
+            }
+            return cached.clone();
+        }
+
+        let program_owned = program.to_owned();
+        let args_owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let extra_env_owned = extra_env.clone();
+        let unset_keys_owned = unset_keys.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run_probe = move || {
+            let mut cmd = canban_exec::command(&program_owned);
+            for key in &unset_keys_owned {
+                cmd.env_remove(key);
+            }
+            if !extra_env_owned.is_empty() {
+                cmd.envs(&extra_env_owned);
+            }
+            cmd.args(&args_owned)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let parsed = match cmd.output() {
+                Ok(output) if output.status.success() => {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    parser(&text)
+                }
+                _ => Vec::new(),
+            };
+            let _ = tx.send(parsed);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(run_probe);
+        } else {
+            std::thread::spawn(run_probe);
+        }
+
+        if let Ok(parsed) = rx.recv_timeout(timeout)
+            && !parsed.is_empty()
+        {
+            if update_agy_cache && let Ok(mut agy_guard) = self.probed_agy_models.lock() {
+                *agy_guard = parsed.clone();
+            }
+            if let Ok(mut guard) = self.model_probe_cache.lock() {
+                guard.insert(cache_key.to_owned(), (self.now_ms(), parsed.clone()));
+            }
+            return parsed;
+        }
+
+        if update_agy_cache
+            && let Ok(agy_guard) = self.probed_agy_models.lock()
+            && !agy_guard.is_empty()
+        {
+            return agy_guard.clone();
+        }
+
+        defaults.to_vec()
+    }
+
+    fn probe_agy_models(
+        &self,
+        agy_path: &str,
+        defaults: &[ModelOption],
+        env_fingerprint: &str,
+        extra_env: &BTreeMap<String, String>,
+        unset_keys: &BTreeSet<String>,
+    ) -> Vec<ModelOption> {
+        let cache_key = format!("agy:{agy_path}:{env_fingerprint}");
+        self.probe_cli_models_with_timeout_and_env(
+            &cache_key,
+            agy_path,
+            &["models"],
+            AGENT_MODEL_PROBE_TIMEOUT,
+            defaults,
+            parse_agy_models_output,
+            true,
+            extra_env,
+            unset_keys,
+        )
+    }
+
+    fn models_for_entry(
+        &self,
+        entry: &canban_profiles::CatalogEntry,
+        installed_path: Option<&str>,
+        env_fingerprint: &str,
+        extra_env: &BTreeMap<String, String>,
+        unset_keys: &BTreeSet<String>,
+    ) -> Vec<ModelOption> {
+        match entry.id.as_str() {
+            "agy" => {
+                if let Some(path) = installed_path {
+                    return self.probe_agy_models(
+                        path,
+                        &entry.default_models,
+                        env_fingerprint,
+                        extra_env,
+                        unset_keys,
+                    );
+                }
+            }
+            "codex" => {
+                return probe_codex_cached_models(&entry.default_models);
+            }
+            _ => {}
+        }
+        entry.default_models.clone()
+    }
+
     fn probe_models_for_profile(
         &self,
         entry: &canban_profiles::CatalogEntry,
@@ -304,7 +311,7 @@ impl AppServer {
             Some(r) => (r.fingerprint.as_str(), &r.env, &r.unset_keys),
             None => ("", &empty_map, &empty_set),
         };
-        models_for_entry(entry, installed_path, probe_fp, probe_env, probe_unset)
+        self.models_for_entry(entry, installed_path, probe_fp, probe_env, probe_unset)
     }
 
     pub(super) fn agent_catalog(&self, _p: Value) -> Result<Value> {

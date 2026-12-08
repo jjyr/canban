@@ -414,6 +414,141 @@ pub fn desktop_multi_host_client(
     })
 }
 
+/// Request envelope for Primary Host `* Chief` cross-host MCP forwarding to a paired peer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerForwardRequest {
+    pub host_id: String,
+    pub method: String,
+    pub params: Value,
+    pub request_key: String,
+}
+
+/// Resolves an explicitly paired, enabled remote `canband` peer from `<home>/config/hosts.json`.
+///
+/// Rejects `"local"`, disabled hosts, and unpaired TCP peers without a pinned `server_pubkey`
+/// or Tailscale WhoIs auth so `* Chief` can never forward calls to arbitrary unauthenticated hosts.
+pub fn resolve_paired_peer(home: &Path, host_id: &str) -> Result<SavedHost> {
+    let target = host_id.trim();
+    ensure!(
+        !target.is_empty() && target != "local",
+        "Cross-host peer forwarding requires a remote host_id"
+    );
+    let file = load_hosts_file(home);
+    let peer = file
+        .hosts
+        .into_iter()
+        .find(|h| h.id == target)
+        .with_context(|| format!("Remote peer '{target}' is not paired on this Primary Host"))?;
+    ensure!(peer.enabled, "Remote peer '{target}' is disabled");
+    match &peer.transport {
+        HostTransport::Local => {
+            bail!("Remote peer '{target}' uses local transport and cannot be forwarded as a peer");
+        }
+        HostTransport::Tcp {
+            server_pubkey,
+            tailscale_auth,
+            ..
+        } => {
+            ensure!(
+                server_pubkey
+                    .as_deref()
+                    .is_some_and(|pk| !pk.trim().is_empty())
+                    || *tailscale_auth,
+                "Remote peer '{target}' is missing pinned Noise_XX server_pubkey or Tailscale auth"
+            );
+        }
+        HostTransport::Ssh { target: ssh, .. } => {
+            ensure!(
+                !ssh.trim().is_empty(),
+                "Remote peer '{target}' has an empty SSH target"
+            );
+        }
+    }
+    Ok(peer)
+}
+
+/// Normalizes cross-host RPC parameters before forwarding to `host_id`:
+/// - strips client-side `host_id::` entity prefixes and removes `host_id`,
+/// - attaches the stable `request_key` for idempotent execution across retries.
+pub fn prepare_peer_forward_params(
+    host_id: &str,
+    method: &str,
+    mut params: Value,
+    request_key: &str,
+) -> Result<Value> {
+    let key = request_key.trim();
+    ensure!(
+        !key.is_empty(),
+        "Cross-host peer forwarding requires a non-empty stable request_key"
+    );
+    if params.is_null() {
+        params = json!({});
+    }
+    canban_types::strip_qualified_host_ids(&mut params, host_id);
+    if let Some(obj) = params.as_object_mut() {
+        obj.remove("host_id");
+        obj.insert("request_key".into(), Value::String(key.to_owned()));
+        if method == "chat.send" {
+            obj.entry("client_request_key".to_owned())
+                .or_insert_with(|| Value::String(key.to_owned()));
+        } else if method == "action.resolve" {
+            obj.entry("resolution_request_key".to_owned())
+                .or_insert_with(|| Value::String(key.to_owned()));
+        }
+    }
+    Ok(params)
+}
+
+/// Forwards a single cross-host RPC from Primary Host `* Chief` to an explicitly paired remote
+/// `canband` peer using `connector` (e.g. `Noise_XX` TCP in production or `TurmoilTcpConnector`
+/// in DST) without ever mutating or re-embedding remote entities into Primary Host's `Snapshot`.
+pub async fn forward_to_paired_peer_with_connector(
+    connector: &dyn canban_client::HostConnector,
+    peer: &SavedHost,
+    device_name: &str,
+    method: &str,
+    params: Value,
+    request_key: &str,
+) -> Result<Value> {
+    ensure!(
+        connector.supports(&peer.transport),
+        "Connector does not support transport for remote peer '{}'",
+        peer.id
+    );
+    let prepared = prepare_peer_forward_params(&peer.id, method, params, request_key)?;
+    let connected = connector
+        .connect(&peer.id, &peer.transport, device_name, None)
+        .await
+        .with_context(|| format!("Failed to connect to paired peer '{}'", peer.id))?;
+    let response = connected
+        .transport
+        .call_async(method, &prepared)
+        .await
+        .with_context(|| format!("Cross-host RPC '{method}' failed on peer '{}'", peer.id))?;
+    drop(connected);
+    Ok(response)
+}
+
+/// Production helper for Primary Host `* Chief` to forward a cross-host MCP RPC to an explicitly
+/// paired remote `canband` peer configured in `<local_home>/config/hosts.json`.
+pub async fn forward_to_paired_peer(
+    local_home: &Path,
+    request: PeerForwardRequest,
+) -> Result<Value> {
+    let peer = resolve_paired_peer(local_home, &request.host_id)?;
+    let connector = desktop_connector(local_home)?;
+    let device_name = network::hostname_string();
+    forward_to_paired_peer_with_connector(
+        connector.as_ref(),
+        &peer,
+        &device_name,
+        &request.method,
+        request.params,
+        &request.request_key,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

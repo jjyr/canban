@@ -133,6 +133,17 @@ pub enum ClientEvent {
     HerdrInstall { host_id: String, state: Value },
 }
 
+/// Outcome summary of a [`MultiHostClient::migrate_chief`] Primary Host migration.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChiefMigrationReport {
+    pub from_host: String,
+    pub to_host: String,
+    pub forced: bool,
+    pub source_exported: bool,
+    pub target_activated: bool,
+    pub source_demoted: bool,
+}
+
 struct RemoteHostSlot {
     saved: SavedHost,
     client: Option<Arc<ClientTransport>>,
@@ -487,9 +498,23 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
         m if m.starts_with("schedule.") => &["schedule_id", "schedule_run_id", "project_id"],
         m if m.starts_with("configuration.") => &["session_id", "project_id"],
         m if m.starts_with("merge_batch.") => &["batch_id", "project_id"],
+        m if m.starts_with("bot.") => &["bot_id", "scope_id", "project_id", "id"],
+        m if m.starts_with("chat.") => &[
+            "thread_id",
+            "bot_id",
+            "scope_id",
+            "project_id",
+            "card_id",
+            "id",
+        ],
+        m if m.starts_with("action.") => &["action_id", "thread_id", "bot_id", "scope_id", "id"],
         _ => &[
             "card_id",
             "project_id",
+            "bot_id",
+            "thread_id",
+            "action_id",
+            "acp_session_id",
             "schedule_id",
             "schedule_run_id",
             "run_id",
@@ -529,6 +554,16 @@ fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
         || snap.schedule_states.iter().any(|s| s.id == id)
         || snap.configuration_sessions.iter().any(|s| s.id == id)
         || snap.merge_batches.iter().any(|b| b.id == id)
+        || snap.bots.iter().any(|b| b.id == id)
+        || snap.chat_threads.iter().any(|t| t.id == id)
+        || snap.pending_actions.iter().any(|a| a.id == id)
+        || snap.acp_sessions.iter().any(|s| s.id == id)
+}
+
+fn snapshot_has_active_chief(snap: &Snapshot) -> bool {
+    snap.bots.iter().any(|b| {
+        b.enabled && canban_types::unqualified_entity_id(&b.id) == canban_types::CHIEF_BOT_ID
+    })
 }
 
 fn extract_card_id_for_mutation(params: &Value, id_gen: &dyn IdGen) -> String {
@@ -2262,12 +2297,16 @@ impl MultiHostClient {
     /// remote hosts with optimistic `canban-sync` projections, refreshing the O(1) routing table.
     pub fn merged_snapshot(&self) -> Result<Snapshot> {
         let now_ms = self.now_ms();
+        let mut connected_active_chief_hosts: Vec<String> = Vec::new();
         let mut merged = if let Some(local) = &self.local_host {
             let mut combined = local.snapshot()?;
             let local_active = count_active_agents(&combined, now_ms);
             let local_projects = combined.projects.len();
             *self.local_summary_counts.lock().unwrap() =
                 Some((local_active, local_projects, now_ms));
+            if snapshot_has_active_chief(&combined) {
+                connected_active_chief_hosts.push("local".to_owned());
+            }
             combined.register_host_entities("local");
             combined
                 .host_summaries
@@ -2293,6 +2332,9 @@ impl MultiHostClient {
                     let snap = if slot.cached.saved_at > 0
                         || !slot.cached.snapshot.projects.is_empty()
                         || !slot.cached.snapshot.cards.is_empty()
+                        || !slot.cached.snapshot.bots.is_empty()
+                        || !slot.cached.snapshot.chat_threads.is_empty()
+                        || !slot.cached.snapshot.pending_actions.is_empty()
                     {
                         let mut s = slot.cached.snapshot.clone();
                         if !ops.is_empty() {
@@ -2316,11 +2358,18 @@ impl MultiHostClient {
 
         for (snap_opt, summary) in remote_snapshots {
             if let Some(remote_snap) = snap_opt {
+                if summary.is_connected() && snapshot_has_active_chief(&remote_snap) {
+                    connected_active_chief_hosts.push(summary.id.clone());
+                }
                 merged.merge_remote_snapshot(remote_snap, summary);
             } else {
                 merged.host_summaries.insert(summary.id.clone(), summary);
             }
         }
+        // Only flag split-brain `chief_conflict` when > 1 connected host reports an active `* Chief`
+        // (an offline old Primary Host's stale cache during failover does not cause a false conflict
+        // until it actually reconnects).
+        merged.chief_conflict = connected_active_chief_hosts.len() > 1;
 
         self.acknowledged_owners.lock().unwrap().retain(|id, host| {
             if merged.entity_hosts.contains_key(id) || !merged.host_summaries.contains_key(host) {
@@ -2817,6 +2866,30 @@ impl MultiHostClient {
                     .unwrap()
                     .blocked_cards()
                     .contains("__global_env__"),
+                QueueDecision::Queue(MutationKind::ChatSend) => {
+                    let tid = params["thread_id"].as_str().unwrap_or_default();
+                    let key = format!("chat_thread:{tid}");
+                    let ob = slot.outbox.lock().unwrap();
+                    !tid.is_empty()
+                        && (ob.blocked_cards().contains(&key)
+                            || ob
+                                .ops
+                                .iter()
+                                .any(|m| m.kind == MutationKind::ChatSend && m.block_key() == key))
+                }
+                QueueDecision::Queue(MutationKind::ActionResolve) => {
+                    let aid = params["action_id"]
+                        .as_str()
+                        .or_else(|| params["id"].as_str())
+                        .unwrap_or_default();
+                    let key = format!("pending_action:{aid}");
+                    let ob = slot.outbox.lock().unwrap();
+                    !aid.is_empty()
+                        && (ob.blocked_cards().contains(&key)
+                            || ob.ops.iter().any(|m| {
+                                m.kind == MutationKind::ActionResolve && m.block_key() == key
+                            }))
+                }
                 QueueDecision::Queue(kind) if kind != MutationKind::CreateCard => {
                     let cid = extract_card_id_for_mutation(&params, self.id_gen.as_ref());
                     let ob = slot.outbox.lock().unwrap();
@@ -2894,14 +2967,26 @@ impl MultiHostClient {
                 }
             }
             QueueDecision::Queue(kind) => {
-                let request_key = params["request_key"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.id_gen.next_uuid().to_string());
+                let request_key = match kind {
+                    MutationKind::ChatSend => params["client_request_key"]
+                        .as_str()
+                        .or_else(|| params["request_key"].as_str()),
+                    MutationKind::ActionResolve => params["resolution_request_key"]
+                        .as_str()
+                        .or_else(|| params["request_key"].as_str()),
+                    _ => params["request_key"].as_str(),
+                }
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.id_gen.next_uuid().to_string());
                 if let Some(obj) = params.as_object_mut() {
                     obj.insert("request_key".into(), json!(request_key));
+                    if kind == MutationKind::ChatSend {
+                        obj.insert("client_request_key".into(), json!(request_key));
+                    } else if kind == MutationKind::ActionResolve {
+                        obj.insert("resolution_request_key".into(), json!(request_key));
+                    }
                     if matches!(kind, MutationKind::CreateCard | MutationKind::AddComment)
                         && obj
                             .get("id")
@@ -3146,6 +3231,12 @@ impl MultiHostClient {
         let card_id = match kind {
             MutationKind::SyncGlobalEnv => String::new(),
             MutationKind::CreateCard => params["id"].as_str().unwrap_or_default().to_owned(),
+            MutationKind::ChatSend => params["thread_id"].as_str().unwrap_or_default().to_owned(),
+            MutationKind::ActionResolve => params["action_id"]
+                .as_str()
+                .or_else(|| params["id"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
             _ => extract_card_id_for_mutation(&params, self.id_gen.as_ref()),
         };
         let receipt = {
@@ -3419,13 +3510,22 @@ impl MultiHostClient {
                 }
             };
             let was_conn = slot.client.is_some();
+            let had_open_actions = slot
+                .cached
+                .snapshot
+                .pending_actions
+                .iter()
+                .any(|pa| pa.status.is_open());
+            for pa in &mut slot.cached.snapshot.pending_actions {
+                pa.host_offline = true;
+            }
             slot.clear_connection(next_state);
             if wake_supervisor && was_conn {
                 slot.supervisor_notify.notify_one();
             }
-            was_conn
+            (was_conn, had_open_actions)
         };
-        if changed {
+        if changed.0 {
             self.emit_host(
                 host_id,
                 AppEvent::Changed {
@@ -3433,7 +3533,207 @@ impl MultiHostClient {
                     card_id: None,
                 },
             );
+            if changed.1 {
+                self.emit_host(
+                    host_id,
+                    AppEvent::Changed {
+                        topic: "application",
+                        card_id: None,
+                    },
+                );
+            }
         }
+    }
+
+    /// Returns the IDs of all currently connected hosts (including `"local"` when present)
+    /// that report an enabled `* Chief` bot.
+    pub fn connected_active_chief_hosts(&self) -> Vec<String> {
+        let mut hosts = Vec::new();
+        if let Some(local) = &self.local_host
+            && let Ok(snap) = local.snapshot()
+            && snapshot_has_active_chief(&snap)
+        {
+            hosts.push("local".to_owned());
+        }
+        let guard = self.hosts.read().unwrap();
+        for slot in guard.values() {
+            if slot.saved.enabled
+                && slot.connection.is_connected()
+                && snapshot_has_active_chief(&slot.cached.snapshot)
+            {
+                hosts.push(slot.saved.id.clone());
+            }
+        }
+        hosts
+    }
+
+    /// Returns `true` when more than one connected host reports an active `* Chief` bot.
+    pub fn has_chief_conflict(&self) -> bool {
+        self.connected_active_chief_hosts().len() > 1
+    }
+
+    async fn call_host_direct_async(
+        &self,
+        host_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        if host_id == "local" {
+            let local = self
+                .local_host
+                .as_ref()
+                .context("Local host is not available on this client")?;
+            return local.call(method, params);
+        }
+        let (client_opt, client_gen) = {
+            let guard = self.hosts.read().unwrap();
+            let slot = guard
+                .get(host_id)
+                .with_context(|| format!("Unknown host '{host_id}'"))?;
+            (slot.client.clone(), slot.conn_gen)
+        };
+        let client = client_opt.with_context(|| format!("Host '{host_id}' is offline"))?;
+        match client.call_async(method, &params).await {
+            Ok(val) => Ok(val),
+            Err(err) if is_auth_error(&err) => {
+                self.mark_slot_disconnected(
+                    host_id,
+                    Some(client_gen),
+                    err.to_string(),
+                    true,
+                    false,
+                );
+                Err(err)
+            }
+            Err(err) if is_connection_error(&err) => {
+                self.mark_slot_disconnected(
+                    host_id,
+                    Some(client_gen),
+                    err.to_string(),
+                    false,
+                    true,
+                );
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Orchestrates live `* Chief` migration from `from_host` to `to_host`:
+    /// 1. `chief.export` on `from_host` (skipped when `force == true` and `from_host` is offline)
+    /// 2. `chief.import` on `to_host` (activates `to_host` as Primary Host)
+    /// 3. `host.set_primary` on `from_host` with `primary_host_id = Some(to_host)` to demote it.
+    pub fn migrate_chief(
+        &self,
+        from_host: &str,
+        to_host: &str,
+        force: bool,
+    ) -> Result<ChiefMigrationReport> {
+        block_on_rt(
+            &self.runtime_handle,
+            self.migrate_chief_async(from_host, to_host, force),
+        )
+    }
+
+    /// Async version of [`Self::migrate_chief`].
+    pub async fn migrate_chief_async(
+        &self,
+        from_host: &str,
+        to_host: &str,
+        force: bool,
+    ) -> Result<ChiefMigrationReport> {
+        let from_host = from_host.trim();
+        let to_host = to_host.trim();
+        ensure!(!from_host.is_empty(), "from_host must not be empty");
+        ensure!(!to_host.is_empty(), "to_host must not be empty");
+        ensure!(
+            from_host != to_host,
+            "Source and target hosts must differ when migrating Chief"
+        );
+
+        let (exported_bundle, source_exported) = match self
+            .call_host_direct_async(
+                from_host,
+                "chief.export",
+                json!({ "cancel_active_turn": true }),
+            )
+            .await
+        {
+            Ok(bundle) => (Some(bundle), true),
+            Err(err) if force && is_connection_error(&err) => (None, false),
+            Err(err) if force && err.to_string().contains("is offline") => (None, false),
+            Err(err) => {
+                return Err(err.context(format!(
+                    "Failed to export Chief from '{from_host}' (pass force=true for offline failover)"
+                )));
+            }
+        };
+
+        let import_params = json!({
+            "bundle": exported_bundle,
+            "force": force,
+            "activate_primary": true,
+        });
+        self.call_host_direct_async(to_host, "chief.import", import_params)
+            .await
+            .with_context(|| format!("Failed to import Chief onto '{to_host}'"))?;
+
+        let source_demoted = match self
+            .call_host_direct_async(
+                from_host,
+                "host.set_primary",
+                json!({ "primary_host_id": to_host }),
+            )
+            .await
+        {
+            Ok(_) => true,
+            Err(err)
+                if force
+                    && (is_connection_error(&err) || err.to_string().contains("is offline")) =>
+            {
+                false
+            }
+            Err(err) => {
+                return Err(err.context(format!(
+                    "Target '{to_host}' activated Chief, but demoting '{from_host}' failed"
+                )));
+            }
+        };
+
+        for hid in [to_host, from_host] {
+            if hid != "local" {
+                let client_opt = {
+                    let guard = self.hosts.read().unwrap();
+                    guard.get(hid).and_then(|s| s.client.clone())
+                };
+                if let Some(client) = client_opt {
+                    let _ = self.refresh_host_now_async(hid, &client, None, None).await;
+                }
+            }
+            self.emit_host(
+                hid,
+                AppEvent::Changed {
+                    topic: "host",
+                    card_id: None,
+                },
+            );
+            self.emit_host(
+                hid,
+                AppEvent::Changed {
+                    topic: "application",
+                    card_id: None,
+                },
+            );
+        }
+
+        Ok(ChiefMigrationReport {
+            from_host: from_host.to_owned(),
+            to_host: to_host.to_owned(),
+            forced: force,
+            source_exported,
+            target_activated: true,
+            source_demoted,
+        })
     }
 
     /// Fans out `method` across `"local"` (when present) and all connected remote hosts synchronously.
@@ -4728,11 +5028,7 @@ impl MultiHostClient {
                         .map(|e| format!("{e:#}"))
                         .unwrap_or_default();
                     if let Some(pos) = outbox.ops.iter().position(|m| m.id == mutation_id) {
-                        let block_key = if outbox.ops[pos].kind == MutationKind::SyncGlobalEnv {
-                            "__global_env__".to_owned()
-                        } else {
-                            outbox.ops[pos].card_id.clone()
-                        };
+                        let block_key = outbox.ops[pos].block_key();
                         outbox.ops[pos].state = MutationState::Queued;
                         outbox.ops[pos].retry_same_params = !err_msg.contains("revision_conflict")
                             && !(outbox.ops[pos].kind == MutationKind::MoveCard

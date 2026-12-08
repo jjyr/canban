@@ -1,6 +1,8 @@
 //! Schedule timer due-evaluation, sleep-skip policy, and overlap admission.
 use canban_types::cron::parse_schedule;
-use canban_types::{ScheduleOverlap, ScheduleState, ScheduledRun, Snapshot};
+use canban_types::{
+    PendingAction, ResourceRef, ScheduleOverlap, ScheduleState, ScheduledRun, Snapshot,
+};
 
 /// Maximum delay (2 minutes) within which an on-time runtime wakeup fires the scheduled tick.
 /// Ticks older than this window (e.g. machine slept or daemon was offline) advance directly to
@@ -35,6 +37,46 @@ pub enum ScheduleAction {
     },
 }
 
+/// Overdue open `PendingAction` selected for timeout handling by the scheduler pump.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingActionTimeout {
+    pub action_id: String,
+    pub kind: String,
+    pub thread_id: String,
+    pub expires_at: u64,
+    pub resource_ref: Option<ResourceRef>,
+}
+
+/// Evaluates open `PendingAction` records against `now_ms` and returns all overdue timeouts
+/// in deterministic `(expires_at, action_id)` order.
+pub fn evaluate_pending_action_timeouts_at(
+    snapshot: &Snapshot,
+    now_ms: u64,
+) -> Vec<PendingActionTimeout> {
+    let mut overdue: Vec<PendingActionTimeout> = snapshot
+        .pending_actions
+        .iter()
+        .filter_map(|action| {
+            if !action.status.is_open() {
+                return None;
+            }
+            let expires_at = action.expires_at?;
+            if expires_at > now_ms {
+                return None;
+            }
+            Some(PendingActionTimeout {
+                action_id: action.id.clone(),
+                kind: action.kind.clone(),
+                thread_id: action.thread_id.clone(),
+                expires_at,
+                resource_ref: action.resource_ref.clone(),
+            })
+        })
+        .collect();
+    overdue.sort_by(|a, b| (a.expires_at, &a.action_id).cmp(&(b.expires_at, &b.action_id)));
+    overdue
+}
+
 /// True when `schedule` currently has an in-flight execution (either a Cardless `ScheduledRun`
 /// or an active Card `WorkflowRun` started by this schedule).
 pub fn schedule_has_active_run(snapshot: &Snapshot, schedule_id: &str) -> bool {
@@ -43,7 +85,7 @@ pub fn schedule_has_active_run(snapshot: &Snapshot, schedule_id: &str) -> bool {
         .iter()
         .filter(|r| r.schedule_id == schedule_id)
     {
-        if !run.creates_card && run.active() {
+        if !run.creates_card && (run.active() || run.state == "waiting_bot_ask") {
             return true;
         }
         if run.creates_card
@@ -159,6 +201,27 @@ pub fn next_schedule_deadline(states: &[ScheduleState]) -> Option<u64> {
             }
         })
         .min()
+}
+
+/// Earliest `expires_at` among open `PendingAction` records.
+pub fn next_pending_action_deadline(actions: &[PendingAction]) -> Option<u64> {
+    actions
+        .iter()
+        .filter(|a| a.status.is_open())
+        .filter_map(|a| a.expires_at)
+        .min()
+}
+
+/// Earliest wakeup deadline across enabled schedules and open `PendingAction` expirations.
+pub fn next_timer_deadline(snapshot: &Snapshot) -> Option<u64> {
+    match (
+        next_schedule_deadline(&snapshot.schedule_states),
+        next_pending_action_deadline(&snapshot.pending_actions),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
 }
 
 /// Next queued Cardless `ScheduledRun` eligible for execution or Agent slot admission.

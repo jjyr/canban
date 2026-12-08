@@ -152,6 +152,11 @@ pub fn active_count(snapshot: &canban_types::Snapshot) -> usize {
 
 /// Pure clock-injected variant of [`active_count`].
 pub fn active_count_at(snapshot: &canban_types::Snapshot, at: u64) -> usize {
+    let active_acp = snapshot
+        .acp_sessions
+        .iter()
+        .filter(|s| s.state.is_active())
+        .count();
     let bound = snapshot
         .terminals
         .iter()
@@ -167,7 +172,8 @@ pub fn active_count_at(snapshot: &canban_types::Snapshot, at: u64) -> usize {
                 || (a.terminal.is_none() && matches!(a.state.as_str(), "starting" | "unknown"))
         })
         .count();
-    bound
+    active_acp
+        + bound
         + snapshot
             .configuration_sessions
             .iter()

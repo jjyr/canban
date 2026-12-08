@@ -140,6 +140,43 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
                 card.human_gate = None;
             }
         }
+        MutationKind::ChatSend => {
+            let thread_id = op
+                .params
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(op.card_id.as_str());
+            if let Some(thread) = snapshot.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+                thread.last_message_at = thread.last_message_at.max(op.created_at);
+            }
+        }
+        MutationKind::ActionResolve => {
+            if matches!(op.state, MutationState::Queued | MutationState::InFlight) {
+                let action_id = op
+                    .params
+                    .get("action_id")
+                    .or_else(|| op.params.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(op.card_id.as_str());
+                let req_key = op
+                    .params
+                    .get("resolution_request_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(op.id.as_str());
+                if let Some(pa) = snapshot
+                    .pending_actions
+                    .iter_mut()
+                    .find(|pa| pa.id == action_id && pa.status.is_open())
+                {
+                    pa.status = canban_types::PendingActionStatus::Resolved;
+                    pa.resolved_at = Some(op.created_at);
+                    pa.resolution_request_key = Some(req_key.to_owned());
+                }
+            }
+        }
         MutationKind::AddComment | MutationKind::SyncGlobalEnv => {}
     }
 }
@@ -148,7 +185,11 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
 pub fn compute_pending_sync(ops: &[Mutation]) -> BTreeMap<String, SyncMark> {
     let mut marks = BTreeMap::new();
     for op in ops {
-        if op.kind == MutationKind::SyncGlobalEnv || op.card_id.is_empty() {
+        if matches!(
+            op.kind,
+            MutationKind::SyncGlobalEnv | MutationKind::ChatSend | MutationKind::ActionResolve
+        ) || op.card_id.is_empty()
+        {
             continue;
         }
         let next = match op.state {
@@ -197,6 +238,53 @@ pub fn synthetic_receipt(
         apply_one(&mut snap, host_id, op);
     }
     let card_opt = snap.cards.iter().find(|c| c.id == op.card_id);
+    if op.kind == MutationKind::ChatSend {
+        let thread_id = op
+            .params
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(op.card_id.as_str());
+        let client_request_key = op
+            .params
+            .get("client_request_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(op.id.as_str());
+        return Ok(json!({
+            "thread_id": thread_id,
+            "client_request_key": client_request_key,
+            "request_key": op.id,
+            "status": "queued",
+            "created_at": op.created_at,
+            "accepted": true,
+            "offline_queued": true,
+        }));
+    }
+    if op.kind == MutationKind::ActionResolve {
+        let action_id = op
+            .params
+            .get("action_id")
+            .or_else(|| op.params.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(op.card_id.as_str());
+        let resolution_request_key = op
+            .params
+            .get("resolution_request_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(op.id.as_str());
+        return Ok(json!({
+            "action_id": action_id,
+            "resolution_request_key": resolution_request_key,
+            "request_key": op.id,
+            "status": "queued",
+            "created_at": op.created_at,
+            "accepted": true,
+            "offline_queued": true,
+        }));
+    }
     if op.kind == MutationKind::AddComment {
         let project_id = card_opt
             .map(|c| c.project_id.clone())

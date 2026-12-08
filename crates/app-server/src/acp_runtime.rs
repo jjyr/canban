@@ -1,0 +1,1331 @@
+//! ACP session runtime manager for Bots and structured agent threads.
+//!
+//! Decouples session orchestration from OS process spawning via [`canban_acp::AgentTransport`]
+//! so production (`AcpProcessTransport` backed by `canban-exec`) and DST (`SimAcpTransport`
+//! over `tokio::io::duplex`) exercise the exact same lifecycle, delta persistence, permission
+//! gating, cancellation, and startup crash reconciliation logic.
+
+use super::*;
+use canban_acp::{
+    AcpBackendKind, AcpContentBlock, AcpEvent, AcpInitializeParams, AcpLaunchConfig,
+    AcpPermissionOption, AcpPermissionRequest, AcpPermissionResponse, AcpSessionCancelParams,
+    AcpSessionPromptParams, AcpStopReason, AgentTransport, McpBridgeConfig, PermissionResponder,
+    StructuredSession,
+};
+use canban_bots::{
+    AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, ChatContentPart,
+    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ContextCompactionBuilder,
+    DiffFileStat, PendingAction, PendingActionStatus, PlanStep, ResourceRef, SourceTrust,
+};
+use canban_mcp::{McpActorKind, McpResourceRef, McpSourceTrust, McpTokenClaims};
+use std::collections::BTreeMap;
+
+/// Default TTL (2 hours) for short-lived per-session MCP bearer tokens.
+const DEFAULT_MCP_TOKEN_TTL_MS: i64 = 2 * 60 * 60 * 1000;
+
+/// Summary of startup crash reconciliation performed on ACP/Chat/Action state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReconcileReport {
+    pub interrupted_messages: usize,
+    pub interrupted_sessions: usize,
+    pub superseded_permissions: usize,
+}
+
+/// Parameters describing an ACP prompt turn to execute on a `ChatThread`.
+#[derive(Clone, Debug)]
+pub struct AcpTurnRequest {
+    pub thread_id: String,
+    pub prompt_text: String,
+    pub bot_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub cwd: Option<String>,
+    pub source_trust: SourceTrust,
+    pub force_new_context: bool,
+    pub extra_system_prompt: Option<String>,
+}
+
+struct LiveAcpSession {
+    acp_session_id: String,
+    provider_session_id: String,
+    backend_kind: AcpBackendKind,
+    profile_id: String,
+    cwd: String,
+    generation: u64,
+    source_trust: SourceTrust,
+    session: Arc<dyn StructuredSession>,
+    active_turn: bool,
+}
+
+struct PendingPermissionEntry {
+    acp_session_id: String,
+    thread_id: String,
+    responder: Arc<PermissionResponder>,
+    options: Vec<AcpPermissionOption>,
+}
+
+/// Per-`AppServer` ACP runtime state (zero process-global mutable statics).
+pub struct AcpRuntime {
+    transport: RwLock<Arc<dyn AgentTransport>>,
+    live_sessions: Mutex<BTreeMap<String, LiveAcpSession>>,
+    pending_permissions: Mutex<BTreeMap<String, Arc<PendingPermissionEntry>>>,
+}
+
+impl AcpRuntime {
+    pub fn new(transport: Arc<dyn AgentTransport>) -> Self {
+        Self {
+            transport: RwLock::new(transport),
+            live_sessions: Mutex::new(BTreeMap::new()),
+            pending_permissions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn transport(&self) -> Arc<dyn AgentTransport> {
+        self.transport.read().unwrap().clone()
+    }
+
+    pub fn set_transport(&self, transport: Arc<dyn AgentTransport>) {
+        *self.transport.write().unwrap() = transport;
+    }
+
+    pub fn has_live_session(&self, thread_id: &str) -> bool {
+        self.live_sessions.lock().unwrap().contains_key(thread_id)
+    }
+
+    pub fn has_pending_permission(&self, action_id: &str) -> bool {
+        self.pending_permissions
+            .lock()
+            .unwrap()
+            .contains_key(action_id)
+    }
+
+    pub fn clear_in_memory(&self) {
+        self.live_sessions.lock().unwrap().clear();
+        self.pending_permissions.lock().unwrap().clear();
+    }
+}
+
+/// Pure SQLite startup crash reconciliation helper invoked during `AppServer::open_with_env`
+/// and [`AppServer::reconcile_startup_state`].
+pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileReport> {
+    let interrupted_messages = db.mark_streaming_messages_interrupted(now_ms)?;
+    let interrupted_sessions = db.mark_active_acp_sessions_interrupted(now_ms)?;
+    let superseded_permissions = db.supersede_orphaned_permission_actions(now_ms)?;
+    Ok(ReconcileReport {
+        interrupted_messages,
+        interrupted_sessions,
+        superseded_permissions,
+    })
+}
+
+fn map_profile_backend(kind: canban_profiles::AcpBackendKind) -> AcpBackendKind {
+    match kind {
+        canban_profiles::AcpBackendKind::Agy => AcpBackendKind::Agy,
+        canban_profiles::AcpBackendKind::Codex => AcpBackendKind::Codex,
+        canban_profiles::AcpBackendKind::Pi => AcpBackendKind::Pi,
+    }
+}
+
+fn map_source_trust_to_mcp(trust: SourceTrust) -> McpSourceTrust {
+    match trust {
+        SourceTrust::TrustedOwner => McpSourceTrust::TrustedOwner,
+        SourceTrust::UntrustedExternal => McpSourceTrust::UntrustedExternal,
+    }
+}
+
+fn map_resource_ref_to_mcp(r: &ResourceRef) -> McpResourceRef {
+    McpResourceRef {
+        kind: r.kind.clone(),
+        id: r.id.clone(),
+        scope_id: r.scope_id.clone(),
+    }
+}
+
+/// Apply an incoming ACP `session/update` JSON payload onto `parts`, returning `true` if modified.
+pub(crate) fn apply_session_update_to_parts(
+    parts: &mut Vec<ChatContentPart>,
+    update: &Value,
+) -> bool {
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("session_update"))
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match kind {
+        "agent_message_chunk" | "text_delta" | "text" => {
+            let chunk = update
+                .get("content")
+                .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
+                .or_else(|| update.get("text").and_then(Value::as_str))
+                .unwrap_or("");
+            if chunk.is_empty() {
+                return false;
+            }
+            if let Some(ChatContentPart::Text { text }) = parts.last_mut() {
+                text.push_str(chunk);
+            } else {
+                parts.push(ChatContentPart::Text {
+                    text: chunk.to_owned(),
+                });
+            }
+            true
+        }
+        "agent_thought_chunk" | "thinking_delta" | "thinking" => {
+            let chunk = update
+                .get("content")
+                .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
+                .or_else(|| update.get("text").and_then(Value::as_str))
+                .unwrap_or("");
+            if chunk.is_empty() {
+                return false;
+            }
+            if let Some(ChatContentPart::Thinking { text }) = parts.last_mut() {
+                text.push_str(chunk);
+            } else {
+                parts.push(ChatContentPart::Thinking {
+                    text: chunk.to_owned(),
+                });
+            }
+            true
+        }
+        "plan" => {
+            let entries = update
+                .get("entries")
+                .or_else(|| update.get("steps"))
+                .and_then(Value::as_array);
+            let Some(entries) = entries else {
+                return false;
+            };
+            let steps: Vec<PlanStep> = entries
+                .iter()
+                .filter_map(|e| {
+                    let label = e
+                        .get("content")
+                        .or_else(|| e.get("label"))
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    let status = e
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .to_owned();
+                    Some(PlanStep { label, status })
+                })
+                .collect();
+            if let Some(ChatContentPart::Plan { steps: existing }) = parts
+                .iter_mut()
+                .rev()
+                .find(|p| matches!(p, ChatContentPart::Plan { .. }))
+            {
+                *existing = steps;
+            } else {
+                parts.push(ChatContentPart::Plan { steps });
+            }
+            true
+        }
+        "tool_call" | "tool_call_update" => {
+            let call_id = update
+                .get("toolCallId")
+                .or_else(|| update.get("tool_call_id"))
+                .or_else(|| update.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool-call")
+                .to_owned();
+            let name = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_owned();
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running")
+                .to_owned();
+            let arguments = update
+                .get("rawInput")
+                .or_else(|| update.get("arguments"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let output = update
+                .get("rawOutput")
+                .or_else(|| update.get("output"))
+                .cloned();
+            let error = update
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            if let Some(ChatContentPart::ToolCall {
+                name: existing_name,
+                arguments: existing_args,
+                status: existing_status,
+                output: existing_out,
+                error: existing_err,
+                ..
+            }) = parts
+                .iter_mut()
+                .find(|p| matches!(p, ChatContentPart::ToolCall { id, .. } if id == &call_id))
+            {
+                if name != "tool" {
+                    *existing_name = name;
+                }
+                if !arguments.is_null() {
+                    *existing_args = arguments;
+                }
+                *existing_status = status;
+                if output.is_some() {
+                    *existing_out = output;
+                }
+                if error.is_some() {
+                    *existing_err = error;
+                }
+            } else {
+                parts.push(ChatContentPart::ToolCall {
+                    id: call_id,
+                    name,
+                    arguments,
+                    status,
+                    output,
+                    error,
+                });
+            }
+            true
+        }
+        "diff_summary" => {
+            let summary = update
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let files_changed = update
+                .get("files_changed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let insertions = update
+                .get("insertions")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let deletions = update.get("deletions").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let files: Vec<DiffFileStat> = update
+                .get("files")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            parts.push(ChatContentPart::DiffSummary {
+                summary,
+                files_changed,
+                insertions,
+                deletions,
+                files,
+            });
+            true
+        }
+        _ => {
+            // Best-effort fallback for plain text updates without an explicit `sessionUpdate` tag.
+            if let Some(text_chunk) = update.get("text").and_then(Value::as_str)
+                && !text_chunk.is_empty()
+            {
+                if let Some(ChatContentPart::Text { text }) = parts.last_mut() {
+                    text.push_str(text_chunk);
+                } else {
+                    parts.push(ChatContentPart::Text {
+                        text: text_chunk.to_owned(),
+                    });
+                }
+                return true;
+            }
+            false
+        }
+    }
+}
+
+impl AppServer {
+    /// Reconciles crashed/in-flight ACP sessions, streaming chat messages, and orphaned
+    /// permission actions on startup.
+    pub fn reconcile_startup_state(&self) -> Result<ReconcileReport> {
+        self.acp_runtime.clear_in_memory();
+        let now_ms = self.now_ms();
+        let report = self
+            .store
+            .lock()
+            .unwrap()
+            .write_topic("chat", |db| reconcile_startup_db(db, now_ms))?;
+        Ok(report)
+    }
+
+    /// Swaps the ACP [`AgentTransport`] seam (used by DST to inject `SimAcpTransport`).
+    pub fn set_acp_transport(&self, transport: Arc<dyn AgentTransport>) {
+        self.acp_runtime.set_transport(transport);
+    }
+
+    /// Resolves the ACP backend and launch configuration for a profile + cwd + optional MCP bridge.
+    fn build_acp_launch_config(
+        &self,
+        profile: &Profile,
+        cwd: &str,
+        mcp_bridge: McpBridgeConfig,
+        compacted_context: Option<String>,
+    ) -> (AcpBackendKind, AcpLaunchConfig) {
+        let backend = canban_profiles::acp_backend_for_profile(profile)
+            .map(map_profile_backend)
+            .unwrap_or(AcpBackendKind::Agy);
+        let mut launch = AcpLaunchConfig::new(backend, PathBuf::from(cwd));
+        launch.mcp_bridge = Some(mcp_bridge);
+        launch.system_prompt_append = compacted_context;
+        if let Some(acp_cfg) = canban_profiles::resolve_acp_profile_config(profile)
+            && !acp_cfg.binary.trim().is_empty()
+            && acp_cfg.binary != backend.default_program()
+        {
+            launch.program_override = Some(acp_cfg.binary);
+        }
+        (backend, launch)
+    }
+
+    /// Resolves the workspace directory for a thread (project directory if scoped, else `self.home`).
+    fn resolve_thread_cwd(
+        &self,
+        db: Db<'_>,
+        thread: &ChatThread,
+        explicit: Option<&str>,
+    ) -> String {
+        if let Some(cwd) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return cwd.to_owned();
+        }
+        if let Some(scope_id) = thread.scope_id.as_deref()
+            && let Ok(project) = db.get::<Project>(scope_id)
+            && !project.directory.trim().is_empty()
+        {
+            return project.directory;
+        }
+        self.home.to_string_lossy().into_owned()
+    }
+
+    /// Spawns or drives an ACP prompt turn asynchronously on the server's Tokio runtime.
+    ///
+    /// Returns the created streaming assistant `ChatMessage` ID immediately after persisting
+    /// the initial `streaming` row so callers can correlate deltas.
+    pub fn spawn_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<Option<String>> {
+        let handle = self.runtime_handle.lock().unwrap().clone();
+        let Some(handle) = handle else {
+            return Ok(None);
+        };
+        let (
+            assistant_msg_id,
+            acp_session_id,
+            backend_kind,
+            profile_id,
+            cwd,
+            bot_opt,
+            thread,
+            prev_session,
+            compacted_ctx,
+        ) = self.prepare_acp_turn(&req)?;
+        let server = Arc::clone(self);
+        let msg_id_for_task = assistant_msg_id.clone();
+        handle.spawn(async move {
+            if let Err(err) = server
+                .drive_acp_turn(
+                    req,
+                    msg_id_for_task.clone(),
+                    acp_session_id.clone(),
+                    backend_kind,
+                    profile_id,
+                    cwd,
+                    bot_opt,
+                    thread,
+                    prev_session,
+                    compacted_ctx,
+                )
+                .await
+            {
+                server.mark_acp_turn_failed(&msg_id_for_task, &acp_session_id, &err.to_string());
+            }
+        });
+        Ok(Some(assistant_msg_id))
+    }
+
+    /// Runs an ACP prompt turn to completion directly on the caller's async task (useful in DST
+    /// and deterministic in-process verification).
+    pub async fn run_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<ChatMessage> {
+        let (
+            assistant_msg_id,
+            acp_session_id,
+            backend_kind,
+            profile_id,
+            cwd,
+            bot_opt,
+            thread,
+            prev_session,
+            compacted_ctx,
+        ) = self.prepare_acp_turn(&req)?;
+        if let Err(err) = self
+            .drive_acp_turn(
+                req,
+                assistant_msg_id.clone(),
+                acp_session_id.clone(),
+                backend_kind,
+                profile_id,
+                cwd,
+                bot_opt,
+                thread,
+                prev_session,
+                compacted_ctx,
+            )
+            .await
+        {
+            self.mark_acp_turn_failed(&assistant_msg_id, &acp_session_id, &err.to_string());
+            return Err(err);
+        }
+        let store = self.store.lock().unwrap();
+        store
+            .db()
+            .get_chat_message(&assistant_msg_id)?
+            .context("assistant chat message missing after ACP turn")
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_acp_turn(
+        &self,
+        req: &AcpTurnRequest,
+    ) -> Result<(
+        String,
+        String,
+        AcpBackendKind,
+        String,
+        String,
+        Option<Bot>,
+        ChatThread,
+        Option<AcpSessionRecord>,
+        String,
+    )> {
+        let config = self.config();
+        let now_ms = self.now_ms();
+        let mut store = self.store.lock().unwrap();
+        store.write_topic("chat", |db| {
+            let thread = db
+                .get_chat_thread(&req.thread_id)?
+                .with_context(|| format!("Chat thread not found: {}", req.thread_id))?;
+            let bot_id = req.bot_id.as_deref().or(thread.bot_id.as_deref());
+            let bot_opt = match bot_id {
+                Some(bid) => db.get_bot(bid)?,
+                None => None,
+            };
+            let resolved_profile_id = req
+                .profile_id
+                .clone()
+                .or_else(|| bot_opt.as_ref().map(|b| b.profile_id.clone()))
+                .unwrap_or_else(|| config.default_agent.clone());
+            let profile = config
+                .profiles
+                .iter()
+                .find(|p| p.id == resolved_profile_id)
+                .or_else(|| {
+                    config
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == config.default_agent)
+                })
+                .or_else(|| config.profiles.first())
+                .cloned()
+                .with_context(|| format!("Profile not found: {resolved_profile_id}"))?;
+            let backend_kind = canban_profiles::acp_backend_for_profile(&profile)
+                .map(map_profile_backend)
+                .unwrap_or(AcpBackendKind::Agy);
+            let cwd = self.resolve_thread_cwd(db, &thread, req.cwd.as_deref());
+            let prev_session = db.latest_acp_session_for_thread(&thread.id)?;
+
+            let role_instruction = bot_opt
+                .as_ref()
+                .map(|b| b.role_instruction.clone())
+                .unwrap_or_default();
+            let memory = match bot_opt.as_ref() {
+                Some(b) => db.get_bot_memory(&b.id)?,
+                None => None,
+            };
+            let recent_messages = db.list_recent_chat_messages(&thread.id, 20)?;
+            let mut compacted = ContextCompactionBuilder::new(role_instruction)
+                .with_memory(memory)
+                .with_recent_messages(recent_messages)
+                .build();
+            if let Some(extra) = req.extra_system_prompt.as_deref().map(str::trim)
+                && !extra.is_empty()
+            {
+                if !compacted.is_empty() {
+                    compacted.push_str("\n\n");
+                }
+                compacted.push_str(extra);
+            }
+
+            let generation = if req.force_new_context {
+                prev_session
+                    .as_ref()
+                    .map_or(1, |s| s.generation.saturating_add(1))
+            } else {
+                prev_session.as_ref().map_or(1, |s| s.generation)
+            };
+
+            let acp_session_id = if !req.force_new_context
+                && let Some(prev) = prev_session.as_ref()
+                && prev.profile_id == profile.id
+                && prev.cwd == cwd
+            {
+                prev.id.clone()
+            } else {
+                format!("acp-{}", self.next_id())
+            };
+
+            let session_rec = AcpSessionRecord {
+                id: acp_session_id.clone(),
+                thread_id: thread.id.clone(),
+                profile_id: profile.id.clone(),
+                backend_kind: backend_kind.as_str().to_owned(),
+                provider_session_id: if req.force_new_context {
+                    None
+                } else {
+                    prev_session
+                        .as_ref()
+                        .and_then(|s| s.provider_session_id.clone())
+                },
+                cwd: cwd.clone(),
+                state: AcpSessionState::Starting,
+                owner: thread.owner.clone(),
+                generation,
+                last_error: None,
+                created_at: prev_session
+                    .as_ref()
+                    .filter(|p| p.id == acp_session_id)
+                    .map_or(now_ms, |p| p.created_at),
+                updated_at: now_ms,
+            };
+            db.save_acp_session(&session_rec)?;
+
+            let sender_kind = if bot_opt.is_some() {
+                ChatSenderKind::Bot
+            } else {
+                ChatSenderKind::Agent
+            };
+            let sender_id = bot_opt
+                .as_ref()
+                .map(|b| b.id.clone())
+                .unwrap_or_else(|| profile.id.clone());
+            let assistant_msg = ChatMessage {
+                id: format!("msg-{}", self.next_id()),
+                thread_id: thread.id.clone(),
+                sequence: 0,
+                client_request_key: None,
+                sender_kind,
+                sender_id,
+                profile_id: Some(profile.id.clone()),
+                parts: Vec::new(),
+                status: ChatMessageStatus::Streaming,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            let (inserted, _) = db.append_chat_message(&assistant_msg)?;
+            Ok((
+                inserted.id,
+                acp_session_id,
+                backend_kind,
+                profile.id,
+                cwd,
+                bot_opt,
+                thread,
+                prev_session,
+                compacted,
+            ))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_acp_turn(
+        self: &Arc<Self>,
+        req: AcpTurnRequest,
+        assistant_msg_id: String,
+        acp_session_id: String,
+        backend_kind: AcpBackendKind,
+        profile_id: String,
+        cwd: String,
+        bot_opt: Option<Bot>,
+        thread: ChatThread,
+        prev_session: Option<AcpSessionRecord>,
+        compacted_ctx: String,
+    ) -> Result<()> {
+        self.check_failpoint("acp.turn.before_connect")?;
+
+        let now_ms = self.now_ms();
+        let enabled_toolsets = bot_opt
+            .as_ref()
+            .map(|b| b.enabled_toolsets.clone())
+            .unwrap_or_else(|| {
+                canban_bots::DEFAULT_PROJECT_TOOLSETS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            });
+        let actor_kind = match &thread.owner {
+            canban_bots::ThreadOwner::Bot { .. } => McpActorKind::Bot,
+            canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => McpActorKind::CardAgent,
+            canban_bots::ThreadOwner::Resource(_) => McpActorKind::WorkflowAgent,
+        };
+        let resource_ref = match &thread.owner {
+            canban_bots::ThreadOwner::Bot { .. } => None,
+            canban_bots::ThreadOwner::Resource(r) => Some(map_resource_ref_to_mcp(r)),
+        };
+        let claims = McpTokenClaims {
+            actor_kind,
+            bot_id: bot_opt.as_ref().map(|b| b.id.clone()),
+            scope_id: thread.scope_id.clone(),
+            resource_ref,
+            source_trust: map_source_trust_to_mcp(req.source_trust),
+            enabled_toolsets,
+            issued_at: now_ms as i64,
+            expires_at: (now_ms as i64).saturating_add(DEFAULT_MCP_TOKEN_TTL_MS),
+        };
+        let raw_token = self.mcp_registry.issue_token(&acp_session_id, claims)?;
+        let mcp_bridge = McpBridgeConfig::new(
+            self.cli.to_string_lossy().into_owned(),
+            raw_token,
+            self.mcp_endpoint().to_string_lossy().into_owned(),
+        );
+
+        let config = self.config();
+        let profile = config
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .or_else(|| config.profiles.first())
+            .cloned()
+            .with_context(|| format!("Profile not found: {profile_id}"))?;
+        let (_, launch_cfg) = self.build_acp_launch_config(
+            &profile,
+            &cwd,
+            mcp_bridge,
+            (!compacted_ctx.is_empty()).then_some(compacted_ctx.clone()),
+        );
+
+        // 1. Warm reuse -> 2. session/load -> 3. fallback session/new
+        let warm_reused = if !req.force_new_context {
+            let mut live = self.acp_runtime.live_sessions.lock().unwrap();
+            if let Some(existing) = live.get_mut(&thread.id)
+                && existing.backend_kind == backend_kind
+                && existing.profile_id == profile_id
+                && existing.cwd == cwd
+                && !existing.active_turn
+            {
+                existing.active_turn = true;
+                existing.source_trust = req.source_trust;
+                Some((
+                    existing.session.clone(),
+                    existing.provider_session_id.clone(),
+                    existing.acp_session_id.clone(),
+                    existing.generation,
+                ))
+            } else {
+                None
+            }
+        } else {
+            // Drop any stale warm session on explicit New Context.
+            let removed = self
+                .acp_runtime
+                .live_sessions
+                .lock()
+                .unwrap()
+                .remove(&thread.id);
+            if let Some(old) = removed {
+                self.mcp_registry.revoke_session(&old.acp_session_id);
+            }
+            None
+        };
+
+        let (session, provider_session_id, started_fresh) =
+            if let Some((sess, provider_id, _existing_id, _gen)) = warm_reused {
+                (sess, provider_id, false)
+            } else {
+                let transport = self.acp_runtime.transport();
+                let sess = transport.connect(&launch_cfg).await?;
+                let _init = sess.initialize(AcpInitializeParams::default()).await?;
+
+                let prior_provider_id = if req.force_new_context {
+                    None
+                } else {
+                    prev_session
+                        .as_ref()
+                        .and_then(|s| s.provider_session_id.clone())
+                };
+
+                let (provider_id, fresh) = if let Some(prev_pid) = prior_provider_id {
+                    match sess
+                        .session_load(launch_cfg.session_load_params(&prev_pid))
+                        .await
+                    {
+                        Ok(loaded) => {
+                            let resolved = if loaded.session_id.trim().is_empty() {
+                                prev_pid
+                            } else {
+                                loaded.session_id
+                            };
+                            (resolved, false)
+                        }
+                        Err(_) => {
+                            let created = sess.session_new(launch_cfg.session_new_params()).await?;
+                            (created.session_id, true)
+                        }
+                    }
+                } else {
+                    let created = sess.session_new(launch_cfg.session_new_params()).await?;
+                    (created.session_id, true)
+                };
+
+                let generation = if req.force_new_context {
+                    prev_session
+                        .as_ref()
+                        .map_or(1, |s| s.generation.saturating_add(1))
+                } else {
+                    prev_session.as_ref().map_or(1, |s| s.generation)
+                };
+
+                self.acp_runtime.live_sessions.lock().unwrap().insert(
+                    thread.id.clone(),
+                    LiveAcpSession {
+                        acp_session_id: acp_session_id.clone(),
+                        provider_session_id: provider_id.clone(),
+                        backend_kind,
+                        profile_id: profile_id.clone(),
+                        cwd: cwd.clone(),
+                        generation,
+                        source_trust: req.source_trust,
+                        session: Arc::clone(&sess),
+                        active_turn: true,
+                    },
+                );
+                (sess, provider_id, fresh)
+            };
+
+        // Update persisted ACP session row to Running with provider_session_id.
+        self.update_acp_session_state(
+            &acp_session_id,
+            AcpSessionState::Running,
+            Some(provider_session_id.clone()),
+            None,
+        )?;
+
+        // Build prompt content blocks. For non-Agy backends on a fresh session, inject
+        // compacted context as a leading system preamble block.
+        let mut prompt_blocks = Vec::new();
+        if started_fresh && !backend_kind.supports_system_prompt_meta() && !compacted_ctx.is_empty()
+        {
+            prompt_blocks.push(AcpContentBlock::text(format!(
+                "[System Context]\n{compacted_ctx}"
+            )));
+        }
+        prompt_blocks.push(AcpContentBlock::text(req.prompt_text.clone()));
+
+        let prompt_params = AcpSessionPromptParams {
+            session_id: provider_session_id.clone(),
+            prompt: prompt_blocks,
+            meta: None,
+        };
+
+        // Drive `session_prompt` concurrently with consuming `session.next_event()`.
+        let mut prompt_fut = session.session_prompt(prompt_params);
+        let final_res: Result<canban_acp::AcpSessionPromptResult> = loop {
+            tokio::select! {
+                biased;
+                res = &mut prompt_fut => {
+                    break res;
+                }
+                ev = session.next_event() => {
+                    match ev {
+                        Some(AcpEvent::SessionUpdate(update)) => {
+                            self.handle_acp_session_update(&assistant_msg_id, &thread.id, &update.update);
+                        }
+                        Some(AcpEvent::PermissionRequest(perm_req)) => {
+                            self.handle_acp_permission_request(
+                                &acp_session_id,
+                                &thread,
+                                &assistant_msg_id,
+                                bot_opt.as_ref().map(|b| b.id.as_str()),
+                                req.source_trust,
+                                perm_req,
+                            );
+                        }
+                        Some(AcpEvent::ProtocolError { message, .. }) => {
+                            self.append_system_note_to_message(&assistant_msg_id, &thread.id, &message);
+                        }
+                        Some(AcpEvent::Closed { reason }) => {
+                            let err_msg = reason.unwrap_or_else(|| "ACP session closed mid-turn".to_owned());
+                            break Err(anyhow::anyhow!(err_msg));
+                        }
+                        Some(AcpEvent::Notification { .. }) => {}
+                        None => {
+                            break Err(anyhow::anyhow!("ACP event stream closed mid-turn"));
+                        }
+                    }
+                }
+            }
+        };
+
+        // Release active_turn flag on the warm session (or remove on error/cancel).
+        match final_res {
+            Ok(prompt_res) => {
+                let stop = prompt_res.parsed_stop_reason();
+                let (msg_status, sess_state) = match stop {
+                    AcpStopReason::Cancelled => {
+                        (ChatMessageStatus::Interrupted, AcpSessionState::Interrupted)
+                    }
+                    _ => (ChatMessageStatus::Completed, AcpSessionState::Idle),
+                };
+                self.finalize_acp_turn(
+                    &assistant_msg_id,
+                    &thread.id,
+                    &acp_session_id,
+                    msg_status,
+                    sess_state,
+                    None,
+                );
+                if let Some(live) = self
+                    .acp_runtime
+                    .live_sessions
+                    .lock()
+                    .unwrap()
+                    .get_mut(&thread.id)
+                {
+                    live.active_turn = false;
+                }
+                if sess_state == AcpSessionState::Interrupted {
+                    self.mcp_registry.revoke_session(&acp_session_id);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.acp_runtime
+                    .live_sessions
+                    .lock()
+                    .unwrap()
+                    .remove(&thread.id);
+                self.mcp_registry.revoke_session(&acp_session_id);
+                Err(err)
+            }
+        }
+    }
+
+    fn handle_acp_session_update(&self, msg_id: &str, thread_id: &str, update: &Value) {
+        let now_ms = self.now_ms();
+        let updated_msg = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_topic("chat", |db| {
+                    let Some(mut msg) = db.get_chat_message(msg_id)? else {
+                        return Ok(None);
+                    };
+                    if apply_session_update_to_parts(&mut msg.parts, update) {
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        Ok(Some(msg))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .ok()
+                .flatten()
+        };
+        if let Some(msg) = updated_msg {
+            self.emit_chat_delta(thread_id, &msg);
+        }
+    }
+
+    fn handle_acp_permission_request(
+        &self,
+        acp_session_id: &str,
+        thread: &ChatThread,
+        msg_id: &str,
+        bot_id: Option<&str>,
+        source_trust: SourceTrust,
+        perm_req: AcpPermissionRequest,
+    ) {
+        let now_ms = self.now_ms();
+        let action_id = format!("act-{}", self.next_id());
+        let title = perm_req
+            .params
+            .tool_call
+            .get("title")
+            .or_else(|| perm_req.params.tool_call.get("name"))
+            .and_then(Value::as_str)
+            .map(|s| format!("Permission required: {s}"))
+            .unwrap_or_else(|| "Permission required".to_owned());
+
+        let options_card: Vec<ActionCardOption> = perm_req
+            .params
+            .options
+            .iter()
+            .map(|o| ActionCardOption {
+                id: o.option_id.clone(),
+                label: o.name.clone(),
+                style: (!o.kind.is_empty()).then(|| o.kind.clone()),
+            })
+            .collect();
+
+        let resource_ref = match &thread.owner {
+            canban_bots::ThreadOwner::Bot { .. } => None,
+            canban_bots::ThreadOwner::Resource(r) => Some(r.clone()),
+        };
+
+        let payload = json!({
+            "acp_request_id": perm_req.id,
+            "session_id": perm_req.params.session_id,
+            "tool_call": perm_req.params.tool_call,
+            "options": perm_req.params.options,
+        });
+
+        let pending = PendingAction {
+            id: action_id.clone(),
+            host_id: "local".to_owned(),
+            kind: "permission".to_owned(),
+            status: PendingActionStatus::Open,
+            thread_id: thread.id.clone(),
+            message_id: Some(msg_id.to_owned()),
+            bot_id: bot_id.map(str::to_owned),
+            scope_id: thread.scope_id.clone(),
+            resource_ref: resource_ref.clone(),
+            acp_session_id: Some(acp_session_id.to_owned()),
+            source_trust,
+            title: title.clone(),
+            payload: payload.clone(),
+            expires_at: None,
+            created_at: now_ms,
+            resolved_at: None,
+            resolved_by: None,
+            resolution_request_key: None,
+            resolution: None,
+            host_offline: false,
+        };
+
+        // Persist PendingAction BEFORE pausing/registering the responder so crash recovery
+        // always observes durable state.
+        let updated_msg = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_topic("chat", |db| {
+                    db.save_pending_action(&pending)?;
+                    if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
+                        sess.state = AcpSessionState::WaitingPermission;
+                        sess.updated_at = now_ms;
+                        db.save_acp_session(&sess)?;
+                    }
+                    if let Some(mut msg) = db.get_chat_message(msg_id)? {
+                        msg.parts.push(ChatContentPart::ActionCard(ActionCard {
+                            action_id: action_id.clone(),
+                            kind: "permission".to_owned(),
+                            title,
+                            body: String::new(),
+                            status: "open".to_owned(),
+                            options: options_card,
+                            resource_ref,
+                            payload,
+                        }));
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        return Ok(Some(msg));
+                    }
+                    Ok(None)
+                })
+                .ok()
+                .flatten()
+        };
+
+        self.acp_runtime.pending_permissions.lock().unwrap().insert(
+            action_id,
+            Arc::new(PendingPermissionEntry {
+                acp_session_id: acp_session_id.to_owned(),
+                thread_id: thread.id.clone(),
+                responder: Arc::new(perm_req.responder),
+                options: perm_req.params.options,
+            }),
+        );
+
+        if let Some(msg) = updated_msg {
+            self.emit_chat_delta(&thread.id, &msg);
+        }
+        self.emit("chat", None);
+    }
+
+    /// Responds to a live ACP `session/request_permission` after `action.resolve` CAS wins.
+    pub(crate) fn resolve_acp_permission(
+        &self,
+        action: &PendingAction,
+        resolution: &Value,
+    ) -> Result<bool> {
+        let entry = self
+            .acp_runtime
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .remove(&action.id);
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+
+        let response = if let Some(option_id) = resolution
+            .get("option_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            AcpPermissionResponse::selected(option_id)
+        } else if resolution.get("approved").and_then(Value::as_bool) == Some(true)
+            || resolution.get("decision").and_then(Value::as_str) == Some("approve")
+        {
+            let chosen = entry
+                .options
+                .iter()
+                .find(|o| o.kind.contains("allow") || o.option_id.contains("allow"))
+                .or_else(|| entry.options.first())
+                .map(|o| o.option_id.clone())
+                .unwrap_or_else(|| "allow_once".to_owned());
+            AcpPermissionResponse::selected(chosen)
+        } else {
+            AcpPermissionResponse::cancelled()
+        };
+
+        let now_ms = self.now_ms();
+        let _ = self.store.lock().unwrap().write_topic("chat", |db| {
+            if let Some(mut sess) = db.get_acp_session(&entry.acp_session_id)?
+                && sess.state == AcpSessionState::WaitingPermission
+            {
+                sess.state = AcpSessionState::Running;
+                sess.updated_at = now_ms;
+                db.save_acp_session(&sess)?;
+            }
+            Ok(())
+        });
+
+        let responder = Arc::clone(&entry.responder);
+        let _ = entry.thread_id;
+        let bg_response = response.clone();
+        let spawned = self.spawn_bg(async move {
+            let _ = responder.respond(bg_response).await;
+        });
+        if !spawned && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let responder = Arc::clone(&entry.responder);
+            handle.spawn(async move {
+                let _ = responder.respond(response).await;
+            });
+        }
+        Ok(true)
+    }
+
+    /// Cancels an active ACP turn on `thread_id`, marks partial streaming messages `interrupted`,
+    /// revokes MCP tokens, supersedes open permission actions for that session, and frees the slot.
+    pub fn cancel_acp_turn(&self, thread_id: &str) -> Result<bool> {
+        let now_ms = self.now_ms();
+        let live = self
+            .acp_runtime
+            .live_sessions
+            .lock()
+            .unwrap()
+            .remove(thread_id);
+
+        if let Some(ref entry) = live {
+            self.mcp_registry.revoke_session(&entry.acp_session_id);
+            let session = Arc::clone(&entry.session);
+            let provider_id = entry.provider_session_id.clone();
+            let spawned = self.spawn_bg(async move {
+                let _ = session
+                    .session_cancel(AcpSessionCancelParams {
+                        session_id: provider_id,
+                    })
+                    .await;
+            });
+            if !spawned && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let session = Arc::clone(&entry.session);
+                let provider_id = entry.provider_session_id.clone();
+                handle.spawn(async move {
+                    let _ = session
+                        .session_cancel(AcpSessionCancelParams {
+                            session_id: provider_id,
+                        })
+                        .await;
+                });
+            }
+        }
+
+        // Remove any in-memory permission responders bound to this thread.
+        self.acp_runtime
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .retain(|_, v| v.thread_id != thread_id);
+
+        let cancelled = self.store.lock().unwrap().write_topic("chat", |db| {
+            let mut changed = live.is_some();
+            let msgs = db.list_recent_chat_messages(thread_id, 50)?;
+            for mut msg in msgs {
+                if msg.status == ChatMessageStatus::Streaming {
+                    msg.status = ChatMessageStatus::Interrupted;
+                    msg.updated_at = now_ms;
+                    db.update_chat_message(&msg)?;
+                    changed = true;
+                }
+            }
+            if let Some(mut sess) = db.latest_acp_session_for_thread(thread_id)?
+                && sess.state.is_active()
+            {
+                sess.state = AcpSessionState::Interrupted;
+                sess.updated_at = now_ms;
+                db.save_acp_session(&sess)?;
+                changed = true;
+            }
+            db.supersede_orphaned_permission_actions(now_ms)?;
+            Ok(changed)
+        })?;
+        self.emit("chat", None);
+        Ok(cancelled)
+    }
+
+    /// Drops the warm session for `thread_id` and marks `provider_session_id` cleared so the
+    /// next turn starts a fresh `session/new` with `ContextCompactionBuilder`.
+    pub fn reset_thread_context(&self, thread_id: &str) -> Result<u64> {
+        let _ = self.cancel_acp_turn(thread_id)?;
+        let now_ms = self.now_ms();
+        let next_gen = self.store.lock().unwrap().write_topic("chat", |db| {
+            let thread = db
+                .get_chat_thread(thread_id)?
+                .with_context(|| format!("Chat thread not found: {thread_id}"))?;
+            let prev = db.latest_acp_session_for_thread(&thread.id)?;
+            let next_generation = prev.as_ref().map_or(2, |s| s.generation.saturating_add(1));
+            if let Some(mut sess) = prev {
+                sess.provider_session_id = None;
+                sess.state = AcpSessionState::Closed;
+                sess.generation = next_generation;
+                sess.updated_at = now_ms;
+                db.save_acp_session(&sess)?;
+            }
+            Ok(next_generation)
+        })?;
+        self.emit("chat", None);
+        Ok(next_gen)
+    }
+
+    fn update_acp_session_state(
+        &self,
+        acp_session_id: &str,
+        state: AcpSessionState,
+        provider_session_id: Option<String>,
+        last_error: Option<String>,
+    ) -> Result<()> {
+        let now_ms = self.now_ms();
+        self.store.lock().unwrap().write_topic("chat", |db| {
+            if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
+                sess.state = state;
+                if provider_session_id.is_some() {
+                    sess.provider_session_id = provider_session_id;
+                }
+                sess.last_error = last_error;
+                sess.updated_at = now_ms;
+                db.save_acp_session(&sess)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn finalize_acp_turn(
+        &self,
+        msg_id: &str,
+        thread_id: &str,
+        acp_session_id: &str,
+        msg_status: ChatMessageStatus,
+        sess_state: AcpSessionState,
+        last_error: Option<String>,
+    ) {
+        let now_ms = self.now_ms();
+        let final_msg = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_topic("chat", |db| {
+                    if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
+                        sess.state = sess_state;
+                        sess.last_error = last_error;
+                        sess.updated_at = now_ms;
+                        db.save_acp_session(&sess)?;
+                    }
+                    if let Some(mut msg) = db.get_chat_message(msg_id)? {
+                        if msg.status == ChatMessageStatus::Streaming {
+                            msg.status = msg_status;
+                            msg.updated_at = now_ms;
+                            db.update_chat_message(&msg)?;
+                        }
+                        return Ok(Some(msg));
+                    }
+                    Ok(None)
+                })
+                .ok()
+                .flatten()
+        };
+        if let Some(msg) = final_msg {
+            self.emit_chat_delta(thread_id, &msg);
+        }
+        self.emit("chat", None);
+    }
+
+    fn mark_acp_turn_failed(&self, msg_id: &str, acp_session_id: &str, err_text: &str) {
+        let now_ms = self.now_ms();
+        let mut thread_id_opt = None;
+        let final_msg = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_topic("chat", |db| {
+                    if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
+                        thread_id_opt = Some(sess.thread_id.clone());
+                        sess.state = AcpSessionState::Failed;
+                        sess.last_error = Some(err_text.to_owned());
+                        sess.updated_at = now_ms;
+                        db.save_acp_session(&sess)?;
+                    }
+                    if let Some(mut msg) = db.get_chat_message(msg_id)? {
+                        if msg.parts.is_empty() {
+                            msg.parts.push(ChatContentPart::Text {
+                                text: format!("ACP turn failed: {err_text}"),
+                            });
+                        }
+                        msg.status = ChatMessageStatus::Failed;
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        return Ok(Some(msg));
+                    }
+                    Ok(None)
+                })
+                .ok()
+                .flatten()
+        };
+        self.mcp_registry.revoke_session(acp_session_id);
+        if let (Some(tid), Some(msg)) = (thread_id_opt, final_msg) {
+            self.emit_chat_delta(&tid, &msg);
+        }
+        self.emit("chat", None);
+    }
+
+    fn append_system_note_to_message(&self, msg_id: &str, thread_id: &str, note: &str) {
+        let now_ms = self.now_ms();
+        let updated = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_topic("chat", |db| {
+                    let Some(mut msg) = db.get_chat_message(msg_id)? else {
+                        return Ok(None);
+                    };
+                    msg.parts.push(ChatContentPart::Text {
+                        text: format!("\n[{note}]"),
+                    });
+                    msg.updated_at = now_ms;
+                    db.update_chat_message(&msg)?;
+                    Ok(Some(msg))
+                })
+                .ok()
+                .flatten()
+        };
+        if let Some(msg) = updated {
+            self.emit_chat_delta(thread_id, &msg);
+        }
+    }
+}

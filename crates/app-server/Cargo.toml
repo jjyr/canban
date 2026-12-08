@@ -25,6 +25,9 @@ rusqlite.workspace = true
 markdown = "1"
 zeroize.workspace = true
 canban-exec.workspace = true
+canban-acp.workspace = true
+canban-mcp.workspace = true
+canban-bots.workspace = true
 canban-types.workspace = true
 canban-profiles.workspace = true
 canban-storage.workspace = true
@@ -47,3 +50,4 @@ keepawake = { version = "0.6.1", default-features = false }
 [dev-dependencies]
 canban-sync.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

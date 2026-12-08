@@ -176,6 +176,358 @@ pub(super) fn start_scheduled(
 pub(super) fn reconcile(db: Db<'_>, now_ms: u64) -> Result<()> {
     engine::reconcile_at(db, now_ms)
 }
+
+pub(super) fn resolve_bot_and_thread(
+    db: Db<'_>,
+    bot_ref: Option<&str>,
+    project_id: Option<&str>,
+    now_ms: u64,
+) -> Result<(Bot, ChatThread)> {
+    let trimmed_ref = bot_ref.map(str::trim).filter(|s| !s.is_empty());
+    let bot = if let Some(raw) = trimmed_ref {
+        if let Some(found) = db.get_bot_by_slug(raw)? {
+            found
+        } else if let Some(found) = db.get_bot(raw)? {
+            found
+        } else if let Some(pid) = project_id.filter(|pid| !is_global_project_id(pid))
+            && let Some(proj_bot) = db
+                .list_bots()?
+                .into_iter()
+                .find(|b| b.scope == BotScope::Project && b.scope_id.as_deref() == Some(pid))
+        {
+            proj_bot
+        } else if let Some(chief) = db.get_bot(CHIEF_BOT_ID)? {
+            chief
+        } else {
+            let chief = Bot::default_chief(now_ms);
+            db.save_bot(&chief)?;
+            chief
+        }
+    } else if let Some(pid) = project_id.filter(|pid| !is_global_project_id(pid))
+        && let Some(proj_bot) = db
+            .list_bots()?
+            .into_iter()
+            .find(|b| b.scope == BotScope::Project && b.scope_id.as_deref() == Some(pid))
+    {
+        proj_bot
+    } else if let Some(chief) = db.get_bot(CHIEF_BOT_ID)? {
+        chief
+    } else {
+        let chief = Bot::default_chief(now_ms);
+        db.save_bot(&chief)?;
+        chief
+    };
+
+    let owner = ThreadOwner::Bot {
+        bot_id: bot.id.clone(),
+    };
+    let thread = if let Some(existing) = db.get_chat_thread_by_owner(&owner)? {
+        existing
+    } else {
+        let created = ChatThread {
+            id: bot_thread_id(&bot.id),
+            owner,
+            scope_id: bot.scope_id.clone(),
+            bot_id: Some(bot.id.clone()),
+            title: bot.name.clone(),
+            pinned: bot.is_chief(),
+            last_message_at: now_ms,
+            last_sequence: 0,
+            archived: false,
+            created_at: now_ms,
+        };
+        db.save_chat_thread(&created)?;
+        created
+    };
+    Ok((bot, thread))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn post_bot_message_db(
+    db: Db<'_>,
+    id_gen: &dyn canban_types::IdGen,
+    bot_ref: Option<&str>,
+    project_id: Option<&str>,
+    title: Option<&str>,
+    message: &str,
+    embed: Option<&Value>,
+    resource_ref: Option<ResourceRef>,
+    client_request_key: Option<String>,
+    now_ms: u64,
+) -> Result<ChatMessage> {
+    let (bot, thread) = resolve_bot_and_thread(db, bot_ref, project_id, now_ms)?;
+    let mut parts = Vec::new();
+    let trimmed_title = title.map(str::trim).filter(|s| !s.is_empty());
+    let trimmed_msg = message.trim();
+    let has_embed = embed.is_some_and(|v| !v.is_null());
+    if !has_embed {
+        let text = match (trimmed_title, trimmed_msg.is_empty()) {
+            (Some(t), false) => format!("**{t}**\n{trimmed_msg}"),
+            (Some(t), true) => t.to_owned(),
+            (None, _) => trimmed_msg.to_owned(),
+        };
+        parts.push(ChatContentPart::Text { text });
+    } else {
+        if !trimmed_msg.is_empty() {
+            parts.push(ChatContentPart::Text {
+                text: trimmed_msg.to_owned(),
+            });
+        }
+        if let Some(val) = embed {
+            let rich =
+                serde_json::from_value::<RichEmbed>(val.clone()).unwrap_or_else(|_| RichEmbed {
+                    kind: "workflow".into(),
+                    title: trimmed_title.unwrap_or("Workflow update").to_owned(),
+                    subtitle: None,
+                    status: None,
+                    resource_ref,
+                    fields: Vec::new(),
+                    payload: val.clone(),
+                });
+            parts.push(ChatContentPart::RichEmbed(rich));
+        }
+    }
+    let msg = ChatMessage {
+        id: id_gen.next_id(),
+        thread_id: thread.id,
+        sequence: 0,
+        client_request_key,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: bot.id,
+        profile_id: Some(bot.profile_id),
+        parts,
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    let (saved, _) = db.append_chat_message(&msg)?;
+    Ok(saved)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_bot_ask_action_db(
+    db: Db<'_>,
+    id_gen: &dyn canban_types::IdGen,
+    action_id: String,
+    bot_ref: Option<&str>,
+    project_id: Option<&str>,
+    title: &str,
+    message: &str,
+    options: &[BotAskOption],
+    expires_at: Option<u64>,
+    source_trust: SourceTrust,
+    resource_ref: Option<ResourceRef>,
+    payload: Value,
+    client_request_key: Option<String>,
+    now_ms: u64,
+) -> Result<(ChatMessage, PendingAction)> {
+    let (bot, thread) = resolve_bot_and_thread(db, bot_ref, project_id, now_ms)?;
+    let card_options: Vec<ActionCardOption> = options
+        .iter()
+        .map(|opt| ActionCardOption {
+            id: opt.id.clone(),
+            label: opt.label.clone(),
+            style: opt.style.clone(),
+        })
+        .collect();
+    let msg = ChatMessage {
+        id: id_gen.next_id(),
+        thread_id: thread.id.clone(),
+        sequence: 0,
+        client_request_key,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: bot.id.clone(),
+        profile_id: Some(bot.profile_id.clone()),
+        parts: vec![ChatContentPart::ActionCard(ActionCard {
+            action_id: action_id.clone(),
+            kind: "bot_ask".into(),
+            title: title.to_owned(),
+            body: message.to_owned(),
+            status: "open".into(),
+            options: card_options,
+            resource_ref: resource_ref.clone(),
+            payload: payload.clone(),
+        })],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    let (saved_msg, _) = db.append_chat_message(&msg)?;
+    let scope_id = project_id
+        .filter(|pid| !is_global_project_id(pid))
+        .map(str::to_owned);
+    let action = PendingAction {
+        id: action_id,
+        host_id: "local".into(),
+        kind: "bot_ask".into(),
+        status: PendingActionStatus::Open,
+        thread_id: thread.id,
+        message_id: Some(saved_msg.id.clone()),
+        bot_id: Some(bot.id),
+        scope_id,
+        resource_ref,
+        acp_session_id: None,
+        source_trust,
+        title: title.to_owned(),
+        payload,
+        expires_at,
+        created_at: now_ms,
+        resolved_at: None,
+        resolved_by: None,
+        resolution_request_key: None,
+        resolution: None,
+        host_offline: false,
+    };
+    db.save_pending_action(&action)?;
+    Ok((saved_msg, action))
+}
+
+pub(super) fn mark_action_card_status(
+    db: Db<'_>,
+    message_id: &str,
+    action_id: &str,
+    status: &str,
+    now_ms: u64,
+) -> Result<()> {
+    let Some(mut msg) = db.get_chat_message(message_id)? else {
+        return Ok(());
+    };
+    let mut updated = false;
+    for part in &mut msg.parts {
+        if let ChatContentPart::ActionCard(card) = part
+            && card.action_id == action_id
+            && card.status != status
+        {
+            card.status = status.to_owned();
+            updated = true;
+        }
+    }
+    if updated {
+        msg.updated_at = now_ms;
+        db.update_chat_message(&msg)?;
+    }
+    Ok(())
+}
+
+pub(super) fn materialize_workflow_run_bot_outputs(
+    db: Db<'_>,
+    id_gen: &dyn canban_types::IdGen,
+    run: &mut WorkflowRun,
+    now_ms: u64,
+) -> Result<bool> {
+    let mut changed = false;
+    let scope_id = (!is_global_project_id(&run.project_id)).then(|| run.project_id.clone());
+    let resource_ref = Some(ResourceRef::new("workflow_run", run.id.clone(), scope_id));
+
+    if let Some(posts) = run.inputs["pending_bot_posts"].as_array().cloned()
+        && !posts.is_empty()
+    {
+        for (idx, entry) in posts.iter().enumerate() {
+            let step = entry["step"].as_str().unwrap_or("bot_post");
+            let visit = entry["visit"].as_u64().unwrap_or(run.visit as u64);
+            let bot = entry["bot"].as_str();
+            let title = entry["title"].as_str();
+            let message = entry["message"].as_str().unwrap_or_default();
+            let embed = entry.get("embed").filter(|v| !v.is_null());
+            post_bot_message_db(
+                db,
+                id_gen,
+                bot,
+                Some(run.project_id.as_str()),
+                title,
+                message,
+                embed,
+                resource_ref.clone(),
+                Some(format!("wf:{}:bot_post:{}:{}:{}", run.id, step, visit, idx)),
+                now_ms,
+            )?;
+        }
+        if let Some(obj) = run.inputs.as_object_mut() {
+            obj.remove("pending_bot_posts");
+        }
+        changed = true;
+    }
+
+    if run.state == "waiting_bot_ask"
+        && let Some(ask) = run.inputs.get("pending_bot_ask").and_then(Value::as_object)
+        && ask.get("action_id").and_then(Value::as_str).is_none()
+    {
+        let step = ask
+            .get("step")
+            .and_then(Value::as_str)
+            .unwrap_or("bot_ask")
+            .to_owned();
+        let visit = ask
+            .get("visit")
+            .and_then(Value::as_u64)
+            .unwrap_or(run.visit as u64);
+        let bot = ask.get("bot").and_then(Value::as_str).map(str::to_owned);
+        let title = ask
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Decision required")
+            .to_owned();
+        let message = ask
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let options: Vec<BotAskOption> = ask
+            .get("options")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let expires_at = ask.get("expires_at").and_then(Value::as_u64);
+        let on_timeout = ask.get("on_timeout").cloned().unwrap_or(Value::Null);
+        let default_choice = ask.get("default_choice").cloned().unwrap_or(Value::Null);
+        let source_trust = run.inputs["source_trust"]
+            .as_str()
+            .or_else(|| run.inputs["event"]["data"]["source_trust"].as_str())
+            .map(SourceTrust::from_str_lossy)
+            .unwrap_or_default();
+        let action_id = format!("bot_ask:{}:{}:{}", run.id, step, visit);
+        let payload = json!({
+            "workflow_run_id": run.id,
+            "card_id": run.card_id,
+            "step": step,
+            "visit": visit,
+            "message": message,
+            "options": options,
+            "default_choice": default_choice,
+            "on_timeout": on_timeout,
+        });
+        create_bot_ask_action_db(
+            db,
+            id_gen,
+            action_id.clone(),
+            bot.as_deref(),
+            Some(run.project_id.as_str()),
+            &title,
+            &message,
+            &options,
+            expires_at,
+            source_trust,
+            resource_ref,
+            payload,
+            Some(format!("wf:{}:bot_ask:{}:{}", run.id, step, visit)),
+            now_ms,
+        )?;
+        if let Some(ask_mut) = run
+            .inputs
+            .get_mut("pending_bot_ask")
+            .and_then(Value::as_object_mut)
+        {
+            ask_mut.insert("action_id".into(), json!(action_id));
+        }
+        changed = true;
+    }
+
+    if changed {
+        run.updated_at = now_ms;
+        db.save(run)?;
+    }
+    Ok(changed)
+}
 impl AppServer {
     /// Releases workflow runs waiting at `admit` gates when capacity allows.
     /// Runs before scheduler dispatch so admitted Agent work is queued in Board order.
@@ -193,7 +545,8 @@ impl AppServer {
             }
             // Admission never consumes Timeline/report/GitHub history. Loading that
             // history here puts its full cost on every mutation's response path.
-            let snapshot = db.admission_snapshot()?;
+            let mut snapshot = db.admission_snapshot()?;
+            snapshot.acp_sessions = db.list_acp_sessions(200)?;
             let ids = canban_scheduler::admissions_at(&snapshot, config.scheduler.max_agents, now_ms);
             let mut cards = Vec::new();
             for id in ids {
@@ -206,6 +559,7 @@ impl AppServer {
                 };
                 let mut card: Card = db.get(card_id)?;
                 engine::admit_at(db, &config, &mut card, &mut run, enqueue, now_ms)?;
+                materialize_workflow_run_bot_outputs(db, self.id_gen.as_ref(), &mut run, now_ms)?;
                 cards.push(card.id);
             }
             Ok(cards)
@@ -213,6 +567,40 @@ impl AppServer {
         let changed = !admitted.is_empty();
         for card in admitted {
             self.emit("application", Some(card));
+        }
+        Ok(changed)
+    }
+
+    /// Materializes `pending_bot_posts` and `pending_bot_ask` outputs emitted by
+    /// `canban-workflow-engine` onto Bot `ChatThread`s and open `PendingAction`s.
+    pub(super) fn pump_workflow_bot_outputs(&self) -> Result<bool> {
+        let now_ms = self.now_ms();
+        let changed = self.store.lock().unwrap().write(|db| {
+            let mut any = false;
+            for mut run in db.list::<WorkflowRun>()? {
+                let has_posts = run.inputs["pending_bot_posts"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty());
+                let has_unmaterialized_ask = run.state == "waiting_bot_ask"
+                    && run.inputs.get("pending_bot_ask").is_some_and(|v| {
+                        v.is_object() && v.get("action_id").and_then(Value::as_str).is_none()
+                    });
+                if (has_posts || has_unmaterialized_ask)
+                    && materialize_workflow_run_bot_outputs(
+                        db,
+                        self.id_gen.as_ref(),
+                        &mut run,
+                        now_ms,
+                    )?
+                {
+                    any = true;
+                }
+            }
+            Ok(any)
+        })?;
+        if changed {
+            self.emit("chat", None);
+            self.emit("actions", None);
         }
         Ok(changed)
     }
@@ -245,6 +633,8 @@ impl AppServer {
                     "admit":{"agent_slot":"optional boolean, default true; wait for a free automatic Agent slot (scheduler.max_agents)","max_ready":"optional integer 1..100; at most this many Cards that passed this gate may remain in its column","next":"optional step ID","note":"waiting runs are admitted in Board order within their column"},
                     "condition":{"pointer":"JSON pointer into inputs/outputs/card (e.g. /card/source_trust or /outputs/<step_id>/<key>)","equals":"JSON value (e.g. external_pr | collaborator | local)","then":"step ID","otherwise":"step ID"},
                     "notify":{"message":"string","next":"optional step ID"},
+                    "bot.post":{"bot":"target Bot slug","title":"optional string","message":"string","embed":"optional JSON RichEmbed payload","next":"optional step ID"},
+                    "bot.ask":{"bot":"target Bot slug","title":"string","message":"string","options":[{"id":"choice_id","label":"button label","style":"optional primary|danger|secondary"}],"timeout_seconds":"optional integer timeout in seconds","on_timeout":"optional step ID jumped to on timeout","default_choice":"optional option id selected automatically on timeout","next":"optional step ID"},
                     "complete":{}
                 });
                 let parameters = json!({

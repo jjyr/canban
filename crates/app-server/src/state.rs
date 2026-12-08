@@ -25,6 +25,11 @@ pub(crate) enum PushEvent {
         seq: u64,
         state: Value,
     },
+    ChatDelta {
+        seq: u64,
+        thread_id: String,
+        message: Value,
+    },
 }
 
 impl AppServer {

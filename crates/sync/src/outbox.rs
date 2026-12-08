@@ -20,6 +20,8 @@ pub enum MutationKind {
     AddComment,
     ResolveCard,
     SyncGlobalEnv,
+    ChatSend,
+    ActionResolve,
 }
 
 impl MutationKind {
@@ -31,6 +33,8 @@ impl MutationKind {
             Self::AddComment => "comment.add",
             Self::ResolveCard => "card.resolve",
             Self::SyncGlobalEnv => "env.global.sync",
+            Self::ChatSend => "chat.send",
+            Self::ActionResolve => "action.resolve",
         }
     }
 
@@ -42,6 +46,8 @@ impl MutationKind {
             Self::AddComment => "Add Comment",
             Self::ResolveCard => "Resolve Card",
             Self::SyncGlobalEnv => "Sync Global Environment",
+            Self::ChatSend => "Send Chat Message",
+            Self::ActionResolve => "Resolve Pending Action",
         }
     }
 }
@@ -89,6 +95,40 @@ pub struct Mutation {
     pub created_at: u64,
     #[serde(default)]
     pub attempts: u32,
+}
+
+impl Mutation {
+    /// Deterministic per-entity FIFO serialization key used during outbox replay.
+    ///
+    /// Scopes failures/conflicts to the specific card, chat thread, pending action, or global env
+    /// channel so an error on one entity never blocks or drops subsequent unrelated mutations.
+    pub fn block_key(&self) -> String {
+        match self.kind {
+            MutationKind::SyncGlobalEnv => "__global_env__".to_owned(),
+            MutationKind::ChatSend => {
+                let tid = self
+                    .params
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!self.card_id.is_empty()).then_some(self.card_id.as_str()))
+                    .unwrap_or(self.id.as_str());
+                format!("chat_thread:{tid}")
+            }
+            MutationKind::ActionResolve => {
+                let aid = self
+                    .params
+                    .get("action_id")
+                    .or_else(|| self.params.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!self.card_id.is_empty()).then_some(self.card_id.as_str()))
+                    .unwrap_or(self.id.as_str());
+                format!("pending_action:{aid}")
+            }
+            _ => self.card_id.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -239,13 +279,7 @@ impl Outbox {
                     MutationState::Conflict { .. } | MutationState::Failed { .. }
                 )
             })
-            .map(|m| {
-                if m.kind == MutationKind::SyncGlobalEnv {
-                    "__global_env__".to_owned()
-                } else {
-                    m.card_id.clone()
-                }
-            })
+            .map(Mutation::block_key)
             .collect()
     }
 
