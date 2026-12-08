@@ -32,6 +32,11 @@ pub enum BotChaosOp {
         with_permission: bool,
         tag: u32,
     },
+    ChatSteer {
+        thread_pick: usize,
+        with_image: bool,
+        tag: u32,
+    },
     ChatCancelOrNewContext {
         thread_pick: usize,
         new_context: bool,
@@ -53,7 +58,7 @@ pub enum BotChaosOp {
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
-    match rng.random_range(0..7) {
+    match rng.random_range(0..8) {
         0 => BotChaosOp::CreateSpecialistBot { tag },
         1 => BotChaosOp::UpdateBotMemory {
             bot_pick: rng.random_range(0..16),
@@ -65,16 +70,21 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             with_permission: rng.random_bool(0.35),
             tag,
         },
-        3 => BotChaosOp::ChatCancelOrNewContext {
+        3 => BotChaosOp::ChatSteer {
+            thread_pick: rng.random_range(0..16),
+            with_image: rng.random_bool(0.50),
+            tag,
+        },
+        4 => BotChaosOp::ChatCancelOrNewContext {
             thread_pick: rng.random_range(0..16),
             new_context: rng.random_bool(0.50),
         },
-        4 => BotChaosOp::McpToolCall {
+        5 => BotChaosOp::McpToolCall {
             untrusted: rng.random_bool(0.45),
             tool_pick: rng.random_range(0..4),
             tag,
         },
-        5 => BotChaosOp::ResolveOpenActionCas {
+        6 => BotChaosOp::ResolveOpenActionCas {
             action_pick: rng.random_range(0..16),
             approve: rng.random_bool(0.75),
             tag,
@@ -207,6 +217,58 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                         );
                     }
                     world.hit("chaos.bots.chat_send_idempotent");
+                }
+                Err(err) if is_transient_chaos_err(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        BotChaosOp::ChatSteer {
+            thread_pick,
+            with_image,
+            tag,
+        } => {
+            let thread_id = if snap.chat_threads.is_empty() {
+                CHIEF_THREAD_ID.to_owned()
+            } else {
+                snap.chat_threads[*thread_pick % snap.chat_threads.len()]
+                    .id
+                    .clone()
+            };
+            let req_key = format!("chaos-steer-{tag}");
+            if let Some(acp) = world.acp(&host) {
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("Chaos steered reply {tag}") }
+                    })],
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+            let mut params = json!({
+                "thread_id": thread_id,
+                "client_request_key": req_key,
+                "text": format!("Chaos steer {tag}"),
+            });
+            if *with_image {
+                params["images"] = json!([{
+                    "name": format!("chaos-{tag}.png"),
+                    "mime_type": "image/png",
+                    "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                    "width": 1,
+                    "height": 1,
+                }]);
+            }
+            match world.server_call(&host, "chat.steer", params.clone()) {
+                Ok(first) => {
+                    if let Ok(second) = world.server_call(&host, "chat.steer", params) {
+                        ensure!(
+                            second["idempotent"].as_bool() == Some(true)
+                                && second["created"].as_bool() == Some(false)
+                                && second["cancelled_previous"].as_bool() == Some(false),
+                            "chat.steer replay with same client_request_key must be idempotent without cancelling: first={first}, second={second}"
+                        );
+                    }
+                    world.hit("chaos.bots.chat_steer");
                 }
                 Err(err) if is_transient_chaos_err(&err) => {}
                 Err(err) => return Err(err),

@@ -324,9 +324,14 @@ impl AppServer {
             db.save_bot(&bot)?;
 
             // Keep the bot's primary thread title aligned with its name.
-            if let Some(mut thread) = db.get_chat_thread_by_owner(&ThreadOwner::Bot {
+            let primary_thread = match db.get_chat_thread_by_owner(&ThreadOwner::Bot {
                 bot_id: bot.id.clone(),
-            })? && thread.title != bot.name
+            })? {
+                Some(th) => Some(th),
+                None => db.get_chat_thread(&bot_thread_id(&bot.id))?,
+            };
+            if let Some(mut thread) = primary_thread
+                && thread.title != bot.name
             {
                 thread.title = bot.name.clone();
                 db.save_chat_thread(&thread)?;

@@ -36,6 +36,7 @@ pub struct ReconcileReport {
 pub struct AcpTurnRequest {
     pub thread_id: String,
     pub prompt_text: String,
+    pub prompt_blocks: Vec<AcpContentBlock>,
     pub bot_id: Option<String>,
     pub profile_id: Option<String>,
     pub cwd: Option<String>,
@@ -54,6 +55,7 @@ struct LiveAcpSession {
     source_trust: SourceTrust,
     session: Arc<dyn StructuredSession>,
     active_turn: bool,
+    active_msg_id: Option<String>,
 }
 
 struct PendingPermissionEntry {
@@ -570,6 +572,7 @@ impl AppServer {
                 && let Some(prev) = prev_session.as_ref()
                 && prev.profile_id == profile.id
                 && prev.cwd == cwd
+                && prev.state == AcpSessionState::Idle
             {
                 prev.id.clone()
             } else {
@@ -688,6 +691,7 @@ impl AppServer {
             if can_reuse {
                 let existing = live.get_mut(&thread.id).unwrap();
                 existing.active_turn = true;
+                existing.active_msg_id = Some(assistant_msg_id.clone());
                 Some((
                     existing.session.clone(),
                     existing.provider_session_id.clone(),
@@ -831,6 +835,7 @@ impl AppServer {
                         source_trust: req.source_trust,
                         session: Arc::clone(&sess),
                         active_turn: true,
+                        active_msg_id: Some(assistant_msg_id.clone()),
                     },
                 );
                 if let Some(old) = displaced {
@@ -856,7 +861,11 @@ impl AppServer {
                 "[System Context]\n{compacted_ctx}"
             )));
         }
-        prompt_blocks.push(AcpContentBlock::text(req.prompt_text.clone()));
+        if !req.prompt_blocks.is_empty() {
+            prompt_blocks.extend(req.prompt_blocks.clone());
+        } else {
+            prompt_blocks.push(AcpContentBlock::text(req.prompt_text.clone()));
+        }
 
         let prompt_params = AcpSessionPromptParams {
             session_id: provider_session_id.clone(),
@@ -903,6 +912,20 @@ impl AppServer {
             }
         };
 
+        // Drain any trailing `session/update` notifications that were buffered by the wire reader
+        // ahead of the `session/prompt` response before finalizing the assistant message.
+        while let Some(ev) = session.try_next_event() {
+            match ev {
+                AcpEvent::SessionUpdate(update) => {
+                    self.handle_acp_session_update(&assistant_msg_id, &thread.id, &update.update);
+                }
+                AcpEvent::ProtocolError { message, .. } => {
+                    self.append_system_note_to_message(&assistant_msg_id, &thread.id, &message);
+                }
+                _ => {}
+            }
+        }
+
         // Release active_turn flag on the warm session (or remove on error/cancel).
         match final_res {
             Ok(prompt_res) => {
@@ -927,17 +950,24 @@ impl AppServer {
                     .lock()
                     .unwrap()
                     .get_mut(&thread.id)
+                    && live.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
                 {
                     live.active_turn = false;
+                    live.active_msg_id = None;
                 }
                 if sess_state == AcpSessionState::Interrupted {
-                    if let Some(old) = self
-                        .acp_runtime
-                        .live_sessions
-                        .lock()
-                        .unwrap()
-                        .remove(&thread.id)
-                    {
+                    let removed = {
+                        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                        if live_map
+                            .get(&thread.id)
+                            .is_some_and(|e| e.acp_session_id == active_mcp_session_id)
+                        {
+                            live_map.remove(&thread.id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = removed {
                         self.mcp_registry.revoke_session(&old.acp_session_id);
                     }
                     self.mcp_registry.revoke_session(&active_mcp_session_id);
@@ -945,13 +975,18 @@ impl AppServer {
                 Ok(())
             }
             Err(err) => {
-                if let Some(old) = self
-                    .acp_runtime
-                    .live_sessions
-                    .lock()
-                    .unwrap()
-                    .remove(&thread.id)
-                {
+                let removed = {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if live_map
+                        .get(&thread.id)
+                        .is_some_and(|e| e.acp_session_id == active_mcp_session_id)
+                    {
+                        live_map.remove(&thread.id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = removed {
                     self.mcp_registry.revoke_session(&old.acp_session_id);
                 }
                 self.mcp_registry.revoke_session(&active_mcp_session_id);
@@ -969,6 +1004,9 @@ impl AppServer {
                     let Some(mut msg) = db.get_chat_message(msg_id)? else {
                         return Ok(None);
                     };
+                    if msg.status != ChatMessageStatus::Streaming {
+                        return Ok(None);
+                    }
                     if apply_session_update_to_parts(&mut msg.parts, update) {
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
@@ -1206,28 +1244,34 @@ impl AppServer {
             .unwrap()
             .retain(|_, v| v.thread_id != thread_id);
 
-        let cancelled = self.store.lock().unwrap().write_topic("chat", |db| {
-            let mut changed = live.is_some();
-            let msgs = db.list_recent_chat_messages(thread_id, 50)?;
-            for mut msg in msgs {
-                if msg.status == ChatMessageStatus::Streaming {
-                    msg.status = ChatMessageStatus::Interrupted;
-                    msg.updated_at = now_ms;
-                    db.update_chat_message(&msg)?;
+        let (cancelled, interrupted_msgs) =
+            self.store.lock().unwrap().write_topic("chat", |db| {
+                let mut changed = live.is_some();
+                let mut interrupted = Vec::new();
+                let msgs = db.list_recent_chat_messages(thread_id, 50)?;
+                for mut msg in msgs {
+                    if msg.status == ChatMessageStatus::Streaming {
+                        msg.status = ChatMessageStatus::Interrupted;
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        interrupted.push(msg);
+                        changed = true;
+                    }
+                }
+                if let Some(mut sess) = db.latest_acp_session_for_thread(thread_id)?
+                    && sess.state.is_active()
+                {
+                    sess.state = AcpSessionState::Interrupted;
+                    sess.updated_at = now_ms;
+                    db.save_acp_session(&sess)?;
                     changed = true;
                 }
-            }
-            if let Some(mut sess) = db.latest_acp_session_for_thread(thread_id)?
-                && sess.state.is_active()
-            {
-                sess.state = AcpSessionState::Interrupted;
-                sess.updated_at = now_ms;
-                db.save_acp_session(&sess)?;
-                changed = true;
-            }
-            db.supersede_orphaned_permission_actions(now_ms)?;
-            Ok(changed)
-        })?;
+                db.supersede_orphaned_permission_actions(now_ms)?;
+                Ok((changed, interrupted))
+            })?;
+        for msg in &interrupted_msgs {
+            self.emit_chat_delta(thread_id, msg);
+        }
         self.emit("chat", None);
         Ok(cancelled)
     }
@@ -1292,17 +1336,17 @@ impl AppServer {
             let mut store = self.store.lock().unwrap();
             store
                 .write_topic("chat", |db| {
-                    if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
-                        sess.state = sess_state;
-                        sess.last_error = last_error;
-                        sess.updated_at = now_ms;
-                        db.save_acp_session(&sess)?;
-                    }
-                    if let Some(mut msg) = db.get_chat_message(msg_id)? {
-                        if msg.status == ChatMessageStatus::Streaming {
-                            msg.status = msg_status;
-                            msg.updated_at = now_ms;
-                            db.update_chat_message(&msg)?;
+                    if let Some(mut msg) = db.get_chat_message(msg_id)?
+                        && msg.status == ChatMessageStatus::Streaming
+                    {
+                        msg.status = msg_status;
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
+                            sess.state = sess_state;
+                            sess.last_error = last_error;
+                            sess.updated_at = now_ms;
+                            db.save_acp_session(&sess)?;
                         }
                         return Ok(Some(msg));
                     }
@@ -1324,14 +1368,10 @@ impl AppServer {
             let mut store = self.store.lock().unwrap();
             store
                 .write_topic("chat", |db| {
-                    if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
-                        thread_id_opt = Some(sess.thread_id.clone());
-                        sess.state = AcpSessionState::Failed;
-                        sess.last_error = Some(err_text.to_owned());
-                        sess.updated_at = now_ms;
-                        db.save_acp_session(&sess)?;
-                    }
                     if let Some(mut msg) = db.get_chat_message(msg_id)? {
+                        if msg.status != ChatMessageStatus::Streaming {
+                            return Ok(None);
+                        }
                         if msg.parts.is_empty() {
                             msg.parts.push(ChatContentPart::Text {
                                 text: format!("ACP turn failed: {err_text}"),
@@ -1340,6 +1380,13 @@ impl AppServer {
                         msg.status = ChatMessageStatus::Failed;
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
+                        if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
+                            thread_id_opt = Some(sess.thread_id.clone());
+                            sess.state = AcpSessionState::Failed;
+                            sess.last_error = Some(err_text.to_owned());
+                            sess.updated_at = now_ms;
+                            db.save_acp_session(&sess)?;
+                        }
                         return Ok(Some(msg));
                     }
                     Ok(None)

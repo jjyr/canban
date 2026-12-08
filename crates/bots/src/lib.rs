@@ -590,6 +590,15 @@ pub enum ChatContentPart {
     Text {
         text: String,
     },
+    Image {
+        name: String,
+        mime_type: String,
+        data_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+    },
     Thinking {
         text: String,
     },
@@ -649,18 +658,31 @@ impl ChatMessage {
         if max_chars == 0 {
             return None;
         }
-        let raw = self.parts.iter().find_map(|part| match part {
-            ChatContentPart::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+        let raw: std::borrow::Cow<'_, str> = self.parts.iter().find_map(|part| match part {
+            ChatContentPart::Text { text } if !text.trim().is_empty() => {
+                Some(std::borrow::Cow::Borrowed(text.trim()))
+            }
+            ChatContentPart::Image { name, .. } => {
+                let trimmed = name.trim();
+                let preview = if trimmed.is_empty() {
+                    "[Image]".to_owned()
+                } else {
+                    format!("[Image: {trimmed}]")
+                };
+                Some(std::borrow::Cow::Owned(preview))
+            }
             ChatContentPart::ActionCard(card) if !card.title.trim().is_empty() => {
-                Some(card.title.trim())
+                Some(std::borrow::Cow::Borrowed(card.title.trim()))
             }
             ChatContentPart::RichEmbed(embed) if !embed.title.trim().is_empty() => {
-                Some(embed.title.trim())
+                Some(std::borrow::Cow::Borrowed(embed.title.trim()))
             }
             ChatContentPart::DiffSummary { summary, .. } if !summary.trim().is_empty() => {
-                Some(summary.trim())
+                Some(std::borrow::Cow::Borrowed(summary.trim()))
             }
-            ChatContentPart::ToolCall { name, .. } if !name.trim().is_empty() => Some(name.trim()),
+            ChatContentPart::ToolCall { name, .. } if !name.trim().is_empty() => {
+                Some(std::borrow::Cow::Borrowed(name.trim()))
+            }
             _ => None,
         })?;
         let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");

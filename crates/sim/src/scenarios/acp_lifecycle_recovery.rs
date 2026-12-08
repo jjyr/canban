@@ -20,7 +20,8 @@ use serde_json::json;
 
 use crate::{
     acp_fake::{
-        FP_ACP_CANCEL_RACE, FP_ACP_MID_STREAM_EOF, FP_ACP_PARTIAL_CHUNKS, SimAcpScriptedTurn,
+        FP_ACP_CANCEL_RACE, FP_ACP_MID_STREAM_EOF, FP_ACP_PARTIAL_CHUNKS, SimAcpPermissionSpec,
+        SimAcpScriptedTurn,
     },
     oracle::InvariantOracle,
     scenarios::finalize_digest,
@@ -409,6 +410,250 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected fresh provider_session_id after chat.new_context"
         );
         world.hit("acp.new_context_memory_injected");
+
+        // 5. Mid-stream `chat.steer` + image attachment delivery + idempotent replay +
+        //    image-only steer fallback + Chief rename (`bot.update` -> `chat_threads.title`).
+        const TEST_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let img_count_before = acp.state().lock().unwrap().received_image_blocks.len();
+
+        // Turn A: streams a partial text chunk, then pauses on a permission request so it stays
+        // deterministically in-flight (`Streaming`) until `chat.steer` interrupts it.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Partial answer before steer..." }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": " SHOULD_NOT_FINISH" }
+                }),
+            ],
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        // Turn B: steering turn that completes after receiving text + image blocks.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Steered response acknowledging screenshot." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+
+        let send_pre_steer = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": CHIEF_THREAD_ID,
+                "client_request_key": format!("acp-pre-steer-{seed}"),
+                "text": "Start a long analysis",
+            }),
+        )?;
+        let aid_pre = send_pre_steer["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for pre-steer turn")?
+            .to_owned();
+
+        // Wait until the first partial chunk is persisted while still Streaming.
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs.iter().any(|m| {
+                m.id == aid_pre
+                    && m.status == ChatMessageStatus::Streaming
+                    && m.parts.iter().any(|p| match p {
+                        ChatContentPart::Text { text } => {
+                            text.contains("Partial answer before steer")
+                        }
+                        _ => false,
+                    })
+            }))
+        })?;
+
+        let steer_key = format!("acp-steer-{seed}");
+        let steer_params = json!({
+            "thread_id": CHIEF_THREAD_ID,
+            "client_request_key": steer_key,
+            "text": "Actually inspect this screenshot instead",
+            "images": [{
+                "name": "error.png",
+                "mime_type": "image/png",
+                "data_base64": TEST_PNG_B64,
+                "width": 1,
+                "height": 1,
+            }],
+        });
+        let steer_res = world.server_call("local-server", "chat.steer", steer_params.clone())?;
+        ensure!(
+            steer_res["created"].as_bool() == Some(true)
+                && steer_res["steered"].as_bool() == Some(true)
+                && steer_res["cancelled_previous"].as_bool() == Some(true),
+            "expected mid-stream chat.steer to cancel previous turn and create steered message: {steer_res}"
+        );
+        let aid_steered = steer_res["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id from chat.steer")?
+            .to_owned();
+
+        // Duplicate `chat.steer` with identical `client_request_key` must be idempotent
+        // and MUST NOT cancel the newly launched steering turn!
+        let steer_dup = world.server_call("local-server", "chat.steer", steer_params)?;
+        ensure!(
+            steer_dup["idempotent"].as_bool() == Some(true)
+                && steer_dup["created"].as_bool() == Some(false)
+                && steer_dup["cancelled_previous"].as_bool() == Some(false),
+            "duplicate chat.steer key must be idempotent without cancelling active turn: {steer_dup}"
+        );
+
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == aid_steered && m.status == ChatMessageStatus::Completed))
+        })?;
+
+        let msgs_after_steer: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let pre_msg = msgs_after_steer
+            .iter()
+            .find(|m| m.id == aid_pre)
+            .context("pre-steer assistant message missing")?;
+        ensure!(
+            pre_msg.status == ChatMessageStatus::Interrupted,
+            "pre-steer partial message must be marked Interrupted, got: {:?}",
+            pre_msg.status
+        );
+        ensure!(
+            pre_msg.parts.iter().any(|p| match p {
+                ChatContentPart::Text { text } => text.contains("Partial answer before steer"),
+                _ => false,
+            }),
+            "pre-steer interrupted message must preserve accumulated parts: {:?}",
+            pre_msg.parts
+        );
+        let steered_user_msg_id = steer_res["message"]["id"]
+            .as_str()
+            .context("missing steering user message id")?;
+        let steered_user_msg = msgs_after_steer
+            .iter()
+            .find(|m| m.id == steered_user_msg_id)
+            .context("steering user message missing")?;
+        ensure!(
+            steered_user_msg.parts.iter().any(|p| matches!(
+                p,
+                ChatContentPart::Image { name, mime_type, data_base64, .. }
+                    if name == "error.png" && mime_type == "image/png" && data_base64 == TEST_PNG_B64
+            )),
+            "steering user message must persist ChatContentPart::Image: {:?}",
+            steered_user_msg.parts
+        );
+        let steered_assistant = msgs_after_steer
+            .iter()
+            .find(|m| m.id == aid_steered)
+            .context("steered assistant message missing")?;
+        ensure!(
+            steered_assistant.parts.iter().any(|p| match p {
+                ChatContentPart::Text { text } => text.contains("Steered response"),
+                _ => false,
+            }),
+            "steered assistant message missing expected reply: {:?}",
+            steered_assistant.parts
+        );
+        let received_images = acp.state().lock().unwrap().received_image_blocks.clone();
+        ensure!(
+            received_images.len() > img_count_before
+                && received_images
+                    .iter()
+                    .any(|(mime, data)| mime == "image/png" && data == TEST_PNG_B64),
+            "SimAcpTransport must receive image block in session/prompt: {received_images:?}"
+        );
+        world.hit("acp.prompt_image_delivered");
+        world.hit("acp.chat_steer_verified");
+
+        // Image-only `chat.steer` when idle behaves like `chat.send` and produces `[Image: diagram.png]` preview.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Reviewed image-only attachment." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let img_only_res = world.server_call(
+            "local-server",
+            "chat.steer",
+            json!({
+                "thread_id": CHIEF_THREAD_ID,
+                "client_request_key": format!("acp-img-only-{seed}"),
+                "images": [{
+                    "name": "diagram.png",
+                    "mime_type": "image/png",
+                    "data_base64": TEST_PNG_B64,
+                }],
+            }),
+        )?;
+        let img_only_msg: ChatMessage = serde_json::from_value(img_only_res["message"].clone())?;
+        ensure!(
+            img_only_msg.preview_text(100).as_deref() == Some("[Image: diagram.png]"),
+            "expected image-only preview_text '[Image: diagram.png]', got {:?}",
+            img_only_msg.preview_text(100)
+        );
+        let aid_img_only = img_only_res["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for image-only steer")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == aid_img_only && m.status == ChatMessageStatus::Completed))
+        })?;
+
+        // Renaming Chief via `bot.update` updates both `bots.name` and `chat_threads.title`.
+        let renamed = format!("Jarvis-{seed}");
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": CHIEF_BOT_ID,
+                "name": renamed,
+            }),
+        )?;
+        let snap_after_rename = world.server("local-server").unwrap().snapshot()?;
+        ensure!(
+            snap_after_rename
+                .bots
+                .iter()
+                .any(|b| b.id == CHIEF_BOT_ID && b.name == renamed),
+            "expected Chief bot.name updated to {renamed}"
+        );
+        ensure!(
+            snap_after_rename
+                .chat_threads
+                .iter()
+                .any(|t| t.id == CHIEF_THREAD_ID && t.title == renamed),
+            "expected Chief chat_threads.title updated to {renamed}"
+        );
 
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;

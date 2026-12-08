@@ -17,7 +17,7 @@ pub use protocol::{
     ACP_PROTOCOL_VERSION, AcpClientCapabilities, AcpContentBlock, AcpEvent, AcpImplementationInfo,
     AcpInitializeParams, AcpInitializeResult, AcpJsonRpcError, AcpJsonRpcId, AcpMcpServerConfig,
     AcpMcpServerEnv, AcpPermissionOption, AcpPermissionOutcome, AcpPermissionRequest,
-    AcpPermissionRequestParams, AcpPermissionResponse, AcpSessionCancelParams,
+    AcpPermissionRequestParams, AcpPermissionResponse, AcpPromptBlock, AcpSessionCancelParams,
     AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams, AcpSessionNewResult,
     AcpSessionPromptParams, AcpSessionPromptResult, AcpSessionUpdateParams, AcpStopReason,
     JSONRPC_VERSION, PermissionResponder,

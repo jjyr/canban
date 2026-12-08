@@ -12,6 +12,9 @@ use nsh_core::prelude::*;
 pub const SCENES: &[(&str, &str)] = &[
     ("mobile-chats", "Mobile · Chats"),
     ("mobile-chat-thread", "Mobile · Chat Thread"),
+    ("mobile-chat-streaming", "Mobile · Chat Streaming"),
+    ("mobile-chat-onboarding", "Mobile · Chat Setup"),
+    ("mobile-chat-bot-settings", "Mobile · Bot Settings"),
     ("mobile-board", "Mobile · Board"),
     ("mobile-card-conversation", "Mobile · Card"),
     ("mobile-schedules", "Mobile · Schedules"),
@@ -41,6 +44,20 @@ pub fn apply_scene(ui: Ui, state: MobileState, name: &str) {
         }
         "mobile-chat-thread" => {
             fixtures::option_c_chats(ui, false);
+            state.tab.set(MobileTab::Chats);
+            state.push_chat(canban_types::CHIEF_THREAD_ID.into());
+        }
+        "mobile-chat-streaming" => {
+            fixtures::option_c_chats_streaming(ui);
+            state.tab.set(MobileTab::Chats);
+            state.push_chat(canban_types::CHIEF_THREAD_ID.into());
+        }
+        "mobile-chat-onboarding" => {
+            fixtures::option_c_chats_onboarding(ui);
+            state.tab.set(MobileTab::Chats);
+        }
+        "mobile-chat-bot-settings" => {
+            fixtures::option_c_chats_bot_settings(ui);
             state.tab.set(MobileTab::Chats);
             state.push_chat(canban_types::CHIEF_THREAD_ID.into());
         }

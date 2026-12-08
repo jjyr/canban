@@ -39,6 +39,9 @@ pub(crate) fn toggle(ui: Ui) {
 
 pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
     batch(move || {
+        // Mutual exclusion: opening right Workbench closes Bot Drawer.
+        ui.chats.drawer_open.set(false);
+        ui.focused_pane().chats.drawer_open.set(false);
         ui.files.workbench_tab.set(tab);
         ui.files.sidebar_open.set(true);
         ui.files.sidebar_focused.set(true);

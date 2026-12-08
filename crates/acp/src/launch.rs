@@ -341,6 +341,10 @@ impl StructuredSession for SpawnedAcpSession {
     fn next_event(&self) -> BoxFuture<'_, Option<AcpEvent>> {
         Box::pin(self.client.next_event())
     }
+
+    fn try_next_event(&self) -> Option<AcpEvent> {
+        self.client.try_next_event()
+    }
 }
 
 /// Process-based [`AgentTransport`] that resolves and launches ACP backends strictly via

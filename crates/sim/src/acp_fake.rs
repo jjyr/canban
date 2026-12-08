@@ -49,6 +49,7 @@ pub struct SimAcpSessionRecord {
     pub mcp_servers: Vec<AcpMcpServerConfig>,
     pub meta: Option<Value>,
     pub prompt_history: Vec<String>,
+    pub image_blocks: Vec<(String, String)>,
     pub load_count: usize,
     pub cancelled: bool,
     pub created_at_ms: u64,
@@ -123,6 +124,7 @@ pub struct SimAcpState {
     pub connections: usize,
     pub launched_configs: Vec<AcpLaunchConfig>,
     pub received_requests: Vec<(String, Value)>,
+    pub received_image_blocks: Vec<(String, String)>,
     pub received_cancels: Vec<String>,
     pub received_permission_responses: Vec<(AcpJsonRpcId, AcpPermissionResponse)>,
 }
@@ -365,6 +367,7 @@ async fn run_sim_acp_agent(
                             mcp_servers,
                             meta,
                             prompt_history: Vec::new(),
+                            image_blocks: Vec::new(),
                             load_count: 0,
                             cancelled: false,
                             created_at_ms: now_ms,
@@ -474,10 +477,16 @@ async fn run_sim_acp_agent(
                     .unwrap_or_default()
                     .to_owned();
                 let prompt_text = extract_prompt_text(&params);
+                let prompt_images = extract_prompt_images(&params);
                 let turn = {
                     let mut st = state.lock().unwrap();
+                    if !prompt_images.is_empty() {
+                        st.received_image_blocks
+                            .extend(prompt_images.iter().cloned());
+                    }
                     if let Some(rec) = st.sessions.get_mut(&session_id) {
                         rec.prompt_history.push(prompt_text);
+                        rec.image_blocks.extend(prompt_images);
                         rec.cancelled = false;
                         rec.last_active_ms = clock.now_ms();
                     }
@@ -671,6 +680,24 @@ fn extract_prompt_text(params: &Value) -> String {
                 .filter_map(|b| b.get("text").and_then(Value::as_str))
                 .collect::<Vec<_>>()
                 .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn extract_prompt_images(params: &Value) -> Vec<(String, String)> {
+    params
+        .get("prompt")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+                .filter_map(|b| {
+                    let mime = b.get("mimeType").and_then(Value::as_str)?.to_owned();
+                    let data = b.get("data").and_then(Value::as_str)?.to_owned();
+                    Some((mime, data))
+                })
+                .collect()
         })
         .unwrap_or_default()
 }

@@ -488,7 +488,7 @@ pub fn prepare_peer_forward_params(
     if let Some(obj) = params.as_object_mut() {
         obj.remove("host_id");
         obj.insert("request_key".into(), Value::String(key.to_owned()));
-        if method == "chat.send" {
+        if matches!(method, "chat.send" | "chat.steer") {
             obj.entry("client_request_key".to_owned())
                 .or_insert_with(|| Value::String(key.to_owned()));
         } else if method == "action.resolve" {

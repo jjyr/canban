@@ -46,6 +46,12 @@ pub trait StructuredSession: Send + Sync {
     ) -> BoxFuture<'_, Result<()>>;
 
     fn next_event(&self) -> BoxFuture<'_, Option<AcpEvent>>;
+
+    /// Non-blocking drain of any already-buffered ACP event (used after `session_prompt`
+    /// completes so trailing `session/update` frames queued ahead of the response are never lost).
+    fn try_next_event(&self) -> Option<AcpEvent> {
+        None
+    }
 }
 
 /// Factory transport that connects to or spawns a [`StructuredSession`].

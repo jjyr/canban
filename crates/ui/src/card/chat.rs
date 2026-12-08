@@ -541,6 +541,33 @@ fn render_message_row(
                     row = row.child(super::markdown(ui, move || body.clone()));
                 }
             }
+            ChatContentPart::Image {
+                name,
+                mime_type,
+                data_base64,
+                ..
+            } => {
+                let uri = format!("data:{mime_type};base64,{data_base64}");
+                let caption = if name.trim().is_empty() {
+                    "Image".to_owned()
+                } else {
+                    name.clone()
+                };
+                row = row.child(
+                    view()
+                        .self_start()
+                        .gap_1()
+                        .py_1()
+                        .child(
+                            image(uri)
+                                .max_w(px(360.))
+                                .max_h(px(240.))
+                                .rounded(px(6.))
+                                .overflow_hidden(),
+                        )
+                        .child(muted(caption).text_size(px(11.))),
+                );
+            }
             ChatContentPart::Thinking { text } => {
                 if !text.trim().is_empty() {
                     let key = format!("{}:think:{idx}", msg.id);

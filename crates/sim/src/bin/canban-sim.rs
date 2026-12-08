@@ -977,6 +977,8 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.reconcile_startup_recovered",
     "acp.session_load_recovered",
     "acp.new_context_memory_injected",
+    "acp.prompt_image_delivered",
+    "acp.chat_steer_verified",
     "mcp.sock_isolation_verified",
     "mcp.token_forged_expired_revoked_rejected",
     "mcp.auto_vs_require_approval_verified",
@@ -1072,6 +1074,8 @@ const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.reconcile_startup_recovered",
     "acp.session_load_recovered",
     "acp.new_context_memory_injected",
+    "acp.prompt_image_delivered",
+    "acp.chat_steer_verified",
 ];
 
 const MCP_SECURITY_REQUIRED_COVERAGE: &[&str] = &[

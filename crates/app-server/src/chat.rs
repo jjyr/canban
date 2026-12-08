@@ -2,11 +2,151 @@
 
 use super::*;
 use crate::acp_runtime::AcpTurnRequest;
+use canban_acp::AcpContentBlock;
 use canban_bots::{
     ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, PendingActionStatus,
     SourceTrust, ThreadOwner,
 };
 use canban_storage::ResolvePendingActionOutcome;
+use serde::Deserialize;
+
+/// Maximum decoded image payload size per attachment (8 MiB).
+const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum base64-encoded length corresponding to `MAX_CHAT_IMAGE_BYTES`.
+const MAX_CHAT_IMAGE_BASE64_LEN: usize = (MAX_CHAT_IMAGE_BYTES / 3 + 2) * 4;
+
+#[derive(Deserialize)]
+struct ChatImageInput {
+    #[serde(default)]
+    name: String,
+    mime_type: String,
+    data_base64: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+fn validate_chat_image(
+    name: &str,
+    mime_type: &str,
+    data_base64: &str,
+) -> Result<(String, String, String)> {
+    let mime = mime_type.trim();
+    ensure!(
+        !mime.is_empty() && mime.to_ascii_lowercase().starts_with("image/"),
+        "Image mime_type must be non-empty and start with 'image/'"
+    );
+    let data = data_base64.trim();
+    ensure!(!data.is_empty(), "Image data_base64 cannot be empty");
+    let padding = data.bytes().rev().take(2).filter(|&b| b == b'=').count();
+    let estimated_bytes = (data.len() / 4).saturating_mul(3).saturating_sub(padding);
+    ensure!(
+        estimated_bytes <= MAX_CHAT_IMAGE_BYTES && data.len() <= MAX_CHAT_IMAGE_BASE64_LEN,
+        "Image payload exceeds maximum allowed size of 8 MiB"
+    );
+    let clean_name = if name.trim().is_empty() {
+        "image".to_owned()
+    } else {
+        name.trim().to_owned()
+    };
+    Ok((clean_name, mime.to_owned(), data.to_owned()))
+}
+
+fn parse_chat_message_parts(
+    p: &Value,
+) -> Result<(String, Vec<ChatContentPart>, Vec<AcpContentBlock>)> {
+    let text = p
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let explicit_parts: Option<Vec<ChatContentPart>> = match p.get("parts") {
+        Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone())?),
+        _ => None,
+    };
+    let explicit_images: Vec<ChatImageInput> = match p.get("images") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).context(
+            "images must be an array of { name?, mime_type, data_base64, width?, height? }",
+        )?,
+        _ => Vec::new(),
+    };
+
+    let mut parts = match explicit_parts {
+        Some(raw_parts) if !raw_parts.is_empty() => {
+            let mut validated = Vec::with_capacity(raw_parts.len());
+            for part in raw_parts {
+                match part {
+                    ChatContentPart::Image {
+                        name,
+                        mime_type,
+                        data_base64,
+                        width,
+                        height,
+                    } => {
+                        let (clean_name, clean_mime, clean_data) =
+                            validate_chat_image(&name, &mime_type, &data_base64)?;
+                        validated.push(ChatContentPart::Image {
+                            name: clean_name,
+                            mime_type: clean_mime,
+                            data_base64: clean_data,
+                            width,
+                            height,
+                        });
+                    }
+                    other => validated.push(other),
+                }
+            }
+            validated
+        }
+        _ => {
+            if !text.trim().is_empty() {
+                vec![ChatContentPart::Text { text: text.clone() }]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+
+    for img in explicit_images {
+        let (clean_name, clean_mime, clean_data) =
+            validate_chat_image(&img.name, &img.mime_type, &img.data_base64)?;
+        parts.push(ChatContentPart::Image {
+            name: clean_name,
+            mime_type: clean_mime,
+            data_base64: clean_data,
+            width: img.width,
+            height: img.height,
+        });
+    }
+
+    ensure!(
+        !parts.is_empty(),
+        "Either non-empty text, parts, or images is required"
+    );
+
+    let mut prompt_blocks = Vec::new();
+    for part in &parts {
+        match part {
+            ChatContentPart::Text { text: t } if !t.trim().is_empty() => {
+                prompt_blocks.push(AcpContentBlock::text(t.clone()));
+            }
+            ChatContentPart::Image {
+                mime_type,
+                data_base64,
+                ..
+            } => {
+                prompt_blocks.push(AcpContentBlock::image(
+                    mime_type.clone(),
+                    data_base64.clone(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok((text, parts, prompt_blocks))
+}
 
 impl AppServer {
     pub(super) fn chat_threads_list_rpc(&self, p: Value) -> Result<Value> {
@@ -57,6 +197,22 @@ impl AppServer {
     /// When `created == false` (duplicate `client_request_key`), returns the existing message
     /// without starting a second ACP turn.
     pub(super) fn chat_send_rpc(&self, p: Value) -> Result<Value> {
+        self.chat_send_or_steer(p, false)
+    }
+
+    /// Atomic, idempotent `chat.steer`: if an ACP turn is active on `thread_id`, cancels it
+    /// cleanly (marking partial assistant messages `interrupted` while preserving accumulated
+    /// parts), persists the steering user message idempotently, and immediately launches the
+    /// next ACP turn with the steering prompt (including any image blocks).
+    ///
+    /// If no turn is active, behaves cleanly like `chat.send`.
+    /// On duplicate `client_request_key`, returns the existing message immediately without
+    /// cancelling any active turn.
+    pub(super) fn chat_steer_rpc(&self, p: Value) -> Result<Value> {
+        self.chat_send_or_steer(p, true)
+    }
+
+    fn chat_send_or_steer(&self, p: Value, steer: bool) -> Result<Value> {
         let thread_id = strp(&p, "thread_id")?.to_owned();
         let client_request_key = p
             .get("client_request_key")
@@ -65,25 +221,7 @@ impl AppServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let text = p
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let explicit_parts: Option<Vec<ChatContentPart>> = match p.get("parts") {
-            Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone())?),
-            _ => None,
-        };
-        let parts = match explicit_parts {
-            Some(parts) if !parts.is_empty() => parts,
-            _ => {
-                ensure!(
-                    !text.trim().is_empty(),
-                    "Either non-empty text or parts is required"
-                );
-                vec![ChatContentPart::Text { text: text.clone() }]
-            }
-        };
+        let (text, parts, prompt_blocks) = parse_chat_message_parts(&p)?;
         let sender_kind = p
             .get("sender_kind")
             .and_then(Value::as_str)
@@ -115,6 +253,31 @@ impl AppServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+
+        let mut cancelled_previous = false;
+        if steer {
+            // Check idempotency BEFORE cancelling any active turn so a replayed steer request
+            // never interrupts the turn it already started (or a later turn).
+            if let Some(ref key) = client_request_key {
+                let existing = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .db()
+                    .get_chat_message_by_request_key(&thread_id, key)?;
+                if let Some(existing_msg) = existing {
+                    return Ok(json!({
+                        "message": existing_msg,
+                        "created": false,
+                        "idempotent": true,
+                        "steered": false,
+                        "cancelled_previous": false,
+                        "assistant_message_id": Value::Null,
+                    }));
+                }
+            }
+            cancelled_previous = self.cancel_acp_turn(&thread_id)?;
+        }
 
         let now_ms = self.now_ms();
         let (saved_msg, created, thread_bot_id, thread_scope_id, thread_owner) =
@@ -196,6 +359,7 @@ impl AppServer {
                 if let Ok(Some(aid)) = server_arc.spawn_acp_turn(AcpTurnRequest {
                     thread_id: thread_id.clone(),
                     prompt_text,
+                    prompt_blocks,
                     bot_id: bot_id_for_turn,
                     profile_id: profile_override,
                     cwd: cwd_override,
@@ -208,12 +372,23 @@ impl AppServer {
             }
         }
 
-        Ok(json!({
-            "message": saved_msg,
-            "created": created,
-            "idempotent": !created,
-            "assistant_message_id": assistant_message_id,
-        }))
+        if steer {
+            Ok(json!({
+                "message": saved_msg,
+                "created": created,
+                "idempotent": !created,
+                "steered": created,
+                "cancelled_previous": cancelled_previous,
+                "assistant_message_id": assistant_message_id,
+            }))
+        } else {
+            Ok(json!({
+                "message": saved_msg,
+                "created": created,
+                "idempotent": !created,
+                "assistant_message_id": assistant_message_id,
+            }))
+        }
     }
 
     pub(super) fn chat_cancel_rpc(&self, p: Value) -> Result<Value> {

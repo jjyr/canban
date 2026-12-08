@@ -2066,6 +2066,7 @@ impl AppServer {
             "chat.threads.list" => self.chat_threads_list_rpc(p),
             "chat.messages.list" => self.chat_messages_list_rpc(p),
             "chat.send" => self.chat_send_rpc(p),
+            "chat.steer" => self.chat_steer_rpc(p),
             "chat.cancel" => self.chat_cancel_rpc(p),
             "chat.new_context" => self.chat_new_context_rpc(p),
             "chat.mark_read" => self.chat_mark_read_rpc(p),

@@ -6011,6 +6011,39 @@ pub fn website_showcase(ui: canban_ui::presenter::Ui, scene: &str) {
 /// Option C Desktop & Mobile `Chats` fixture: pinned `* Chief` with `[All | Needs You | Briefings]`,
 /// project bot `@canban`, specialist bot `@qa`, streaming/rich `ChatMessage` parts, inline
 /// `ActionCard`s (including an offline remote host action), and a Card Chat-First thread.
+fn option_c_profiles() -> Vec<canban_types::Profile> {
+    use canban_types::Profile;
+    vec![
+        Profile {
+            id: "planner".into(),
+            name: Some("Agy Planner".into()),
+            enabled: true,
+            identity: true,
+            preset: Some("agy".into()),
+            model: Some("gemini-4-neon".into()),
+            ..Profile::default()
+        },
+        Profile {
+            id: "developer".into(),
+            name: Some("Codex Developer".into()),
+            enabled: true,
+            identity: true,
+            preset: Some("codex".into()),
+            model: Some("gpt-5.3-codex".into()),
+            ..Profile::default()
+        },
+        Profile {
+            id: "reviewer".into(),
+            name: Some("Pi Reviewer".into()),
+            enabled: true,
+            identity: true,
+            preset: Some("pi".into()),
+            model: Some("claude-sonnet-4".into()),
+            ..Profile::default()
+        },
+    ]
+}
+
 pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
     use canban_types::{
         AcpSessionState, ActionCard, ActionCardOption, Bot, BotScope, CHIEF_BOT_ID,
@@ -6024,14 +6057,17 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
     let (mut snap, hosts) = multi_host_workspace(false);
     snap.chief_conflict = chief_conflict;
 
-    let chief = Bot::default_chief(now_ms.saturating_sub(86_400_000));
-    let project_bot = Bot::default_project_bot(
+    let mut chief = Bot::default_chief(now_ms.saturating_sub(86_400_000));
+    chief.name = "Jarvis".into();
+    chief.profile_id = "planner".into();
+    let mut project_bot = Bot::default_project_bot(
         "bot-proj-canban",
         "canban",
         "remote-linux-core",
         "Canban Core",
         now_ms.saturating_sub(43_200_000),
     );
+    project_bot.profile_id = "developer".into();
     let qa_bot = Bot {
         id: "bot-spec-qa".into(),
         slug: "qa".into(),
@@ -6231,7 +6267,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
             },
             scope_id: None,
             bot_id: Some(CHIEF_BOT_ID.into()),
-            title: "Chief".into(),
+            title: "Jarvis".into(),
             pinned: true,
             last_message_at: now_ms.saturating_sub(120_000),
             last_sequence: 3,
@@ -6338,8 +6374,13 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
         },
     ];
 
+    let profiles = option_c_profiles();
+    ui.profiles.set(profiles.clone());
+    ui.all_profiles.set(profiles);
     ui.hosts.set(hosts);
     ui.snapshot.set(snap);
+    ui.chats.drawer_open.set(false);
+    ui.chats.draft.set(String::new());
     ui.chats.selected_thread.set(CHIEF_THREAD_ID.into());
     ui.chats.threads.update(|map| {
         map.insert(
@@ -6373,6 +6414,170 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
             },
         );
     });
+}
+
+/// Option C Streaming + Queued + Steer fixture: renamed Chief `* Jarvis`, active streaming turn
+/// (`Thinking` + partial `Text`), image attachment preview, and a queued follow-up message.
+pub fn option_c_chats_streaming(ui: canban_ui::presenter::Ui) {
+    use canban_types::{
+        AcpSessionState, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatMessage,
+        ChatMessageStatus, ChatSenderKind, RichEmbed,
+    };
+
+    option_c_chats(ui, false);
+    let now_ms = canban_types::now();
+
+    ui.snapshot.update(|snap| {
+        if let Some(t) = snap
+            .chat_threads
+            .iter_mut()
+            .find(|t| t.id == CHIEF_THREAD_ID)
+        {
+            t.active_acp_state = Some(AcpSessionState::Running);
+            t.last_sequence = 5;
+            t.last_preview = Some("Drafting release notes across desktop and mobile chat…".into());
+        }
+    });
+
+    ui.chats.threads.update(|map| {
+        let entry = map.entry(CHIEF_THREAD_ID.into()).or_default();
+        entry.messages.push(ChatMessage {
+            id: "msg-chief-4".into(),
+            thread_id: CHIEF_THREAD_ID.into(),
+            sequence: 4,
+            client_request_key: Some("req-chief-4".into()),
+            sender_kind: ChatSenderKind::User,
+            sender_id: "user".into(),
+            profile_id: None,
+            parts: vec![
+                ChatContentPart::Text {
+                    text: "Review the attached mobile chat spec and summarize remaining gaps."
+                        .into(),
+                },
+                ChatContentPart::RichEmbed(RichEmbed {
+                    kind: "image".into(),
+                    title: "mobile-chat-spec.png".into(),
+                    subtitle: Some("image/png".into()),
+                    status: None,
+                    fields: Vec::new(),
+                    resource_ref: None,
+                    payload: json!({
+                        "mime_type": "image/png",
+                        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                    }),
+                }),
+            ],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms.saturating_sub(25_000),
+            updated_at: now_ms.saturating_sub(25_000),
+        });
+        entry.messages.push(ChatMessage {
+            id: "msg-chief-5".into(),
+            thread_id: CHIEF_THREAD_ID.into(),
+            sequence: 5,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: CHIEF_BOT_ID.into(),
+            profile_id: Some("planner".into()),
+            parts: vec![
+                ChatContentPart::Thinking {
+                    text: "Comparing mobile chat composer states against Option C queue and steer controls."
+                        .into(),
+                },
+                ChatContentPart::Text {
+                    text: "Drafting release notes across desktop and mobile chat surfaces…".into(),
+                },
+            ],
+            status: ChatMessageStatus::Streaming,
+            created_at: now_ms.saturating_sub(8_000),
+            updated_at: now_ms,
+        });
+        entry.highwater_sequence = 5;
+    });
+
+    ui.chats
+        .draft
+        .set("Prioritize mobile chat queue & steer controls.".into());
+}
+
+/// Option C Cold-Start Onboarding fixture: no ACP profiles configured and no projects exist.
+pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
+    use canban_types::{
+        Bot, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatThreadSummary, Snapshot, ThreadOwner,
+    };
+
+    let now_ms = canban_types::now();
+    let (_, hosts) = multi_host_workspace(false);
+    let mut chief = Bot::default_chief(now_ms);
+    chief.profile_id.clear();
+
+    let snap = Snapshot {
+        bots: vec![chief],
+        chat_threads: vec![ChatThreadSummary {
+            id: CHIEF_THREAD_ID.into(),
+            owner: ThreadOwner::Bot {
+                bot_id: CHIEF_BOT_ID.into(),
+            },
+            scope_id: None,
+            bot_id: Some(CHIEF_BOT_ID.into()),
+            title: "Chief".into(),
+            pinned: true,
+            last_message_at: now_ms,
+            last_sequence: 0,
+            last_read_sequence: 0,
+            unread_count: 0,
+            last_preview: None,
+            active_acp_state: None,
+            archived: false,
+            created_at: now_ms,
+        }],
+        ..Snapshot::default()
+    };
+
+    ui.profiles.set(Vec::new());
+    ui.all_profiles.set(Vec::new());
+    ui.hosts.set(hosts);
+    ui.snapshot.set(snap);
+    ui.chats.drawer_open.set(false);
+    ui.chats.draft.set(String::new());
+    ui.chats.selected_thread.set(CHIEF_THREAD_ID.into());
+    ui.chats.threads.update(|map| {
+        map.insert(
+            CHIEF_THREAD_ID.into(),
+            canban_ui::chats::state::ThreadMessagesState {
+                messages: Vec::new(),
+                loading: false,
+                initialized: true,
+                highwater_sequence: 0,
+                error: String::new(),
+            },
+        );
+    });
+}
+
+/// Option C Bot Settings & AI Profile Picker fixture: renamed Chief `* Jarvis` with Bot Settings
+/// drawer/sheet open and enabled ACP profiles ready to select.
+pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
+    use canban_types::{CHIEF_BOT_ID, PermissionPolicy};
+
+    option_c_chats(ui, false);
+    ui.chats
+        .drawer_tab
+        .set(canban_ui::chats::state::DrawerTab::Settings);
+    ui.chats
+        .bot_settings
+        .set(canban_ui::chats::state::BotSettingsDraft {
+            bot_id: CHIEF_BOT_ID.into(),
+            name: "Jarvis".into(),
+            profile_id: "planner".into(),
+            role_instruction:
+                "Coordinate projects, surface pending actions, and route specialist bots.".into(),
+            permission_policy: PermissionPolicy::default(),
+            saving: false,
+            dirty: false,
+            error: String::new(),
+        });
+    ui.chats.drawer_open.set(true);
 }
 
 /// Seeds a Card Chat-First `ChatThread` with role-attributed ACP messages and an inline `ActionCard`.

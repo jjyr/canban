@@ -181,9 +181,19 @@ pub enum AcpContentBlock {
     },
 }
 
+/// Alias for [`AcpContentBlock`] representing structured prompt content blocks sent in `session/prompt`.
+pub type AcpPromptBlock = AcpContentBlock;
+
 impl AcpContentBlock {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text { text: text.into() }
+    }
+
+    pub fn image(mime_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::Image {
+            data: data.into(),
+            mime_type: mime_type.into(),
+        }
     }
 }
 

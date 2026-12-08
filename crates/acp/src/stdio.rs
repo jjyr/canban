@@ -183,6 +183,20 @@ where
         serde_json::from_value(value).context("failed to decode ACP session/prompt result")
     }
 
+    /// Sends a structured `session/prompt` request with arbitrary content blocks (text, image, resource).
+    pub async fn session_prompt_blocks(
+        &self,
+        session_id: impl Into<String>,
+        blocks: Vec<crate::protocol::AcpContentBlock>,
+    ) -> Result<AcpSessionPromptResult> {
+        self.session_prompt(AcpSessionPromptParams {
+            session_id: session_id.into(),
+            prompt: blocks,
+            meta: None,
+        })
+        .await
+    }
+
     pub async fn session_cancel(&self, params: AcpSessionCancelParams) -> Result<()> {
         self.notify("session/cancel", serde_json::to_value(params)?)
             .await
@@ -206,6 +220,12 @@ where
     pub async fn next_event(&self) -> Option<AcpEvent> {
         let mut rx = self.event_rx.lock().await;
         rx.recv().await
+    }
+
+    /// Non-blocking drain of an already-buffered ACP event without awaiting.
+    pub fn try_next_event(&self) -> Option<AcpEvent> {
+        let mut rx = self.event_rx.try_lock().ok()?;
+        rx.try_recv().ok()
     }
 }
 
@@ -258,6 +278,10 @@ where
 
     fn next_event(&self) -> BoxFuture<'_, Option<AcpEvent>> {
         Box::pin(AcpStdioClient::next_event(self))
+    }
+
+    fn try_next_event(&self) -> Option<AcpEvent> {
+        AcpStdioClient::try_next_event(self)
     }
 }
 
