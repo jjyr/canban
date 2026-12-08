@@ -1417,6 +1417,48 @@ pub(super) fn timeout_scheduled_bot_ask_db(db: Db<'_>, run_id: &str, now_ms: u64
     Ok(true)
 }
 
+/// Resolves a cardless `ScheduledRun` paused in `waiting_bot_ask` with the selected option `choice`.
+pub(super) fn resolve_scheduled_bot_ask_db(
+    db: Db<'_>,
+    run_id: &str,
+    choice: &str,
+    now_ms: u64,
+) -> Result<bool> {
+    let Ok(mut run) = db.get::<ScheduledRun>(run_id) else {
+        return Ok(false);
+    };
+    if run.creates_card || run.state != "waiting_bot_ask" {
+        return Ok(false);
+    }
+    let rev = super::workflow::published(db, &run.workflow_id)?;
+    let Some(step_id) = run.current_step.clone() else {
+        return Ok(false);
+    };
+    let (options, next) = match rev.definition.steps.get(&step_id) {
+        Some(WorkflowStep::BotAsk { options, next, .. }) => (options.clone(), next.clone()),
+        _ => return Ok(false),
+    };
+    let trimmed = choice.trim();
+    ensure!(
+        !trimmed.is_empty() && options.iter().any(|o| o.id == trimmed),
+        "Invalid bot.ask choice `{choice}` for scheduled run `{run_id}` step `{step_id}`"
+    );
+    if let Some(last) = run
+        .steps
+        .iter_mut()
+        .rev()
+        .find(|s| s.step_id == step_id && s.kind == "bot_ask")
+    {
+        last.state = "completed".into();
+        last.summary = Some(format!("Answered with `{trimmed}`"));
+    }
+    run.current_step = next;
+    run.state = "queued".into();
+    run.updated_at = now_ms;
+    db.save(&run)?;
+    Ok(true)
+}
+
 impl AppServer {
     fn launch_queued_cardless_schedules(&self) -> Result<()> {
         let snapshot = self.snapshot()?;

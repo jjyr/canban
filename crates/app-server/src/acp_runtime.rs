@@ -655,67 +655,24 @@ impl AppServer {
         self.check_failpoint("acp.turn.before_connect")?;
 
         let now_ms = self.now_ms();
-        let enabled_toolsets = bot_opt
-            .as_ref()
-            .map(|b| b.enabled_toolsets.clone())
-            .unwrap_or_else(|| {
-                canban_bots::DEFAULT_PROJECT_TOOLSETS
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect()
-            });
-        let actor_kind = match &thread.owner {
-            canban_bots::ThreadOwner::Bot { .. } => McpActorKind::Bot,
-            canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => McpActorKind::CardAgent,
-            canban_bots::ThreadOwner::Resource(_) => McpActorKind::WorkflowAgent,
-        };
-        let resource_ref = match &thread.owner {
-            canban_bots::ThreadOwner::Bot { .. } => None,
-            canban_bots::ThreadOwner::Resource(r) => Some(map_resource_ref_to_mcp(r)),
-        };
-        let claims = McpTokenClaims {
-            actor_kind,
-            bot_id: bot_opt.as_ref().map(|b| b.id.clone()),
-            scope_id: thread.scope_id.clone(),
-            resource_ref,
-            source_trust: map_source_trust_to_mcp(req.source_trust),
-            enabled_toolsets,
-            issued_at: now_ms as i64,
-            expires_at: (now_ms as i64).saturating_add(DEFAULT_MCP_TOKEN_TTL_MS),
-        };
-        let raw_token = self.mcp_registry.issue_token(&acp_session_id, claims)?;
-        let mcp_bridge = McpBridgeConfig::new(
-            self.cli.to_string_lossy().into_owned(),
-            raw_token,
-            self.mcp_endpoint().to_string_lossy().into_owned(),
-        );
-
-        let config = self.config();
-        let profile = config
-            .profiles
-            .iter()
-            .find(|p| p.id == profile_id)
-            .or_else(|| config.profiles.first())
-            .cloned()
-            .with_context(|| format!("Profile not found: {profile_id}"))?;
-        let (_, launch_cfg) = self.build_acp_launch_config(
-            &profile,
-            &cwd,
-            mcp_bridge,
-            (!compacted_ctx.is_empty()).then_some(compacted_ctx.clone()),
-        );
 
         // 1. Warm reuse -> 2. session/load -> 3. fallback session/new
+        // Warm reuse requires an exact match on `source_trust` (in addition to
+        // backend, profile, and cwd) so a `TrustedOwner` MCP token can never leak
+        // into an `UntrustedExternal` turn. Whenever an idle warm session cannot be
+        // reused, evict it and revoke its MCP token before spawning a fresh session.
         let warm_reused = if !req.force_new_context {
             let mut live = self.acp_runtime.live_sessions.lock().unwrap();
-            if let Some(existing) = live.get_mut(&thread.id)
-                && existing.backend_kind == backend_kind
-                && existing.profile_id == profile_id
-                && existing.cwd == cwd
-                && !existing.active_turn
-            {
+            let can_reuse = live.get(&thread.id).is_some_and(|existing| {
+                existing.backend_kind == backend_kind
+                    && existing.profile_id == profile_id
+                    && existing.cwd == cwd
+                    && existing.source_trust == req.source_trust
+                    && !existing.active_turn
+            });
+            if can_reuse {
+                let existing = live.get_mut(&thread.id).unwrap();
                 existing.active_turn = true;
-                existing.source_trust = req.source_trust;
                 Some((
                     existing.session.clone(),
                     existing.provider_session_id.clone(),
@@ -723,6 +680,15 @@ impl AppServer {
                     existing.generation,
                 ))
             } else {
+                let displaced = if live.get(&thread.id).is_some_and(|e| !e.active_turn) {
+                    live.remove(&thread.id)
+                } else {
+                    None
+                };
+                drop(live);
+                if let Some(old) = displaced {
+                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                }
                 None
             }
         } else {
@@ -739,10 +705,62 @@ impl AppServer {
             None
         };
 
-        let (session, provider_session_id, started_fresh) =
-            if let Some((sess, provider_id, _existing_id, _gen)) = warm_reused {
-                (sess, provider_id, false)
+        let (session, provider_session_id, started_fresh, active_mcp_session_id) =
+            if let Some((sess, provider_id, existing_id, _gen)) = warm_reused {
+                (sess, provider_id, false, existing_id)
             } else {
+                let enabled_toolsets = bot_opt
+                    .as_ref()
+                    .map(|b| b.enabled_toolsets.clone())
+                    .unwrap_or_else(|| {
+                        canban_bots::DEFAULT_PROJECT_TOOLSETS
+                            .iter()
+                            .map(|s| (*s).to_owned())
+                            .collect()
+                    });
+                let actor_kind = match &thread.owner {
+                    canban_bots::ThreadOwner::Bot { .. } => McpActorKind::Bot,
+                    canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => {
+                        McpActorKind::CardAgent
+                    }
+                    canban_bots::ThreadOwner::Resource(_) => McpActorKind::WorkflowAgent,
+                };
+                let resource_ref = match &thread.owner {
+                    canban_bots::ThreadOwner::Bot { .. } => None,
+                    canban_bots::ThreadOwner::Resource(r) => Some(map_resource_ref_to_mcp(r)),
+                };
+                let claims = McpTokenClaims {
+                    actor_kind,
+                    bot_id: bot_opt.as_ref().map(|b| b.id.clone()),
+                    scope_id: thread.scope_id.clone(),
+                    resource_ref,
+                    source_trust: map_source_trust_to_mcp(req.source_trust),
+                    enabled_toolsets,
+                    issued_at: now_ms as i64,
+                    expires_at: (now_ms as i64).saturating_add(DEFAULT_MCP_TOKEN_TTL_MS),
+                };
+                let raw_token = self.mcp_registry.issue_token(&acp_session_id, claims)?;
+                let mcp_bridge = McpBridgeConfig::new(
+                    self.cli.to_string_lossy().into_owned(),
+                    raw_token,
+                    self.mcp_endpoint().to_string_lossy().into_owned(),
+                );
+
+                let config = self.config();
+                let profile = config
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == profile_id)
+                    .or_else(|| config.profiles.first())
+                    .cloned()
+                    .with_context(|| format!("Profile not found: {profile_id}"))?;
+                let (_, launch_cfg) = self.build_acp_launch_config(
+                    &profile,
+                    &cwd,
+                    mcp_bridge,
+                    (!compacted_ctx.is_empty()).then_some(compacted_ctx.clone()),
+                );
+
                 let transport = self.acp_runtime.transport();
                 let sess = transport.connect(&launch_cfg).await?;
                 let _init = sess.initialize(AcpInitializeParams::default()).await?;
@@ -786,7 +804,7 @@ impl AppServer {
                     prev_session.as_ref().map_or(1, |s| s.generation)
                 };
 
-                self.acp_runtime.live_sessions.lock().unwrap().insert(
+                let displaced = self.acp_runtime.live_sessions.lock().unwrap().insert(
                     thread.id.clone(),
                     LiveAcpSession {
                         acp_session_id: acp_session_id.clone(),
@@ -800,7 +818,10 @@ impl AppServer {
                         active_turn: true,
                     },
                 );
-                (sess, provider_id, fresh)
+                if let Some(old) = displaced {
+                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                }
+                (sess, provider_id, fresh, acp_session_id.clone())
             };
 
         // Update persisted ACP session row to Running with provider_session_id.
@@ -895,17 +916,30 @@ impl AppServer {
                     live.active_turn = false;
                 }
                 if sess_state == AcpSessionState::Interrupted {
-                    self.mcp_registry.revoke_session(&acp_session_id);
+                    if let Some(old) = self
+                        .acp_runtime
+                        .live_sessions
+                        .lock()
+                        .unwrap()
+                        .remove(&thread.id)
+                    {
+                        self.mcp_registry.revoke_session(&old.acp_session_id);
+                    }
+                    self.mcp_registry.revoke_session(&active_mcp_session_id);
                 }
                 Ok(())
             }
             Err(err) => {
-                self.acp_runtime
+                if let Some(old) = self
+                    .acp_runtime
                     .live_sessions
                     .lock()
                     .unwrap()
-                    .remove(&thread.id);
-                self.mcp_registry.revoke_session(&acp_session_id);
+                    .remove(&thread.id)
+                {
+                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                }
+                self.mcp_registry.revoke_session(&active_mcp_session_id);
                 Err(err)
             }
         }

@@ -534,6 +534,7 @@ impl AppMcpExecutor<'_> {
         tool_name: &str,
         arguments: Value,
         claims: &McpTokenClaims,
+        already_approved: bool,
     ) -> Result<McpToolCallResult> {
         let now_ms = self.server.now_ms();
         let caller_trust = mcp_trust_to_bot(claims.source_trust);
@@ -558,6 +559,15 @@ impl AppMcpExecutor<'_> {
                     .and_then(Value::as_str)
                     .or(claims.bot_id.as_deref())
                     .context("bot_id is required to update memory")?;
+                if claims.actor_kind != canban_mcp::McpActorKind::System
+                    && let Some(caller) = claims.bot_id.as_deref()
+                    && caller != canban_bots::CHIEF_BOT_ID
+                    && bot_id != caller
+                {
+                    bail!(
+                        "Bot '{caller}' is not permitted to update memory for another bot ('{bot_id}')"
+                    );
+                }
                 let content = arguments
                     .get("content")
                     .and_then(Value::as_str)
@@ -758,7 +768,9 @@ impl AppMcpExecutor<'_> {
 
                 // Untrusted callers routing to another bot require explicit human approval
                 // to prevent prompt-injection laundering into privileged bots like `* Chief`.
-                if decision.require_approval {
+                // When re-executing after `mcp_approval` CAS succeeds (`already_approved`),
+                // deliver directly while preserving `decision.propagated_trust`.
+                if decision.require_approval && !already_approved {
                     let thread_id = self.resolve_thread_for_claims(&arguments, claims);
                     let action_id = format!("act-{}", self.server.next_id());
                     let pending = PendingAction {
@@ -993,6 +1005,36 @@ impl AppMcpExecutor<'_> {
                 })))
             }
             "canban_remote_call" => {
+                const REMOTE_CALL_ALLOWLIST: &[&str] = &[
+                    "app.state",
+                    "project.list",
+                    "project.get",
+                    "card.list",
+                    "card.get",
+                    "card.create",
+                    "card.update",
+                    "card.move",
+                    "card.comment",
+                    "comment.add",
+                    "timeline.list",
+                    "schedule.list",
+                    "schedule.run",
+                    "schedule.trigger",
+                    "workflow.sources",
+                    "workflow.get",
+                    "workflow.start",
+                    "workflow.trigger",
+                    "bot.list",
+                    "bot.get",
+                    "bot.memory.get",
+                    "chat.threads.list",
+                    "chat.messages.list",
+                    "chat.send",
+                    "action.list",
+                    "git.status",
+                    "git.diff",
+                    "git.log",
+                ];
                 let host_id = arguments
                     .get("host_id")
                     .and_then(Value::as_str)
@@ -1001,18 +1043,24 @@ impl AppMcpExecutor<'_> {
                     .get("method")
                     .and_then(Value::as_str)
                     .context("method is required")?;
-                let params = arguments
+                let _params = arguments
                     .get("params")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                if host_id == "local" || host_id == self.server.identity {
-                    let res = self.server.call(method, params)?;
-                    Ok(McpToolCallResult::json(res))
-                } else {
+                if host_id.trim().is_empty()
+                    || host_id == "local"
+                    || host_id == self.server.identity
+                {
                     bail!(
-                        "Remote peer forwarding to host '{host_id}' requires an active paired peer connection"
-                    )
+                        "canban_remote_call cannot target the local host; use the domain-governed local MCP tools instead"
+                    );
                 }
+                if !REMOTE_CALL_ALLOWLIST.contains(&method) {
+                    bail!("Method '{method}' is not permitted via canban_remote_call");
+                }
+                bail!(
+                    "Remote peer forwarding to host '{host_id}' requires an active paired peer connection"
+                )
             }
             other => bail!("Unsupported MCP tool: {other}"),
         }
@@ -1026,7 +1074,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
         arguments: Value,
         claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
-        self.execute_tool_inner(&tool.name, arguments, claims)
+        self.execute_tool_inner(&tool.name, arguments, claims, false)
     }
 
     fn on_approval_required(
@@ -1201,7 +1249,7 @@ impl AppServer {
                 .context("mcp_approval action missing claims")?,
         )?;
         let executor = AppMcpExecutor { server: self };
-        let res = executor.execute_tool_inner(tool_name, arguments, &claims)?;
+        let res = executor.execute_tool_inner(tool_name, arguments, &claims, true)?;
         Ok(Some(serde_json::to_value(res)?))
     }
 

@@ -415,6 +415,94 @@ impl AppServer {
                     Ok(json!({ "routed": false, "denied": true }))
                 }
             }
+            "bot_ask" => {
+                let choice = resolution
+                    .get("choice")
+                    .or_else(|| resolution.get("option_id"))
+                    .or_else(|| resolution.get("decision"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context(
+                        "bot_ask resolution requires a non-empty choice, option_id, or decision",
+                    )?;
+                let now_ms = self.now_ms();
+                let config = self.config();
+                let (resumed_workflow, affected_card, resumed_schedule) =
+                    self.store.lock().unwrap().write(|db| {
+                        if let Some(msg_id) = action.message_id.as_deref() {
+                            super::workflow::mark_action_card_status(
+                                db, msg_id, &action.id, "resolved", now_ms,
+                            )?;
+                        }
+                        let mut resumed_workflow: Option<String> = None;
+                        let mut affected_card: Option<String> = None;
+                        let mut resumed_schedule: Option<String> = None;
+
+                        let wf_run_id = action
+                            .resource_ref
+                            .as_ref()
+                            .filter(|r| r.kind == "workflow_run")
+                            .map(|r| r.id.as_str())
+                            .or_else(|| action.payload["workflow_run_id"].as_str());
+                        if let Some(run_id) = wf_run_id {
+                            if let Ok(mut run) = db.get::<canban_types::WorkflowRun>(run_id)
+                                && run.state == "waiting_bot_ask"
+                            {
+                                if let Some(card_id) = run.card_id.clone() {
+                                    if let Ok(mut card) = db.get::<canban_types::Card>(&card_id) {
+                                        let mut q = super::enqueue;
+                                        canban_workflow_engine::runtime::resolve_bot_ask_card_at(
+                                            db, &config, &mut card, &mut run, choice, &mut q,
+                                            now_ms,
+                                        )?;
+                                        affected_card = Some(card_id);
+                                    }
+                                } else {
+                                    canban_workflow_engine::runtime::resolve_bot_ask_at(
+                                        db, &mut run, choice, now_ms,
+                                    )?;
+                                }
+                                super::workflow::materialize_workflow_run_bot_outputs(
+                                    db,
+                                    self.id_gen.as_ref(),
+                                    &mut run,
+                                    now_ms,
+                                )?;
+                                resumed_workflow = Some(run_id.to_owned());
+                            }
+                        } else {
+                            let sched_run_id = action
+                                .resource_ref
+                                .as_ref()
+                                .filter(|r| r.kind == "scheduled_run")
+                                .map(|r| r.id.as_str())
+                                .or_else(|| action.payload["scheduled_run_id"].as_str());
+                            if let Some(run_id) = sched_run_id
+                                && super::schedules::resolve_scheduled_bot_ask_db(
+                                    db, run_id, choice, now_ms,
+                                )?
+                            {
+                                resumed_schedule = Some(run_id.to_owned());
+                            }
+                        }
+                        Ok((resumed_workflow, affected_card, resumed_schedule))
+                    })?;
+                let _ = self.pump_workflow_bot_outputs();
+                self.emit("actions", None);
+                if resumed_schedule.is_some() {
+                    self.emit("schedules", None);
+                }
+                if let Some(card_id) = affected_card {
+                    self.emit("application", Some(card_id));
+                }
+                Ok(json!({
+                    "resolved": true,
+                    "choice": choice,
+                    "workflow_run_id": resumed_workflow,
+                    "scheduled_run_id": resumed_schedule,
+                }))
+            }
             "card_proposal" => {
                 if is_approved {
                     let mut create_params = action.payload.clone();
