@@ -93,12 +93,23 @@ impl AcpBackendKind {
 ///
 /// `CANBAN_MCP_TOKEN` and `CANBAN_MCP_ENDPOINT` are placed ONLY inside `mcpServers[].env`,
 /// never in the ACP agent subprocess environment.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpBridgeConfig {
     pub canban_bin: String,
     pub mcp_token: String,
     pub mcp_endpoint: String,
     pub server_name: String,
+}
+
+impl std::fmt::Debug for McpBridgeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpBridgeConfig")
+            .field("canban_bin", &self.canban_bin)
+            .field("mcp_token", &"[REDACTED]")
+            .field("mcp_endpoint", &self.mcp_endpoint)
+            .field("server_name", &self.server_name)
+            .finish()
+    }
 }
 
 impl McpBridgeConfig {

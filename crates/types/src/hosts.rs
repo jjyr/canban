@@ -1372,6 +1372,7 @@ impl Snapshot {
         }
 
         for mut t in remote.chat_threads {
+            remap_opt(&mut t.scope_id, &project_map);
             remap_opt(&mut t.bot_id, &bot_map);
             match &mut t.owner {
                 ThreadOwner::Bot { bot_id } => remap_string(bot_id, &bot_map),

@@ -412,6 +412,8 @@ pub struct ChatThread {
     pub id: String,
     pub owner: ThreadOwner,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
     pub title: String,
     #[serde(default)]
@@ -430,6 +432,8 @@ pub struct ChatThread {
 pub struct ChatThreadSummary {
     pub id: String,
     pub owner: ThreadOwner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
     pub title: String,

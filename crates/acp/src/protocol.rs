@@ -34,10 +34,22 @@ impl std::fmt::Display for AcpJsonRpcError {
 impl std::error::Error for AcpJsonRpcError {}
 
 /// Single environment variable entry passed to an ACP-hosted MCP server child process.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpMcpServerEnv {
     pub name: String,
     pub value: String,
+}
+
+impl std::fmt::Debug for AcpMcpServerEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let upper = self.name.to_ascii_uppercase();
+        let redacted =
+            upper == "CANBAN_MCP_TOKEN" || upper.contains("TOKEN") || upper.contains("SECRET");
+        f.debug_struct("AcpMcpServerEnv")
+            .field("name", &self.name)
+            .field("value", if redacted { &"[REDACTED]" } else { &self.value })
+            .finish()
+    }
 }
 
 /// Stdio MCP server entry passed in ACP `session/new` / `session/load` `mcpServers`.

@@ -81,7 +81,8 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
     let created_at: i64 = row.get(10)?;
     Ok(ChatThread {
         id: row.get(0)?,
-        owner: ThreadOwner::from_parts(&owner_kind, &owner_id, scope_id),
+        owner: ThreadOwner::from_parts(&owner_kind, &owner_id, scope_id.clone()),
+        scope_id,
         bot_id: row.get(4)?,
         title: row.get(5)?,
         pinned: pinned_i != 0,
@@ -219,10 +220,16 @@ const ACP_SESSION_COLS: &str = "id, thread_id, profile_id, backend_kind, \
 pub(crate) fn delete_project_bot_rows(conn: &Connection, project_id: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM pending_actions WHERE scope_id = ?1 \
-         OR thread_id IN (SELECT id FROM chat_threads WHERE scope_id = ?1)",
+         OR bot_id IN (SELECT id FROM bots WHERE scope = 'project' AND scope_id = ?1) \
+         OR thread_id IN (SELECT id FROM chat_threads WHERE scope_id = ?1 \
+            OR bot_id IN (SELECT id FROM bots WHERE scope = 'project' AND scope_id = ?1))",
         [project_id],
     )?;
-    conn.execute("DELETE FROM chat_threads WHERE scope_id = ?1", [project_id])?;
+    conn.execute(
+        "DELETE FROM chat_threads WHERE scope_id = ?1 \
+         OR bot_id IN (SELECT id FROM bots WHERE scope = 'project' AND scope_id = ?1)",
+        [project_id],
+    )?;
     conn.execute(
         "DELETE FROM bots WHERE scope = 'project' AND scope_id = ?1",
         [project_id],
@@ -446,6 +453,7 @@ impl Db<'_> {
             Ok(ChatThreadSummary {
                 id: thread.id,
                 owner: thread.owner,
+                scope_id: thread.scope_id,
                 bot_id: thread.bot_id,
                 title: thread.title,
                 pinned: thread.pinned,
@@ -507,7 +515,10 @@ impl Db<'_> {
                 thread.id,
                 thread.owner.owner_kind(),
                 thread.owner.owner_id(),
-                thread.owner.scope_id(),
+                thread
+                    .scope_id
+                    .as_deref()
+                    .or_else(|| thread.owner.scope_id()),
                 thread.bot_id,
                 thread.title,
                 i64::from(thread.pinned),
@@ -1036,6 +1047,8 @@ impl Db<'_> {
         bot.enabled = true;
         self.save_bot(&bot)?;
 
+        self.conn
+            .execute("DELETE FROM bot_memories WHERE bot_id = ?1", [CHIEF_BOT_ID])?;
         if let Some(ref memory) = bundle.memory {
             let mut mem = memory.clone();
             mem.bot_id = CHIEF_BOT_ID.to_owned();
@@ -1047,6 +1060,7 @@ impl Db<'_> {
             owner: ThreadOwner::Bot {
                 bot_id: CHIEF_BOT_ID.to_owned(),
             },
+            scope_id: None,
             bot_id: Some(CHIEF_BOT_ID.to_owned()),
             title: bot.name.clone(),
             pinned: true,
@@ -1099,8 +1113,18 @@ impl Db<'_> {
             params![thread.id, max_seq as i64, max_at as i64],
         )?;
 
+        self.conn
+            .execute("DELETE FROM chat_reads WHERE thread_id = ?1", [&thread.id])?;
         if let Some(ref cursor) = bundle.read_cursor {
-            self.mark_chat_read(&thread.id, cursor.last_read_sequence, cursor.updated_at)?;
+            self.conn.execute(
+                "INSERT INTO chat_reads(thread_id, last_read_sequence, updated_at) \
+                 VALUES(?1, ?2, ?3)",
+                params![
+                    thread.id,
+                    cursor.last_read_sequence as i64,
+                    cursor.updated_at as i64
+                ],
+            )?;
         }
         Ok(())
     }

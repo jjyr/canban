@@ -14,12 +14,18 @@ pub struct RoutingDecision {
 }
 
 /// Deterministic bot mention extraction and cross-bot routing rules.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoutingRules {
     /// When true (default), routing from `SourceTrust::UntrustedExternal` always requires
     /// human approval to prevent prompt-injection laundering into privileged bots like `* Chief`.
     #[serde(default = "default_true")]
     pub require_approval_for_untrusted_routing: bool,
+}
+
+impl Default for RoutingRules {
+    fn default() -> Self {
+        Self::strict()
+    }
 }
 
 fn default_true() -> bool {
