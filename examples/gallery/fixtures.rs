@@ -6016,7 +6016,7 @@ fn option_c_profiles() -> Vec<canban_types::Profile> {
     vec![
         Profile {
             id: "planner".into(),
-            name: Some("Agy Planner".into()),
+            name: Some("Agy · Gemini 4 Neon".into()),
             enabled: true,
             identity: true,
             preset: Some("agy".into()),
@@ -6025,7 +6025,7 @@ fn option_c_profiles() -> Vec<canban_types::Profile> {
         },
         Profile {
             id: "developer".into(),
-            name: Some("Codex Developer".into()),
+            name: Some("Codex · GPT-5.3 Codex".into()),
             enabled: true,
             identity: true,
             preset: Some("codex".into()),
@@ -6034,7 +6034,7 @@ fn option_c_profiles() -> Vec<canban_types::Profile> {
         },
         Profile {
             id: "reviewer".into(),
-            name: Some("Pi Reviewer".into()),
+            name: Some("Pi · Claude Sonnet 4".into()),
             enabled: true,
             identity: true,
             preset: Some("pi".into()),
@@ -6190,6 +6190,24 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
                             deletions: 17,
                         },
                     ],
+                },
+                ChatContentPart::Text {
+                    text: concat!(
+                        "Prepared the release-notes step targeting `@developer` (`codex · gpt-5.3-codex`):\n\n",
+                        "```yaml\n",
+                        "uses: agent\n",
+                        "with:\n",
+                        "  bot: developer\n",
+                        "  stage: review\n",
+                        "```\n\n",
+                        "And verified the deterministic card-promotion hook:\n\n",
+                        "```rust\n",
+                        "pub fn promote_to_card(thread_id: &str, message_id: &str) -> CardReceipt {\n",
+                        "    CardReceipt::created(thread_id, message_id)\n",
+                        "}\n",
+                        "```",
+                    )
+                    .into(),
                 },
                 ChatContentPart::ActionCard(ActionCard {
                     action_id: "act-chief-dispatch".into(),
@@ -6500,7 +6518,7 @@ pub fn option_c_chats_streaming(ui: canban_ui::presenter::Ui) {
         .set("Prioritize mobile chat queue & steer controls.".into());
 }
 
-/// Option C Cold-Start Onboarding fixture: no ACP profiles configured and no projects exist.
+/// Option C Cold-Start Onboarding fixture: no AI Engines configured and no projects exist.
 pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
     use canban_types::{
         Bot, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatThreadSummary, Snapshot, ThreadOwner,
@@ -6555,8 +6573,8 @@ pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
     });
 }
 
-/// Option C Bot Settings & AI Profile Picker fixture: renamed Chief `* Jarvis` with Bot Settings
-/// drawer/sheet open and enabled ACP profiles ready to select.
+/// Option C Bot Settings & AI Engine Picker fixture: renamed Chief `* Jarvis` with Bot Settings
+/// drawer/sheet open and enabled AI Engines ready to select.
 pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
     use canban_types::{CHIEF_BOT_ID, PermissionPolicy};
 
@@ -6633,6 +6651,24 @@ pub fn seed_card_chat(ui: canban_ui::presenter::Ui, card_id: &str) {
                         insertions: 64,
                         deletions: 11,
                     }],
+                },
+                ChatContentPart::Text {
+                    text: concat!(
+                        "Prepared the release-notes step targeting `@developer` (`codex · gpt-5.3-codex`):\n\n",
+                        "```yaml\n",
+                        "uses: agent\n",
+                        "with:\n",
+                        "  bot: developer\n",
+                        "  stage: review\n",
+                        "```\n\n",
+                        "And verified the deterministic card-promotion hook:\n\n",
+                        "```rust\n",
+                        "pub fn promote_to_card(thread_id: &str, message_id: &str) -> CardReceipt {\n",
+                        "    CardReceipt::created(thread_id, message_id)\n",
+                        "}\n",
+                        "```",
+                    )
+                    .into(),
                 },
                 ChatContentPart::ActionCard(ActionCard {
                     action_id: format!("act-{card_id}-review"),

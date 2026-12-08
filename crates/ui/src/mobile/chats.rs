@@ -1,19 +1,21 @@
 //! Mobile Chats root tab & pushed Chat thread view:
 //! - Root list: pinned Chief (respecting `bot.name` with `* ` prefix), cold-start setup checklist,
 //!   `PROJECTS`, `BOTS` (`+ New Bot`), and Chief split-brain banner.
-//! - Pushed thread (`MobileRoute::Chat { thread_id }`): `[All | Needs You]` filter pills,
-//!   clickable AI Profile pill opening Bot Settings/Rename/AI Picker (`bot.update`),
-//!   inline `ActionCard` buttons wired to `action.resolve`, collapsible Tool Calls, Diff summaries,
-//!   image attachment preview helper ready for `ChatContentPart::Image`, animated streaming indicator
-//!   (`Thinking…` / `Writing…` + pulsing dots), in-flight `Queue` + `Steer` (`chat.steer`) with
-//!   auto-drain, and `⋯` header menu (`Board` / `Diff` / `Files` / `Shell` / `Bot Settings`).
+//! - Pushed thread (`MobileRoute::Chat { thread_id }`): ultra-minimal flat canvas with clickable
+//!   AI Engine pill opening Bot Settings (`bot.update`), collapsible sticky `Needs You (N)` bar for
+//!   `* Chief`, rich Markdown rendering (including fenced code blocks with monospace styling &
+//!   Copy action), `→ Create Card` (`chat.promote_to_card`) message action, inline `ActionCard`
+//!   buttons wired to `action.resolve`, collapsible Tool Calls, Diff summaries, image attachment
+//!   preview helper, animated streaming indicator (`Thinking…` / `Writing…` + pulsing dots),
+//!   in-flight `Queue` + `Steer` (`chat.steer`) with auto-drain, and `⋯` header menu
+//!   (`Board` / `Diff` / `Files` / `Shell` / `Bot Settings`).
 use super::{
     CardSegment, MobileSheet, MobileState, MobileTab,
     chrome::{
         MOBILE_BODY, empty_state, hairline_divider, hairline_list_inset, is_android, is_ios,
-        is_mobile_os, mobile_body, mobile_button, mobile_field, mobile_footnote,
-        mobile_inline_button, mobile_segmented_control, mobile_sheet, mobile_title,
-        offline_sync_banner, section_header, surface_block, tab_scroll_bottom_pad, trigger_haptic,
+        is_mobile_os, mobile_button, mobile_field, mobile_footnote, mobile_inline_button,
+        mobile_sheet, mobile_title, offline_sync_banner, section_header, surface_block,
+        tab_scroll_bottom_pad, trigger_haptic,
     },
 };
 use crate::presenter::*;
@@ -83,7 +85,7 @@ fn format_profile_pill(profile_id: &str, profiles: &[Profile]) -> String {
     } else if !profile_id.trim().is_empty() {
         profile_id.trim().to_owned()
     } else {
-        "Select AI…".to_owned()
+        "Select Engine…".to_owned()
     }
 }
 
@@ -97,8 +99,142 @@ fn status_pill(label_text: impl Into<SharedString>, tone: Tone) -> View {
     )
 }
 
-fn compact_age(ts: u64) -> String {
-    crate::components::activity::compact_duration(canban_types::now().saturating_sub(ts))
+fn compact_age(now_ms: u64, ts: u64) -> String {
+    crate::components::activity::compact_duration(now_ms.saturating_sub(ts))
+}
+
+enum MarkdownSegment {
+    Prose(String),
+    CodeBlock { lang: String, code: String },
+}
+
+fn split_markdown_fences(source: &str) -> Vec<MarkdownSegment> {
+    let mut segments = Vec::new();
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lang = String::new();
+    let mut code_lines: Vec<&str> = Vec::new();
+
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_fence {
+                if !prose_lines.is_empty() {
+                    let prose = prose_lines.join("\n");
+                    if !prose.trim().is_empty() {
+                        segments.push(MarkdownSegment::Prose(prose));
+                    }
+                    prose_lines.clear();
+                }
+                in_fence = true;
+                fence_lang = rest.trim().to_owned();
+                code_lines.clear();
+            } else {
+                segments.push(MarkdownSegment::CodeBlock {
+                    lang: std::mem::take(&mut fence_lang),
+                    code: code_lines.join("\n"),
+                });
+                code_lines.clear();
+                in_fence = false;
+            }
+        } else if in_fence {
+            code_lines.push(line);
+        } else {
+            prose_lines.push(line);
+        }
+    }
+
+    if in_fence {
+        segments.push(MarkdownSegment::CodeBlock {
+            lang: fence_lang,
+            code: code_lines.join("\n"),
+        });
+    } else if !prose_lines.is_empty() {
+        let prose = prose_lines.join("\n");
+        if !prose.trim().is_empty() {
+            segments.push(MarkdownSegment::Prose(prose));
+        }
+    }
+
+    segments
+}
+
+fn render_mobile_markdown(ui: Ui, source: &str) -> View {
+    let mut container = view().w_full().min_w(px(0.)).gap_2();
+    for segment in split_markdown_fences(source) {
+        match segment {
+            MarkdownSegment::Prose(prose) => {
+                container = container.child(
+                    canban_ui_kit::markdown::reader(move || prose.clone())
+                        .text_size(px(MOBILE_BODY)),
+                );
+            }
+            MarkdownSegment::CodeBlock { lang, code } => {
+                let lang_label = if lang.trim().is_empty() {
+                    "code".to_owned()
+                } else {
+                    lang.trim().to_owned()
+                };
+                let copy_code = code.clone();
+                let block = view()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(SURFACE)
+                    .overflow_hidden()
+                    .child(
+                        view()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                text(lang_label)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(MUTED),
+                            )
+                            .child(
+                                press_target()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .active(|s| s.bg(INSET))
+                                    .child(icon_tinted(Icon::Copy, MUTED).w(px(12.)).h(px(12.)))
+                                    .child(
+                                        text("Copy")
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(MUTED),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        drop(set_clipboard(&copy_code));
+                                        ui.notify("Copied");
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view().w_full().px_3().py_2p5().child(
+                            text(code)
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.5))
+                                .text_color(TEXT),
+                        ),
+                    );
+                container = container.child(block);
+            }
+        }
+    }
+    container
 }
 
 /// Clean flat preview block ready to be wired directly into `ChatContentPart::Image`.
@@ -345,9 +481,9 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
                         .iter()
                         .find(|p| p.enabled)
                         .map(format_profile_summary)
-                        .unwrap_or_else(|| "Select AI…".to_owned())
+                        .unwrap_or_else(|| "Select Engine…".to_owned())
                 } else {
-                    "Select AI…".to_owned()
+                    "Select Engine…".to_owned()
                 },
                 is_chief: true,
                 scope: BotScope::Global,
@@ -440,7 +576,7 @@ fn onboarding_checklist(
 
     let rows = vec![
         row(
-            "ACP Agent",
+            "AI Engine",
             acp_status,
             if m.has_acp_profile {
                 SUCCESS
@@ -535,7 +671,7 @@ fn channel_row(row: BotChannelRow, state: MobileState) -> AnyElement {
                         .children((!row.profile_label.is_empty()).then(|| {
                             status_pill(
                                 row.profile_label.clone(),
-                                if row.profile_label == "Select AI…" {
+                                if row.profile_label == "Select Engine…" {
                                     Tone::Attention
                                 } else {
                                     Tone::Neutral
@@ -610,7 +746,7 @@ fn profile_picker_list(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(mobile_footnote("No ACP profiles"))
+                        .child(mobile_footnote("No AI Engines"))
                         .child(mobile_inline_button(
                             "Configure",
                             Variant::Primary,
@@ -806,7 +942,7 @@ fn new_bot_sheet_body(ui: Ui, state: MobileState, open: Signal<bool>) -> impl In
             view()
                 .w_full()
                 .gap_1p5()
-                .child(section_header("AI PROFILE", None))
+                .child(section_header("AI ENGINE", None))
                 .child(profile_picker_list(
                     ui,
                     state,
@@ -1211,7 +1347,7 @@ fn bot_settings_sheet_body(
             view()
                 .w_full()
                 .gap_1p5()
-                .child(section_header("AI PROFILE", None))
+                .child(section_header("AI ENGINE", None))
                 .child(profile_picker_list(
                     ui,
                     state,
@@ -1242,7 +1378,7 @@ fn bot_settings_sheet_body(
                                     "profile_id": trimmed,
                                 }),
                                 move |res| match res {
-                                    Ok(_) => ui.notify("AI profile updated"),
+                                    Ok(_) => ui.notify("AI Engine updated"),
                                     Err(err) => err_sig.set(err),
                                 },
                             );
@@ -1330,7 +1466,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         move || build_thread_view_model(ui, &tid)
     });
 
-    let filter_idx = signal(0usize); // 0 = All, 1 = Needs You
+    let needs_you_expanded = signal(true);
     let initial_msgs = if !crate::backend::is_connected() {
         ui.chats.threads.with_untracked(|map| {
             map.get(&thread_id)
@@ -1613,110 +1749,161 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             view()
                 .w_full()
                 .px_4()
-                .py_2()
+                .py_1p5()
                 .border_b_1()
                 .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .gap_2()
+                .child(dynamic(move || {
+                    let m = model.get();
+                    let tone = if m.has_acp_profile && m.profile_label != "Select Engine…" {
+                        Tone::Neutral
+                    } else {
+                        Tone::Attention
+                    };
+                    press_target()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .active(|s| s.opacity(0.65))
+                        .child(status_pill(m.profile_label, tone))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            bot_settings_open.set(true);
+                        })
+                        .into_element()
+                }))
                 .child(
-                    view()
+                    press_target()
+                        .w(px(28.))
+                        .h(px(28.))
+                        .rounded(px(6.))
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.bg(INSET))
+                        .child(icon_tinted(Icon::Settings, MUTED).w(px(14.)).h(px(14.)))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            bot_settings_open.set(true);
+                        }),
+                ),
+        )
+        .child(dynamic(move || {
+            let m = model.get();
+            if !m.is_chief || m.open_actions.is_empty() {
+                return view().into_element();
+            }
+            let count = m.open_actions.len();
+            let expanded = needs_you_expanded.get();
+            let mut strip = view()
+                .w_full()
+                .border_b_1()
+                .border_color(BORDER)
+                .bg(SURFACE)
+                .child(
+                    press_target()
                         .w_full()
+                        .px_4()
+                        .py_2()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
+                        .active(|s| s.bg(INSET))
                         .child(
-                            view().flex_1().min_w(px(0.)).child(mobile_segmented_control(
-                                &["All", "Needs You"],
-                                move || filter_idx.get(),
-                                move |idx| filter_idx.set(idx),
-                            )),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(ACCENT))
+                                .child(
+                                    text(format!("Needs You ({count})"))
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT)
+                                        .tabular_nums(),
+                                ),
                         )
-                        .child(dynamic(move || {
-                            let m = model.get();
-                            let tone = if m.has_acp_profile && m.profile_label != "Select AI…" {
-                                Tone::Neutral
-                            } else {
-                                Tone::Attention
-                            };
-                            press_target()
-                                .flex_shrink_0()
-                                .active(|s| s.opacity(0.65))
-                                .child(status_pill(m.profile_label, tone))
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    bot_settings_open.set(true);
-                                })
-                                .into_element()
-                        })),
-                ),
-        )
+                        .child(
+                            icon_tinted(
+                                if expanded {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::Forward
+                                },
+                                MUTED,
+                            )
+                            .w(px(13.))
+                            .h(px(13.)),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            needs_you_expanded.update(|v| *v = !*v);
+                        }),
+                );
+
+            if expanded {
+                let rows: Vec<AnyElement> = m
+                    .open_actions
+                    .iter()
+                    .map(|act| render_sticky_needs_you_row(ui, act).into_element())
+                    .collect();
+                strip = strip
+                    .child(hairline_divider())
+                    .child(hairline_list_inset(rows, 16.0));
+            }
+            strip.into_element()
+        }))
         .child(
-            scroll()
-                .w_full()
-                .flex_1()
-                .min_h(px(0.))
-                .child(
-                    view()
-                        .w_full()
-                        .px_4()
-                        .py_3()
-                        .gap_3()
-                        .child(when(
-                            move || !load_error.with(String::is_empty),
-                            move || notice(move || load_error.get(), Tone::Danger),
-                        ))
-                        .child(dynamic(move || {
-                            let m = model.get();
-                            let msgs = messages.get();
-                            let only_needs_you = filter_idx.get() == 1;
-                            let is_loading = loading.get();
-                            let streaming_now = is_streaming.get();
+            scroll().w_full().flex_1().min_h(px(0.)).child(
+                view()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .child(when(
+                        move || !load_error.with(String::is_empty),
+                        move || notice(move || load_error.get(), Tone::Danger),
+                    ))
+                    .child(dynamic(move || {
+                        let m = model.get();
+                        let msgs = messages.get();
+                        let is_loading = loading.get();
+                        let streaming_now = is_streaming.get();
+                        let now_ms = ui.now_ms();
+                        let action_map: BTreeMap<String, PendingAction> = m
+                            .open_actions
+                            .iter()
+                            .map(|a| (a.id.clone(), a.clone()))
+                            .collect();
+                        let mut rendered_action_ids = BTreeSet::new();
 
-                            let action_map: BTreeMap<String, PendingAction> = m
-                                .open_actions
-                                .iter()
-                                .map(|a| (a.id.clone(), a.clone()))
-                                .collect();
-                            let mut rendered_action_ids = BTreeSet::new();
+                        let mut col = view().w_full().gap_3();
 
-                            let mut col = view().w_full().gap_2p5();
+                        if is_loading && msgs.is_empty() {
+                            return col.child(mobile_footnote("Loading…")).into_element();
+                        }
 
-                            if is_loading && msgs.is_empty() {
-                                return col.child(mobile_footnote("Loading…")).into_element();
-                            }
-
-                            let visible_msgs: Vec<&ChatMessage> = if only_needs_you {
-                                msgs.iter()
-                                    .filter(|msg| {
-                                        msg.parts.iter().any(|p| {
-                                            matches!(
-                                                p,
-                                                ChatContentPart::ActionCard(card)
-                                                    if action_map.contains_key(&card.action_id)
-                                                        || PendingActionStatus::from_str_lossy(&card.status).is_open()
-                                            )
-                                        })
-                                    })
-                                    .collect()
-                            } else {
-                                msgs.iter().collect()
-                            };
-
-                            for msg in &visible_msgs {
-                                for p in &msg.parts {
-                                    if let ChatContentPart::ActionCard(card) = p {
-                                        rendered_action_ids.insert(card.action_id.clone());
-                                    }
+                        for (msg_idx, msg) in msgs.iter().enumerate() {
+                            for p in &msg.parts {
+                                if let ChatContentPart::ActionCard(card) = p {
+                                    rendered_action_ids.insert(card.action_id.clone());
                                 }
-                                col = col.child(render_mobile_message(
-                                    ui,
-                                    msg,
-                                    &m.bot_names,
-                                    &action_map,
-                                    expanded_tools,
-                                ));
                             }
+                            col = col.child(render_mobile_message(
+                                ui,
+                                msg,
+                                msg_idx == 0,
+                                now_ms,
+                                &m,
+                                &action_map,
+                                expanded_tools,
+                            ));
+                        }
 
+                        if !m.is_chief {
                             for act in &m.open_actions {
                                 if rendered_action_ids.contains(&act.id) {
                                     continue;
@@ -1737,72 +1924,66 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                     resource_ref: act.resource_ref.clone(),
                                     payload: act.payload.clone(),
                                 };
-                                col = col.child(render_mobile_action_card(
-                                    ui,
-                                    &synthetic,
-                                    Some(act),
-                                ));
+                                col =
+                                    col.child(render_mobile_action_card(ui, &synthetic, Some(act)));
                             }
+                        }
 
-                            if visible_msgs.is_empty() && m.open_actions.is_empty() {
-                                return col
-                                    .child(empty_state(
-                                        Icon::MessageSquare,
-                                        Tone::Neutral,
-                                        if only_needs_you {
-                                            "No pending actions"
-                                        } else {
-                                            "No messages"
+                        if msgs.is_empty() && m.open_actions.is_empty() {
+                            return col
+                                .child(empty_state(
+                                    Icon::MessageSquare,
+                                    Tone::Neutral,
+                                    "No messages",
+                                    "",
+                                    None,
+                                ))
+                                .into_element();
+                        }
+
+                        if streaming_now {
+                            let tid_cancel = m.thread_id.clone();
+                            let phase = streaming_phase_label(m.active_acp_state, &msgs);
+                            col = col.child(
+                                view()
+                                    .w_full()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(BORDER)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(pulsing_dots(pulse_tick))
+                                            .child(
+                                                text(phase)
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ACCENT),
+                                            ),
+                                    )
+                                    .child(mobile_inline_button(
+                                        "Cancel",
+                                        Variant::Quiet,
+                                        move |_| {
+                                            dispatch(
+                                                ui,
+                                                "chat.cancel",
+                                                json!({ "thread_id": tid_cancel }),
+                                            );
                                         },
-                                        "",
-                                        None,
-                                    ))
-                                    .into_element();
-                            }
+                                    )),
+                            );
+                        }
 
-                            if streaming_now {
-                                let tid_cancel = m.thread_id.clone();
-                                let phase = streaming_phase_label(m.active_acp_state, &msgs);
-                                col = col.child(
-                                    view()
-                                        .w_full()
-                                        .pt_2()
-                                        .border_t_1()
-                                        .border_color(BORDER)
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(pulsing_dots(pulse_tick))
-                                                .child(
-                                                    text(phase)
-                                                        .text_size(px(13.))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(ACCENT),
-                                                ),
-                                        )
-                                        .child(mobile_inline_button(
-                                            "Cancel",
-                                            Variant::Quiet,
-                                            move |_| {
-                                                dispatch(
-                                                    ui,
-                                                    "chat.cancel",
-                                                    json!({ "thread_id": tid_cancel }),
-                                                );
-                                            },
-                                        )),
-                                );
-                            }
-
-                            col.into_element()
-                        })),
-                ),
+                        col.into_element()
+                    })),
+            ),
         )
         .child(dynamic({
             let steer_bar = steer_now.clone();
@@ -1954,11 +2135,15 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(mobile_footnote("No ACP agent configured"))
-                        .child(mobile_inline_button("Setup AI", Variant::Primary, move |_| {
-                            trigger_haptic(Haptic::Selection);
-                            state.select_tab(MobileTab::Settings);
-                        }))
+                        .child(mobile_footnote("No AI Engine configured"))
+                        .child(mobile_inline_button(
+                            "Configure",
+                            Variant::Primary,
+                            move |_| {
+                                trigger_haptic(Haptic::Selection);
+                                state.select_tab(MobileTab::Settings);
+                            },
+                        ))
                         .into_element();
                 }
 
@@ -2251,31 +2436,109 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     page
 }
 
+fn dispatch_action_resolve(ui: Ui, action_id: String, opt_id: String) {
+    trigger_haptic(Haptic::Selection);
+    if !crate::backend::is_connected() {
+        let aid = action_id.clone();
+        ui.snapshot.update(|s| {
+            if let Some(a) = s.pending_actions.iter_mut().find(|a| a.id == aid) {
+                a.status = PendingActionStatus::Resolved;
+            }
+        });
+        return;
+    }
+    let req_key = format!("mob-act:{action_id}:{opt_id}");
+    let approved = matches!(
+        opt_id.as_str(),
+        "approve" | "allow" | "allow_once" | "allow_always" | "dispatch"
+    );
+    dispatch(
+        ui,
+        "action.resolve",
+        json!({
+            "action_id": action_id,
+            "resolution_request_key": req_key,
+            "option_id": opt_id,
+            "decision": opt_id,
+            "choice": opt_id,
+            "approved": approved,
+        }),
+    );
+}
+
+fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
+    let host_offline = act.host_offline;
+    let options = pending_action_options(act);
+    let mut btn_row = view().flex_row().flex_wrap().items_center().gap_1p5();
+    for opt in options {
+        let aid = act.id.clone();
+        let opt_id = opt.id.clone();
+        let variant = match opt.style.as_deref() {
+            Some("primary") => Variant::Primary,
+            Some("danger") => Variant::Danger,
+            _ => Variant::Quiet,
+        };
+        btn_row = btn_row.child(
+            mobile_inline_button(opt.label, variant, move |_| {
+                dispatch_action_resolve(ui, aid.clone(), opt_id.clone());
+            })
+            .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
+        );
+    }
+
+    view()
+        .w_full()
+        .px_4()
+        .py_2()
+        .gap_1p5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(act.title.clone())
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(TEXT)
+                        .truncate(),
+                )
+                .children(host_offline.then(|| status_pill("Host offline", Tone::Attention))),
+        )
+        .child(btn_row)
+}
+
 fn render_mobile_message(
     ui: Ui,
     msg: &ChatMessage,
-    bot_names: &BTreeMap<String, (String, bool)>,
+    is_first: bool,
+    now_ms: u64,
+    m: &ChatThreadViewModel,
     action_map: &BTreeMap<String, PendingAction>,
     expanded_tools: Signal<BTreeSet<String>>,
 ) -> View {
+    let scope_id = m.scope_id.as_deref();
+    let bot_names = &m.bot_names;
+    let is_user = msg.sender_kind == ChatSenderKind::User;
     let (sender_name, sender_color) = match msg.sender_kind {
-        ChatSenderKind::User => ("You".to_owned(), TEXT),
+        ChatSenderKind::User => ("You".to_owned(), ACCENT),
         ChatSenderKind::Bot | ChatSenderKind::Agent => {
             if let Some((name, is_chief)) = bot_names.get(&msg.sender_id) {
-                (format_bot_title(name, *is_chief), ACCENT)
+                (format_bot_title(name, *is_chief), TEXT)
             } else if msg.sender_id == CHIEF_BOT_ID {
                 let chief_name = bot_names
                     .values()
                     .find(|(_, is_chief)| *is_chief)
                     .map(|(name, _)| name.as_str())
                     .unwrap_or("Chief");
-                (format_bot_title(chief_name, true), ACCENT)
+                (format_bot_title(chief_name, true), TEXT)
             } else if let Some(prof) = msg.profile_id.as_deref().filter(|p| !p.is_empty()) {
-                (format!("@{prof}"), ACCENT)
+                (format!("@{prof}"), TEXT)
             } else if !msg.sender_id.trim().is_empty() {
-                (format!("@{}", msg.sender_id), ACCENT)
+                (format!("@{}", msg.sender_id), TEXT)
             } else {
-                ("Bot".to_owned(), ACCENT)
+                ("Bot".to_owned(), TEXT)
             }
         }
         ChatSenderKind::System => ("System".to_owned(), MUTED),
@@ -2288,39 +2551,51 @@ fn render_mobile_message(
         ChatMessageStatus::Completed => None,
     };
 
-    let mut row = view()
-        .w_full()
-        .pt_2p5()
-        .border_t_1()
-        .border_color(BORDER)
-        .gap_1p5()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            text(sender_name)
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(sender_color),
-                        )
-                        .children(status_pill_opt.map(|(s, t)| status_pill(s, t))),
-                )
-                .child(mobile_footnote(compact_age(msg.created_at))),
-        );
+    let copy_text: String = msg
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            ChatContentPart::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let mut row = view().w_full().min_w(px(0.)).gap_2();
+    if !is_first {
+        row = row.pt_3().border_t_1().border_color(BORDER);
+    }
+    if is_user {
+        row = row.pl_2p5().border_l(px(2.)).border_color(ACCENT);
+    }
+
+    row = row.child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        text(sender_name)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(sender_color),
+                    )
+                    .children(status_pill_opt.map(|(s, t)| status_pill(s, t))),
+            )
+            .child(mobile_footnote(compact_age(now_ms, msg.created_at))),
+    );
 
     for (idx, part) in msg.parts.iter().enumerate() {
         match part {
             ChatContentPart::Text { text } => {
                 if !text.trim().is_empty() {
-                    row = row.child(mobile_body(text.clone()));
+                    row = row.child(render_mobile_markdown(ui, text));
                 }
             }
             ChatContentPart::Image {
@@ -2552,6 +2827,76 @@ fn render_mobile_message(
         }
     }
 
+    if !copy_text.is_empty() && msg.status == ChatMessageStatus::Completed {
+        let tid_promote = msg.thread_id.clone();
+        let mid_promote = msg.id.clone();
+        let pid_promote = scope_id.map(str::to_owned);
+        let copy_val = copy_text.clone();
+        row = row.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .pt_0p5()
+                .child(
+                    press_target()
+                        .py_0p5()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .active(|s| s.opacity(0.6))
+                        .child(icon_tinted(Icon::Copy, MUTED).w(px(12.)).h(px(12.)))
+                        .child(
+                            text("Copy")
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(MUTED),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            drop(set_clipboard(&copy_val));
+                            ui.notify("Copied");
+                        }),
+                )
+                .child(
+                    press_target()
+                        .py_0p5()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .disabled(move || ui.is_method_pending("chat.promote_to_card"))
+                        .disabled_style(|s| s.opacity(0.45))
+                        .active(|s| s.opacity(0.6))
+                        .child(
+                            text("→ Create Card")
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(MUTED),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            if !crate::backend::is_connected() {
+                                ui.notify("Card created");
+                                return;
+                            }
+                            let mut params = json!({
+                                "thread_id": tid_promote,
+                                "message_id": mid_promote,
+                            });
+                            if let Some(pid) = pid_promote.as_deref() {
+                                params["project_id"] = json!(pid);
+                            }
+                            dispatch_complete(ui, "chat.promote_to_card", params, move |res| {
+                                match res {
+                                    Ok(_) => ui.notify("Card created"),
+                                    Err(err) => ui.notify(err),
+                                }
+                            });
+                        }),
+                ),
+        );
+    }
+
     row
 }
 
@@ -2594,84 +2939,94 @@ pub(crate) fn render_mobile_action_card(
     let host_offline = live_action.is_some_and(|a| a.host_offline);
     let is_open = effective_status.is_open();
 
-    let mut block = surface_block().p_3().gap_2().child(
-        view()
+    if !is_open {
+        return view()
+            .w_full()
+            .py_1()
             .flex_row()
             .items_center()
             .justify_between()
             .gap_2()
             .child(
-                text(card.title.clone())
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(TEXT),
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon_tinted(Icon::Check, SUCCESS).w(px(13.)).h(px(13.)))
+                    .child(mobile_footnote(card.title.clone()).truncate()),
             )
-            .child(if host_offline {
-                status_pill("Host offline", Tone::Attention)
-            } else if !is_open {
-                status_pill(effective_status.as_str(), Tone::Neutral)
-            } else {
-                status_pill("Needs You", Tone::Info)
-            }),
-    );
+            .child(status_pill(effective_status.as_str(), Tone::Neutral));
+    }
+
+    let mut block = view()
+        .w_full()
+        .pl_3()
+        .pr_3()
+        .py_2p5()
+        .rounded(px(8.))
+        .bg(SURFACE)
+        .border_l(px(2.))
+        .border_color(ACCENT)
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(card.title.clone())
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT),
+                )
+                .child(if host_offline {
+                    status_pill("Host offline", Tone::Attention)
+                } else {
+                    status_pill("Needs You", Tone::Info)
+                }),
+        );
 
     if !card.body.trim().is_empty() {
         block = block.child(mobile_footnote(card.body.clone()));
     }
 
-    if is_open {
-        let options = if card.options.is_empty() {
-            vec![
-                ActionCardOption {
-                    id: "approve".to_owned(),
-                    label: "Approve".to_owned(),
-                    style: Some("primary".to_owned()),
-                },
-                ActionCardOption {
-                    id: "deny".to_owned(),
-                    label: "Deny".to_owned(),
-                    style: Some("danger".to_owned()),
-                },
-            ]
-        } else {
-            card.options.clone()
-        };
+    let options = if card.options.is_empty() {
+        vec![
+            ActionCardOption {
+                id: "approve".to_owned(),
+                label: "Approve".to_owned(),
+                style: Some("primary".to_owned()),
+            },
+            ActionCardOption {
+                id: "deny".to_owned(),
+                label: "Deny".to_owned(),
+                style: Some("danger".to_owned()),
+            },
+        ]
+    } else {
+        card.options.clone()
+    };
 
-        let mut btn_row = view().flex_row().flex_wrap().items_center().gap_2();
-        for opt in options {
-            let aid = card.action_id.clone();
-            let opt_id = opt.id.clone();
-            let variant = match opt.style.as_deref() {
-                Some("primary") => Variant::Primary,
-                Some("danger") => Variant::Danger,
-                _ => Variant::Quiet,
-            };
-            btn_row = btn_row.child(
-                mobile_inline_button(opt.label.clone(), variant, move |_| {
-                    trigger_haptic(Haptic::Selection);
-                    let req_key = format!("mob-act:{aid}:{opt_id}");
-                    let approved = matches!(
-                        opt_id.as_str(),
-                        "approve" | "allow" | "allow_once" | "allow_always" | "dispatch"
-                    );
-                    dispatch(
-                        ui,
-                        "action.resolve",
-                        json!({
-                            "action_id": aid,
-                            "resolution_request_key": req_key,
-                            "option_id": opt_id,
-                            "decision": opt_id,
-                            "choice": opt_id,
-                            "approved": approved,
-                        }),
-                    );
-                })
-                .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
-            );
-        }
-        block = block.child(btn_row);
+    let mut btn_row = view().flex_row().flex_wrap().items_center().gap_2();
+    for opt in options {
+        let aid = card.action_id.clone();
+        let opt_id = opt.id.clone();
+        let variant = match opt.style.as_deref() {
+            Some("primary") => Variant::Primary,
+            Some("danger") => Variant::Danger,
+            _ => Variant::Quiet,
+        };
+        btn_row = btn_row.child(
+            mobile_inline_button(opt.label.clone(), variant, move |_| {
+                dispatch_action_resolve(ui, aid.clone(), opt_id.clone());
+            })
+            .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
+        );
     }
+    block = block.child(btn_row);
 
     block
 }

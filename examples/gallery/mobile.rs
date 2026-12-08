@@ -14,7 +14,7 @@ pub const SCENES: &[(&str, &str)] = &[
     ("mobile-chat-thread", "Mobile · Chat Thread"),
     ("mobile-chat-streaming", "Mobile · Chat Streaming"),
     ("mobile-chat-onboarding", "Mobile · Chat Setup"),
-    ("mobile-chat-bot-settings", "Mobile · Bot Settings"),
+    ("mobile-chat-bot-settings", "Mobile · Engine & Bot"),
     ("mobile-board", "Mobile · Board"),
     ("mobile-card-conversation", "Mobile · Card"),
     ("mobile-schedules", "Mobile · Schedules"),

@@ -2747,13 +2747,6 @@ pub fn Gallery() -> impl IntoElement {
             "chats-bot-settings" => fixtures::option_c_chats_bot_settings(ui),
             _ => fixtures::option_c_chats(ui, scene_env == "chats-conflict"),
         }
-        ui.chats
-            .chief_filter
-            .set(if scene_env == "chats-needs-you" {
-                canban_ui::chats::state::ChiefFilter::NeedsYou
-            } else {
-                canban_ui::chats::state::ChiefFilter::All
-            });
         if scene_env == "chats-workbench" {
             canban_ui::files::sidebar::open_tab(ui, canban_ui::files::sidebar::WorkbenchTab::Board);
         } else {
@@ -3200,18 +3193,12 @@ pub fn Gallery() -> impl IntoElement {
                 .child(action("Chats (* Chief)", Variant::Primary, move |_| {
                     scene.set("workspace".into());
                     fixtures::option_c_chats(ui, false);
-                    ui.chats
-                        .chief_filter
-                        .set(canban_ui::chats::state::ChiefFilter::All);
                     canban_ui::files::sidebar::close(ui);
                     ui.page.set("chats".into());
                 }))
                 .child(action("Chats · Needs You", Variant::Secondary, move |_| {
                     scene.set("workspace".into());
                     fixtures::option_c_chats(ui, false);
-                    ui.chats
-                        .chief_filter
-                        .set(canban_ui::chats::state::ChiefFilter::NeedsYou);
                     canban_ui::files::sidebar::close(ui);
                     ui.page.set("chats".into());
                 }))
@@ -3233,27 +3220,18 @@ pub fn Gallery() -> impl IntoElement {
                 .child(action("Chats · Streaming", Variant::Secondary, move |_| {
                     scene.set("workspace".into());
                     fixtures::option_c_chats_streaming(ui);
-                    ui.chats
-                        .chief_filter
-                        .set(canban_ui::chats::state::ChiefFilter::All);
                     canban_ui::files::sidebar::close(ui);
                     ui.page.set("chats".into());
                 }))
                 .child(action("Chats · Onboarding", Variant::Secondary, move |_| {
                     scene.set("workspace".into());
                     fixtures::option_c_chats_onboarding(ui);
-                    ui.chats
-                        .chief_filter
-                        .set(canban_ui::chats::state::ChiefFilter::All);
                     canban_ui::files::sidebar::close(ui);
                     ui.page.set("chats".into());
                 }))
-                .child(action("Chats · Bot Settings", Variant::Secondary, move |_| {
+                .child(action("Chats · Engine & Bot", Variant::Secondary, move |_| {
                     scene.set("workspace".into());
                     fixtures::option_c_chats_bot_settings(ui);
-                    ui.chats
-                        .chief_filter
-                        .set(canban_ui::chats::state::ChiefFilter::All);
                     canban_ui::files::sidebar::close(ui);
                     ui.page.set("chats".into());
                 }))
