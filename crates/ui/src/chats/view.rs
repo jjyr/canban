@@ -1,4 +1,4 @@
-use super::state::{self, ChatImageAttachment, ChiefFilter, DrawerTab, QueuedChatMessage};
+use super::state::{self, ChatImageAttachment, DrawerTab, QueuedChatMessage};
 use crate::files::sidebar::WorkbenchTab;
 use crate::presenter::Ui;
 use canban_types::{
@@ -8,7 +8,7 @@ use canban_types::{
 };
 use canban_ui_kit::{markdown::MarkdownInput, tokens::*, *};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const FEED_MAX_WIDTH: f32 = 780.;
@@ -37,16 +37,11 @@ struct SidebarModel {
 
 #[derive(Clone, PartialEq, Eq)]
 struct HeaderModel {
-    thread_id: String,
     title: String,
     handle: String,
     is_chief: bool,
     has_bot: bool,
-    project_id: Option<String>,
     ai_pill: Option<String>,
-    streaming_phase: Option<(String, u64)>,
-    needs_you: usize,
-    filter: ChiefFilter,
     drawer_open: bool,
 }
 
@@ -67,7 +62,6 @@ struct FeedModel {
     ai_pill: Option<String>,
     bot_names: BTreeMap<String, String>,
     chief_name: String,
-    filter: ChiefFilter,
     messages: Vec<ChatMessage>,
     pending_actions: Vec<PendingAction>,
     loading: bool,
@@ -150,13 +144,7 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
 
 fn build_header_model(ui: Ui) -> HeaderModel {
     let thread_id = ui.chats.selected_thread.get();
-    let filter = ui.chats.chief_filter.get();
     let drawer_open = ui.chats.drawer_open.get();
-    let messages = ui.chats.threads.with(|m| {
-        m.get(&thread_id)
-            .map(|st| st.messages.clone())
-            .unwrap_or_default()
-    });
     let profiles = ui.profiles.get();
     ui.snapshot.with(|snap| {
         let bot = state::bot_for_thread(snap, &thread_id);
@@ -174,33 +162,15 @@ fn build_header_model(ui: Ui) -> HeaderModel {
         let ai_pill = bot
             .as_ref()
             .and_then(|b| state::profile_pill_label(&profiles, &b.profile_id));
-        let project_id = bot
-            .as_ref()
-            .filter(|b| b.scope == BotScope::Project)
-            .and_then(|b| b.scope_id.clone())
-            .or_else(|| state::thread_scope_project_id(snap, &thread_id));
-        let streaming_phase = state::streaming_phase_and_start(snap, &thread_id, &messages);
         HeaderModel {
-            thread_id,
             title,
             handle,
             is_chief,
             has_bot: bot.is_some(),
-            project_id,
             ai_pill,
-            streaming_phase,
-            needs_you: state::needs_you_count(snap),
-            filter,
             drawer_open,
         }
     })
-}
-
-fn open_project_workbench(ui: Ui, project_id: &str, tab: WorkbenchTab) {
-    if !project_id.is_empty() {
-        ui.project.set(project_id.to_owned());
-    }
-    crate::files::sidebar::open_tab(ui, tab);
 }
 
 fn streaming_pulse_dots() -> impl IntoElement {
@@ -292,7 +262,7 @@ fn streaming_cursor() -> impl IntoElement {
 fn ai_profile_pill(ui: Ui, pill: Option<String>) -> impl IntoElement {
     let (label_text, tone) = match pill {
         Some(text) => (text, Tone::Neutral),
-        None => ("Select AI…".to_owned(), Tone::Attention),
+        None => ("Select Engine…".to_owned(), Tone::Attention),
     };
     status_button(
         label_text,
@@ -301,7 +271,11 @@ fn ai_profile_pill(ui: Ui, pill: Option<String>) -> impl IntoElement {
         Some(Icon::Agent),
         true,
         move |_| {
-            state::open_drawer(ui, DrawerTab::Settings);
+            if ui.chats.drawer_open.get_untracked() {
+                ui.chats.drawer_open.set(false);
+            } else {
+                state::open_drawer(ui, DrawerTab::Settings);
+            }
         },
     )
 }
@@ -340,7 +314,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 })),
         )
         .child(
-            // Right section aligned flush with main chat area.
+            // Right section aligned flush with main chat area: Channel Name + compact AI Engine pill + subtle settings icon.
             view()
                 .flex_1()
                 .min_w(px(0.))
@@ -352,6 +326,11 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 .window_drag(true)
                 .child(dynamic(move || {
                     let h = header.get();
+                    let channel_name = if h.is_chief || h.handle.is_empty() {
+                        h.title.clone()
+                    } else {
+                        h.handle.clone()
+                    };
                     let mut left = view()
                         .flex_row()
                         .items_center()
@@ -359,127 +338,36 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                         .min_w(px(0.))
                         .window_drag(false)
                         .child(
-                            label(h.title.clone())
+                            label(channel_name)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(13.5))
                                 .truncate()
                                 .min_w(px(0.)),
                         );
-                    if !h.handle.is_empty() && !h.is_chief {
-                        left = left.child(muted(h.handle).text_size(px(12.)));
-                    }
                     if h.has_bot {
                         left = left.child(ai_profile_pill(ui, h.ai_pill.clone()));
-                    }
-                    if let Some((phase, started_at)) = h.streaming_phase {
-                        left = left.child(streaming_indicator_pill(ui, phase, started_at));
-                    }
-                    if h.is_chief {
-                        let needs_label = if h.needs_you > 0 {
-                            format!("Needs You ({})", h.needs_you)
-                        } else {
-                            "Needs You".to_owned()
-                        };
-                        left = left.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .pl_1()
-                                .child(compact_segment(
-                                    "All",
-                                    None,
-                                    move || ui.chats.chief_filter.get() == ChiefFilter::All,
-                                    move |_| ui.chats.chief_filter.set(ChiefFilter::All),
-                                ))
-                                .child(compact_segment(
-                                    needs_label,
-                                    None,
-                                    move || ui.chats.chief_filter.get() == ChiefFilter::NeedsYou,
-                                    move |_| ui.chats.chief_filter.set(ChiefFilter::NeedsYou),
-                                ))
-                                .child(compact_segment(
-                                    "Briefings",
-                                    None,
-                                    move || ui.chats.chief_filter.get() == ChiefFilter::Briefings,
-                                    move |_| ui.chats.chief_filter.set(ChiefFilter::Briefings),
-                                )),
-                        );
                     }
                     left.into_element()
                 }))
                 .child(view().flex_1().h_full().window_drag(true))
                 .child(dynamic(move || {
                     let h = header.get();
-                    let tid = h.thread_id.clone();
-                    let mut right = view()
+                    if !h.has_bot {
+                        return view().into_element();
+                    }
+                    view()
                         .flex_row()
                         .items_center()
-                        .gap_1()
                         .flex_shrink_0()
-                        .window_drag(false);
-                    if let Some(pid) = h.project_id.clone() {
-                        let pid_board = pid.clone();
-                        let pid_diff = pid.clone();
-                        let pid_shell = pid;
-                        right = right
-                            .child(compact_action("Board", Variant::Quiet, move |_| {
-                                open_project_workbench(ui, &pid_board, WorkbenchTab::Board);
-                            }))
-                            .child(compact_action("Diff", Variant::Quiet, move |_| {
-                                open_project_workbench(ui, &pid_diff, WorkbenchTab::Diff);
-                            }))
-                            .child(compact_action(">_", Variant::Quiet, move |_| {
-                                open_project_workbench(ui, &pid_shell, WorkbenchTab::Shell);
-                            }));
-                    }
-                    if !tid.is_empty() {
-                        let tid_ctx = tid.clone();
-                        right =
-                            right.child(compact_action("New Context", Variant::Quiet, move |_| {
-                                state::new_context(ui, tid_ctx.clone())
-                            }));
-                    }
-                    if h.has_bot {
-                        right = right
-                            .child(compact_action(
-                                "Memory",
-                                if h.drawer_open && ui.chats.drawer_tab.get() == DrawerTab::Memory {
-                                    Variant::Secondary
-                                } else {
-                                    Variant::Quiet
-                                },
-                                move |_| {
-                                    if ui.chats.drawer_open.get_untracked()
-                                        && ui.chats.drawer_tab.get_untracked() == DrawerTab::Memory
-                                    {
-                                        ui.chats.drawer_open.set(false);
-                                    } else {
-                                        state::open_drawer(ui, DrawerTab::Memory);
-                                    }
-                                },
-                            ))
-                            .child(compact_action(
-                                "Bot",
-                                if h.drawer_open && ui.chats.drawer_tab.get() == DrawerTab::Settings
-                                {
-                                    Variant::Secondary
-                                } else {
-                                    Variant::Quiet
-                                },
-                                move |_| {
-                                    if ui.chats.drawer_open.get_untracked()
-                                        && ui.chats.drawer_tab.get_untracked()
-                                            == DrawerTab::Settings
-                                    {
-                                        ui.chats.drawer_open.set(false);
-                                    } else {
-                                        state::open_drawer(ui, DrawerTab::Settings);
-                                    }
-                                },
-                            ));
-                    }
-                    right.into_element()
+                        .window_drag(false)
+                        .child(chrome_button(Icon::Settings, "Bot Settings", move |_| {
+                            if h.drawer_open {
+                                ui.chats.drawer_open.set(false);
+                            } else {
+                                state::open_drawer(ui, DrawerTab::Settings);
+                            }
+                        }))
+                        .into_element()
                 })),
         )
 }
@@ -550,6 +438,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .min_w(px(0.))
                         .flex_col()
                         .bg(BACKGROUND)
+                        .child(needs_you_strip(ui))
                         .child(message_feed(ui))
                         .child(composer(ui)),
                 )
@@ -804,10 +693,262 @@ fn channel_item(
     row
 }
 
+#[derive(Clone, PartialEq)]
+struct NeedsYouStripModel {
+    is_chief: bool,
+    open_actions: Vec<PendingAction>,
+    resolved_actions: Vec<PendingAction>,
+}
+
+fn needs_you_strip(ui: Ui) -> impl IntoElement {
+    let seen_open_ids: Stored<BTreeSet<String>> = stored(BTreeSet::new());
+    let strip = computed(move || {
+        let thread_id = ui.chats.selected_thread.get();
+        ui.snapshot.with(|snap| {
+            let bot = state::bot_for_thread(snap, &thread_id);
+            let is_chief = state::is_chief_thread_id(&thread_id)
+                || bot.as_ref().is_some_and(state::is_chief_bot);
+            if !is_chief {
+                return NeedsYouStripModel {
+                    is_chief: false,
+                    open_actions: Vec::new(),
+                    resolved_actions: Vec::new(),
+                };
+            }
+            let mut open_actions = Vec::new();
+            let mut resolved_actions = Vec::new();
+            for act in &snap.pending_actions {
+                if act.status == PendingActionStatus::Open {
+                    seen_open_ids.with(|s| {
+                        s.insert(act.id.clone());
+                    });
+                    open_actions.push(act.clone());
+                } else if seen_open_ids.with(|s| s.contains(&act.id)) {
+                    resolved_actions.push(act.clone());
+                }
+            }
+            NeedsYouStripModel {
+                is_chief: true,
+                open_actions,
+                resolved_actions,
+            }
+        })
+    });
+
+    dynamic(move || {
+        let m = strip.get();
+        if !m.is_chief || (m.open_actions.is_empty() && m.resolved_actions.is_empty()) {
+            return view().into_element();
+        }
+        let collapsed = ui.chats.needs_you_collapsed.get();
+        let open_count = m.open_actions.len();
+
+        let header =
+            view()
+                .w_full()
+                .max_w(px(FEED_MAX_WIDTH))
+                .px_5()
+                .py_1p5()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    press_target()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .on_press(move |_: &()| {
+                            ui.chats.needs_you_collapsed.update(|c| *c = !*c);
+                        })
+                        .child(
+                            muted(if collapsed { "▸" } else { "▾" })
+                                .text_size(px(11.5))
+                                .flex_shrink_0(),
+                        )
+                        .child(status_dot(if open_count > 0 { ATTENTION } else { SUCCESS }))
+                        .child(
+                            label(if open_count > 0 {
+                                format!("Needs You ({open_count})")
+                            } else {
+                                "Needs You".to_owned()
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.))
+                            .text_color(if open_count > 0 { TEXT } else { MUTED }),
+                        ),
+                )
+                .children((open_count == 0).then(|| {
+                    compact_action("×", Variant::Quiet, move |_| {
+                        seen_open_ids.with(|s| s.clear());
+                        ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+                    })
+                }));
+
+        let mut bar = view()
+            .w_full()
+            .flex_shrink_0()
+            .bg(SURFACE)
+            .border_b_1()
+            .border_color(BORDER)
+            .items_center()
+            .child(header);
+
+        if !collapsed {
+            let mut list = view().w_full().max_w(px(FEED_MAX_WIDTH)).px_5().pb_2();
+            for act in m.open_actions {
+                list = list.child(render_strip_open_action(ui, act));
+            }
+            for act in m.resolved_actions {
+                list = list.child(render_resolved_action_line(
+                    ui,
+                    &act.title,
+                    act.resource_ref,
+                ));
+            }
+            bar = bar.child(list);
+        }
+
+        bar.into_element()
+    })
+}
+
+fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
+    let host_offline = act.host_offline;
+    let action_id = act.id.clone();
+    let options: Vec<ActionCardOption> = act
+        .payload
+        .get("options")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .filter(|v: &Vec<ActionCardOption>| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                ActionCardOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                    style: Some("primary".into()),
+                },
+                ActionCardOption {
+                    id: "reject".into(),
+                    label: "Reject".into(),
+                    style: Some("quiet".into()),
+                },
+            ]
+        });
+
+    let mut actions_row = view().flex_row().items_center().gap_1().flex_shrink_0();
+    if let Some(res) = act.resource_ref.clone() {
+        actions_row = actions_row.child(compact_action("Open", Variant::Quiet, move |_| {
+            state::open_resource_ref(ui, &res);
+        }));
+    }
+    for opt in options {
+        let aid = action_id.clone();
+        let aid_busy = action_id.clone();
+        let opt_id = opt.id.clone();
+        let opt_label = opt.label.clone();
+        let variant = match opt.style.as_deref() {
+            Some("primary") => Variant::Primary,
+            Some("danger") => Variant::Danger,
+            Some("quiet") => Variant::Quiet,
+            _ => Variant::Secondary,
+        };
+        actions_row = actions_row.child(
+            compact_action(opt.label.clone(), variant, move |_| {
+                state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
+            })
+            .disabled(move || {
+                host_offline || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))
+            }),
+        );
+    }
+
+    view()
+        .w_full()
+        .py_1p5()
+        .border_t_1()
+        .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .flex_1()
+                .child(
+                    label(act.title)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12.5))
+                        .truncate()
+                        .min_w(px(0.)),
+                )
+                .children(host_offline.then(|| status("Offline", Tone::Neutral))),
+        )
+        .child(actions_row)
+}
+
+fn render_resolved_action_line(
+    ui: Ui,
+    title: &str,
+    resource_ref: Option<canban_types::ResourceRef>,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .py_1()
+        .border_t_1()
+        .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .flex_1()
+                .child(
+                    text("✓")
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(SUCCESS)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    muted(title.to_owned())
+                        .text_size(px(12.))
+                        .truncate()
+                        .min_w(px(0.)),
+                ),
+        )
+        .children(resource_ref.map(|res| {
+            compact_action("Open", Variant::Quiet, move |_| {
+                state::open_resource_ref(ui, &res);
+            })
+        }))
+}
+
 fn message_feed(ui: Ui) -> impl IntoElement {
+    let scroll_ref = element_ref();
+    let follow = signal(true);
+    let show_latest = signal(false);
+
+    let last_thread = stored(String::new());
+    effect(move || {
+        let tid = ui.chats.selected_thread.get();
+        if last_thread.replace(tid) != ui.chats.selected_thread.get_untracked() {
+            follow.set(true);
+            show_latest.set(false);
+        }
+    });
+
     let feed = computed(move || {
         let thread_id = ui.chats.selected_thread.get();
-        let filter = ui.chats.chief_filter.get();
         let thread_state = ui
             .chats
             .threads
@@ -865,7 +1006,6 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 ai_pill,
                 bot_names,
                 chief_name,
-                filter,
                 messages: thread_state.messages,
                 pending_actions,
                 loading: thread_state.loading,
@@ -879,144 +1019,163 @@ fn message_feed(ui: Ui) -> impl IntoElement {
         })
     });
 
-    scroll()
+    view()
+        .relative()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
-        .child(dynamic(move || {
-            let f = feed.get();
-            let mut container = view()
-                .w_full()
-                .max_w(px(FEED_MAX_WIDTH))
-                .px_5()
-                .py_4()
-                .gap_0()
-                .min_w(px(0.));
-
-            if !f.error.is_empty() {
-                container = container.child(notice(f.error.clone(), Tone::Attention));
-            }
-
-            if f.is_chief && f.filter == ChiefFilter::NeedsYou {
-                let open_actions: Vec<PendingAction> = f
-                    .pending_actions
-                    .iter()
-                    .filter(|a| a.status == PendingActionStatus::Open)
-                    .cloned()
-                    .collect();
-                if open_actions.is_empty() {
-                    return centered_feed_wrapper(
-                        container.child(
-                            view()
-                                .py_8()
-                                .items_center()
-                                .child(muted("No open actions").text_size(px(13.))),
-                        ),
-                    )
-                    .into_element();
-                }
-                for act in open_actions {
-                    container = container.child(render_pending_action_row(ui, act));
-                }
-                return centered_feed_wrapper(container).into_element();
-            }
-
-            let visible_messages: Vec<ChatMessage> = f
-                .messages
-                .iter()
-                .filter(|m| {
-                    if !f.is_chief {
-                        return true;
-                    }
-                    match f.filter {
-                        ChiefFilter::All => true,
-                        ChiefFilter::NeedsYou => state::message_has_action_card(m),
-                        ChiefFilter::Briefings => state::thread_is_briefing_message(m),
-                    }
+        .child(
+            scroll()
+                .element_ref(&scroll_ref)
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .on_scroll(move |e: &ScrollEvent| {
+                    let dist = e.content_size.height.0 - e.offset.y.0 - e.size.height.0;
+                    let near_bottom = dist <= 48.;
+                    follow.set(near_bottom);
+                    show_latest
+                        .set(!near_bottom && e.content_size.height.0 > e.size.height.0 + 48.);
                 })
-                .cloned()
-                .collect();
-
-            if visible_messages.is_empty() {
-                if f.loading {
-                    container = container.child(
-                        view()
-                            .py_8()
-                            .items_center()
-                            .child(muted("Loading…").text_size(px(13.))),
-                    );
-                } else if f.is_chief && f.filter == ChiefFilter::Briefings {
-                    container = container.child(
-                        view()
-                            .py_8()
-                            .items_center()
-                            .child(muted("No briefings").text_size(px(13.))),
-                    );
-                } else if !f.has_acp_profile || f.projects_count == 0 {
-                    container = container.child(onboarding_checklist(ui, &f));
-                } else {
-                    container = container.child(empty_thread_state(ui, &f));
-                }
-            } else {
-                let now_ms = ui.now_ms();
-                let mut last_user_text: Option<String> = None;
-                for msg in visible_messages {
-                    if msg.sender_kind == ChatSenderKind::User {
-                        let text = state::extract_message_copy_text(&msg);
-                        if !text.trim().is_empty() {
-                            last_user_text = Some(text);
-                        }
-                    }
-                    let retry_prompt = match msg.status {
-                        ChatMessageStatus::Failed | ChatMessageStatus::Interrupted => {
-                            if msg.sender_kind == ChatSenderKind::User {
-                                Some(state::extract_message_copy_text(&msg))
-                            } else {
-                                last_user_text.clone()
+                .child(
+                    view()
+                        .w_full()
+                        .on_layout(move |_: &Bounds<Points>| {
+                            if follow.get_untracked() {
+                                scroll_ref.scroll_to_end(false);
                             }
-                            .filter(|t| !t.trim().is_empty())
-                        }
-                        _ => None,
-                    };
-                    container = container.child(render_message(
-                        ui,
-                        msg,
-                        &f.bot_names,
-                        &f.chief_name,
-                        &f.pending_actions,
-                        f.streaming_phase.as_ref(),
-                        retry_prompt,
-                        now_ms,
-                    ));
-                }
-            }
+                        })
+                        .child(dynamic(move || {
+                            let f = feed.get();
+                            let mut container = view()
+                                .w_full()
+                                .max_w(px(FEED_MAX_WIDTH))
+                                .px_5()
+                                .py_4()
+                                .gap_0()
+                                .min_w(px(0.));
 
-            // Surface any open pending actions for this thread that are not already embedded in a message.
-            let embedded_ids: std::collections::BTreeSet<&str> = f
-                .messages
-                .iter()
-                .flat_map(|m| m.parts.iter())
-                .filter_map(|p| match p {
-                    ChatContentPart::ActionCard(c) => Some(c.action_id.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let unembedded_open: Vec<PendingAction> = f
-                .pending_actions
-                .iter()
-                .filter(|a| {
-                    a.status == PendingActionStatus::Open
-                        && a.thread_id == f.thread_id
-                        && !embedded_ids.contains(a.id.as_str())
-                })
-                .cloned()
-                .collect();
-            for act in unembedded_open {
-                container = container.child(render_pending_action_row(ui, act));
-            }
+                            if !f.error.is_empty() {
+                                container =
+                                    container.child(notice(f.error.clone(), Tone::Attention));
+                            }
 
-            centered_feed_wrapper(container).into_element()
-        }))
+                            if f.messages.is_empty() {
+                                if f.loading {
+                                    container = container.child(
+                                        view()
+                                            .py_8()
+                                            .items_center()
+                                            .child(muted("Loading…").text_size(px(13.))),
+                                    );
+                                } else if !f.has_acp_profile || f.projects_count == 0 {
+                                    container = container.child(onboarding_checklist(ui, &f));
+                                } else {
+                                    container = container.child(empty_thread_state(ui, &f));
+                                }
+                            } else {
+                                let now_ms = ui.now_ms();
+                                let mut last_user_text: Option<String> = None;
+                                for msg in f.messages.iter().cloned() {
+                                    if msg.sender_kind == ChatSenderKind::User {
+                                        let text = state::extract_message_copy_text(&msg);
+                                        if !text.trim().is_empty() {
+                                            last_user_text = Some(text);
+                                        }
+                                    }
+                                    let retry_prompt = match msg.status {
+                                        ChatMessageStatus::Failed
+                                        | ChatMessageStatus::Interrupted => {
+                                            if msg.sender_kind == ChatSenderKind::User {
+                                                Some(state::extract_message_copy_text(&msg))
+                                            } else {
+                                                last_user_text.clone()
+                                            }
+                                            .filter(|t| !t.trim().is_empty())
+                                        }
+                                        _ => None,
+                                    };
+                                    container = container.child(render_message(
+                                        ui,
+                                        msg,
+                                        &f.bot_names,
+                                        &f.chief_name,
+                                        &f.pending_actions,
+                                        f.streaming_phase.as_ref(),
+                                        retry_prompt,
+                                        now_ms,
+                                    ));
+                                }
+                            }
+
+                            // Surface any open pending actions for non-Chief threads not already embedded in a message.
+                            if !f.is_chief {
+                                let embedded_ids: BTreeSet<&str> = f
+                                    .messages
+                                    .iter()
+                                    .flat_map(|m| m.parts.iter())
+                                    .filter_map(|p| match p {
+                                        ChatContentPart::ActionCard(c) => {
+                                            Some(c.action_id.as_str())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                let unembedded_open: Vec<PendingAction> = f
+                                    .pending_actions
+                                    .iter()
+                                    .filter(|a| {
+                                        a.status == PendingActionStatus::Open
+                                            && a.thread_id == f.thread_id
+                                            && !embedded_ids.contains(a.id.as_str())
+                                    })
+                                    .cloned()
+                                    .collect();
+                                for act in unembedded_open {
+                                    container = container.child(render_pending_action_row(ui, act));
+                                }
+                            }
+
+                            centered_feed_wrapper(container).into_element()
+                        })),
+                ),
+        )
+        .child(when(
+            move || show_latest.get(),
+            move || {
+                view()
+                    .absolute()
+                    .bottom(px(12.))
+                    .left_0()
+                    .right_0()
+                    .items_center()
+                    .pointer_events(PointerEvents::BoxNone)
+                    .child(
+                        press_target()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(SURFACE)
+                            .border_1()
+                            .border_color(BORDER)
+                            .hover(|s| s.bg(INSET))
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .on_press(move |_: &()| {
+                                follow.set(true);
+                                show_latest.set(false);
+                                scroll_ref.scroll_to_end(false);
+                            })
+                            .child(
+                                text("↓ Latest")
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(TEXT),
+                            ),
+                    )
+            },
+        ))
 }
 
 fn centered_feed_wrapper(inner: impl IntoElement) -> impl IntoElement {
@@ -1223,7 +1382,28 @@ fn render_message(
         ChatMessageStatus::Completed => {}
     }
 
-    let mut right_actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+    let hovered = signal(false);
+    let always_show_retry = retry_prompt.is_some();
+
+    let mut right_actions = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .opacity(move || {
+            if hovered.get() || always_show_retry {
+                1.0_f32
+            } else {
+                0.0_f32
+            }
+        })
+        .pointer_events(move || {
+            if hovered.get() || always_show_retry {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        });
     if let Some(prompt) = retry_prompt {
         right_actions =
             right_actions.child(compact_action("Retry", Variant::Secondary, move |_| {
@@ -1243,6 +1423,16 @@ fn render_message(
                 ui.notify("Copied");
             },
         ));
+    }
+    if !msg.id.is_empty() && !msg.thread_id.is_empty() && !is_streaming_msg {
+        let promote_tid = msg.thread_id.clone();
+        let promote_mid = msg.id.clone();
+        right_actions = right_actions.child(
+            compact_action("→ Create Card", Variant::Quiet, move |_| {
+                state::promote_message_to_card(ui, promote_tid.clone(), promote_mid.clone());
+            })
+            .disabled(move || ui.is_method_pending("chat.promote_to_card")),
+        );
     }
 
     let header = view()
@@ -1280,17 +1470,17 @@ fn render_message(
         );
     }
 
-    let mut row = view()
+    view()
         .w_full()
-        .py_3()
+        .py_4()
         .border_b_1()
         .border_color(BORDER)
-        .gap_1p5()
-        .min_w(px(0.));
-    if is_user {
-        row = row.px_3().bg(INSET).border_l(px(2.)).border_color(ACCENT);
-    }
-    row.child(header).child(body)
+        .gap_2()
+        .min_w(px(0.))
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(header)
+        .child(body)
 }
 
 pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &str) -> View {
@@ -1323,11 +1513,13 @@ fn render_part(
 ) -> AnyElement {
     match part {
         ChatContentPart::Text { text } => {
-            let content = text.clone();
-            let mut block = view()
-                .min_w(px(0.))
-                .gap_1()
-                .child(canban_ui_kit::markdown::reader(move || content.clone()));
+            let mut block =
+                view()
+                    .min_w(px(0.))
+                    .gap_1()
+                    .child(canban_ui_kit::markdown::rich_reader(text, move || {
+                        ui.notify("Copied");
+                    }));
             if is_streaming_tail {
                 block = block.child(view().flex_row().items_center().child(streaming_cursor()));
             }
@@ -1625,6 +1817,44 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
         }
     });
     let is_open = effective_status == "open";
+    if !is_open {
+        return view()
+            .w_full()
+            .pl_2p5()
+            .py_1()
+            .border_l(px(2.))
+            .border_color(SUCCESS)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .child(
+                        text("✓")
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(SUCCESS)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        muted(card.title.clone())
+                            .text_size(px(12.))
+                            .truncate()
+                            .min_w(px(0.)),
+                    ),
+            )
+            .children(card.resource_ref.clone().map(|res| {
+                compact_action("Open", Variant::Quiet, move |_| {
+                    state::open_resource_ref(ui, &res);
+                })
+            }));
+    }
     let action_id = card.action_id.clone();
 
     let mut header = view()
@@ -1808,6 +2038,38 @@ fn composer(ui: Ui) -> impl IntoElement {
                     api.hide_completions();
                 }
                 state::handle_steer_shortcut(ui);
+            },
+        );
+    });
+
+    // Up arrow on an empty composer pulls the queued head back into the editor.
+    effect(move || {
+        let tid = ui.chats.selected_thread.get();
+        let has_queue = ui
+            .chats
+            .queued_messages
+            .with(|q| q.get(&tid).is_some_and(|items| !items.is_empty()));
+        let draft_empty = ui.chats.draft.with(String::is_empty);
+        if !editor.active.get()
+            || editor.held.get()
+            || !shortcut_allowed()
+            || !draft_empty
+            || !has_queue
+        {
+            return;
+        }
+        on_key_with(
+            "up",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                let current_tid = ui.chats.selected_thread.get_untracked();
+                if ui.chats.draft.with_untracked(String::is_empty) {
+                    state::edit_queued_head(ui, current_tid);
+                }
             },
         );
     });
@@ -2036,7 +2298,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                     }
                     row.into_element()
                 }))
-                .child(editor.render(ui.chats.draft, source, true, max_height))
+                .child(editor.render_write_only(ui.chats.draft, source, true, max_height))
                 .child(when(
                     move || !reference_error.get().is_empty(),
                     move || notice(move || reference_error.get(), Tone::Attention),
@@ -2139,9 +2401,9 @@ fn profile_selector_list(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(muted("AI Profile").text_size(px(11.5)))
+                .child(muted("AI Engine").text_size(px(11.5)))
                 .child(compact_action(
-                    "Manage Agents…",
+                    "Manage Engines…",
                     Variant::Quiet,
                     move |_| {
                         ui.open_settings_section("agents");
@@ -2160,7 +2422,7 @@ fn profile_selector_list(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(muted("No ACP profiles configured").text_size(px(12.)))
+                    .child(muted("No AI engines configured").text_size(px(12.)))
                     .child(compact_action("Configure", Variant::Primary, move |_| {
                         ui.open_settings_section("agents");
                     }))

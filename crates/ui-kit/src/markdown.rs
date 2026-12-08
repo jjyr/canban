@@ -24,6 +24,241 @@ pub fn reader(body: impl Fn() -> String + 'static) -> TextViewElement {
         .min_w(px(0.))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MarkdownSegment {
+    Prose(String),
+    CodeBlock { language: String, code: String },
+}
+
+fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
+    let stripped = line.trim_end_matches(['\r', '\n']);
+    let leading_spaces = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &stripped[leading_spaces..];
+    let fence_char = rest.chars().next()?;
+    if fence_char != '`' && fence_char != '~' {
+        return None;
+    }
+    let fence_len = rest.chars().take_while(|&c| c == fence_char).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = rest[fence_len..].trim();
+    if fence_char == '`' && info.contains('`') {
+        return None;
+    }
+    let language = info
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    Some((fence_char, fence_len, language))
+}
+
+fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let stripped = line.trim_end_matches(['\r', '\n']);
+    let leading_spaces = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &stripped[leading_spaces..];
+    let count = rest.chars().take_while(|&c| c == fence_char).count();
+    count >= fence_len && rest[count..].trim().is_empty()
+}
+
+fn split_markdown_segments(source: &str) -> Vec<MarkdownSegment> {
+    let mut segments = Vec::new();
+    let mut prose = String::new();
+    let mut active_fence: Option<(char, usize, String, String)> = None;
+
+    for line in source.split_inclusive('\n') {
+        if let Some((fc, flen, lang, mut code)) = active_fence.take() {
+            if is_fence_close(line, fc, flen) {
+                if code.ends_with('\n') {
+                    code.pop();
+                    if code.ends_with('\r') {
+                        code.pop();
+                    }
+                }
+                segments.push(MarkdownSegment::CodeBlock {
+                    language: lang,
+                    code,
+                });
+            } else {
+                code.push_str(line);
+                active_fence = Some((fc, flen, lang, code));
+            }
+        } else if let Some((fc, flen, lang)) = parse_fence_open(line) {
+            let trimmed = prose.trim();
+            if !trimmed.is_empty() {
+                segments.push(MarkdownSegment::Prose(
+                    prose.trim_end_matches(['\r', '\n']).to_owned(),
+                ));
+            }
+            prose.clear();
+            active_fence = Some((fc, flen, lang, String::new()));
+        } else {
+            prose.push_str(line);
+        }
+    }
+
+    if let Some((_, _, lang, mut code)) = active_fence {
+        if code.ends_with('\n') {
+            code.pop();
+            if code.ends_with('\r') {
+                code.pop();
+            }
+        }
+        segments.push(MarkdownSegment::CodeBlock {
+            language: lang,
+            code,
+        });
+    } else if !prose.trim().is_empty() {
+        segments.push(MarkdownSegment::Prose(
+            prose.trim_end_matches(['\r', '\n']).to_owned(),
+        ));
+    }
+
+    segments
+}
+
+fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'static) -> View {
+    let lang_label = if language.is_empty() {
+        "text".to_owned()
+    } else {
+        language
+    };
+    let code_copy = code.clone();
+    let copied = signal(false);
+    let epoch = signal(0_u64);
+
+    let copy_btn = crate::press_target()
+        .h(px(22.))
+        .px_2()
+        .rounded(px(4.))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .bg(CLEAR)
+        .hover(|s| s.bg(INSET))
+        .accessibility_label("Copy code")
+        .on_press(move |_: &()| {
+            drop(set_clipboard(&code_copy));
+            on_copy();
+            let next = epoch.get_untracked().wrapping_add(1);
+            epoch.set(next);
+            copied.set(true);
+            set_timeout(std::time::Duration::from_millis(1500), move || {
+                if epoch.try_get() == Some(next) {
+                    let _ = copied.try_set(false);
+                }
+            });
+        })
+        .child(dynamic(move || {
+            if copied.get() {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        super::icon_tinted(super::Icon::Check, SUCCESS)
+                            .w(px(12.))
+                            .h(px(12.)),
+                    )
+                    .child(
+                        text("Copied")
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(SUCCESS),
+                    )
+            } else {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        super::icon_tinted(super::Icon::Copy, MUTED)
+                            .w(px(12.))
+                            .h(px(12.)),
+                    )
+                    .child(
+                        text("Copy")
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(MUTED),
+                    )
+            }
+        }));
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(BORDER)
+        .bg(INSET)
+        .overflow_hidden()
+        .child(
+            view()
+                .w_full()
+                .h(px(28.))
+                .px_3()
+                .bg(SURFACE)
+                .border_b_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(lang_label)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(MUTED),
+                )
+                .child(copy_btn),
+        )
+        .child(
+            scroll().horizontal().w_full().min_w(px(0.)).child(
+                view().px_3().py_2p5().child(
+                    text(code)
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.5))
+                        .line_height(px(18.5))
+                        .text_color(TEXT)
+                        .select_text(),
+                ),
+            ),
+        )
+}
+
+/// Rich read-only Markdown: renders prose (headings, inline code, lists, blockquotes, tables)
+/// via NSH's Markdown TextView and fenced code blocks with a language header, monospace font,
+/// horizontal scrolling, and a one-click Copy button.
+pub fn rich_reader(body: &str, on_copy: impl Fn() + Clone + 'static) -> View {
+    let segments = split_markdown_segments(body);
+    let mut container = view().w_full().min_w(px(0.)).gap_2();
+    if segments.is_empty() && !body.is_empty() {
+        let content = body.to_owned();
+        return container.child(reader(move || content.clone()));
+    }
+    for segment in segments {
+        match segment {
+            MarkdownSegment::Prose(prose) => {
+                container = container.child(reader(move || prose.clone()));
+            }
+            MarkdownSegment::CodeBlock { language, code } => {
+                container = container.child(render_code_block(language, code, on_copy.clone()));
+            }
+        }
+    }
+    container
+}
+
 #[derive(Clone, Copy)]
 pub struct MarkdownInput {
     pub editor: ComponentRef<Editor>,
@@ -318,6 +553,57 @@ impl MarkdownInput {
             .overflow_hidden()
             .justify_center()
             .child(source)
+    }
+    pub fn render_write_only(
+        self,
+        value: Signal<String>,
+        source: impl IntoElement,
+        compact: bool,
+        max_height: Signal<f32>,
+    ) -> View {
+        let root = element_ref();
+        root.on_focus_in(move || self.active.set(true));
+        root.on_focus_out(move || {
+            if !self.held.get_untracked() {
+                self.active.set(false);
+            }
+        });
+        let expanded = computed(move || {
+            !compact || self.active.get() || self.held.get() || value.with(|v| !v.is_empty())
+        });
+        let height = computed(move || {
+            if !expanded.get() {
+                return 44.;
+            }
+            if !compact {
+                return max_height.get().max(120.);
+            }
+            let lines = value.with(|v| v.lines().count());
+            (64. + lines.saturating_sub(2) as f32 * 20.).min(max_height.get().max(64.))
+        });
+        let previous_size = stored(None::<(bool, f32)>);
+        effect(move || {
+            let next = (expanded.get(), height.get());
+            if let Some(before) = previous_size.replace(Some(next))
+                && (before.0 != next.0 || (before.1 - next.1).abs() > 0.5)
+            {
+                super::motion::layout(root, super::motion::COMPOSER);
+            }
+        });
+        view()
+            .element_ref(&root)
+            .min_w(px(0.))
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(move || if self.focused.get() { ACCENT } else { BORDER })
+            .bg(INSET)
+            .overflow_hidden()
+            .child(
+                view()
+                    .h(move || px(height.get()))
+                    .overflow_hidden()
+                    .child(source),
+            )
     }
     pub fn render(
         self,

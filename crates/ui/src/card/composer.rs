@@ -2,6 +2,12 @@ use super::*;
 use canban_ui_kit::markdown::MarkdownInput;
 use serde_json::json;
 
+#[derive(Clone, PartialEq, Eq)]
+struct BotPickerOption {
+    slug: String,
+    profile_id: String,
+}
+
 pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElement {
     let comment = proxy(draft, true);
     let editor = MarkdownInput::new();
@@ -31,11 +37,40 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let send_seq = stored(0u64);
 
     let role_options = computed(move || {
+        let current_project = ui.current_card().map(|c| c.project_id).unwrap_or_default();
+        let mut bots: Vec<BotPickerOption> = ui.snapshot.with(|snap| {
+            snap.bots
+                .iter()
+                .filter(|b| {
+                    b.enabled
+                        && !crate::chats::state::is_chief_bot(b)
+                        && (b.scope == canban_types::BotScope::Specialist
+                            || (b.scope == canban_types::BotScope::Project
+                                && b.scope_id.as_deref() == Some(current_project.as_str())))
+                })
+                .map(|b| BotPickerOption {
+                    slug: b.slug.clone(),
+                    profile_id: if b.profile_id.trim().is_empty() {
+                        b.slug.clone()
+                    } else {
+                        b.profile_id.clone()
+                    },
+                })
+                .collect()
+        });
+        if !bots.is_empty() {
+            bots.sort_by(|a, b| a.slug.cmp(&b.slug));
+            bots.dedup_by(|a, b| a.slug == b.slug);
+            return bots;
+        }
         ui.profiles.with(|ps| {
             ps.iter()
                 .filter(|p| p.enabled)
-                .map(|p| p.id.clone())
-                .collect::<Vec<_>>()
+                .map(|p| BotPickerOption {
+                    slug: p.id.clone(),
+                    profile_id: p.id.clone(),
+                })
+                .collect()
         })
     });
 
@@ -77,7 +112,13 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         let body = comment.get_untracked();
         let current_draft = draft.get_untracked();
         let role = selected_role.get_untracked();
-        let profile_id = (!role.trim().is_empty()).then_some(role.clone());
+        let resolved_profile = role_options.with_untracked(|opts| {
+            opts.iter()
+                .find(|o| o.slug == role || o.profile_id == role)
+                .map(|o| o.profile_id.clone())
+        });
+        let profile_id =
+            resolved_profile.or_else(|| (!role.trim().is_empty()).then_some(role.clone()));
         let assignee = ui.current_card().and_then(|c| c.assignee);
         let mentions = crate::profiles::active_recipients_with_assignee(
             &[&body],
@@ -188,7 +229,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let (source, reference_error) = crate::references::attach(
         ui,
         editor,
-        editor.source(comment, "Message", "Message @role, #Card, or #tag…"),
+        editor.source(comment, "Message", "Message @bot, #Card, or #tag…"),
         comment,
         computed(move || ui.current_card().map(|c| c.project_id).unwrap_or_default()),
         crate::references::ReferenceFormat::Markdown,
@@ -236,9 +277,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             }
             let current = selected_role.get();
             let mut bar = view().flex_row().flex_wrap().items_center().gap_1();
-            for role in roles {
-                let is_sel = role == current;
-                let r_click = role.clone();
+            for opt in roles {
+                let is_sel = opt.slug == current || opt.profile_id == current;
+                let r_click = opt.slug.clone();
                 bar = bar.child(
                     press_target()
                         .px_2()
@@ -247,7 +288,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         .bg(if is_sel { SELECTED } else { CLEAR })
                         .hover(|s| s.bg(INSET))
                         .child(
-                            text(format!("@{role}"))
+                            text(format!("@{}", opt.slug))
                                 .text_size(px(11.5))
                                 .font_weight(if is_sel {
                                     FontWeight::SEMIBOLD
@@ -264,13 +305,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             }
             bar.into_element()
         }))
-        .child(editor.render_with_preview(
-            comment,
-            source,
-            true,
-            reading.composer_height,
-            move || super::markdown(ui, move || comment.get()).into_element(),
-        ))
+        .child(editor.render_write_only(comment, source, true, reading.composer_height))
         .child(when(
             move || !reference_error.get().is_empty(),
             move || notice(move || reference_error.get(), Tone::Attention),

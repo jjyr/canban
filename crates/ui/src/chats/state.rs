@@ -134,6 +134,7 @@ pub struct NewBotDraft {
 pub struct State {
     pub selected_thread: Signal<String>,
     pub chief_filter: Signal<ChiefFilter>,
+    pub needs_you_collapsed: Signal<bool>,
     pub draft: Signal<String>,
     pub drafts_by_thread: Signal<BTreeMap<String, String>>,
     pub images_by_thread: Signal<BTreeMap<String, Vec<ChatImageAttachment>>>,
@@ -162,6 +163,7 @@ impl State {
         Self {
             selected_thread: signal(CHIEF_THREAD_ID.to_owned()),
             chief_filter: signal(ChiefFilter::All),
+            needs_you_collapsed: signal(false),
             draft: signal(String::new()),
             drafts_by_thread: signal(BTreeMap::new()),
             images_by_thread: signal(BTreeMap::new()),
@@ -190,6 +192,7 @@ impl State {
         Self {
             selected_thread: signal(self.selected_thread.get_untracked()),
             chief_filter: signal(ChiefFilter::All),
+            needs_you_collapsed: signal(false),
             draft: signal(String::new()),
             pending_send_key: signal(None),
             drawer_open: signal(false),
@@ -1245,20 +1248,30 @@ pub fn cancel_streaming(ui: Ui, thread_id: String) {
     );
 }
 
-pub fn new_context(ui: Ui, thread_id: String) {
-    if thread_id.is_empty() {
+pub fn promote_message_to_card(ui: Ui, thread_id: String, message_id: String) {
+    if thread_id.is_empty() || message_id.is_empty() {
         return;
     }
     dispatch_complete(
         ui,
-        "chat.new_context",
-        json!({ "thread_id": thread_id }),
-        move |res| {
-            if res.is_ok() {
-                ui.notify("Started new context");
-                if let Some(e) = ui.chats.epoch.try_get() {
-                    let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+        "chat.promote_to_card",
+        json!({
+            "thread_id": thread_id,
+            "message_id": message_id,
+        }),
+        move |res| match res {
+            Ok(val) => {
+                ui.notify("Card created");
+                if let Some(card_id) = val["card"]["id"]
+                    .as_str()
+                    .or_else(|| val["card_id"].as_str())
+                    .or_else(|| val["id"].as_str())
+                {
+                    ui.open_card(card_id.to_owned());
                 }
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(err);
             }
         },
     );
@@ -1542,7 +1555,7 @@ pub fn select_bot_profile(ui: Ui, profile_id: String) {
     });
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
-            ui.notify("AI profile updated");
+            ui.notify("AI engine updated");
         }
         Err(err) => {
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
