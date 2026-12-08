@@ -184,7 +184,6 @@ pub struct AppServer {
     last_terminal_size: Mutex<Option<canban_herdr::TerminalSize>>,
     presence: presence::PresenceTracker,
     inventory: Mutex<observation::Inventory>,
-    refinements: refine::RefinementTracker,
     observer_running: AtomicBool,
     herdr_wake: AtomicBool,
     herdr_notify: Arc<tokio::sync::Notify>,
@@ -1040,7 +1039,6 @@ impl AppServer {
             last_terminal_size: Mutex::new(initial_terminal_size),
             presence: Default::default(),
             inventory: Mutex::new(Default::default()),
-            refinements: Default::default(),
             observer_running: AtomicBool::new(false),
             herdr_wake: AtomicBool::new(false),
             herdr_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1893,7 +1891,6 @@ mod authoring;
 mod configuration;
 mod events;
 mod herdr_setup;
-mod inbox;
 mod merge_batch;
 mod project_bundle;
 mod projects;
@@ -1905,7 +1902,6 @@ mod notes;
 mod observation;
 mod overview;
 mod presence;
-mod refine;
 mod reminders;
 mod reports;
 mod resources;

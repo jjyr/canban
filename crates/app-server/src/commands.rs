@@ -182,9 +182,6 @@ impl AppServer {
         if method.starts_with("utilities.") || method.starts_with("usage.") {
             return self.utility_call(method, p);
         }
-        if method.starts_with("inbox.") {
-            return self.inbox_call(method, p);
-        }
         if method.starts_with("draft.") {
             return self.draft_call(method, p);
         }
@@ -301,7 +298,7 @@ impl AppServer {
                 };
                 let q = self.contexts.lock().unwrap();
                 Ok(
-                    json!({"core_id":core,"generation":generation,"connected":connected,"terminal_count":terminals,"context_probes":q.probes(),"pending_contexts":q.pending_count(),"refine_probes":self.refine_probes(),"refined_working":self.refined_working_count(),"check_limit":1,"checks_running":usize::from(*self.check_slots.lock().unwrap())}),
+                    json!({"core_id":core,"generation":generation,"connected":connected,"terminal_count":terminals,"context_probes":q.probes(),"pending_contexts":q.pending_count(),"check_limit":1,"checks_running":usize::from(*self.check_slots.lock().unwrap())}),
                 )
             }
             "app.ping" => Ok(
@@ -1898,7 +1895,6 @@ impl AppServer {
             // Old in-flight hook commands can finish, but never drive lifecycle.
             "agent.turn_ended" => Ok(json!({"deprecated":true,"recorded":false,"source":"herdr"})),
             "profile.presets" => Ok(serde_json::to_value(canban_profiles::presets(&self.home)?)?),
-            "agent.reply" => self.reply(p),
             "agent.interrupt" => self.control_agent(p, false),
             "agent.end" => self.control_agent(p, true),
             "batch.bind" => self.batch_bind(p),

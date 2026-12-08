@@ -306,22 +306,6 @@ pub const CATALOG: &[Command] = &[
         keywords: "diff review compare patch branch commit",
     },
     Command {
-        id: "go-inbox",
-        title: "Go to Today Inbox",
-        key: "",
-        display: "Inbox",
-        context: "Navigation",
-        keywords: "inbox today daily triage github notifications schedule defer",
-    },
-    Command {
-        id: "inbox-defer-all",
-        title: "Inbox: Defer All Remaining Items…",
-        key: "",
-        display: "Inbox",
-        context: "Inbox",
-        keywords: "inbox defer postpone tomorrow end of day clear sweep",
-    },
-    Command {
         id: "go-insights",
         title: "Go to Insights",
         key: "",
@@ -925,11 +909,6 @@ pub fn execute(ui: Ui, id: &str) {
             crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell)
         }
         "go-review" => crate::review::open_compare(ui),
-        "go-inbox" => ui.navigate("chats"),
-        "inbox-defer-all" => {
-            ui.navigate("inbox");
-            crate::inbox::defer_remaining_all(ui);
-        }
         "go-insights" => ui.navigate("insights"),
         "insights-today" => {
             crate::insights::intent(ui, "today");

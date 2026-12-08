@@ -9,10 +9,7 @@
 use crate::acp::AcpBackendKind;
 use canban_types::{ExitAction, ORCHESTRATOR_MODEL_ID, Profile, is_orchestrator_model_id};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{OnceLock, RwLock},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const AGY_ORCHESTRATOR_CLI_MODEL: &str = "gemini-pro-orchestrator-neon";
 pub const AGY_DEFAULT_PLANNER_MODEL: &str = "gemini-4-neon";
@@ -47,36 +44,8 @@ pub struct ModelOption {
 
 const AGY_EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-static PROBED_AGY_MODELS: OnceLock<RwLock<Vec<ModelOption>>> = OnceLock::new();
-
-fn probed_agy_models_store() -> &'static RwLock<Vec<ModelOption>> {
-    PROBED_AGY_MODELS.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-pub fn update_probed_agy_models(models: &[ModelOption]) {
-    if models.is_empty() {
-        return;
-    }
-    if let Ok(mut guard) = probed_agy_models_store().write() {
-        *guard = models.to_vec();
-    }
-}
-
 pub fn known_agy_models(fallback: &[ModelOption]) -> Vec<ModelOption> {
-    let probed = probed_agy_models_store()
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    if probed.is_empty() {
-        return fallback.to_vec();
-    }
-    let mut out = probed;
-    for fb in fallback {
-        if !out.iter().any(|m| m.id == fb.id) {
-            out.push(fb.clone());
-        }
-    }
-    out
+    fallback.to_vec()
 }
 
 /// Split an Antigravity (`agy`) model ID into `(base_family, effort_suffix)` when it ends

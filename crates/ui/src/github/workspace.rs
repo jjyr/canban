@@ -40,10 +40,8 @@ pub fn init(ui: Ui) {
     }
     effect(move || {
         let page = ui.page.get();
-        if matches!(page.as_str(), "inbox" | "github-account") {
-            check_cli(ui);
-        }
         if page == "github-account" {
+            check_cli(ui);
             check_cache(ui);
         }
     });
@@ -312,8 +310,6 @@ pub fn account(ui: Ui) -> impl IntoElement {
                             .child(
                                 action("Clear GitHub cache", Variant::Secondary, move |_| {
                                     dispatch_then(ui, "github.cache.clear", json!({}), move |_| {
-                                        ui.inbox.github_notifications.set(Vec::new());
-                                        ui.inbox.github_item_details.set(Default::default());
                                         ui.github.cache_bytes.set(0);
                                     })
                                 })

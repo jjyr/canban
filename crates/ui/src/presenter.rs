@@ -118,7 +118,6 @@ pub struct Ui {
     pub(crate) rpc_dispatcher: Stored<Option<WindowRpc>>,
     pub github: crate::github::Browser,
     pub chats: crate::chats::State,
-    pub inbox: crate::inbox::State,
     pub insights: crate::insights::State,
     pub schedules: crate::schedules::State,
     pub workflows: crate::workflows::State,
@@ -183,8 +182,6 @@ pub struct Ui {
     pub link_lookup: Memo<Rc<crate::index::LinkLookup>>,
     pub known_tags: Memo<Rc<crate::index::KnownTagsIndex>>,
     pub overview_rows: Memo<Rc<Vec<canban_notifications::OverviewRow>>>,
-    pub(crate) inbox_offset: Stored<fn(u64) -> i64>,
-    pub daily_inbox: Memo<Rc<canban_notifications::DailyInbox>>,
     pub reminders: Memo<Vec<canban_notifications::Reminder>>,
     pub sound_items: Memo<Vec<String>>,
     pub reminder_counts: Memo<BTreeMap<String, canban_notifications::ReminderCount>>,
@@ -579,11 +576,7 @@ impl Ui {
         }
     }
     pub fn new() -> Self {
-        Self::with_clock_and_offset(now, crate::inbox::state::local_tz_offset_secs_at)
-    }
-
-    pub(crate) fn inbox_timezone(self, now_ms: u64) -> i32 {
-        self.inbox_offset.with(|offset| offset(now_ms) as i32)
+        Self::with_clock(now)
     }
 
     pub(crate) fn now_ms(self) -> u64 {
@@ -627,21 +620,6 @@ impl Ui {
         }
     }
 
-    pub(crate) async fn call_local_in_window(
-        self,
-        method: &'static str,
-        params: Value,
-    ) -> anyhow::Result<Value> {
-        let dispatcher = self.rpc_dispatcher.with(|rpc| rpc.clone());
-        if let Some(rpc) = dispatcher {
-            (rpc.dispatch)(method, params, String::new()).await
-        } else {
-            let backend =
-                crate::backend::get().ok_or_else(|| anyhow::anyhow!("AppServer unavailable"))?;
-            blocking(move || backend.call_local(method, params)).await?
-        }
-    }
-
     pub(crate) async fn call_pane_rpc(
         self,
         method: &'static str,
@@ -651,15 +629,8 @@ impl Ui {
             .await
     }
 
-    /// Mount with an explicit clock and a fixed UTC Inbox day.
+    /// Mount with an explicit clock.
     pub fn with_clock(now_ms: impl Fn() -> u64 + 'static) -> Self {
-        Self::with_clock_and_offset(now_ms, |_| 0)
-    }
-
-    fn with_clock_and_offset(
-        now_ms: impl Fn() -> u64 + 'static,
-        inbox_offset_secs: fn(u64) -> i64,
-    ) -> Self {
         let initial_now = now_ms();
         let clock = stored(Box::new(now_ms) as Box<dyn Fn() -> u64>);
         let snapshot = signal(Snapshot::default());
@@ -708,34 +679,8 @@ impl Ui {
             snapshot.with(|s| s.projects.iter().find(|p| p.id == pid).cloned())
         });
         let github_account = computed(move || snapshot.with(|s| s.github.clone()));
-        let inbox = crate::inbox::State::new();
         let utility = signal(json!({"preferences":{"theme":"canban"},"awake":false}));
         let utility_clock = signal(initial_now / 1000);
-        let daily_inbox = computed(move || {
-            let cutoff = utility.with(crate::inbox::cutoff_minutes_from_utility);
-            let now_ms = utility_clock
-                .get()
-                .saturating_mul(1000)
-                .max(clock.with(|now| now()));
-            let tz = inbox_offset_secs(now_ms);
-            snapshot.with(|s| {
-                inbox.github_notifications.with(|gh| {
-                    inbox.pending_triage.with(|pending| {
-                        let mut projected;
-                        let entries = if pending.is_empty() {
-                            &s.inbox_entries
-                        } else {
-                            projected = s.inbox_entries.clone();
-                            crate::inbox::state::project_triage(&mut projected, pending);
-                            &projected
-                        };
-                        Rc::new(canban_notifications::build_daily_inbox_with_entries(
-                            s, entries, gh, now_ms, tz, cutoff,
-                        ))
-                    })
-                })
-            })
-        });
         Self {
             owner: Owner::current(),
             panes: crate::panes::Panes::new(),
@@ -744,7 +689,6 @@ impl Ui {
             rpc_dispatcher: stored(None),
             github: crate::github::Browser::new(),
             chats: crate::chats::State::new(),
-            inbox,
             insights: crate::insights::State::new(),
             schedules: crate::schedules::State::new(),
             workflows: crate::workflows::State::new(),
@@ -799,8 +743,6 @@ impl Ui {
             link_lookup,
             known_tags,
             overview_rows,
-            inbox_offset: stored(inbox_offset_secs),
-            daily_inbox,
             reminders,
             sound_items,
             reminder_counts,

@@ -19,7 +19,6 @@ pub use catalog::{
     catalog_entry_for_profile, collapse_agy_models, default_agy_effort_for_model, display_name,
     herdr_template_profile, identify_agent_process, identify_herdr_agent, known_agy_models,
     model_supported_efforts, resolve_agy_orchestrator_role_label, split_agy_effort_suffix,
-    update_probed_agy_models,
 };
 
 use anyhow::{Context, Result, bail, ensure};

@@ -835,14 +835,6 @@ fn short_ids_card_number_paths_and_legacy_alias_resolution() {
         )
         .unwrap_err();
     assert!(preview_err.to_string().contains("no prepared worktree"));
-
-    // Legacy 32-char question_id + project alias resolve on agent.reply.
-    app.call(
-        "agent.reply",
-        json!({"project_id":old_pid,"card":c.number,"question_id":old_qid,"body":"Answered via old question id","request_key":"rep-legacy-q"}),
-    )
-    .unwrap();
-    assert_eq!(app.snapshot().unwrap().questions[0].state, "replied");
 }
 
 #[cfg(unix)]

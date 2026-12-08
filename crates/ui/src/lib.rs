@@ -18,7 +18,6 @@ pub mod files;
 pub mod frame;
 pub mod github;
 pub mod hosts;
-pub mod inbox;
 pub mod index;
 pub mod insights;
 pub mod links;
@@ -161,7 +160,6 @@ pub(crate) fn workspace_root() -> impl IntoElement {
     github::init(ui);
     github::filters::init(ui);
     chats::init(ui);
-    inbox::init(ui);
     reminders::init(ui);
     projects::selection::remember(ui);
     terminals::bindings(ui);
@@ -384,7 +382,6 @@ pub(crate) fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) 
     }
     if plan.bump_github_epoch {
         ui.github.epoch.update(|v| *v += 1);
-        ui.inbox.gh_epoch.update(|v| *v += 1);
     }
     if plan.bump_chat_epoch {
         ui.chats.epoch.update(|v| *v = v.wrapping_add(1));

@@ -548,7 +548,8 @@ fn bots_chat_acp_up(tx: &Transaction<'_>) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_acp_sessions_thread \
             ON acp_sessions(thread_id, updated_at DESC);\
         CREATE INDEX IF NOT EXISTS idx_acp_sessions_state \
-            ON acp_sessions(state);",
+            ON acp_sessions(state);\
+        DROP TABLE IF EXISTS inbox_entries;",
     )?;
 
     // Seed built-in `* Chief` bot, its memory, and its pinned thread.
@@ -669,6 +670,7 @@ fn bots_chat_acp_down(tx: &Transaction<'_>) -> Result<()> {
          DROP TABLE IF EXISTS bot_memories;\
          DROP TABLE IF EXISTS bots;",
     )?;
+    inbox_entries_up(tx)?;
     Ok(())
 }
 

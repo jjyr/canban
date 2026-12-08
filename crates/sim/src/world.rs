@@ -5,6 +5,7 @@
 //! [`canban_client::MultiHostClient`] nodes (`"ui-client"` plus optional extra clients) inside
 //! a single-threaded `turmoil::Sim` stepped deterministically via `sim.step()`.
 use crate::{
+    acp_fake::SimAcpTransport,
     clock::TurmoilClock,
     exec::SimExec,
     github::{SimGitHub, SimGitHubHost},
@@ -898,6 +899,7 @@ pub struct SimServerHandle {
     pub name: String,
     pub home: PathBuf,
     pub herdr: Arc<SimHerdr>,
+    pub acp: Arc<SimAcpTransport>,
     pub github: Arc<SimGitHubHost>,
     pub exec: Arc<SimExec>,
     pub clock: Arc<TurmoilClock>,
@@ -1076,7 +1078,18 @@ impl SimWorld {
 
             let h_home = home.clone();
             let h_clock = clock.clone();
+            let acp = Arc::new(SimAcpTransport::new(
+                "sim-acp",
+                clock.clone(),
+                canban_types::deterministic_id_gen(derive_host_seed(
+                    config.seed,
+                    &format!("{host_name}:acp"),
+                    0,
+                )),
+                Arc::clone(&failpoints),
+            ));
             let h_herdr = herdr.clone();
+            let h_acp = Arc::clone(&acp);
             let h_github = host_github.clone();
             let h_exec = exec.clone();
             let h_storage_faults = Arc::clone(&storage_faults);
@@ -1108,6 +1121,7 @@ impl SimWorld {
                 let home = h_home.clone();
                 let clock = h_clock.clone();
                 let herdr = h_herdr.clone();
+                let acp = Arc::clone(&h_acp);
                 let host_github = h_github.clone();
                 let exec = h_exec.clone();
                 let storage_faults = Arc::clone(&h_storage_faults);
@@ -1152,7 +1166,7 @@ impl SimWorld {
                         storage_faults: Some(storage_faults),
                         failpoints: Some(failpoints),
                         noise_rng: Some(noise_rng),
-                        acp_transport: None,
+                        acp_transport: Some(acp),
                     };
                     let server = AppServer::open_with_env(home, PathBuf::from("/bin/echo"), env)
                         .map_err(|e| format!("open_with_env({host_label}): {e:#}"))?;
@@ -1225,6 +1239,7 @@ impl SimWorld {
                     name: host_name.clone(),
                     home,
                     herdr,
+                    acp,
                     github: host_github,
                     exec,
                     clock,
@@ -1781,6 +1796,11 @@ impl SimWorld {
     pub fn herdr(&self, name: &str) -> Option<Arc<SimHerdr>> {
         let key = self.resolve_server_name(name);
         self.servers.get(key).map(|s| Arc::clone(&s.herdr))
+    }
+
+    pub fn acp(&self, name: &str) -> Option<Arc<SimAcpTransport>> {
+        let key = self.resolve_server_name(name);
+        self.servers.get(key).map(|s| Arc::clone(&s.acp))
     }
 
     pub fn github_host(&self, name: &str) -> Option<Arc<SimGitHubHost>> {

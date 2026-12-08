@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SECONDARY_CLIENT: &str = "ui-client-2";
-const NUM_CHAOS_OP_KINDS: usize = 44;
+const NUM_CHAOS_OP_KINDS: usize = 45;
 const RPC_READ_TIMEOUT_MS: u64 = canban_transport::DEFAULT_RPC_READ_TIMEOUT.as_millis() as u64;
 
 const CHAOS_WORKFLOW_YAML: &str = r#"schema: 12
@@ -553,6 +553,7 @@ impl ChaosProfile {
                 weights[33] += 8; // WorkflowHotUpdate (workflow.apply)
                 weights[39] += 2; // ResolveReopenCard
                 weights[43] += 5; // GitHubPollingOp (when github faults enabled)
+                weights[44] += 6; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
             }
             ChaosSubProfile::AuthMultiClientBlackhole => {
                 weights[0] += 4; // CreateCard
@@ -631,6 +632,7 @@ impl ChaosProfile {
                 weights[39] += 3; // ResolveReopenCard
                 weights[42] += 3; // AppFocus
                 weights[43] += 6; // GitHubPollingOp
+                weights[44] += 8; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
             }
         }
 
@@ -1004,6 +1006,8 @@ pub enum ChaosOp {
         pr_num: u64,
         tag: u32,
     },
+    /// Option C Bot/Chat/ACP/MCP/PendingAction randomized chaos operation.
+    BotChaos(crate::chaos_bots::BotChaosOp),
 }
 
 /// Result of deterministic shrinking for a failing Chaos seed.
@@ -1256,11 +1260,12 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                 project_pick: rng.random_range(0..4),
                 focused: rng.random_bool(0.55),
             },
-            _ => ChaosOp::GitHubPollingOp {
+            43 => ChaosOp::GitHubPollingOp {
                 kind: rng.random_range(0..4),
                 pr_num: rng.random_range(1..=6),
                 tag,
             },
+            _ => ChaosOp::BotChaos(crate::chaos_bots::sample_bot_chaos_op(&mut rng, tag)),
         };
         let editor = match ui_rng.random_range(0..12) {
             0 => Some(EditorInteraction::SwitchWithPendingRead),
@@ -4737,55 +4742,23 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     }
                                 }
                                 2 => {
-                                    // `agent.reply` to any open `Question` on `wf_host` (or create a mention first).
-                                    let open_q = world
-                                        .server(&wf_host)
-                                        .and_then(|s| s.snapshot().ok())
-                                        .and_then(|snap| {
-                                            snap.questions.into_iter().find(|q| {
-                                                q.state == "pending" || q.state == "delivered"
-                                            })
-                                        });
-                                    if let Some(q) = open_q {
-                                        let q_cid =
-                                            canban_types::qualify_host_id(&wf_host, &q.card_id);
-                                        if check_expected_chaos_err(
-                                            "agent.reply",
-                                            world.client_call(
-                                                "agent.reply",
-                                                json!({
-                                                    "card_id": q_cid,
-                                                    "question_id": q.id,
-                                                    "body": format!("chaos reply #{tag}"),
-                                                    "request_key": format!("chaos-reply-{seed}-{tag}"),
-                                                }),
-                                                Some(&wf_pid),
-                                            ),
-                                        )?
-                                        .is_some()
-                                        {
-                                            world.hit("chaos.agent_reply");
-                                            world.hit("chaos.agent_session_ops");
-                                        }
-                                    } else {
-                                        let body = format!("@codex chaos follow-up #{tag}");
-                                        if check_expected_chaos_err(
-                                            "comment.add(@mention_fallback)",
-                                            world.client_call(
-                                                "comment.add",
-                                                json!({
-                                                    "card_id": cid,
-                                                    "body": body,
-                                                    "mentions": ["codex"],
-                                                }),
-                                                Some(&pid),
-                                            ),
-                                        )?
-                                        .is_some()
-                                        {
-                                            world.hit("chaos.mention_comment");
-                                            world.hit("chaos.agent_session_ops");
-                                        }
+                                    let body = format!("@codex chaos follow-up #{tag}");
+                                    if check_expected_chaos_err(
+                                        "comment.add(@mention_fallback)",
+                                        world.client_call(
+                                            "comment.add",
+                                            json!({
+                                                "card_id": cid,
+                                                "body": body,
+                                                "mentions": ["codex"],
+                                            }),
+                                            Some(&pid),
+                                        ),
+                                    )?
+                                    .is_some()
+                                    {
+                                        world.hit("chaos.mention_comment");
+                                        world.hit("chaos.agent_session_ops");
                                     }
                                 }
                                 3 => {
@@ -6446,6 +6419,9 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             }
                         }
                     }
+                }
+                ChaosOp::BotChaos(bot_op) => {
+                    crate::chaos_bots::execute_bot_chaos_op(world, bot_op)?;
                 }
             }
 

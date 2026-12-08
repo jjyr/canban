@@ -159,17 +159,6 @@ enum Cmd {
         #[arg(long, env = "CANBAN_PROJECT")]
         project: Option<String>,
     },
-    /// Publish a reply without completing the current task.
-    Reply {
-        #[arg(long = "to")]
-        question_id: String,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long, env = "CANBAN_CARD")]
-        card: Option<u64>,
-        #[arg(long, env = "CANBAN_PROJECT")]
-        project: Option<String>,
-    },
     /// Compatibility shim for an older in-flight callback; lifecycle is observed through Herdr.
     #[command(hide = true)]
     AgentNotify {
@@ -1298,18 +1287,6 @@ fn run() -> Result<()> {
                 ("agent.bind".into(), params)
             }
         }
-        Cmd::Reply {
-            question_id,
-            file,
-            card,
-            project,
-        } => {
-            let mut params = card_scope(card, project);
-            params["request_key"] = json!(format!("reply:{question_id}"));
-            params["question_id"] = json!(question_id);
-            params["body"] = json!(std::fs::read_to_string(file)?);
-            ("agent.reply".into(), params)
-        }
         Cmd::AgentNotify { .. } => {
             // Accept old callbacks without duplicating Herdr's lifecycle channel.
             println!("{{}}");
@@ -1744,7 +1721,7 @@ fn run() -> Result<()> {
     }
     let retryable = matches!(
         method.as_str(),
-        "execution.report" | "batch.report" | "schedule.report" | "agent.reply"
+        "execution.report" | "batch.report" | "schedule.report"
     ) && endpoint == home.join("app.sock");
     let queued = if retryable {
         Some(canban_updater::handoff::enqueue(&home, &method, &p)?)

@@ -33,8 +33,6 @@ struct Preferences {
     terminal_font_family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     terminal_font_size: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    inbox_cutoff_minutes: Option<u16>,
 }
 
 #[derive(Default, Deserialize)]
@@ -47,7 +45,6 @@ struct SavedPreferences {
     notification_sound: Option<bool>,
     terminal_font_family: Option<String>,
     terminal_font_size: Option<u16>,
-    inbox_cutoff_minutes: Option<u16>,
 }
 
 fn enabled(value: &bool) -> bool {
@@ -64,10 +61,6 @@ fn normalize_font_size(value: Option<u16>) -> Option<u16> {
     value
         .filter(|&sz| (MIN_TERMINAL_FONT_SIZE..=MAX_TERMINAL_FONT_SIZE).contains(&sz))
         .filter(|&sz| sz != DEFAULT_TERMINAL_FONT_SIZE)
-}
-
-fn normalize_inbox_cutoff_minutes(value: Option<u16>) -> Option<u16> {
-    value.filter(|&m| m > 0 && m < 1440)
 }
 
 impl From<SavedPreferences> for Preferences {
@@ -95,7 +88,6 @@ impl From<SavedPreferences> for Preferences {
             notification_sound: saved.notification_sound.unwrap_or(true),
             terminal_font_family: normalize_font_family(saved.terminal_font_family),
             terminal_font_size: normalize_font_size(saved.terminal_font_size),
-            inbox_cutoff_minutes: normalize_inbox_cutoff_minutes(saved.inbox_cutoff_minutes),
         }
     }
 }
@@ -109,7 +101,6 @@ impl Default for Preferences {
             notification_sound: true,
             terminal_font_family: None,
             terminal_font_size: None,
-            inbox_cutoff_minutes: None,
         }
     }
 }
@@ -161,9 +152,8 @@ impl ClientPreferencesStore {
                 || p.get("last_project").is_some()
                 || p.get("notification_sound").is_some()
                 || p.get("terminal_font_family").is_some()
-                || p.get("terminal_font_size").is_some()
-                || p.get("inbox_cutoff_minutes").is_some(),
-            "board_filter, theme, last_project, notification_sound, terminal_font_family, terminal_font_size or inbox_cutoff_minutes required"
+                || p.get("terminal_font_size").is_some(),
+            "board_filter, theme, last_project, notification_sound, terminal_font_family or terminal_font_size required"
         );
         if let Some(sound) = p.get("notification_sound") {
             ensure!(sound.is_boolean(), "notification_sound must be a boolean");
@@ -222,12 +212,6 @@ impl ClientPreferencesStore {
                 "terminal_font_size must be an integer between {MIN_TERMINAL_FONT_SIZE} and {MAX_TERMINAL_FONT_SIZE} or null"
             );
         }
-        if let Some(cutoff) = p.get("inbox_cutoff_minutes") {
-            ensure!(
-                cutoff.is_null() || cutoff.as_u64().is_some_and(|m| m < 1440),
-                "inbox_cutoff_minutes must be an integer between 0 and 1439 or null"
-            );
-        }
         let board_filter = if let Some(patch) = p.get("board_filter") {
             let account = patch["account"]
                 .as_str()
@@ -270,10 +254,6 @@ impl ClientPreferencesStore {
         }
         if let Some(size) = p.get("terminal_font_size") {
             next.terminal_font_size = normalize_font_size(size.as_u64().map(|n| n as u16));
-        }
-        if let Some(cutoff) = p.get("inbox_cutoff_minutes") {
-            next.inbox_cutoff_minutes =
-                normalize_inbox_cutoff_minutes(cutoff.as_u64().map(|m| m as u16));
         }
         if let Some((account, project, filter)) = board_filter {
             let filters = next.board_filters.entry(account.clone()).or_default();

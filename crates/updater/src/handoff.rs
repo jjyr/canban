@@ -85,9 +85,9 @@ pub fn enqueue(home: &Path, method: &str, params: &Value) -> Result<PathBuf> {
     ensure!(
         matches!(
             method,
-            "execution.report" | "batch.report" | "schedule.report" | "agent.reply"
+            "execution.report" | "batch.report" | "schedule.report"
         ),
-        "Only idempotent Agent reports/replies can be queued"
+        "Only idempotent Agent reports can be queued"
     );
     ensure!(
         params["request_key"]

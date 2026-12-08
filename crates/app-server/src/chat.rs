@@ -119,9 +119,35 @@ impl AppServer {
         let now_ms = self.now_ms();
         let (saved_msg, created, thread_bot_id, thread_scope_id, thread_owner) =
             self.store.lock().unwrap().write_topic("chat", |db| {
-                let thread = db
-                    .get_chat_thread(&thread_id)?
-                    .with_context(|| format!("Chat thread not found: {thread_id}"))?;
+                let thread = match db.get_chat_thread(&thread_id)? {
+                    Some(th) => th,
+                    None => {
+                        if let Some(card_id) = thread_id.strip_prefix("thread:card:")
+                            && let Ok(card) = db.get::<Card>(card_id)
+                        {
+                            let created = canban_bots::ChatThread {
+                                id: thread_id.clone(),
+                                owner: ThreadOwner::Resource(canban_bots::ResourceRef::new(
+                                    "card",
+                                    card.id.clone(),
+                                    Some(card.project_id.clone()),
+                                )),
+                                scope_id: Some(card.project_id.clone()),
+                                bot_id: None,
+                                title: card.title.clone(),
+                                pinned: false,
+                                last_message_at: now_ms,
+                                last_sequence: 0,
+                                archived: false,
+                                created_at: now_ms,
+                            };
+                            db.save_chat_thread(&created)?;
+                            created
+                        } else {
+                            anyhow::bail!("Chat thread not found: {thread_id}");
+                        }
+                    }
+                };
                 let msg = ChatMessage {
                     id: format!("msg-{}", self.next_id()),
                     thread_id: thread.id.clone(),

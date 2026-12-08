@@ -1,10 +1,9 @@
 //! Mount desktop views and preserve their interaction identity during background updates.
 use crate::trace::{EventTrace, record_coverage_hit};
 use anyhow::{Context, Result, ensure};
-use canban_notifications::GitHubInboxNotification;
 use canban_types::{Card, HostConnectionState, HostSummary, Project, ReviewPreview, Snapshot};
 use canban_ui::{
-    board, card, hosts, inbox, overview, presenter::Ui, review, schedules, utilities, workflows,
+    board, card, hosts, overview, presenter::Ui, review, schedules, utilities, workflows,
 };
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventMask, EventPayload, MountItem, NodeId, element::Root,
@@ -21,7 +20,6 @@ const APPLY: &str = "Apply simulated background update";
 const PROJECT: &str = "desktop";
 const CARD: &str = "review-card";
 const ACTIVE_CARD: &str = "active";
-const UPDATED_ACTIVE_CARD_TITLE: &str = "Implement worker readiness";
 const HEARTBEAT_TERMINAL: &str = "background-terminal";
 const WORKFLOW: &str = "nightly.yaml";
 
@@ -33,7 +31,6 @@ macro_rules! fixture {
 
 #[derive(Clone, Copy)]
 enum Surface {
-    Inbox,
     UtilityBar,
     Overview,
     LiveActivity,
@@ -47,8 +44,7 @@ enum Surface {
 }
 
 impl Surface {
-    const ALL: [Self; 11] = [
-        Self::Inbox,
+    const ALL: [Self; 10] = [
         Self::UtilityBar,
         Self::Overview,
         Self::LiveActivity,
@@ -63,7 +59,6 @@ impl Surface {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Inbox => "Inbox",
             Self::UtilityBar => "Utility Bar",
             Self::Overview => "Overview",
             Self::LiveActivity => "Live Activity",
@@ -79,7 +74,7 @@ impl Surface {
 
     fn page(self) -> &'static str {
         match self {
-            Self::Inbox | Self::Rail | Self::UtilityBar | Self::LiveActivity => "inbox",
+            Self::Rail | Self::UtilityBar | Self::LiveActivity => "chats",
             Self::Chrome | Self::Board => "board",
             Self::Overview => "overview",
             Self::Card => "card",
@@ -91,7 +86,6 @@ impl Surface {
 
     fn mount(self, ui: Ui) -> AnyElement {
         match self {
-            Self::Inbox => inbox::screen(ui).into_element(),
             Self::UtilityBar => utilities::bar(ui).into_element(),
             Self::Overview => overview::screen(ui).into_element(),
             Self::LiveActivity => overview::popover(ui).into_element(),
@@ -128,25 +122,20 @@ enum Perturbation {
     UtilityClock,
     Usage,
     Hosts,
-    GitHubDetails,
     SnapshotHeartbeat,
-    ActiveCardTitle,
 }
 
 impl Perturbation {
-    const BACKGROUND_UPDATES: [Self; 6] = [
+    const BACKGROUND_UPDATES: [Self; 5] = [
         Self::RuntimeClock,
         Self::UtilityClock,
         Self::Usage,
         Self::Hosts,
-        Self::GitHubDetails,
         Self::SnapshotHeartbeat,
     ];
 
-    fn for_surface(surface: Surface) -> impl Iterator<Item = Self> {
-        Self::BACKGROUND_UPDATES
-            .into_iter()
-            .chain(matches!(surface, Surface::Inbox).then_some(Self::ActiveCardTitle))
+    fn for_surface(_surface: Surface) -> impl Iterator<Item = Self> {
+        Self::BACKGROUND_UPDATES.into_iter()
     }
 
     fn name(self) -> &'static str {
@@ -155,9 +144,7 @@ impl Perturbation {
             Self::UtilityClock => "utility_clock +60 s",
             Self::Usage => "usage update",
             Self::Hosts => "hosts heartbeat and RTT",
-            Self::GitHubDetails => "unrelated GitHub PR detail",
             Self::SnapshotHeartbeat => "unrelated terminal observed_at",
-            Self::ActiveCardTitle => "active Card title",
         }
     }
 
@@ -175,16 +162,6 @@ impl Perturbation {
                     *rtt_ms += 9;
                 }
             }),
-            Self::GitHubDetails => ui.inbox.github_item_details.update(|details| {
-                details.insert(
-                    "github:thread:unrelated-pr-404".into(),
-                    inbox::GitHubItemDetail {
-                        state: "open".into(),
-                        body: "A pull request from another repository.".into(),
-                        ..Default::default()
-                    },
-                );
-            }),
             Self::SnapshotHeartbeat => ui.snapshot.update(|snapshot| {
                 let terminal = snapshot
                     .terminals
@@ -193,14 +170,6 @@ impl Perturbation {
                     .expect("heartbeat terminal");
                 let lifecycle = &mut terminal.agent.as_mut().expect("heartbeat agent").lifecycle;
                 lifecycle.observed_at = lifecycle.observed_at.map(|ms| ms + 5_000);
-            }),
-            Self::ActiveCardTitle => ui.snapshot.update(|snapshot| {
-                let card = snapshot
-                    .cards
-                    .iter_mut()
-                    .find(|card| card.id == ACTIVE_CARD)
-                    .expect("active Card");
-                card.title = UPDATED_ACTIVE_CARD_TITLE.into();
             }),
         }
     }
@@ -243,28 +212,7 @@ fn HoverProbe(props: ProbeProps) -> impl IntoElement {
             {"name": "Session", "used": 35, "resets_at": "2026-07-27T12:45:00Z"}
         ]}
     ]}));
-    ui.utility
-        .update(|utility| utility["preferences"]["inbox_cutoff_minutes"] = json!(360));
     ui.github.gh_status.set(json!({"state": "connected"}));
-    ui.inbox
-        .github_notifications
-        .set(github_notifications(now_ms));
-    ui.inbox.expanded_stacks.update(|stacks| {
-        stacks.insert("earlier-carryover-stack".into());
-    });
-    ui.inbox.expanded_github_items.update(|items| {
-        items.insert("github:thread:today".into());
-    });
-    ui.inbox.github_item_details.update(|details| {
-        details.insert(
-            "github:thread:today".into(),
-            inbox::GitHubItemDetail {
-                state: "open".into(),
-                body: "Adds a health indicator for the worker.".into(),
-                ..Default::default()
-            },
-        );
-    });
     if matches!(surface, Surface::Workflows) {
         ui.workflows.drafts.update(|drafts| {
             drafts.insert(
@@ -476,41 +424,6 @@ fn host(id: &str, name: &str, now_ms: u64) -> HostSummary {
         "endpoint_label": name, "active_agents": 1, "max_agents": 3, "project_count": 1,
         "connection": {"state":"connected", "rtt_ms":12}, "last_synced_at": now_ms - 5000,
     })
-}
-
-fn github_notifications(now_ms: u64) -> Vec<GitHubInboxNotification> {
-    [
-        (
-            "today",
-            21,
-            "Expose worker health",
-            "comment",
-            now_ms - 60_000,
-        ),
-        (
-            "older",
-            19,
-            "Tune worker retries",
-            "comment",
-            now_ms - 86_400_000,
-        ),
-    ]
-    .into_iter()
-    .map(
-        |(id, number, title, reason, updated_at_ms)| GitHubInboxNotification {
-            thread_id: id.into(),
-            repository: "fixtures/desktop".into(),
-            kind: "pr".into(),
-            number: Some(number),
-            title: title.into(),
-            reason: reason.into(),
-            unread: true,
-            updated_at_ms,
-            url: format!("https://github.com/fixtures/desktop/pull/{number}"),
-            ..Default::default()
-        },
-    )
-    .collect()
 }
 
 fn review_preview() -> ReviewPreview {
@@ -727,15 +640,7 @@ fn inspect_surface(
     validate_fixture(surface, &mounted)?;
 
     for (step, perturbation) in Perturbation::for_surface(surface).enumerate() {
-        let mut before = mounted.controls();
-        if matches!(perturbation, Perturbation::ActiveCardTitle) {
-            // Active Work can rebuild for a change to its own content.
-            before.retain(|_, label| label == "Earlier" || label == "Mark read");
-            ensure!(
-                before.values().any(|label| label == "Earlier"),
-                "missing Earlier control"
-            );
-        }
+        let before = mounted.controls();
         let mut hovered = BTreeSet::new();
         for &id in before.keys() {
             if mounted.nodes[&id].hoverable() {
@@ -767,8 +672,6 @@ fn inspect_surface(
             .pump(&mut core, &clock)
             .with_context(|| perturbation.name())?;
         let expected_text: &[&str] = match (surface, perturbation) {
-            (Surface::Inbox, Perturbation::ActiveCardTitle) => &[UPDATED_ACTIVE_CARD_TITLE],
-            (Surface::Inbox, Perturbation::Usage) => &["Claude 36% · Codex 42%"],
             (Surface::UtilityBar, Perturbation::UtilityClock) => &["41% · 2m", "35% · 45m"],
             (Surface::UtilityBar, Perturbation::Usage) => &["42% · 2m", "36% · 45m"],
             _ => &[],
@@ -826,14 +729,6 @@ fn inspect_surface(
 
 fn validate_fixture(surface: Surface, mounted: &Mounted) -> Result<()> {
     let text: &[&str] = match surface {
-        Surface::Inbox => &[
-            "Earlier",
-            "Needs Action",
-            "Active Work",
-            "GitHub & PRs",
-            "Scheduled Runs",
-            "Shipped Today",
-        ],
         Surface::Board => &["Implement worker health"],
         Surface::Card => &["Review worker changes"],
         Surface::Schedules => &["Nightly checks / nightly"],
@@ -849,12 +744,11 @@ fn validate_fixture(surface: Surface, mounted: &Mounted) -> Result<()> {
         );
     }
     let expected: &[&str] = match surface {
-        Surface::Inbox => &["Earlier", "Mark read"],
         Surface::UtilityBar => &[
             "Refresh Codex subscription usage",
             "Refresh Claude subscription usage",
         ],
-        Surface::LiveActivity => &["Close Live Activity", "Mark done"],
+        Surface::LiveActivity => &["Close Live Activity", "Mark read"],
         Surface::Rail => &["Chats", "Board", "Schedules"],
         Surface::Schedules => &["Run now"],
         _ => &[],

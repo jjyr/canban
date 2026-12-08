@@ -1325,10 +1325,17 @@ impl AppServer {
                 );
                 ev.id = self.next_id();
                 let _ = db.append(ev);
+                crate::events::pump_at_with_prune_state(
+                    db,
+                    &self.config(),
+                    now_ms,
+                    Some(&self.last_cardless_prune_at),
+                )?;
 
                 Ok((thread.id, inserted, bot.slug))
             })?;
 
+        let _ = self.pump_workflow_bot_outputs();
         self.emit_chat_delta(&thread_id, &saved_msg);
         self.emit("chat", None);
 

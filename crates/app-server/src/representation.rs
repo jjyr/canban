@@ -218,7 +218,6 @@ pub(super) fn render(method: &str, p: &Value, mut result: Value) -> Value {
                     | "comment.update"
                     | "comment.delete"
                     | "execution.report"
-                    | "agent.reply"
                     | "batch.report"
                     | "schedule.report"
             ))

@@ -10,12 +10,11 @@ use crate::{
     world::{SimWorld, SimWorldConfig, run_with_world},
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use canban_notifications::{GitHubInboxNotification, NeedsYouKind};
 use canban_types::{
     Card, CardEventSummary, HostSummary, ManagedWorktree, Project, Snapshot, Stage,
     TerminalContext, TerminalEntry, TerminalGitSync, TerminalGitWorktree, Workflow,
 };
-use canban_ui::{frame, inbox, navigation, presenter::Ui, review, terminals};
+use canban_ui::{frame, navigation, presenter::Ui, review, terminals};
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, ViewKind,
     element::{JsEvent, JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
@@ -351,7 +350,6 @@ fn PerfApp(props: PerfAppProps) -> impl IntoElement {
 
     navigation::watch(ui);
     terminals::watch(ui);
-    inbox::init(ui);
 
     view()
         .size_full()
@@ -939,172 +937,12 @@ fn build_fixture_at(scale: usize, now_ms: u64, project_id: &str, root: &str) -> 
     }
 }
 
-fn github_fixture(scale: usize, now_ms: u64) -> Vec<GitHubInboxNotification> {
-    [
-        ("Review", "review_requested", now_ms),
-        ("Direct", "comment", now_ms),
-        ("Watching", "subscribed", now_ms),
-        ("Earlier", "subscribed", now_ms - 86_400_000),
-    ]
-    .into_iter()
-    .enumerate()
-    .flat_map(|(group, (name, reason, updated_at_ms))| {
-        (0..scale).map(move |i| GitHubInboxNotification {
-            thread_id: format!("{group}-{i}"),
-            repository: "acme/perf".into(),
-            kind: "pr".into(),
-            number: Some((100 * (group + 1) + i) as u64),
-            title: format!("{name} PR {i}"),
-            reason: reason.into(),
-            unread: true,
-            updated_at_ms,
-            url: format!(
-                "https://github.com/acme/perf/pull/{}",
-                100 * (group + 1) + i
-            ),
-            ..Default::default()
-        })
-    })
-    .collect()
-}
-
 fn card_title(i: usize) -> String {
     format!("Implement deterministic feature #{i:03}")
 }
 
 fn review_file_path(i: usize) -> String {
     format!("base_{i:02}.txt")
-}
-
-fn inbox_item(ui: Ui, index: usize) -> (String, Option<u64>) {
-    let key = format!("card:card-{index:03}");
-    let watermark = ui.daily_inbox.with_untracked(|inbox| {
-        inbox
-            .needs_you
-            .iter()
-            .find(|item| item.key == key)
-            .expect("actionable fixture card")
-            .watermark
-    });
-    (key, watermark)
-}
-
-fn dismiss(session: &mut PerfSession, index: usize) -> Result<OpCounts> {
-    session.act(move |ui| {
-        let item = inbox_item(ui, index);
-        inbox::state::dismiss_items(ui, vec![item], "Marked done".into());
-    })
-}
-
-fn open_reply(session: &mut PerfSession, index: usize, draft: &'static str) -> Result<OpCounts> {
-    let title = session
-        .mounted
-        .text_node(&card_title(index))
-        .context("missing reply Card")?;
-    let reply = session
-        .mounted
-        .ancestors(title)
-        .find_map(|scope| session.text_action("Reply", Some(scope)))
-        .context("missing Card Reply button")?;
-    session.event(reply, EventKind::Press, &EventPayload::None)?;
-    let input = session
-        .mounted
-        .attached
-        .iter()
-        .copied()
-        .find(|id| {
-            session.mounted.visible(*id)
-                && session.mounted.kinds.get(id) == Some(&ViewKind::Input)
-                && session.core.listens(*id, EventKind::ChangeText)
-        })
-        .context("missing reply editor input")?;
-    session.event(
-        input,
-        EventKind::ChangeText,
-        &EventPayload::Text {
-            text: draft.into(),
-            count: 1,
-        },
-    )
-}
-
-fn set_github(session: &mut PerfSession, scale: usize, now_ms: u64) -> Result<OpCounts> {
-    let mut ops = session.act(move |ui| {
-        ui.github.gh_status.set(json!({"state":"connected"}));
-        ui.inbox
-            .github_notifications
-            .set(github_fixture(scale, now_ms));
-    })?;
-    for req in session.requests() {
-        if req.method == "github.browse" {
-            let reply = session.respond(req, Ok(json!({"items": []})))?;
-            ops.add_assign(&reply);
-            let restore = session.act(move |ui| {
-                ui.inbox
-                    .github_notifications
-                    .set(github_fixture(scale, now_ms));
-            })?;
-            ops.add_assign(&restore);
-        } else {
-            anyhow::bail!("unexpected RPC during set_github: {}", req.method);
-        }
-    }
-    Ok(ops)
-}
-
-fn select_terminal(session: &mut PerfSession, id: &'static str) -> Result<OpCounts> {
-    session.act(move |ui| ui.select_terminal_in_scope(id.into()))
-}
-
-fn check_inbox_fixture(session: &mut PerfSession, scale: usize) -> Result<()> {
-    let counts = session.read(|ui| {
-        ui.daily_inbox.with(|inbox| {
-            (
-                inbox
-                    .needs_you
-                    .iter()
-                    .filter(|item| matches!(item.kind, NeedsYouKind::Card { .. }))
-                    .count(),
-                inbox
-                    .needs_you
-                    .iter()
-                    .filter(|item| matches!(item.kind, NeedsYouKind::GitHub { .. }))
-                    .count(),
-                inbox
-                    .needs_you
-                    .iter()
-                    .filter(|item| matches!(item.kind, NeedsYouKind::Terminal { .. }))
-                    .count()
-                    + inbox.agent_terminals.len()
-                    + inbox.plain_shells.len(),
-                inbox
-                    .github_stacks
-                    .iter()
-                    .map(|stack| stack.items.len())
-                    .sum::<usize>(),
-                inbox
-                    .github_watching
-                    .iter()
-                    .map(|stack| stack.items.len())
-                    .sum::<usize>(),
-                inbox.earlier_github.len(),
-            )
-        })
-    })?;
-    ensure!(
-        counts == (4 * scale, scale, 4 * scale + 1, scale, scale, scale),
-        "Inbox {scale}x fixture cardinalities (actionable Cards, GitHub reviews, terminals, direct, watching, earlier): {counts:?}"
-    );
-    for text in [
-        card_title(0).as_str(),
-        "Review PR 0",
-        "Direct PR 0",
-        "Watching",
-        "Earlier",
-    ] {
-        ensure!(session.mounted.text(text), "Inbox fixture missing {text:?}");
-    }
-    Ok(())
 }
 
 fn measure_surface(
@@ -1160,21 +998,8 @@ fn measure_surface(
             );
         }
     }
-    if page == "inbox" {
-        set_github(&mut s, scale, now_ms)?;
-        check_inbox_fixture(&mut s, scale)?;
-    }
     if page == "board" {
         ensure!(s.mounted.text(&card_title(0)), "empty Board fixture");
-    }
-    if page == "terminals" {
-        ensure!(
-            s.read(|ui| terminals::scope_tabs(ui).len())? == 4 * scale
-                && s.mounted
-                    .node("Close terminal Workspace shell #00")
-                    .is_some(),
-            "Terminal {scale}x fixture missing tabs or the selected tab's close control"
-        );
     }
 
     let live = s.mounted.live_nodes();
@@ -1184,12 +1009,6 @@ fn measure_surface(
         "{page} idle structural work: {idle:?}"
     );
     let clock = s.tick_clock(5_000)?;
-    let inbox_terminals = ["Workspace shell #00", "Background heartbeat shell"];
-    let inbox_titles = if page == "inbox" {
-        Some(inbox_terminals.map(|title| s.mounted.text_node(title)))
-    } else {
-        None
-    };
     let mut snapshot = snapshot;
     let ctx = snapshot.terminal_contexts.last_mut().unwrap();
     ctx.branch = Some("foreign-branch".into());
@@ -1201,15 +1020,6 @@ fn measure_surface(
         ))?,
         "foreign Terminal context failed to hydrate"
     );
-    if let Some(titles) = inbox_titles {
-        ensure!(
-            titles.iter().all(Option::is_some)
-                && titles == inbox_terminals.map(|title| s.mounted.text_node(title))
-                && s.mounted.text("foreign-branch")
-                && s.mounted.text("uncommitted"),
-            "Inbox {scale}x foreign terminal telemetry failed to render in place"
-        );
-    }
     let foreign = snapshot.cards.last_mut().unwrap();
     foreign.revision += 1;
     foreign.body = "Updated foreign body".into();
@@ -1220,7 +1030,6 @@ fn measure_surface(
             ops.add_assign(&s.act(|ui| ui.show_search(false))?);
             ops
         }
-        "terminals" => select_terminal(&mut s, "term-001")?,
         "review" => {
             let (section, idx) = if scale == 1 {
                 ("unstaged", 5)
@@ -1237,31 +1046,6 @@ fn measure_surface(
             ensure!(
                 s.mounted.text(&expected),
                 "Review {scale}x target file {target} did not reveal its hunk"
-            );
-            ops
-        }
-        "inbox" => {
-            let earlier = s
-                .action_node("Earlier")
-                .context("Earlier control missing")?;
-            let scroll =
-                std::iter::successors(Some(earlier), |id| s.mounted.parents.get(id).copied())
-                    .find(|id| s.mounted.kinds.get(id) == Some(&ViewKind::Scroll))
-                    .context("Earlier control has no scroll viewport")?;
-            let header = s.core.measure(earlier).context("Earlier control layout")?;
-            let viewport = s.core.measure(scroll).context("Inbox viewport layout")?;
-            let offset = header.page.y + header.frame.size.height
-                - viewport.page.y
-                - viewport.frame.size.height;
-            if offset > px(0.) {
-                // Complete the scroll before measuring the disclosure itself.
-                s.core.set_scroll_offset(scroll, point(px(0.), offset), 0);
-                s.pump()?;
-            }
-            let ops = s.press("Earlier")?;
-            ensure!(
-                s.mounted.text(&format!("Earlier PR {}", scale - 1)),
-                "Inbox {scale}x Earlier stack did not reveal its tail after scrolling {offset:?}: {ops:?}"
             );
             ops
         }
@@ -1413,231 +1197,6 @@ fn board_regression(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()> 
     );
     s.idle()?;
     world.hit("ui_perf_async.board_drag_metadata_and_rejection");
-    Ok(())
-}
-
-fn inbox_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()> {
-    let mut snapshot = build_fixture(1, now_ms);
-    let mut s = PerfSession::new(now_ms, seed, snapshot.clone(), "inbox", true)?;
-    set_github(&mut s, 1, now_ms)?;
-    check_inbox_fixture(&mut s, 1)?;
-    let b = s.read(|ui| inbox_item(ui, 3))?;
-    let a = s.read(|ui| inbox_item(ui, 0))?;
-    for overlap in [false, true] {
-        dismiss(&mut s, 0)?;
-        let held = s.request("inbox.triage")?;
-        ensure!(
-            held.params["items"][0]["id"] == a.0
-                && held.params["items"][0]["watermark"] == a.1.unwrap(),
-            "triage request lost the visible item's watermark: {}",
-            held.params
-        );
-        ensure!(
-            s.read(|ui| ui.daily_inbox.with(|inbox| !inbox
-                .needs_you
-                .iter()
-                .any(|item| item.key == "card:card-000")))?,
-            "dismissed row remained actionable while pending"
-        );
-        let banner = s
-            .mounted
-            .text_node("Undo")
-            .context("pending Undo control missing")?;
-        if !overlap {
-            dismiss(&mut s, 3)?;
-            ensure!(
-                s.mounted.text_node("Undo") == Some(banner),
-                "duplicate triage replaced Undo"
-            );
-            s.idle()?;
-        }
-        let (key, watermark) = if overlap { &a } else { &b };
-        // A second writer's committed triage arrives through snapshot hydration.
-        let receipt = world.client_call(
-            "inbox.triage",
-            json!({
-                "items":[{"id":key,"state":"dismissed","watermark":watermark}]
-            }),
-            None,
-        )?;
-        let committed: Vec<canban_types::InboxEntry> =
-            serde_json::from_value(receipt["entries"].clone())?;
-        ensure!(
-            receipt["accepted"] == true && committed.len() == 1,
-            "concurrent triage was not accepted"
-        );
-        snapshot.inbox_entries.extend(committed);
-        s.apply_snapshot(snapshot.clone())?;
-        s.respond(held, Err(anyhow!("rejected optimistic triage")))?;
-        let keys = s.read(|ui| {
-            ui.daily_inbox.with(|inbox| {
-                inbox
-                    .needs_you
-                    .iter()
-                    .map(|item| item.key.clone())
-                    .collect::<Vec<_>>()
-            })
-        })?;
-        ensure!(
-            keys.contains(&a.0) != overlap
-                && !keys.contains(&b.0)
-                && s.action_node("Undo").is_none(),
-            "triage rollback overwrote a committed write or left Undo: {keys:?}"
-        );
-    }
-    world.hit("ui_perf_async.inbox_scoped_triage_rollback");
-
-    dismiss(&mut s, 6)?;
-    let dismiss_rpc = s.request("inbox.triage")?;
-    let undo = s
-        .mounted
-        .text_node("Undo")
-        .context("pending Undo control missing")?;
-    ensure!(
-        s.mounted.is_disabled(undo),
-        "Undo was enabled before triage settled"
-    );
-    s.tick_clock(5_000)?;
-    ensure!(
-        s.mounted
-            .text_node("Undo")
-            .is_some_and(|id| s.mounted.is_disabled(id)),
-        "slow triage consumed the Undo window"
-    );
-    s.act(|ui| inbox::state::restore_item(ui, "card:card-003".into()))?;
-    ensure!(
-        s.read(|ui| ui.toast.get_untracked() != "Restored to Inbox")?,
-        "blocked restore showed a success toast"
-    );
-    s.idle()?;
-    let result = world.client_call("inbox.triage", dismiss_rpc.params.clone(), None)?;
-    s.respond(dismiss_rpc, Ok(result))?;
-    ensure!(
-        s.action_node("Undo")
-            .is_some_and(|id| !s.mounted.is_disabled(id)),
-        "acknowledged triage did not enable Undo"
-    );
-    s.press("Undo")?;
-    let undo_rpc = s.request("inbox.triage")?;
-    ensure!(
-        undo_rpc.params["items"] == json!([{"id":"card:card-006","state":"active"}]),
-        "Undo sent the wrong patch: {}",
-        undo_rpc.params
-    );
-    let result = world.client_call("inbox.triage", undo_rpc.params.clone(), None)?;
-    ensure!(
-        result["removed"] == 1,
-        "Undo did not remove the saved triage entry"
-    );
-    s.respond(undo_rpc, Ok(result))?;
-    ensure!(
-        s.mounted.text(&card_title(6))
-            && s.action_node("Undo").is_none()
-            && s.read(|ui| ui.toast.get_untracked() == "Undone")?,
-        "Undo did not restore the row and dismiss its banner"
-    );
-    dismiss(&mut s, 6)?;
-    let dismiss_rpc = s.request("inbox.triage")?;
-    let result = world.client_call("inbox.triage", dismiss_rpc.params.clone(), None)?;
-    s.respond(dismiss_rpc, Ok(result))?;
-    s.tick_clock(2_000)?;
-    ensure!(
-        s.action_node("Undo").is_some(),
-        "Undo expired before four seconds"
-    );
-    s.tick_clock(2_100)?;
-    ensure!(s.action_node("Undo").is_none(), "Undo did not expire");
-    s.act(|ui| inbox::state::restore_item(ui, "card:card-006".into()))?;
-    let restore = s.request("inbox.triage")?;
-    ensure!(
-        s.read(|ui| ui.toast.get_untracked() != "Restored to Inbox")?,
-        "restore showed success before acknowledgement"
-    );
-    let result = world.client_call("inbox.triage", restore.params.clone(), None)?;
-    s.respond(restore, Ok(result))?;
-    ensure!(
-        s.read(|ui| ui.toast.get_untracked() == "Restored to Inbox")?,
-        "acknowledged restore did not show feedback"
-    );
-    world.hit("ui_perf_async.inbox_undo_after_acknowledgment");
-
-    open_reply(&mut s, 6, "Reply A")?;
-    s.press("Send")?;
-    let reply = s.request("comment.add")?;
-    ensure!(
-        reply.params["card_id"] == "card-006" && reply.params["body"] == "Reply A",
-        "wrong reply RPC"
-    );
-    open_reply(&mut s, 9, "Draft B")?;
-    let editors = |s: &PerfSession| {
-        s.mounted
-            .attached
-            .iter()
-            .copied()
-            .filter(|id| s.mounted.kinds.get(id) == Some(&ViewKind::Input))
-            .collect::<Vec<_>>()
-    };
-    let before_editor = editors(&s);
-    ensure!(!before_editor.is_empty(), "reply editor did not mount");
-    let gh = s
-        .mounted
-        .text_node("Review PR 0")
-        .context("missing GitHub row")?;
-    let row = s
-        .mounted
-        .text_node(&card_title(9))
-        .context("missing reply Card")?;
-    s.act(|ui| {
-        let item = ui
-            .daily_inbox
-            .with(|inbox| inbox.github_stacks[0].items[0].clone());
-        inbox::state::toggle_github_item(ui, &item);
-    })?;
-    let details = s.requests();
-    ensure!(
-        details.len() == 1
-            && details[0].method == "github.detail"
-            && details[0].project.is_empty()
-            && details[0].params["reference"]["number"] == 200
-            && details[0].params["section"] == "overview",
-        "unexpected GitHub detail route"
-    );
-    s.respond(details.into_iter().next().unwrap(), Ok(json!({"data":{"body":"Updated PR details","user":{"login":"fixture-author"},"state":"open"}})))?;
-    ensure!(
-        editors(&s) == before_editor
-            && s.mounted.text_node("Review PR 0") == Some(gh)
-            && s.mounted.text_node(&card_title(9)) == Some(row),
-        "unrelated GitHub details remounted Inbox rows"
-    );
-    let host = snapshot.host_summaries["local"].clone();
-    s.act(move |ui| {
-        let mut host = host;
-        host.is_local = false;
-        host.name = "Fixture Host".into();
-        ui.hosts.set(vec![host]);
-    })?;
-    ensure!(
-        s.mounted.text("Fixture Host")
-            && editors(&s) == before_editor
-            && s.mounted.text_node(&card_title(9)) == Some(row),
-        "host update rebuilt Inbox content"
-    );
-    s.act(|ui| {
-        ui.usage
-            .set(json!({"readings":[{"provider":"codex","windows":[{"used":23.0}]}]}))
-    })?;
-    ensure!(
-        s.mounted.text("Codex 23%")
-            && editors(&s) == before_editor
-            && s.mounted.text_node("Review PR 0") == Some(gh),
-        "usage update rebuilt Inbox content"
-    );
-    s.respond(reply, Ok(json!({})))?;
-    ensure!(s.read(|ui| ui.inbox.reply_draft.get_untracked() == "Draft B"
-        && matches!(ui.inbox.reply_target.get_untracked(), Some(inbox::state::ReplyTarget::Card {card_id, ..}) if card_id == "card-009"))?
-        && editors(&s) == before_editor, "late reply cleared or remounted Item B's draft");
-    s.idle()?;
-    world.hit("ui_perf_async.inbox_reply_and_projection_identity");
     Ok(())
 }
 
@@ -1793,372 +1352,50 @@ fn review_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()
     Ok(())
 }
 
-fn terminal_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()> {
-    let mut snapshot = build_fixture(1, now_ms);
-    let mut s = PerfSession::new(now_ms, seed, snapshot.clone(), "terminals", true)?;
-    let git = s
-        .mounted
-        .node("View terminal changes in Git")
-        .context("missing terminal context")?;
-    let tab = s
-        .mounted
-        .node("Close terminal Workspace shell #00")
-        .context("missing selected tab")?;
-    let second = s
-        .mounted
-        .node("Close terminal Workspace shell #01")
-        .context("missing adjacent tab")?;
-    snapshot.terminal_contexts.last_mut().unwrap().branch = Some("foreign".into());
-    s.apply_snapshot(snapshot.clone())?;
-    ensure!(
-        s.mounted.node("View terminal changes in Git") == Some(git),
-        "foreign terminal rebuilt selected context chrome"
-    );
-    snapshot.terminals[1].runtime.as_mut().unwrap().agent_status = Some("working".into());
-    s.apply_snapshot(snapshot.clone())?;
-    ensure!(
-        s.mounted.node("Close terminal Workspace shell #00") == Some(tab)
-            && s.mounted
-                .node("Close terminal Workspace shell #01")
-                .is_some_and(|node| node != second),
-        "tab status change did not update only the affected tab"
-    );
-    snapshot.terminal_contexts[0].branch = Some("new-active-branch".into());
-    s.apply_snapshot(snapshot)?;
-    ensure!(
-        s.mounted.text("new-active-branch"),
-        "selected context update missing"
-    );
-    world.hit("ui_perf_async.terminal_context_and_tab_identity");
-
-    s.press("Close terminal Workspace shell #00")?;
-    if s.read(|ui| ui.terminal_close_confirm.get_untracked().is_some())? {
-        s.act(|ui| terminals::close_entry_confirmed(ui, "term-000"))?;
-    }
-    let close = s.request("terminal.close")?;
-    ensure!(
-        close.params["terminal_id"] == "term-000",
-        "wrong terminal close target"
-    );
-    ensure!(
-        s.read(
-            |ui| ui.closing_terminals.with(|ids| ids.contains("term-000"))
-                && ui.terminal_selection.get_untracked() != "term-000"
-        )?,
-        "close did not mark pending and pick fallback"
-    );
-    s.respond(close, Err(anyhow!("rejected terminal close")))?;
-    ensure!(
-        s.read(|ui| ui.closing_terminals.with(|ids| ids.is_empty())
-            && ui.terminal_selection.get_untracked() == "term-000")?,
-        "close rejection failed to restore tab"
-    );
-    s.idle()?;
-    world.hit("ui_perf_async.terminal_close_pending_and_rejection");
-
-    let mut fixture = build_fixture(1, now_ms);
-    fixture.terminals.truncate(2);
-    for (i, term) in fixture.terminals.iter_mut().enumerate().take(2) {
-        let tid = format!("term-{i:03}");
-        term.conversation_id = Some(tid);
-        term.runtime = None;
-        term.agent = Some(serde_json::from_value(json!({
-            "project_id":"proj-1", "card_id":format!("card-{i:03}"), "card_number":i+1,
-            "instruction":format!("Saved run assignment {i}"), "state":"running",
-            "core_id":"core-local", "terminal": format!("pty-{i:03}"), "cwd":"/tmp/sim-repo-a",
-            "connection_state":"connected", "updated_at":now_ms
-        }))?);
-    }
-    let mut s = PerfSession::new(now_ms, seed, fixture.clone(), "terminals", true)?;
-    s.act(|ui| ui.terminal_details.set(true))?;
-    ensure!(
-        s.mounted.text("Saved run assignment 0"),
-        "Terminal A Details did not mount"
-    );
-    s.press("Read saved output")?;
-    let a = s.request("execution.output")?;
-    ensure!(
-        a.params["terminal_id"] == "term-000" && a.params["host_id"] == "local",
-        "wrong Terminal A output route"
-    );
-    s.respond(a, Ok(json!({"body":"Saved output A"})))?;
-    ensure!(
-        s.mounted.text("Saved output A"),
-        "Terminal A output did not render"
-    );
-    let mut remote = fixture.clone();
-    remote
-        .entity_hosts
-        .insert("term-000".into(), "remote-a".into());
-    s.apply_snapshot(remote)?;
-    s.mounted.no_flash(&["Saved output A"])?;
-    s.press("Read saved output")?;
-    let older = s.request("execution.output")?;
-    s.press("Read saved output")?;
-    let newer = s.request("execution.output")?;
-    for request in [&older, &newer] {
-        ensure!(
-            request.params == json!({"terminal_id": "term-000", "host_id": "remote-a"}),
-            "same Terminal ID did not route to the selected host: {}",
-            request.params
-        );
-    }
-    s.respond(newer, Ok(json!({"body":"Newer remote output"})))?;
-    s.respond(older, Ok(json!({"body":"Stale remote output"})))?;
-    s.mounted
-        .no_flash(&["Stale remote output", "Saved output A"])?;
-    ensure!(
-        s.mounted.text("Newer remote output"),
-        "stale read replaced the newer response"
-    );
-    s.apply_snapshot(fixture.clone())?;
-    ensure!(
-        s.mounted.text("Saved output A") && !s.mounted.text("Newer remote output"),
-        "identical IDs on different hosts did not retain separate saved output"
-    );
-    s.act(|ui| terminals::close_entry_confirmed(ui, "term-000"))?;
-    let close = s.request("terminal.close")?;
-    s.act(|ui| ui.terminal_details.set(true))?;
-    s.mounted.no_flash(&["Saved output A"])?;
-    ensure!(
-        s.mounted.text("Saved run assignment 1") && !s.mounted.text("Saved output A"),
-        "Terminal B displayed Terminal A output"
-    );
-    s.respond(close, Err(anyhow!("restore A after output-switch probe")))?;
-    s.act(|ui| ui.terminal_details.set(true))?;
-    s.press("Read saved output")?;
-    let late = s.request("execution.output")?;
-    s.act(|ui| terminals::close_entry_confirmed(ui, "term-000"))?;
-    let close = s.request("terminal.close")?;
-    s.act(|ui| ui.terminal_details.set(true))?;
-    s.press("Read saved output")?;
-    let b = s.request("execution.output")?;
-    ensure!(
-        b.params["terminal_id"] == "term-001" && b.params["host_id"] == "local",
-        "wrong Terminal B output route"
-    );
-    s.respond(late, Ok(json!({"body":"Late output A"})))?;
-    s.mounted.no_flash(&["Late output A", "Saved output A"])?;
-    s.respond(b, Ok(json!({"body":"Saved output B"})))?;
-    ensure!(
-        s.mounted.text("Saved output B") && !s.mounted.text("Late output A"),
-        "Terminal B did not render its own output"
-    );
-    s.respond(close, Ok(json!({"state":"closed"})))?;
-    s.apply_snapshot(fixture.clone())?;
-    select_terminal(&mut s, "term-000")?;
-    s.act(|ui| ui.terminal_details.set(true))?;
-    ensure!(
-        s.mounted.text("Saved run assignment 0") && !s.mounted.text("Late output A"),
-        "closing Terminal A retained its saved output"
-    );
-    s.press("Read saved output")?;
-    let evicted = s.request("execution.output")?;
-    for index in 0..16 {
-        let mut other_host = fixture.clone();
-        other_host
-            .entity_hosts
-            .insert("term-000".into(), format!("output-host-{index:02}"));
-        s.apply_snapshot(other_host)?;
-        s.press("Read saved output")?;
-        let request = s.request("execution.output")?;
-        s.respond(
-            request,
-            Ok(json!({"body":format!("Cached output {index}")})),
-        )?;
-    }
-    s.apply_snapshot(fixture)?;
-    ensure!(
-        !s.mounted.text("Loading…"),
-        "oldest cache entry was retained"
-    );
-    s.press("Read saved output")?;
-    let reloaded = s.request("execution.output")?;
-    s.respond(evicted, Ok(json!({"body":"Evicted output"})))?;
-    s.mounted.no_flash(&["Evicted output"])?;
-    s.respond(reloaded, Ok(json!({"body":"Reloaded output"})))?;
-    ensure!(
-        s.mounted.text("Reloaded output"),
-        "evicted request interfered with the reloaded key"
-    );
-    s.idle()?;
-    world.hit("ui_perf_async.terminal_saved_output_identity");
-    Ok(())
-}
-
 fn startup_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()> {
-    // Gallery mounts an already-populated snapshot without marking startup ready.
-    let gallery = PerfSession::new(now_ms, seed, build_fixture(1, now_ms), "terminals", false)?;
-    ensure!(
-        gallery.mounted.text("Workspace shell #00")
-            && gallery.mounted.text("Background heartbeat shell"),
-        "populated Terminal sidebar fixture was hidden before readiness"
+    let (page, loading, forbidden, hydrated) = (
+        "board",
+        "Loading workspace…",
+        &["Create a Project"][..],
+        "Implement deterministic feature #000",
     );
-    let mut gallery_inbox =
-        PerfSession::new(now_ms, seed, build_fixture(1, now_ms), "inbox", false)?;
-    gallery_inbox.mounted.no_flash(&["Connecting…"])?;
+    let mut s = PerfSession::new(now_ms, seed, Snapshot::default(), page, false)?;
+    s.mounted.no_flash(forbidden)?;
     ensure!(
-        gallery_inbox.mounted.text("Needs Action") && gallery_inbox.mounted.text(&card_title(0)),
-        "populated Inbox Gallery fixture was hidden before readiness"
+        s.mounted.text(loading),
+        "{page} missing startup state {loading:?}"
     );
-    for req in gallery_inbox.requests() {
-        ensure!(
-            req.method == "github.browse",
-            "unexpected Gallery Inbox RPC: {}",
-            req.method
-        );
-        gallery_inbox.respond(req, Ok(json!({"items": []})))?;
-    }
-    gallery_inbox.idle()?;
-    for (page, loading, forbidden, hydrated) in [
-        (
-            "board",
-            "Loading workspace…",
-            &["Create a Project"][..],
-            "Implement deterministic feature #000",
-        ),
-        (
-            "terminals",
-            "Connecting…",
-            &["New terminal"][..],
-            "Workspace shell #00",
-        ),
-        (
-            "inbox",
-            "Connecting…",
-            &["Get Started", "Add Project", "All clear"][..],
-            "Needs Action",
-        ),
-    ] {
-        let mut s = PerfSession::new(now_ms, seed, Snapshot::default(), page, false)?;
-        s.mounted.no_flash(forbidden)?;
-        ensure!(
-            s.mounted.text(loading),
-            "{page} missing startup state {loading:?}"
-        );
-        let fixture = build_fixture(1, now_ms);
-        s.act(move |ui| {
-            batch(|| {
-                ui.project.set("proj-1".into());
-                ui.accept_snapshot(fixture);
-                ui.snapshot_ready.set(true);
-            })
-        })?;
-        s.mounted.no_flash(forbidden)?;
-        ensure!(
-            s.mounted.text(hydrated),
-            "{page} did not hydrate to {hydrated:?}"
-        );
-        if page == "inbox" {
-            for req in s.requests() {
-                ensure!(
-                    req.method == "github.browse",
-                    "unexpected Inbox startup RPC: {}",
-                    req.method
-                );
-                s.respond(req, Ok(json!({"items": []})))?;
-            }
-        }
-        s.idle()?;
-        world.hit(&format!("ui_perf_async.{page}_startup"));
-    }
-    let mut fixture = build_fixture(1, now_ms);
-    fixture.cards.clear();
-    fixture.terminals.clear();
-    let mut s = PerfSession::new(now_ms, seed, fixture.clone(), "board", false)?;
-    s.act(|ui| {
+    let fixture = build_fixture(1, now_ms);
+    s.act(move |ui| {
         batch(|| {
-            ui.page.set("inbox".into());
+            ui.project.set("proj-1".into());
+            ui.accept_snapshot(fixture);
             ui.snapshot_ready.set(true);
         })
     })?;
-    let browse = s.request("github.browse")?;
+    s.mounted.no_flash(forbidden)?;
     ensure!(
-        browse.project.is_empty()
-            && browse.params["kind"] == "notifications"
-            && browse.params["state"] == "inbox",
-        "Inbox startup used the wrong GitHub route"
-    );
-    s.mounted
-        .no_flash(&["All clear", "Get Started", "Add Project"])?;
-    ensure!(
-        !s.mounted.text("All clear"),
-        "Inbox Zero shown before GitHub hydration"
-    );
-    s.respond(
-        browse,
-        Ok(json!({"items":[{
-            "item":{
-                "id":"startup-review", "repository":{"full_name":"acme/perf"},
-                "subject":{"title":"Review PR 0","type":"PullRequest"},
-                "reason":"review_requested", "unread":true, "updated_at":"2023-11-14T22:13:20Z"
-            },
-            "reference":{"kind":"pr","number":100,"url":"https://github.com/acme/perf/pull/100"}
-        }]})),
-    )?;
-    s.mounted.no_flash(&["All clear"])?;
-    ensure!(
-        s.mounted.text("Review PR 0"),
-        "GitHub hydration did not render its Inbox item"
+        s.mounted.text(hydrated),
+        "{page} did not hydrate to {hydrated:?}"
     );
     s.idle()?;
-    world.hit("ui_perf_async.inbox_github_hydration");
-
-    fixture.inbox_entries.push(canban_types::InboxEntry {
-        id: "github:thread:startup-review".into(),
-        state: "dismissed".into(),
-        updated_at: now_ms,
-        day_start_ms: None,
-        defer_until: None,
-        watermark: None,
-    });
-    s.apply_snapshot(fixture.clone())?;
-    ensure!(
-        s.mounted.text("All clear") && s.mounted.text("1 done · 0 deferred"),
-        "Inbox Zero did not show its initial counts"
-    );
-    let entry = &mut fixture.inbox_entries[0];
-    entry.state = "deferred".into();
-    entry.defer_until = Some(now_ms + 60_000);
-    s.apply_snapshot(fixture)?;
-    ensure!(
-        s.mounted.text("All clear")
-            && s.mounted.text("0 done · 1 deferred")
-            && s.action_node("Deferred (1)").is_some(),
-        "background triage did not update the mounted Inbox Zero counts"
-    );
-    world.hit("ui_perf_async.inbox_zero_counts");
+    world.hit(&format!("ui_perf_async.{page}_startup"));
     Ok(())
 }
 
 fn surface_switch_retention(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()> {
     let git = GitFixture::new(world, "surface-switch", 6)?;
     let mut session = PerfSession::new(now_ms, seed, git.snapshot(1, now_ms), "board", true)?;
-    set_github(&mut session, 1, now_ms)?;
     let surfaces = [
         ("board", "Implement deterministic feature #000"),
-        ("terminals", "Background heartbeat shell"),
         ("review", "fixture base 00"),
-        ("inbox", "Review PR 0"),
     ];
-    let mut baseline = [0; 4];
+    let mut baseline = [0; 2];
     for round in 0..5 {
         for (index, (page, content)) in surfaces.iter().enumerate() {
             session.navigate(page)?;
             if *page == "review" {
                 git.drain(world, &mut session)?;
-            } else if *page == "inbox" {
-                for req in session.requests() {
-                    ensure!(
-                        req.method == "github.browse",
-                        "unexpected Inbox switch RPC: {}",
-                        req.method
-                    );
-                    session.respond(req, Ok(json!({"items": []})))?;
-                    session.act(move |ui| {
-                        ui.inbox.github_notifications.set(github_fixture(1, now_ms));
-                    })?;
-                }
             }
             // Let exit transitions and any delayed cleanup finish on the manual clock.
             session.tick_clock(1_000)?;
@@ -2189,7 +1426,7 @@ pub fn run(seed: u64) -> Result<u64> {
     let config = SimWorldConfig::desktop_default(seed, "ui_perf_async");
     run_with_world(config, |world| {
         let now_ms = world.now_ms();
-        for page in ["board", "terminals", "review", "inbox"] {
+        for page in ["board", "review"] {
             let (small, _) = measure_surface(world, seed, now_ms, 1, page)?;
             let (large, _) = measure_surface(world, seed, now_ms, 5, page)?;
             let ratio = large as f64 / small as f64;
@@ -2197,8 +1434,6 @@ pub fn run(seed: u64) -> Result<u64> {
         }
         board_regression(world, now_ms, seed)?;
         review_regressions(world, now_ms, seed)?;
-        terminal_regressions(world, now_ms, seed)?;
-        inbox_regressions(world, now_ms, seed)?;
         startup_regressions(world, now_ms, seed)?;
         surface_switch_retention(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;

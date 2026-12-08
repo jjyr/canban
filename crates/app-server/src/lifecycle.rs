@@ -134,17 +134,6 @@ pub(super) fn idle_candidate_with_extra(
     at.saturating_sub(anchor.max(extra_activity_at)) >= delay_ms
 }
 
-#[cfg(test)]
-pub(super) fn idle_candidate(
-    snapshot: &Snapshot,
-    run: &AgentRun,
-    minutes: u64,
-    at: u64,
-    protected: bool,
-) -> bool {
-    idle_candidate_with_extra(snapshot, run, minutes, at, 0, protected)
-}
-
 impl AppServer {
     pub(super) fn observe_lifecycle(&self, entry: &TerminalEntry, observed: &Value) -> Result<()> {
         let Some(run) = &entry.agent else {
@@ -601,7 +590,6 @@ impl AppServer {
             let actual = client.get(terminal)?;
             if actual["state"] != "live"
                 || !matches!(actual["status"]["state"].as_str(), Some("idle" | "done"))
-                || self.is_refined_working_now(client, entry, &actual)
             {
                 continue;
             }
@@ -673,10 +661,7 @@ impl AppServer {
                     return CloseAttempt::AlreadyFinished;
                 }
                 let state = actual["status"]["state"].as_str().unwrap_or("");
-                if actual["state"] != "live"
-                    || !matches!(state, "idle" | "done")
-                    || self.is_refined_working_now(client, entry, &actual)
-                {
+                if actual["state"] != "live" || !matches!(state, "idle" | "done") {
                     return CloseAttempt::SkippedNonIdle;
                 }
                 let res = if let Some(ExitAction::Input { text }) = &exit_action {

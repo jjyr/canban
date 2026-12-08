@@ -1644,25 +1644,6 @@ pub fn run(seed: u64) -> Result<u64> {
             sends_after_fp2 == sends_before_fp2 + 1,
             "FP #2 delivery_unknown must never double-send (before={sends_before_fp2}, after={sends_after_fp2})"
         );
-        let fp2_qid = world
-            .server("local")
-            .unwrap()
-            .snapshot()?
-            .questions
-            .into_iter()
-            .find(|q| q.card_id == cid_d2 && q.state == "delivery_unknown")
-            .unwrap()
-            .id;
-        let _ = world.client_call(
-            "agent.reply",
-            json!({
-                "card_id": cid_d2,
-                "question_id": fp2_qid,
-                "body": "Reconciled FP2 delivery_unknown cleanly",
-                "request_key": format!("s18-fp2-reply-{seed}"),
-            }),
-            Some(&pid_rec),
-        )?;
         let _ = world.server_call(
             "local",
             "agent.end",
@@ -2491,29 +2472,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 sends_after == sends_before + 1,
                 "Case B delivery_unknown must never double-send (before={sends_before}, after={sends_after})"
             );
-            let reply_b = world.client_call(
-                "agent.reply",
-                json!({
-                    "card_id": cid_b,
-                    "question_id": qid_b,
-                    "body": "Handled continue Case B",
-                    "request_key": format!("s18-cont-fp2-reply-{seed}"),
-                }),
-                Some(&pid_local),
-            )?;
-            ensure!(reply_b["accepted"] == true);
-            ensure!(
-                world
-                    .server("local")
-                    .unwrap()
-                    .snapshot()?
-                    .questions
-                    .iter()
-                    .find(|q| q.id == qid_b)
-                    .unwrap()
-                    .state
-                    == "replied"
-            );
+            let _ = qid_b;
             let _ =
                 world.client_call("workflow.stop", json!({ "run_id": wf_b }), Some(&pid_local))?;
             herdr_local.finish_terminal(&addr_b, 0, "exited");

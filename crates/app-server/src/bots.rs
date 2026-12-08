@@ -422,23 +422,49 @@ impl AppServer {
     }
 
     /// Imports `* Chief`'s portable state (`chief.import`) and activates `* Chief` on this host
-    /// (`primary_host_id = None`).
+    /// (`primary_host_id = None`). Supports `force: true` failover when `bundle` is null/omitted.
     pub(super) fn chief_import_rpc(&self, p: Value) -> Result<Value> {
-        let bundle_val = p.get("bundle").cloned().unwrap_or_else(|| p.clone());
-        let bundle: ChiefExportBundle =
-            serde_json::from_value(bundle_val).context("Invalid ChiefExportBundle payload")?;
+        let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let raw_bundle = match p.get("bundle") {
+            Some(v) if !v.is_null() => Some(v.get("bundle").unwrap_or(v).clone()),
+            Some(_) => None,
+            None => (!force).then(|| p.clone()),
+        };
         let _ = self.cancel_acp_turn(CHIEF_THREAD_ID);
-        self.store
-            .lock()
-            .unwrap()
-            .write_topic("chat", |db| db.import_chief_bundle(&bundle))?;
+        let messages_count = if let Some(bundle_val) = raw_bundle {
+            let bundle: ChiefExportBundle =
+                serde_json::from_value(bundle_val).context("Invalid ChiefExportBundle payload")?;
+            let count = bundle.messages.len();
+            self.store
+                .lock()
+                .unwrap()
+                .write_topic("chat", |db| db.import_chief_bundle(&bundle))?;
+            count
+        } else {
+            ensure!(
+                force,
+                "ChiefExportBundle payload is required unless force=true"
+            );
+            let now_ms = self.now_ms();
+            self.store.lock().unwrap().write_topic("chat", |db| {
+                let mut chief = db
+                    .get_bot(CHIEF_BOT_ID)?
+                    .unwrap_or_else(|| Bot::default_chief(now_ms));
+                chief.enabled = true;
+                chief.updated_at = now_ms;
+                db.save_bot(&chief)?;
+                Ok(())
+            })?;
+            0
+        };
         self.persist_primary_host_id(None)?;
         self.emit("chat", None);
         Ok(json!({
             "imported": true,
             "primary_host_id": Value::Null,
             "bot_id": CHIEF_BOT_ID,
-            "messages_count": bundle.messages.len(),
+            "messages_count": messages_count,
+            "force": force,
         }))
     }
 
@@ -448,6 +474,7 @@ impl AppServer {
         let target_host = p
             .get("host_id")
             .or_else(|| p.get("host"))
+            .or_else(|| p.get("primary_host_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())

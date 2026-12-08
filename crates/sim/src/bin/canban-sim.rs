@@ -827,10 +827,6 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.committed_durability_checked",
     "world.quiesce_natural",
     "notifications.non_empty_both_hosts",
-    "notifications.daily_inbox_triage",
-    "notifications.triage_watermark_sync",
-    "notifications.daily_inbox_terminal_inline",
-    "oracle.ui_daily_inbox_checked",
     "workflow.rework",
     "workflow.stop",
     "remote_faults.three_way_auto_merge",
@@ -973,6 +969,42 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "github.focus.tiered",
     "github.ratelimit.backoff",
     "github.notification.targeted_pr_refresh",
+    // Card #191 Option C: Bots, Chat, Pure ACP, Built-in MCP & Multi-Host Chief
+    "oracle.bots_invariants_checked",
+    "acp.partial_chunks_and_tool_call",
+    "acp.cancel_race_handled",
+    "acp.mid_stream_eof_handled",
+    "acp.reconcile_startup_recovered",
+    "acp.session_load_recovered",
+    "acp.new_context_memory_injected",
+    "mcp.sock_isolation_verified",
+    "mcp.token_forged_expired_revoked_rejected",
+    "mcp.auto_vs_require_approval_verified",
+    "mcp.untrusted_hard_wall_verified",
+    "mcp.cross_bot_memory_blocked",
+    "mcp.remote_call_allowlist_verified",
+    "mcp.route_taint_propagation_no_double_prompt",
+    "bot_decoupling.cardless_chat_and_memory",
+    "bot_decoupling.cardless_bot_post_and_ask_entered",
+    "bot_decoupling.bot_ask_default_choice_across_restart",
+    "bot_decoupling.bot_ask_on_timeout_branch",
+    "bot_decoupling.bot_ask_expired_cleanly",
+    "bot_decoupling.zero_projects_and_cards",
+    "chat_delivery.proposal_dispatched_to_card",
+    "chat_delivery.live_status_embed_posted",
+    "chat_delivery.card_subconv_inline_permission",
+    "chat_delivery.concurrent_action_resolve_cas",
+    "chat_delivery.review_gate_merged",
+    "chat_delivery.project_bundle_roundtrip",
+    "multihost_chief.initial_split_brain_detected",
+    "multihost_chief.single_primary_converged",
+    "multihost_chief.cross_host_dispatch_verified",
+    "multihost_chief.host_offline_marked",
+    "multihost_chief.reconnect_idempotent_resolve",
+    "multihost_chief.online_migration_verified",
+    "multihost_chief.force_failover_verified",
+    "multihost_chief.reconnect_split_brain_detected",
+    "multihost_chief.split_brain_resolved",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1013,28 +1045,14 @@ const TRANSPORT_AUTH_REQUIRED_COVERAGE: &[&str] = &[
 const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
     "ui_perf_async.board_fixture_1x",
     "ui_perf_async.board_fixture_5x",
-    "ui_perf_async.terminals_fixture_1x",
-    "ui_perf_async.terminals_fixture_5x",
     "ui_perf_async.review_fixture_1x",
     "ui_perf_async.review_fixture_5x",
-    "ui_perf_async.inbox_fixture_1x",
-    "ui_perf_async.inbox_fixture_5x",
     "ui_perf_async.board_drag_metadata_and_rejection",
-    "ui_perf_async.inbox_scoped_triage_rollback",
-    "ui_perf_async.inbox_reply_and_projection_identity",
     "ui_perf_async.review_refs_identity",
     "ui_perf_async.review_stage_pending_and_outcomes",
     "ui_perf_async.review_warm_loading",
     "ui_perf_async.review_stale_checkout",
-    "ui_perf_async.terminal_context_and_tab_identity",
-    "ui_perf_async.terminal_close_pending_and_rejection",
-    "ui_perf_async.terminal_saved_output_identity",
     "ui_perf_async.board_startup",
-    "ui_perf_async.terminals_startup",
-    "ui_perf_async.inbox_startup",
-    "ui_perf_async.inbox_github_hydration",
-    "ui_perf_async.inbox_undo_after_acknowledgment",
-    "ui_perf_async.inbox_zero_counts",
     "ui_perf_async.surface_switch_retention",
 ];
 
@@ -1046,12 +1064,71 @@ fn full_suite_required_coverage() -> Vec<&'static str> {
     .concat()
 }
 
+const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "acp.partial_chunks_and_tool_call",
+    "acp.cancel_race_handled",
+    "acp.mid_stream_eof_handled",
+    "acp.reconcile_startup_recovered",
+    "acp.session_load_recovered",
+    "acp.new_context_memory_injected",
+];
+
+const MCP_SECURITY_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "mcp.sock_isolation_verified",
+    "mcp.token_forged_expired_revoked_rejected",
+    "mcp.auto_vs_require_approval_verified",
+    "mcp.untrusted_hard_wall_verified",
+    "mcp.cross_bot_memory_blocked",
+    "mcp.remote_call_allowlist_verified",
+    "mcp.route_taint_propagation_no_double_prompt",
+];
+
+const BOT_DECOUPLING_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "bot_decoupling.cardless_chat_and_memory",
+    "bot_decoupling.cardless_bot_post_and_ask_entered",
+    "bot_decoupling.bot_ask_default_choice_across_restart",
+    "bot_decoupling.bot_ask_on_timeout_branch",
+    "bot_decoupling.bot_ask_expired_cleanly",
+    "bot_decoupling.zero_projects_and_cards",
+];
+
+const CHAT_DELIVERY_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "chat_delivery.proposal_dispatched_to_card",
+    "chat_delivery.live_status_embed_posted",
+    "chat_delivery.card_subconv_inline_permission",
+    "chat_delivery.concurrent_action_resolve_cas",
+    "chat_delivery.review_gate_merged",
+    "chat_delivery.project_bundle_roundtrip",
+];
+
+const MULTIHOST_CHIEF_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "multihost_chief.initial_split_brain_detected",
+    "multihost_chief.single_primary_converged",
+    "multihost_chief.cross_host_dispatch_verified",
+    "multihost_chief.host_offline_marked",
+    "multihost_chief.reconnect_idempotent_resolve",
+    "multihost_chief.online_migration_verified",
+    "multihost_chief.force_failover_verified",
+    "multihost_chief.reconnect_split_brain_detected",
+    "multihost_chief.split_brain_resolved",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
         Scenario::TransportAuth => TRANSPORT_AUTH_REQUIRED_COVERAGE,
         Scenario::UiHoverStability => &[canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE],
         Scenario::UiPerfAsync => UI_PERF_ASYNC_REQUIRED_COVERAGE,
+        Scenario::AcpLifecycleRecovery => ACP_LIFECYCLE_REQUIRED_COVERAGE,
+        Scenario::McpPermissionAndSecurity => MCP_SECURITY_REQUIRED_COVERAGE,
+        Scenario::BotKanbanDecoupling => BOT_DECOUPLING_REQUIRED_COVERAGE,
+        Scenario::ChatToKanbanDelivery => CHAT_DELIVERY_REQUIRED_COVERAGE,
+        Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
         _ => &[],
     }
 }
@@ -1075,6 +1152,9 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.column_ranks_ordered_checked",
     "oracle.no_zombie_replaced_schedules_checked",
     "oracle.github_polling_checked",
+    "oracle.bots_invariants_checked",
+    "chaos.bots.chat_send_idempotent",
+    "chaos.bots.mcp_tool_call",
     "chaos.app_focus",
     "transport.local_framed_rpc",
     "world.quiesce_natural",

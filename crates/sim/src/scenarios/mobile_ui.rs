@@ -11,7 +11,7 @@ use nsh_core::{
     ApproxTextEngine, Command, Core, EventKind, EventMask, EventPayload, InputConfig, MountItem,
     NodeId, SubmitBehavior, ViewKind,
     element::{Environment, Root},
-    geometry::size,
+    geometry::{point, size},
     prelude::*,
     time::Clock,
 };
@@ -23,6 +23,7 @@ use std::{
 
 const APPLY: &str = "Apply simulated snapshot";
 const OPEN: &str = "Open standalone terminal";
+const OPEN_CARD_SHELL: &str = "Open card shell";
 
 #[derive(Clone, PartialEq, Props)]
 struct MobileProbeProps {
@@ -34,6 +35,8 @@ struct MobileProbeProps {
     terminal_id: Prop<String>,
     #[prop(default)]
     card_id: Prop<String>,
+    #[prop(default)]
+    open_conversation: Prop<bool>,
 }
 
 #[component]
@@ -58,7 +61,8 @@ fn MobileProbe(props: MobileProbeProps) -> impl IntoElement {
     };
     apply(0);
     let card_id = props.card_id.get_untracked();
-    if !card_id.is_empty() {
+    let card_id_for_shell = card_id.clone();
+    if props.open_conversation.get_untracked() && !card_id.is_empty() {
         state.push_card(card_id, mobile::CardSegment::Conversation);
     }
 
@@ -72,6 +76,14 @@ fn MobileProbe(props: MobileProbeProps) -> impl IntoElement {
         .child(view().absolute().label(OPEN).on_press(move |_: &()| {
             state.push_terminal(terminal_id.clone());
         }))
+        .child(
+            view()
+                .absolute()
+                .label(OPEN_CARD_SHELL)
+                .on_press(move |_: &()| {
+                    state.push_card(card_id_for_shell.clone(), mobile::CardSegment::Shell);
+                }),
+        )
         .child(mobile::screen(ui, state))
 }
 
@@ -215,7 +227,6 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
         .iter()
         .find(|card| card.id == card_id)
         .context("mobile Card snapshot")?;
-    let card_number = card.number;
     world.client_call(
         "card.update",
         json!({ "card_id": card_id, "revision": card.revision, "title": "Updated mobile Card" }),
@@ -252,7 +263,7 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
 
     let now_ms = world.now_ms();
     let frames = vec![initial, updated, offline, reconnected];
-    verify_card(now_ms, &terminal_id, &frames, card_number)?;
+    verify_card(now_ms, &terminal_id, card_id, &frames)?;
     verify_comment(now_ms, card_id, &frames, &[Some(1), None, Some(2), None])?;
     world.hit("client_pages.comment_draft_survives_sync");
     verify_standalone(now_ms, &terminal_id, &frames)?;
@@ -270,6 +281,7 @@ fn mount(
     terminal_id: &str,
     frames: &[Snapshot],
     card_id: &str,
+    open_conversation: bool,
 ) -> (Core<ApproxTextEngine>, Mounted, Clock) {
     let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
     let _clock = clock.enter();
@@ -283,49 +295,25 @@ fn mount(
         now_ms: now_ms.into(),
         terminal_id: terminal_id.clone().into(),
         card_id: card_id.clone().into(),
+        open_conversation: open_conversation.into(),
     }));
     let mut mounted = Mounted::default();
     mounted.pump(&mut core, &clock);
     (core, mounted, clock)
 }
 
-fn verify_card(
-    now_ms: u64,
-    terminal_id: &str,
-    frames: &[Snapshot],
-    card_number: u64,
-) -> Result<()> {
-    // Drive the production Inbox press under the source row's actual NSH owner.
-    let (mut core, mut mounted, clock) = mount(now_ms, terminal_id, frames, "");
+fn verify_card(now_ms: u64, terminal_id: &str, card_id: &str, frames: &[Snapshot]) -> Result<()> {
+    let (mut core, mut mounted, clock) = mount(now_ms, terminal_id, frames, card_id, false);
     let _clock = clock.enter();
-    let inbox_row_label = format!("Open #{card_number} Mobile Card A");
-    let source = mounted
-        .node(&inbox_row_label)
-        .context("initial Inbox Terminal row")?;
-    mounted.press(&mut core, &clock, &inbox_row_label)?;
+    mounted.press(&mut core, &clock, OPEN_CARD_SHELL)?;
     let terminal = mounted
         .terminal_input()
         .context("mounted Card Terminal input")?;
-    mounted.press(&mut core, &clock, APPLY)?;
-    ensure!(
-        !mounted.kinds.contains_key(&source),
-        "Inbox source row stayed mounted"
-    );
-    ensure!(
-        mounted
-            .node(&format!("Open #{card_number} Updated mobile Card"))
-            .is_some(),
-        "updated Inbox row never mounted"
-    );
-    ensure!(
-        mounted.terminal_input() == Some(terminal),
-        "Card Terminal remounted"
-    );
-    for _ in 2..frames.len() {
+    for _ in 1..frames.len() {
         mounted.press(&mut core, &clock, APPLY)?;
         ensure!(
             mounted.terminal_input() == Some(terminal),
-            "Card Terminal remounted across connection change"
+            "Card Terminal remounted across snapshot/connection change"
         );
     }
     mounted.press(&mut core, &clock, "Show Conversation")?;
@@ -333,10 +321,18 @@ fn verify_card(
         mounted.terminal_input().is_none(),
         "Card did not change segment"
     );
-    mounted.press(&mut core, &clock, "Show Terminal")?;
+    mounted.press(&mut core, &clock, "Show Shell")?;
+    // Advance the headless Carousel scroll offset to slide 2 (Shell) so off-screen
+    // accessory controls beyond 2x viewport width materialize, matching native paging.
+    for (&id, &kind) in &mounted.kinds {
+        if kind == ViewKind::Scroll {
+            core.set_scroll_offset(id, point(px(824.), px(0.)), 0);
+        }
+    }
+    mounted.pump(&mut core, &clock);
     let returned = mounted
         .terminal_input()
-        .context("Card did not return to Terminal")?;
+        .context("Card did not return to Shell")?;
     ensure!(
         mounted.focus_requests == 0,
         "Card Terminal requested keyboard focus"
@@ -360,7 +356,7 @@ pub(super) fn verify_comment(
         frames.len() == typing.len() && !frames.is_empty(),
         "missing conversation frames"
     );
-    let (mut core, mut mounted, clock) = mount(now_ms, "", frames, card_id);
+    let (mut core, mut mounted, clock) = mount(now_ms, "", frames, card_id, true);
     let _clock = clock.enter();
     let input = mounted
         .input_configs
@@ -405,7 +401,7 @@ pub(super) fn verify_comment(
 }
 
 fn verify_standalone(now_ms: u64, terminal_id: &str, frames: &[Snapshot]) -> Result<()> {
-    let (mut core, mut mounted, clock) = mount(now_ms, terminal_id, frames, "");
+    let (mut core, mut mounted, clock) = mount(now_ms, terminal_id, frames, "", false);
     let _clock = clock.enter();
     mounted.press(&mut core, &clock, OPEN)?;
     let terminal = mounted

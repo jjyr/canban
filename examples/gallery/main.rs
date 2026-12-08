@@ -2795,7 +2795,6 @@ pub fn Gallery() -> impl IntoElement {
                     c.human_gate = None;
                 }
             });
-            ui.inbox.github_notifications.set(Vec::new());
         }
         return canban_ui::frame::screen(ui).into_element();
     }

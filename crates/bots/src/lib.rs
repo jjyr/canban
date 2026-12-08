@@ -91,7 +91,7 @@ impl ResourceRef {
 
 /// Ownership of a chat thread: either a Bot's primary channel or a generic resource sub-conversation.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadOwner {
     Bot { bot_id: String },
     Resource(ResourceRef),

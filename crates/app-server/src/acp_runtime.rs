@@ -576,6 +576,21 @@ impl AppServer {
                 format!("acp-{}", self.next_id())
             };
 
+            let max_agents = config.scheduler.max_agents;
+            if max_agents > 0 {
+                let admission = db.admission_snapshot()?;
+                let active = canban_scheduler::active_count_at(&admission, now_ms);
+                let already_active_same_id = admission
+                    .acp_sessions
+                    .iter()
+                    .any(|s| s.id == acp_session_id && s.state.is_active());
+                if !already_active_same_id && active >= max_agents {
+                    anyhow::bail!(
+                        "Agent concurrency budget reached ({active}/{max_agents}); wait for an active run to finish"
+                    );
+                }
+            }
+
             let session_rec = AcpSessionRecord {
                 id: acp_session_id.clone(),
                 thread_id: thread.id.clone(),

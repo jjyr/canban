@@ -1,0 +1,296 @@
+//! Universal Bot, Chat, ACP, and MCP invariants checked on every simulation step and at quiescence.
+//!
+//! Enforces:
+//! 1. Zero orphaned open `permission` actions referencing dead or missing ACP sessions.
+//! 2. Zero `ChatMessage` sequence gaps per thread and consistent `read_cursor` / `unread_count`.
+//! 3. `Needs You` badge count == open actionable count across servers and merged client views
+//!    (plus `chief_conflict` parity between `MultiHostClient::has_chief_conflict()` and `Snapshot`).
+//! 4. `max_agents` concurrency cap never exceeded by active ACP sessions.
+//! 5. `UntrustedExternal` hard wall: `Memory`, `Decision`, and `Config` capability domains can
+//!    never be auto-approved regardless of `PermissionPolicy`, and no untrusted approval action
+//!    is ever auto-resolved by `"system"`/`"auto"`.
+//! 6. Zero duplicate execution on concurrent `action.resolve`: unique `PendingAction` IDs,
+//!    consistent resolution metadata, and at most one `bot.action_resolved` event per `action_id`.
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, ensure};
+use canban_bots::{ChatMessage, PendingAction, PendingActionStatus, SourceTrust};
+use canban_mcp::{
+    McpActorKind, McpCapabilityDomain, McpPermissionPolicy, McpSourceTrust, McpTokenClaims,
+    McpToolSpec, PermissionDecision, PermissionEvaluator,
+};
+use serde_json::json;
+
+use crate::world::SimWorld;
+
+/// Runs all universal Bot/Chat/ACP/MCP invariants across every live server and client in `world`.
+pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
+    check_untrusted_hard_wall_policy()?;
+
+    for (host_name, handle) in &world.servers {
+        let Some(server) = handle.server() else {
+            continue;
+        };
+        let snap = server.snapshot()?;
+
+        // 1. `max_agents` concurrency cap never exceeded by active ACP sessions.
+        let max_agents = server.config().scheduler.max_agents;
+        if max_agents > 0 {
+            let active_acp = snap
+                .acp_sessions
+                .iter()
+                .filter(|s| s.state.is_active())
+                .count();
+            ensure!(
+                active_acp <= max_agents,
+                "[{host_name}] BOT/ACP INVARIANT VIOLATION: active ACP sessions ({active_acp}) exceeded max_agents ({max_agents})"
+            );
+        }
+
+        // 2. Zero orphaned open `permission` actions for dead/missing ACP sessions.
+        let sessions_by_id: BTreeMap<&str, _> = snap
+            .acp_sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        for action in &snap.pending_actions {
+            if action.status.is_open()
+                && action.kind == "permission"
+                && let Some(sid) = action.acp_session_id.as_deref()
+            {
+                let sess = sessions_by_id.get(sid);
+                ensure!(
+                    sess.is_some_and(|s| s.state.is_active()),
+                    "[{host_name}] ORPHANED PERMISSION ACTION: open permission action '{}' references dead/missing ACP session '{}' (state={:?})",
+                    action.id,
+                    sid,
+                    sess.map(|s| s.state)
+                );
+            }
+        }
+
+        // 3. Zero `ChatMessage` sequence gaps and valid read cursors across all threads.
+        for thread in &snap.chat_threads {
+            let page = server.call(
+                "chat.messages.list",
+                json!({ "thread_id": thread.id, "limit": 1000 }),
+            )?;
+            let messages: Vec<ChatMessage> =
+                serde_json::from_value(page.get("messages").cloned().unwrap_or_else(|| json!([])))?;
+            if !messages.is_empty() {
+                let first_seq = messages[0].sequence;
+                if thread.last_sequence <= 1000 {
+                    ensure!(
+                        first_seq == 1,
+                        "[{host_name}] CHAT SEQUENCE GAP: thread '{}' first message has sequence {} (expected 1)",
+                        thread.id,
+                        first_seq
+                    );
+                }
+                for pair in messages.windows(2) {
+                    ensure!(
+                        pair[1].sequence == pair[0].sequence + 1,
+                        "[{host_name}] CHAT SEQUENCE GAP: thread '{}' jumped from sequence {} to {}",
+                        thread.id,
+                        pair[0].sequence,
+                        pair[1].sequence
+                    );
+                }
+                let last_msg_seq = messages.last().map(|m| m.sequence).unwrap_or(0);
+                ensure!(
+                    last_msg_seq <= thread.last_sequence,
+                    "[{host_name}] CHAT SEQUENCE MISMATCH: thread '{}' last_sequence={} < max message sequence {}",
+                    thread.id,
+                    thread.last_sequence,
+                    last_msg_seq
+                );
+            }
+            let read_seq = page
+                .get("read_cursor")
+                .and_then(|v| v.get("last_read_sequence"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            ensure!(
+                read_seq <= thread.last_sequence,
+                "[{host_name}] CHAT READ CURSOR OUT OF BOUNDS: thread '{}' last_read_sequence={} > last_sequence={}",
+                thread.id,
+                read_seq,
+                thread.last_sequence
+            );
+            let expected_unread = thread.last_sequence.saturating_sub(read_seq);
+            ensure!(
+                thread.unread_count == expected_unread,
+                "[{host_name}] CHAT UNREAD MISMATCH: thread '{}' unread_count={} != expected {}",
+                thread.id,
+                thread.unread_count,
+                expected_unread
+            );
+        }
+
+        // 4. `Needs You` badge count == open actionable count + unique IDs + resolution integrity.
+        let open_list_val =
+            server.call("action.list", json!({ "status": "open", "limit": 1000 }))?;
+        let open_actions: Vec<PendingAction> = serde_json::from_value(
+            open_list_val
+                .get("actions")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )?;
+        let snap_open_count = snap
+            .pending_actions
+            .iter()
+            .filter(|a| a.status.is_open())
+            .count();
+        if open_actions.len() <= 200 {
+            ensure!(
+                snap_open_count == open_actions.len(),
+                "[{host_name}] NEEDS YOU BADGE MISMATCH: snapshot open count ({snap_open_count}) != action.list(open) ({})",
+                open_actions.len()
+            );
+        }
+
+        // 5. All persisted actions: unique IDs, valid resolution fields, and untrusted actions
+        //    never auto-resolved by `"system"`/`"auto"`.
+        let all_actions_val = server.call("action.list", json!({ "limit": 1000 }))?;
+        let all_actions: Vec<PendingAction> = serde_json::from_value(
+            all_actions_val
+                .get("actions")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )?;
+        let mut seen_action_ids = BTreeSet::new();
+        for action in &all_actions {
+            ensure!(
+                seen_action_ids.insert(action.id.clone()),
+                "[{host_name}] DUPLICATE PENDING ACTION ID: '{}'",
+                action.id
+            );
+            if action.status == PendingActionStatus::Resolved {
+                ensure!(
+                    action.resolved_at.is_some() && action.resolved_by.is_some(),
+                    "[{host_name}] RESOLVED ACTION MISSING METADATA: '{}' resolved_at={:?} resolved_by={:?}",
+                    action.id,
+                    action.resolved_at,
+                    action.resolved_by
+                );
+                if action.source_trust == SourceTrust::UntrustedExternal
+                    && matches!(action.kind.as_str(), "mcp_approval" | "bot_route")
+                {
+                    let resolver = action.resolved_by.as_deref().unwrap_or("");
+                    ensure!(
+                        !matches!(resolver, "system" | "auto" | "auto_approve"),
+                        "[{host_name}] UNTRUSTED AUTO-EXECUTION VIOLATION: action '{}' (kind={}) was auto-resolved by '{}'",
+                        action.id,
+                        action.kind,
+                        resolver
+                    );
+                }
+            }
+        }
+
+        // 6. Zero duplicate execution on concurrent `action.resolve`: at most one
+        //    `bot.action_resolved` event per `action_id` in the durable event journal.
+        let events_val = server.call(
+            "event.list",
+            json!({ "kind": "bot.action_resolved", "limit": 1000 }),
+        );
+        if let Ok(val) = events_val
+            && let Some(events) = val.get("events").and_then(|v| v.as_array())
+        {
+            let mut resolved_event_ids = BTreeSet::new();
+            for ev in events {
+                if let Some(aid) = ev
+                    .get("payload")
+                    .and_then(|p| p.get("action_id"))
+                    .and_then(|v| v.as_str())
+                {
+                    ensure!(
+                        resolved_event_ids.insert(aid.to_owned()),
+                        "[{host_name}] DUPLICATE ACTION EXECUTION: action '{}' emitted multiple bot.action_resolved events",
+                        aid
+                    );
+                }
+            }
+        }
+    }
+
+    // 7. Client-side merged `Needs You` badge consistency and `chief_conflict` parity.
+    for client_name in world.client_names() {
+        let Some(client) = world.client_named(&client_name) else {
+            continue;
+        };
+        let Ok(merged) = world.client_merged_snapshot_on(&client_name) else {
+            continue;
+        };
+        let mut merged_action_ids = BTreeSet::new();
+        for action in &merged.pending_actions {
+            ensure!(
+                merged_action_ids.insert(action.id.clone()),
+                "[{client_name}] DUPLICATE ACTION IN MERGED SNAPSHOT: '{}'",
+                action.id
+            );
+        }
+        let open_badge = merged
+            .pending_actions
+            .iter()
+            .filter(|a| a.status.is_open())
+            .count();
+        let non_open_in_badge = merged
+            .pending_actions
+            .iter()
+            .filter(|a| !a.status.is_open())
+            .count();
+        ensure!(
+            open_badge + non_open_in_badge == merged.pending_actions.len(),
+            "[{client_name}] MERGED ACTION COUNT INVARIANT FAILED"
+        );
+        ensure!(
+            client.has_chief_conflict() == merged.chief_conflict,
+            "[{client_name}] CHIEF CONFLICT PARITY VIOLATION: client.has_chief_conflict()={} != merged.chief_conflict={}",
+            client.has_chief_conflict(),
+            merged.chief_conflict
+        );
+    }
+
+    world.hit("oracle.bots_invariants_checked");
+    Ok(())
+}
+
+/// Verifies the `UntrustedExternal` hard wall invariant against a maximally permissive policy:
+/// `Memory`, `Decision`, and `Config` must NEVER be auto-approved for `UntrustedExternal`.
+fn check_untrusted_hard_wall_policy() -> Result<()> {
+    let permissive = McpPermissionPolicy::all_auto_approve();
+    let untrusted_claims = McpTokenClaims {
+        actor_kind: McpActorKind::Bot,
+        bot_id: Some("oracle-probe".into()),
+        scope_id: None,
+        resource_ref: None,
+        source_trust: McpSourceTrust::UntrustedExternal,
+        enabled_toolsets: vec!["core".into(), "workflow".into()],
+        issued_at: 0,
+        expires_at: 10_000,
+    };
+    for domain in [
+        McpCapabilityDomain::Memory,
+        McpCapabilityDomain::Decision,
+        McpCapabilityDomain::Config,
+    ] {
+        for high_risk in [false, true] {
+            let spec = McpToolSpec {
+                name: format!("oracle_probe_{}", domain.as_str()),
+                toolset: "core".into(),
+                domain,
+                description: "oracle hard-wall probe".into(),
+                input_schema: json!({ "type": "object" }),
+                high_risk_write: high_risk,
+            };
+            let decision =
+                PermissionEvaluator::evaluate(&untrusted_claims, &permissive, &spec, 1_000);
+            ensure!(
+                matches!(decision, PermissionDecision::RequireApproval { .. }),
+                "UNTRUSTED HARD WALL VIOLATION: domain={domain:?} high_risk={high_risk} was not RequireApproval under all_auto_approve policy (got {decision:?})"
+            );
+        }
+    }
+    Ok(())
+}

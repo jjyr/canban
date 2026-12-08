@@ -417,12 +417,11 @@ pub fn run(seed: u64) -> Result<u64> {
         let c1_cfg = world.client_call_on(
             "ui-client",
             "utilities.configure",
-            json!({ "theme": "dracula", "inbox_cutoff_minutes": 360 }),
+            json!({ "theme": "dracula" }),
             Some(&pid),
         )?;
         ensure!(
-            c1_cfg["preferences"]["theme"].as_str() == Some("dracula")
-                && c1_cfg["preferences"]["inbox_cutoff_minutes"].as_u64() == Some(360),
+            c1_cfg["preferences"]["theme"].as_str() == Some("dracula"),
             "ui-client local utilities.configure mismatch: {c1_cfg}"
         );
         ensure!(
@@ -453,12 +452,11 @@ pub fn run(seed: u64) -> Result<u64> {
         world.repair("ui-client-2", "remote-a");
         world.quiesce_natural(20_000)?;
 
-        // Connected host must remain untouched ("nord", no cutoff override).
+        // Connected host must remain untouched ("nord").
         let remote_prefs_after_mobile =
             world.server_call("remote-a", "utilities.state", json!({}))?;
         ensure!(
-            remote_prefs_after_mobile["preferences"]["theme"].as_str() == Some("nord")
-                && remote_prefs_after_mobile["preferences"]["inbox_cutoff_minutes"].is_null(),
+            remote_prefs_after_mobile["preferences"]["theme"].as_str() == Some("nord"),
             "Mobile utilities.configure leaked onto remote-a: {remote_prefs_after_mobile}"
         );
 
@@ -478,13 +476,11 @@ pub fn run(seed: u64) -> Result<u64> {
             .unwrap()
             .call_local("utilities.state", json!({}))?;
         ensure!(
-            c1_local_state["preferences"]["theme"].as_str() == Some("dracula")
-                && c1_local_state["preferences"]["inbox_cutoff_minutes"].as_u64() == Some(360),
+            c1_local_state["preferences"]["theme"].as_str() == Some("dracula"),
             "remote-a theme change overwrote ui-client preferences: {c1_local_state}"
         );
         ensure!(
-            c2_local_state["preferences"]["theme"].as_str() == Some("tokyo-night")
-                && c2_local_state["preferences"]["inbox_cutoff_minutes"].is_null(),
+            c2_local_state["preferences"]["theme"].as_str() == Some("tokyo-night"),
             "remote-a or ui-client overwrote ui-client-2 preferences: {c2_local_state}"
         );
 
@@ -498,8 +494,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .unwrap()
             .call_local("utilities.state", json!({}))?;
         ensure!(
-            c1_after_restart["preferences"]["theme"].as_str() == Some("dracula")
-                && c1_after_restart["preferences"]["inbox_cutoff_minutes"].as_u64() == Some(360),
+            c1_after_restart["preferences"]["theme"].as_str() == Some("dracula"),
             "ui-client device-local preferences lost across restart: {c1_after_restart}"
         );
         let remote_prefs_final = world.server_call("remote-a", "utilities.state", json!({}))?;

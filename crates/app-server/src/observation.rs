@@ -287,15 +287,14 @@ impl AppServer {
                 client.status()?["core"]["id"] == core,
                 "Core changed during observation"
             );
-            let mut records = list["terminals"]
+            let records = list["terminals"]
                 .as_array()
                 .context("Invalid inventory")?
                 .clone();
-            self.apply_refinements(&core, &mut records);
             return Ok((core, records));
         }
         let now_ms = self.now_ms();
-        let (core, mut records) = {
+        let (core, records) = {
             let state = self.inventory.lock().unwrap();
             ensure!(
                 state.error.is_none()
@@ -312,7 +311,6 @@ impl AppServer {
                 state.records.values().cloned().collect::<Vec<_>>(),
             )
         };
-        self.apply_refinements(&core, &mut records);
         Ok((core, records))
     }
     /// Returns the currently verified Herdr Core ID from the active event subscription
@@ -984,9 +982,6 @@ async fn runtime_worker_loop(
                 wait = Some(wait.map_or(duration, |w| w.min(duration)));
             };
             if let Some(at) = server.event_deadline() {
-                due(at);
-            }
-            if let Some(at) = server.refine_deadline() {
                 due(at);
             }
             if let Some(at) = server.schedule_deadline(&s) {

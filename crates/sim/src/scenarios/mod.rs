@@ -1,14 +1,18 @@
+pub mod acp_lifecycle_recovery;
+pub mod bot_kanban_decoupling;
 pub mod card_automation;
 pub mod chaos;
+pub mod chat_to_kanban_delivery;
 pub mod client_pages;
 pub mod env_sync;
 mod file_editor_ui;
 pub mod github_sync;
 pub mod herdr_lifecycle;
+pub mod mcp_permission_and_security;
 mod mobile_ui;
 pub mod multi_client_sync;
+pub mod multihost_chief_aggregation;
 pub mod notifications;
-mod notifications_ui;
 pub mod project_import_export;
 pub mod reclaim;
 pub mod remote_faults;
@@ -59,6 +63,11 @@ pub enum Scenario {
     SchedulerCrossContention,
     UiHoverStability,
     UiPerfAsync,
+    AcpLifecycleRecovery,
+    McpPermissionAndSecurity,
+    BotKanbanDecoupling,
+    ChatToKanbanDelivery,
+    MultihostChiefAggregation,
     Chaos,
 }
 
@@ -83,6 +92,11 @@ impl Scenario {
         Scenario::SchedulerCrossContention,
         Scenario::UiHoverStability,
         Scenario::UiPerfAsync,
+        Scenario::AcpLifecycleRecovery,
+        Scenario::McpPermissionAndSecurity,
+        Scenario::BotKanbanDecoupling,
+        Scenario::ChatToKanbanDelivery,
+        Scenario::MultihostChiefAggregation,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -106,6 +120,11 @@ impl Scenario {
             Scenario::SchedulerCrossContention => "scheduler_cross_contention",
             Scenario::UiHoverStability => "ui_hover_stability",
             Scenario::UiPerfAsync => "ui_perf_async",
+            Scenario::AcpLifecycleRecovery => "acp_lifecycle_recovery",
+            Scenario::McpPermissionAndSecurity => "mcp_permission_and_security",
+            Scenario::BotKanbanDecoupling => "bot_kanban_decoupling",
+            Scenario::ChatToKanbanDelivery => "chat_to_kanban_delivery",
+            Scenario::MultihostChiefAggregation => "multihost_chief_aggregation",
             Scenario::Chaos => "chaos",
         }
     }
@@ -135,9 +154,20 @@ impl Scenario {
             }
             "ui_hover_stability" => Ok(Scenario::UiHoverStability),
             "ui_perf_async" | "ui_perf" => Ok(Scenario::UiPerfAsync),
+            "acp_lifecycle_recovery" | "acp_lifecycle" | "acp" => {
+                Ok(Scenario::AcpLifecycleRecovery)
+            }
+            "mcp_permission_and_security" | "mcp_security" | "mcp" => {
+                Ok(Scenario::McpPermissionAndSecurity)
+            }
+            "bot_kanban_decoupling" | "bot_decoupling" => Ok(Scenario::BotKanbanDecoupling),
+            "chat_to_kanban_delivery" | "chat_delivery" => Ok(Scenario::ChatToKanbanDelivery),
+            "multihost_chief_aggregation" | "multihost_chief" => {
+                Ok(Scenario::MultihostChiefAggregation)
+            }
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => bail!(
-                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, chaos"
+                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, chaos"
             ),
         }
     }
@@ -164,6 +194,11 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::SchedulerCrossContention => scheduler_cross_contention::run(seed),
         Scenario::UiHoverStability => ui_hover_stability::run(seed),
         Scenario::UiPerfAsync => ui_perf_async::run(seed),
+        Scenario::AcpLifecycleRecovery => acp_lifecycle_recovery::run(seed),
+        Scenario::McpPermissionAndSecurity => mcp_permission_and_security::run(seed),
+        Scenario::BotKanbanDecoupling => bot_kanban_decoupling::run(seed),
+        Scenario::ChatToKanbanDelivery => chat_to_kanban_delivery::run(seed),
+        Scenario::MultihostChiefAggregation => multihost_chief_aggregation::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

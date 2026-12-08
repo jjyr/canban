@@ -1234,6 +1234,7 @@ impl InvariantOracle {
         self.check_client_merged_view_invariants(world)?;
         self.check_herdr_runtime_parity(world)?;
         self.check_workflow_invariants(world)?;
+        crate::oracle_bots::check_bots_invariants(world)?;
         self.check_snapshot_boundedness(world)?;
         self.check_committed_durability(world)?;
         self.check_column_ranks_ordered(world)?;
@@ -1795,6 +1796,22 @@ impl InvariantOracle {
                     .push(sr.clone());
             }
 
+            for s in &merged.acp_sessions {
+                let host = merged
+                    .entity_hosts
+                    .get(&s.id)
+                    .cloned()
+                    .or_else(|| {
+                        canban_types::split_qualified_host_id(&s.id).map(|(h, _)| h.to_owned())
+                    })
+                    .unwrap_or_else(|| "local".into());
+                per_host
+                    .entry(host)
+                    .or_default()
+                    .acp_sessions
+                    .push(s.clone());
+            }
+
             let mut computed: BTreeMap<String, usize> = BTreeMap::new();
             for (host, host_snap) in &per_host {
                 let host_now = if host == "local" {
@@ -2002,6 +2019,7 @@ impl InvariantOracle {
             "waiting_delivery",
             "waiting_batch",
             "waiting_script",
+            "waiting_bot_ask",
             "blocked",
             "stale",
             "completed",
@@ -2118,6 +2136,7 @@ impl InvariantOracle {
                 "unknown",
                 "running",
                 "working",
+                "waiting_bot_ask",
                 "completed",
                 "blocked",
                 "failed",
@@ -3551,214 +3570,6 @@ impl InvariantOracle {
                 actual_running == expected_card_running + expected_standalone_running,
                 "[{client_name}] running_agents_count_from mismatch: actual={actual_running} expected={}",
                 expected_card_running + expected_standalone_running
-            );
-
-            // 4. Shadow UI Daily Inbox projection invariants (counts, non-duplication, active-only, cutoff math).
-            let inbox = canban_notifications::build_daily_inbox(&merged, &[], now_ms, 0, 0);
-            world.hit("oracle.ui_daily_inbox_checked");
-            ensure!(
-                inbox.next_cutoff_ms == inbox.day_start_ms.saturating_add(86_400_000),
-                "[{client_name}] DailyInbox window bounds mismatch: start={} next={}",
-                inbox.day_start_ms,
-                inbox.next_cutoff_ms
-            );
-            let gh_items: usize = inbox.github_stacks.iter().map(|s| s.items.len()).sum();
-            let sched_cards: usize = inbox.schedule_stacks.iter().map(|s| s.cards.len()).sum();
-            let expected_actionable = inbox.needs_you.len();
-            let expected_remaining =
-                inbox.needs_you.len() + gh_items + sched_cards + inbox.open_cards.len();
-            ensure!(
-                inbox.actionable_count == expected_actionable
-                    && inbox.actionable_count <= inbox.remaining_today,
-                "[{client_name}] DailyInbox 1:1 actionable_count parity violated: got={} needs_you={} rem={}",
-                inbox.actionable_count,
-                expected_actionable,
-                inbox.remaining_today
-            );
-            ensure!(
-                inbox.remaining_today == expected_remaining
-                    && inbox.total_today == inbox.remaining_today + inbox.completed_today,
-                "[{client_name}] DailyInbox totals mismatch: rem={} expected_rem={} done={} total={}",
-                inbox.remaining_today,
-                expected_remaining,
-                inbox.completed_today,
-                inbox.total_today
-            );
-            let mut seen_cards: BTreeSet<&str> = BTreeSet::new();
-            for ny in &inbox.needs_you {
-                if let canban_notifications::NeedsYouKind::Card { card_id, .. } = &ny.kind {
-                    ensure!(
-                        card_ids.contains(card_id.as_str())
-                            && merged.cards.iter().any(|c| c.id == *card_id && c.active()),
-                        "[{client_name}] DailyInbox needs_you references inactive/missing card {card_id}"
-                    );
-                    ensure!(
-                        seen_cards.insert(card_id.as_str()),
-                        "[{client_name}] Duplicate card {card_id} in DailyInbox needs_you"
-                    );
-                }
-            }
-            for oc in inbox.open_cards.iter().chain(inbox.carryover_cards.iter()) {
-                ensure!(
-                    merged
-                        .cards
-                        .iter()
-                        .any(|c| c.id == oc.card_id && c.active() && !c.resolved()),
-                    "[{client_name}] DailyInbox open/carryover references inactive or resolved card {}",
-                    oc.card_id
-                );
-                ensure!(
-                    seen_cards.insert(oc.card_id.as_str()),
-                    "[{client_name}] Duplicate card {} across DailyInbox sections",
-                    oc.card_id
-                );
-            }
-            for def in &inbox.deferred_items {
-                ensure!(
-                    def.defer_until > now_ms,
-                    "[{client_name}] DailyInbox deferred item {} has expired defer_until={} <= now={now_ms}",
-                    def.key,
-                    def.defer_until
-                );
-            }
-            for pulse in &inbox.project_pulses {
-                let Some(proj) = merged.projects.iter().find(|p| p.id == pulse.project_id) else {
-                    bail!(
-                        "[{client_name}] DailyInbox project_pulse references unknown project {}",
-                        pulse.project_id
-                    );
-                };
-                for sc in &pulse.stage_counts {
-                    ensure!(
-                        sc.count > 0 && !sc.stage_name.trim().is_empty(),
-                        "[{client_name}] DailyInbox project_pulse {} has invalid stage count {:?}",
-                        pulse.project_id,
-                        sc
-                    );
-                    let expected = merged
-                        .cards
-                        .iter()
-                        .filter(|c| {
-                            c.active()
-                                && !c.resolved()
-                                && c.project_id == proj.id
-                                && c.stage == sc.stage_id
-                        })
-                        .count();
-                    ensure!(
-                        sc.count == expected,
-                        "[{client_name}] DailyInbox project_pulse {} stage {} count mismatch: got={} expected={expected}",
-                        pulse.project_id,
-                        sc.stage_id,
-                        sc.count
-                    );
-                }
-            }
-            for term in &inbox.agent_terminals {
-                if let Some(cid) = &term.card_id
-                    && let Some(card) = merged
-                        .cards
-                        .iter()
-                        .find(|c| c.id == *cid && c.removed_at.is_none())
-                {
-                    let card_branch = card
-                        .branch
-                        .as_deref()
-                        .or_else(|| card.workspace.as_ref().and_then(|w| w.branch.as_deref()));
-                    if card_branch.is_some() {
-                        ensure!(
-                            term.branch.is_some(),
-                            "[{client_name}] DailyInbox agent terminal {} linked to card {} lost branch",
-                            term.terminal_id,
-                            cid
-                        );
-                    }
-                    ensure!(
-                        term.project_name.is_some(),
-                        "[{client_name}] DailyInbox agent terminal {} linked to card {} lost project_name",
-                        term.terminal_id,
-                        cid
-                    );
-                }
-            }
-            // Active Work project-grouping invariants: exact partition, valid project links, `Other` last.
-            let mut seen_group_ids: BTreeSet<&str> = BTreeSet::new();
-            let mut grouped_agents = 0usize;
-            let mut grouped_cards = 0usize;
-            let mut grouped_shells = 0usize;
-            let mut seen_other_group = false;
-            for grp in &inbox.active_work_groups {
-                ensure!(
-                    seen_group_ids.insert(grp.group_id.as_str()),
-                    "[{client_name}] Duplicate ActiveWorkProjectGroup id {}",
-                    grp.group_id
-                );
-                ensure!(
-                    !grp.agent_terminals.is_empty()
-                        || !grp.open_cards.is_empty()
-                        || !grp.plain_shells.is_empty(),
-                    "[{client_name}] Empty ActiveWorkProjectGroup {}",
-                    grp.group_id
-                );
-                if let Some(pid) = &grp.project_id {
-                    ensure!(
-                        !seen_other_group,
-                        "[{client_name}] Named ActiveWorkProjectGroup {pid} appeared after Other"
-                    );
-                    ensure!(
-                        merged.projects.iter().any(|p| &p.id == pid),
-                        "[{client_name}] ActiveWorkProjectGroup references unknown project {pid}"
-                    );
-                    ensure!(
-                        grp.agent_terminals
-                            .iter()
-                            .chain(grp.plain_shells.iter())
-                            .all(|t| t.project_id.as_deref() == Some(pid.as_str())),
-                        "[{client_name}] ActiveWorkProjectGroup {pid} contains mismatched terminal"
-                    );
-                    ensure!(
-                        grp.open_cards.iter().all(|c| c.project_id == *pid),
-                        "[{client_name}] ActiveWorkProjectGroup {pid} contains mismatched card"
-                    );
-                } else {
-                    seen_other_group = true;
-                    ensure!(
-                        grp.group_id == "other" && grp.display_name == "Other",
-                        "[{client_name}] Unexpected standalone group metadata: {} ({})",
-                        grp.group_id,
-                        grp.display_name
-                    );
-                }
-                let expected_live = grp
-                    .agent_terminals
-                    .iter()
-                    .filter(|t| {
-                        matches!(
-                            t.status,
-                            canban_types::HerdrStatus::Working
-                                | canban_types::HerdrStatus::Starting
-                                | canban_types::HerdrStatus::Queued
-                        )
-                    })
-                    .count();
-                ensure!(
-                    grp.live_agent_count == expected_live,
-                    "[{client_name}] ActiveWorkProjectGroup {} live_agent_count mismatch: got={} expected={expected_live}",
-                    grp.group_id,
-                    grp.live_agent_count
-                );
-                grouped_agents += grp.agent_terminals.len();
-                grouped_cards += grp.open_cards.len();
-                grouped_shells += grp.plain_shells.len();
-            }
-            ensure!(
-                grouped_agents == inbox.agent_terminals.len()
-                    && grouped_cards == inbox.open_cards.len()
-                    && grouped_shells == inbox.plain_shells.len(),
-                "[{client_name}] ActiveWorkProjectGroup partition mismatch: agents={grouped_agents}/{}, cards={grouped_cards}/{}, shells={grouped_shells}/{}",
-                inbox.agent_terminals.len(),
-                inbox.open_cards.len(),
-                inbox.plain_shells.len()
             );
         }
         Ok(())

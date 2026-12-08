@@ -412,60 +412,6 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("sessions.mention_question_delivered");
 
-        // Reply to Question 1 via real `agent.reply` (routed through `world.client_call`).
-        let reply_body = format!("Reviewed and verified seed={seed}");
-        let reply_key = format!("reply-q1-{seed}");
-        let reply_res = world.client_call(
-            "agent.reply",
-            json!({
-                "card_id": cid_a,
-                "question_id": q1_id,
-                "body": reply_body,
-                "request_key": reply_key,
-            }),
-            Some(&pid),
-        )?;
-        ensure!(
-            reply_res["accepted"].as_bool() == Some(true),
-            "agent.reply failed: {reply_res}"
-        );
-        // Idempotent replay with same `request_key` returns accepted without error.
-        let reply_replay = world.client_call(
-            "agent.reply",
-            json!({
-                "card_id": cid_a,
-                "question_id": q1_id,
-                "body": reply_body,
-                "request_key": reply_key,
-            }),
-            Some(&pid),
-        )?;
-        ensure!(
-            reply_replay["accepted"].as_bool() == Some(true),
-            "agent.reply idempotent replay failed: {reply_replay}"
-        );
-        {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let q1 = snap
-                .questions
-                .iter()
-                .find(|q| q.id == q1_id)
-                .context("Question 1 vanished after agent.reply")?;
-            ensure!(
-                q1.state == "replied" && q1.reply_path.is_some(),
-                "Expected Question 1 state='replied' with reply_path, got {q1:?}"
-            );
-            let reply_file = world.servers["remote-a"]
-                .home
-                .join(q1.reply_path.as_deref().unwrap());
-            ensure!(
-                std::fs::read_to_string(&reply_file)
-                    .with_context(|| format!("read reply file {}", reply_file.display()))?
-                    == reply_body,
-                "Reply artifact file contents mismatch"
-            );
-        }
-
         // B2: Induce abrupt `crash_server` + `bounce_server` while a Question is genuinely
         //     committed in SQLite with `state == "delivering"`, then verify `run_startup_recovery()`
         //     transitions it cleanly out of `"delivering"` -> `"delivery_unknown"`!
@@ -898,26 +844,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .any(|t| t.id == tid_e_primary && t.agent.as_ref().is_some_and(|a| !a.finished())))
         })?;
-        // Reply & settle primary question so we isolate subsequent assignee tests cleanly.
-        let q_e0 = world
-            .server("remote-a")
-            .unwrap()
-            .snapshot()?
-            .questions
-            .into_iter()
-            .find(|q| q.card_id == raw_cid_e && q.profile_id == primary_profile)
-            .unwrap()
-            .id;
-        let _ = world.client_call(
-            "agent.reply",
-            json!({
-                "card_id": cid_e,
-                "question_id": q_e0,
-                "body": "Initial assigned brief ack",
-                "request_key": format!("reply-e0-{seed}"),
-            }),
-            Some(&pid),
-        )?;
         world.hit("assignee.create_wake");
 
         // 2. `card.update` reassigning `assignee -> adopt_profile` is bind-only (must NOT wake/spawn `adopt_profile`).

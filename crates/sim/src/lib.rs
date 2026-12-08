@@ -1,5 +1,6 @@
 //! Full-scenario Deterministic Simulation Testing (DST) framework for Canban built on `turmoil`.
 pub mod acp_fake;
+pub mod chaos_bots;
 pub mod clock;
 pub mod exec;
 pub mod github;
@@ -7,6 +8,7 @@ pub mod herdr;
 pub mod mcp_fake;
 pub mod net;
 pub mod oracle;
+pub mod oracle_bots;
 pub mod scenarios;
 pub mod trace;
 pub mod world;
