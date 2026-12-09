@@ -216,6 +216,7 @@ pub enum WorkflowStep {
     },
     /// Post a message or rich embed to a Bot chat thread (`uses: bot.post`).
     BotPost {
+        #[serde(default)]
         bot: String,
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +229,7 @@ pub enum WorkflowStep {
     /// Post an interactive question to a Bot chat thread and pause (`waiting_bot_ask`) until
     /// answered or timed out (`uses: bot.ask`).
     BotAsk {
+        #[serde(default)]
         bot: String,
         title: String,
         message: String,

@@ -215,6 +215,71 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             }),
             high_risk_write: false,
         },
+        McpToolSpec {
+            name: "canban_bot_schedule_list".into(),
+            toolset: "schedule".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "List recurring Bot schedules (optionally filtered by bot_id).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "bot_id": { "type": "string" }
+                }
+            }),
+            high_risk_write: false,
+        },
+        McpToolSpec {
+            name: "canban_bot_schedule_create".into(),
+            toolset: "schedule".into(),
+            domain: McpCapabilityDomain::Config,
+            description: "Create a recurring cron schedule owned by a Bot.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "bot_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "cron": { "type": "string" },
+                    "timezone": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["name", "cron", "prompt"]
+            }),
+            high_risk_write: true,
+        },
+        McpToolSpec {
+            name: "canban_bot_schedule_update".into(),
+            toolset: "schedule".into(),
+            domain: McpCapabilityDomain::Config,
+            description: "Update an existing recurring Bot schedule.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "cron": { "type": "string" },
+                    "timezone": { "type": ["string", "null"] },
+                    "prompt": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["id"]
+            }),
+            high_risk_write: true,
+        },
+        McpToolSpec {
+            name: "canban_bot_schedule_delete".into(),
+            toolset: "schedule".into(),
+            domain: McpCapabilityDomain::Config,
+            description: "Delete a recurring Bot schedule by id.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"]
+            }),
+            high_risk_write: true,
+        },
         // --- workflow ---
         McpToolSpec {
             name: "canban_trigger_workflow".into(),
@@ -825,6 +890,124 @@ impl AppMcpExecutor<'_> {
                 let res = self.server.call("schedule.run", arguments)?;
                 Ok(McpToolCallResult::json(res))
             }
+            "canban_bot_schedule_list" => {
+                let mut params = if arguments.is_object() {
+                    arguments
+                } else {
+                    json!({})
+                };
+                if params
+                    .get("bot_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                    && claims.actor_kind != canban_mcp::McpActorKind::System
+                    && let Some(caller) = claims.bot_id.as_deref()
+                    && crate::bots::canonical_bot_id(caller) != canban_bots::MAIN_BOT_ID
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("bot_id".into(), json!(caller));
+                }
+                let res = self.server.bot_schedule_list_rpc(params)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_bot_schedule_create" => {
+                let mut params = if arguments.is_object() {
+                    arguments
+                } else {
+                    json!({})
+                };
+                let target_bot_id = params
+                    .get("bot_id")
+                    .and_then(Value::as_str)
+                    .map(crate::bots::canonical_bot_id)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        claims
+                            .bot_id
+                            .as_deref()
+                            .map(crate::bots::canonical_bot_id)
+                            .map(str::to_owned)
+                    })
+                    .context("bot_id is required to create a bot schedule")?;
+                if claims.actor_kind != canban_mcp::McpActorKind::System
+                    && let Some(caller) = claims.bot_id.as_deref()
+                {
+                    let caller_id = crate::bots::canonical_bot_id(caller);
+                    if caller_id != canban_bots::MAIN_BOT_ID && target_bot_id != caller_id {
+                        bail!(
+                            "Bot '{caller_id}' is not permitted to create schedules for another bot ('{target_bot_id}')"
+                        );
+                    }
+                }
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("bot_id".into(), json!(target_bot_id));
+                }
+                let res = self.server.bot_schedule_create_rpc(params)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_bot_schedule_update" => {
+                let sched_id = arguments
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("id is required to update a bot schedule")?;
+                if claims.actor_kind != canban_mcp::McpActorKind::System
+                    && let Some(caller) = claims.bot_id.as_deref()
+                {
+                    let caller_id = crate::bots::canonical_bot_id(caller);
+                    if caller_id != canban_bots::MAIN_BOT_ID
+                        && let Some(existing) = self
+                            .server
+                            .store
+                            .lock()
+                            .unwrap()
+                            .db()
+                            .get_bot_schedule(sched_id)?
+                        && existing.bot_id != caller_id
+                    {
+                        bail!(
+                            "Bot '{caller_id}' is not permitted to update schedule '{sched_id}' owned by '{}'",
+                            existing.bot_id
+                        );
+                    }
+                }
+                let res = self.server.bot_schedule_update_rpc(arguments)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_bot_schedule_delete" => {
+                let sched_id = arguments
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("id is required to delete a bot schedule")?;
+                if claims.actor_kind != canban_mcp::McpActorKind::System
+                    && let Some(caller) = claims.bot_id.as_deref()
+                {
+                    let caller_id = crate::bots::canonical_bot_id(caller);
+                    if caller_id != canban_bots::MAIN_BOT_ID
+                        && let Some(existing) = self
+                            .server
+                            .store
+                            .lock()
+                            .unwrap()
+                            .db()
+                            .get_bot_schedule(sched_id)?
+                        && existing.bot_id != caller_id
+                    {
+                        bail!(
+                            "Bot '{caller_id}' is not permitted to delete schedule '{sched_id}' owned by '{}'",
+                            existing.bot_id
+                        );
+                    }
+                }
+                let res = self.server.bot_schedule_delete_rpc(arguments)?;
+                Ok(McpToolCallResult::json(res))
+            }
             "canban_trigger_workflow" => {
                 let res = self.server.call("workflow.trigger", arguments)?;
                 Ok(McpToolCallResult::json(res))
@@ -1268,8 +1451,9 @@ impl AppServer {
         Ok(Some(serde_json::to_value(res)?))
     }
 
-    /// Delivers a routed message to a target Bot's thread, propagating `source_trust` and
-    /// emitting a `bot.message` event for workflow subscriptions.
+    /// Delivers a routed message to a target Bot's thread, propagating `source_trust`,
+    /// emitting a `bot.message` event for workflow subscriptions, and automatically waking
+    /// the target Bot's ACP turn with a `Subagent` completion writeback hook.
     pub(crate) fn deliver_routed_bot_message(
         &self,
         target_bot_id: &str,
@@ -1278,16 +1462,20 @@ impl AppServer {
         propagated_trust: SourceTrust,
     ) -> Result<Value> {
         let now_ms = self.now_ms();
+        let canonical_target_id = crate::bots::canonical_bot_id(target_bot_id);
         let caller_active = if sender_id != "system" {
             self.acp_runtime.active_message_for_bot(sender_id)
         } else {
             None
         };
-        let (thread_id, saved_msg, target_slug, caller_updated) =
+        let (thread_id, saved_msg, resolved_target_id, target_slug, caller_updated) =
             self.store.lock().unwrap().write_topic("chat", |db| {
                 let bot = db
-                    .get_bot(target_bot_id)?
-                    .with_context(|| format!("Target bot not found: {target_bot_id}"))?;
+                    .get_bot(canonical_target_id)?
+                    .with_context(|| format!("Target bot not found: {canonical_target_id}"))?;
+                if !bot.enabled {
+                    anyhow::bail!("Target bot '{}' ({}) is disabled", bot.slug, bot.id);
+                }
                 let owner = ThreadOwner::Bot {
                     bot_id: bot.id.clone(),
                 };
@@ -1342,7 +1530,7 @@ impl AppServer {
                     caller_msg.parts.push(ChatContentPart::Subagent {
                         id: format!("delegate-{}", inserted.id),
                         role: bot.name.clone(),
-                        model: None,
+                        model: bot.model.clone(),
                         status: "delegated".to_owned(),
                         task: message_preview,
                         latest_activity: None,
@@ -1383,22 +1571,61 @@ impl AppServer {
                     Some(&self.last_cardless_prune_at),
                 )?;
 
-                Ok((thread.id, inserted, bot.slug, caller_updated))
+                Ok((thread.id, inserted, bot.id, bot.slug, caller_updated))
             })?;
 
         let _ = self.pump_workflow_bot_outputs();
+        let delegation_hook = caller_updated.as_ref().map(|(caller_tid, caller_msg)| {
+            crate::acp_runtime::DelegationWriteback {
+                caller_thread_id: caller_tid.clone(),
+                caller_message_id: caller_msg.id.clone(),
+                subagent_id: format!("delegate-{}", saved_msg.id),
+            }
+        });
         if let Some((caller_thread_id, caller_msg)) = caller_updated {
             self.emit_chat_delta(&caller_thread_id, &caller_msg);
         }
         self.emit_chat_delta(&thread_id, &saved_msg);
         self.emit("chat", None);
 
+        // Automatically wake the target Bot's ACP turn while preserving `propagated_trust` taint.
+        let mut assistant_message_id: Option<String> = None;
+        if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+            let turn_req = crate::acp_runtime::AcpTurnRequest {
+                thread_id: thread_id.clone(),
+                prompt_text: text.to_owned(),
+                prompt_blocks: Vec::new(),
+                bot_id: Some(resolved_target_id.clone()),
+                profile_id: None,
+                cwd: None,
+                source_trust: propagated_trust,
+                force_new_context: false,
+                extra_system_prompt: None,
+            };
+            match server_arc.spawn_acp_turn_with_delegation(turn_req, delegation_hook.clone()) {
+                Ok(aid) => {
+                    assistant_message_id = aid;
+                }
+                Err(err) => {
+                    if let Some(hook) = delegation_hook {
+                        self.apply_delegation_writeback(
+                            &hook,
+                            "failed",
+                            None,
+                            Some(err.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+
         Ok(json!({
             "routed": true,
-            "target_bot_id": target_bot_id,
+            "target_bot_id": resolved_target_id,
             "target_slug": target_slug,
             "thread_id": thread_id,
             "message_id": saved_msg.id,
+            "assistant_message_id": assistant_message_id,
             "propagated_trust": propagated_trust,
         }))
     }

@@ -499,10 +499,13 @@ pub struct Config {
     pub terminal_env_mode: HostTerminalEnvMode,
     #[serde(default, skip_serializing_if = "is_false")]
     pub onboarded: bool,
-    /// Optional Primary Host ID responsible for running the global `* Chief` bot.
-    /// `None` means this host is the Primary Host for `* Chief`.
+    /// Optional Primary Host ID responsible for running the global `Main` bot.
+    /// `None` means this host is the Primary Host for `Main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_host_id: Option<String>,
+    /// Default ACP agent runtime (`"agy"` | `"codex"` | `"pi"`) used for newly created Bots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_acp_agent: Option<String>,
     pub default_agent: String,
     pub profiles: Vec<Profile>,
 }
@@ -525,6 +528,7 @@ impl Default for Config {
             terminal_env_mode: HostTerminalEnvMode::default(),
             onboarded: false,
             primary_host_id: None,
+            default_acp_agent: None,
             default_agent: "developer".into(),
             profiles: vec![
                 profile("codex", "codex", false, ""),
@@ -1509,9 +1513,12 @@ pub struct Snapshot {
     /// Scoped Agent/Project environment metadata (`"project:<id>"`, `"agent:<id>"`, `"agent:<host>:<id>"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scoped_env: BTreeMap<String, BTreeMap<String, EnvEntryMeta>>,
-    /// Configured Bots (`* Chief`, Project Bots, Specialist Bots).
+    /// Configured Bots (`Main`, Project Bots, Custom Bots).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bots: Vec<Bot>,
+    /// Bounded first-class recurring schedules owned by Bots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_schedules: Vec<BotSchedule>,
     /// Bounded Chat thread summaries (never embeds full `ChatMessage` histories).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_threads: Vec<ChatThreadSummary>,
@@ -1521,10 +1528,13 @@ pub struct Snapshot {
     /// Active and recent ACP session records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acp_sessions: Vec<AcpSessionRecord>,
-    /// Optional Primary Host ID configured on this daemon (`None` = local host runs `* Chief`).
+    /// Resolved default ACP agent runtime (`"agy"` | `"codex"` | `"pi"`) for newly created Bots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_acp_agent: Option<String>,
+    /// Optional Primary Host ID configured on this daemon (`None` = local host runs `Main`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_host_id: Option<String>,
-    /// Set by multi-host aggregation when more than one connected host reports an active `* Chief`.
+    /// Set by multi-host aggregation when more than one connected host reports an active `Main`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub chief_conflict: bool,
 }

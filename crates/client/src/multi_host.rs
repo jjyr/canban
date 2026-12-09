@@ -555,6 +555,7 @@ fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
         || snap.configuration_sessions.iter().any(|s| s.id == id)
         || snap.merge_batches.iter().any(|b| b.id == id)
         || snap.bots.iter().any(|b| b.id == id)
+        || snap.bot_schedules.iter().any(|s| s.id == id)
         || snap.chat_threads.iter().any(|t| t.id == id)
         || snap.pending_actions.iter().any(|a| a.id == id)
         || snap.acp_sessions.iter().any(|s| s.id == id)

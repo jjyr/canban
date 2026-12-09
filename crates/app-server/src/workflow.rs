@@ -177,45 +177,53 @@ pub(super) fn reconcile(db: Db<'_>, now_ms: u64) -> Result<()> {
     engine::reconcile_at(db, now_ms)
 }
 
+fn resolve_default_project_or_main_bot(
+    db: Db<'_>,
+    project_id: Option<&str>,
+    now_ms: u64,
+) -> Result<Bot> {
+    if let Some(pid) = project_id.filter(|pid| !is_global_project_id(pid))
+        && let Some(proj_bot) = db
+            .list_bots()?
+            .into_iter()
+            .find(|b| b.scope == BotScope::Project && b.scope_id.as_deref() == Some(pid))
+    {
+        return Ok(proj_bot);
+    }
+    if let Some(main_bot) = db.get_bot(MAIN_BOT_ID)? {
+        return Ok(main_bot);
+    }
+    let main_bot = Bot::default_main(now_ms, canban_bots::DEFAULT_ACP_AGENT);
+    db.save_bot(&main_bot)?;
+    Ok(main_bot)
+}
+
+/// Resolves a workflow `bot:` reference to a Bot and its primary `ChatThread`.
+///
+/// - Canonicalizes legacy `"chief"` references to `"main"`.
+/// - Resolves omitted `bot:`, legacy role aliases (`developer`, `reviewer`, `planner`, `merger`)
+///   when no custom Bot with that slug exists, or unknown targets cleanly to the Project's
+///   Project Bot (or `Main` when unscoped).
 pub(super) fn resolve_bot_and_thread(
     db: Db<'_>,
     bot_ref: Option<&str>,
     project_id: Option<&str>,
     now_ms: u64,
 ) -> Result<(Bot, ChatThread)> {
-    let trimmed_ref = bot_ref.map(str::trim).filter(|s| !s.is_empty());
+    let trimmed_ref = bot_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::bots::canonical_bot_id);
     let bot = if let Some(raw) = trimmed_ref {
         if let Some(found) = db.get_bot_by_slug(raw)? {
             found
         } else if let Some(found) = db.get_bot(raw)? {
             found
-        } else if let Some(pid) = project_id.filter(|pid| !is_global_project_id(pid))
-            && let Some(proj_bot) = db
-                .list_bots()?
-                .into_iter()
-                .find(|b| b.scope == BotScope::Project && b.scope_id.as_deref() == Some(pid))
-        {
-            proj_bot
-        } else if let Some(chief) = db.get_bot(CHIEF_BOT_ID)? {
-            chief
         } else {
-            let chief = Bot::default_chief(now_ms);
-            db.save_bot(&chief)?;
-            chief
+            resolve_default_project_or_main_bot(db, project_id, now_ms)?
         }
-    } else if let Some(pid) = project_id.filter(|pid| !is_global_project_id(pid))
-        && let Some(proj_bot) = db
-            .list_bots()?
-            .into_iter()
-            .find(|b| b.scope == BotScope::Project && b.scope_id.as_deref() == Some(pid))
-    {
-        proj_bot
-    } else if let Some(chief) = db.get_bot(CHIEF_BOT_ID)? {
-        chief
     } else {
-        let chief = Bot::default_chief(now_ms);
-        db.save_bot(&chief)?;
-        chief
+        resolve_default_project_or_main_bot(db, project_id, now_ms)?
     };
 
     let owner = ThreadOwner::Bot {
@@ -230,7 +238,7 @@ pub(super) fn resolve_bot_and_thread(
             scope_id: bot.scope_id.clone(),
             bot_id: Some(bot.id.clone()),
             title: bot.name.clone(),
-            pinned: bot.is_chief(),
+            pinned: bot.is_main(),
             last_message_at: now_ms,
             last_sequence: 0,
             archived: false,

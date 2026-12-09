@@ -327,18 +327,13 @@ pub fn validate_definition(
                 );
                 targets.extend([then.as_str(), otherwise.as_str()]);
             }
-            WorkflowStep::BotPost { bot, message, .. } => {
-                ensure!(
-                    !bot.trim().is_empty(),
-                    "BotPost needs a `bot` target at {id}"
-                );
+            WorkflowStep::BotPost { message, .. } => {
                 ensure!(
                     !message.trim().is_empty(),
                     "BotPost needs a `message` at {id}"
                 );
             }
             WorkflowStep::BotAsk {
-                bot,
                 title,
                 message,
                 options,
@@ -347,10 +342,6 @@ pub fn validate_definition(
                 default_choice,
                 ..
             } => {
-                ensure!(
-                    !bot.trim().is_empty(),
-                    "BotAsk needs a `bot` target at {id}"
-                );
                 ensure!(!title.trim().is_empty(), "BotAsk needs a `title` at {id}");
                 ensure!(
                     !message.trim().is_empty(),
@@ -482,11 +473,23 @@ pub fn matches(selector: &EventSelector, event: &Event) -> bool {
             .is_some_and(|r| r.eq_ignore_ascii_case(v))
     });
     let bot_matches = selector.bot.as_deref().is_none_or(|v| {
+        let v_norm = if v.eq_ignore_ascii_case("chief") {
+            "main"
+        } else {
+            v
+        };
         data["bot"]
             .as_str()
             .or_else(|| data["bot_slug"].as_str())
             .or_else(|| data["bot_id"].as_str())
-            .is_some_and(|b| b.eq_ignore_ascii_case(v))
+            .is_some_and(|b| {
+                let b_norm = if b.eq_ignore_ascii_case("chief") {
+                    "main"
+                } else {
+                    b
+                };
+                b_norm.eq_ignore_ascii_case(v_norm)
+            })
     });
     let project_mismatch = selector.project_id.as_deref().is_some_and(|v| {
         let direct_or_related = v == event.project_id

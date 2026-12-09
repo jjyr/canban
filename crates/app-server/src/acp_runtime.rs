@@ -71,12 +71,22 @@ struct PendingPermissionEntry {
     options: Vec<AcpPermissionOption>,
 }
 
+/// Callback metadata for writing a delegated target Bot's turn outcome back onto the
+/// caller Bot's `ChatContentPart::Subagent` card.
+#[derive(Clone, Debug)]
+pub(crate) struct DelegationWriteback {
+    pub caller_thread_id: String,
+    pub caller_message_id: String,
+    pub subagent_id: String,
+}
+
 /// Per-`AppServer` ACP runtime state (zero process-global mutable statics).
 pub struct AcpRuntime {
     transport: RwLock<Arc<dyn AgentTransport>>,
     live_sessions: Mutex<BTreeMap<String, LiveAcpSession>>,
     pending_permissions: Mutex<BTreeMap<String, Arc<PendingPermissionEntry>>>,
     capabilities: Mutex<BTreeMap<String, AcpAgentCapabilities>>,
+    delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
 }
 
 impl AcpRuntime {
@@ -86,7 +96,29 @@ impl AcpRuntime {
             live_sessions: Mutex::new(BTreeMap::new()),
             pending_permissions: Mutex::new(BTreeMap::new()),
             capabilities: Mutex::new(BTreeMap::new()),
+            delegation_writebacks: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn register_delegation_writeback(
+        &self,
+        target_assistant_msg_id: String,
+        hook: DelegationWriteback,
+    ) {
+        self.delegation_writebacks
+            .lock()
+            .unwrap()
+            .insert(target_assistant_msg_id, hook);
+    }
+
+    pub(crate) fn take_delegation_writeback(
+        &self,
+        target_assistant_msg_id: &str,
+    ) -> Option<DelegationWriteback> {
+        self.delegation_writebacks
+            .lock()
+            .unwrap()
+            .remove(target_assistant_msg_id)
     }
 
     pub fn cached_capabilities(&self, backend: &str) -> Option<AcpAgentCapabilities> {
@@ -126,6 +158,7 @@ impl AcpRuntime {
     pub fn clear_in_memory(&self) {
         self.live_sessions.lock().unwrap().clear();
         self.pending_permissions.lock().unwrap().clear();
+        self.delegation_writebacks.lock().unwrap().clear();
     }
 
     pub fn active_message_for_bot(&self, bot_id: &str) -> Option<(String, String)> {
@@ -869,6 +902,16 @@ impl AppServer {
     /// Returns the created streaming assistant `ChatMessage` ID immediately after persisting
     /// the initial `streaming` row so callers can correlate deltas.
     pub fn spawn_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<Option<String>> {
+        self.spawn_acp_turn_with_delegation(req, None)
+    }
+
+    /// Spawns an ACP prompt turn asynchronously, optionally registering a [`DelegationWriteback`]
+    /// hook so the caller Bot's `Subagent` part is updated when the target turn finishes.
+    pub(crate) fn spawn_acp_turn_with_delegation(
+        self: &Arc<Self>,
+        req: AcpTurnRequest,
+        delegation: Option<DelegationWriteback>,
+    ) -> Result<Option<String>> {
         let handle = self.runtime_handle.lock().unwrap().clone();
         let Some(handle) = handle else {
             return Ok(None);
@@ -884,6 +927,10 @@ impl AppServer {
             prev_session,
             compacted_ctx,
         ) = self.prepare_acp_turn(&req)?;
+        if let Some(hook) = delegation {
+            self.acp_runtime
+                .register_delegation_writeback(assistant_msg_id.clone(), hook);
+        }
         let server = Arc::clone(self);
         let msg_id_for_task = assistant_msg_id.clone();
         handle.spawn(async move {
@@ -1986,6 +2033,14 @@ impl AppServer {
             })?;
         for msg in &interrupted_msgs {
             self.emit_chat_delta(thread_id, msg);
+            if let Some(hook) = self.acp_runtime.take_delegation_writeback(&msg.id) {
+                self.apply_delegation_writeback(
+                    &hook,
+                    "interrupted",
+                    msg.preview_text(400),
+                    Some("Delegated turn cancelled".to_owned()),
+                );
+            }
         }
         self.emit("chat", None);
         Ok(cancelled)
@@ -2048,6 +2103,7 @@ impl AppServer {
         last_error: Option<String>,
     ) {
         let now_ms = self.now_ms();
+        let last_error_for_hook = last_error.clone();
         let final_msg = {
             let mut store = self.store.lock().unwrap();
             store
@@ -2071,8 +2127,28 @@ impl AppServer {
                 .ok()
                 .flatten()
         };
-        if let Some(msg) = final_msg {
-            self.emit_chat_delta(thread_id, &msg);
+        if let Some(ref msg) = final_msg {
+            self.emit_chat_delta(thread_id, msg);
+        }
+        if let Some(hook) = self.acp_runtime.take_delegation_writeback(msg_id) {
+            let (status, summary, error) = match msg_status {
+                ChatMessageStatus::Completed => (
+                    "completed",
+                    final_msg.as_ref().and_then(|m| m.preview_text(400)),
+                    None,
+                ),
+                ChatMessageStatus::Interrupted => (
+                    "interrupted",
+                    final_msg.as_ref().and_then(|m| m.preview_text(400)),
+                    Some("Delegated turn interrupted".to_owned()),
+                ),
+                _ => (
+                    "failed",
+                    None,
+                    last_error_for_hook.or_else(|| Some("Delegated turn failed".to_owned())),
+                ),
+            };
+            self.apply_delegation_writeback(&hook, status, summary, error);
         }
         self.emit("chat", None);
     }
@@ -2114,7 +2190,69 @@ impl AppServer {
         if let (Some(tid), Some(msg)) = (thread_id_opt, final_msg) {
             self.emit_chat_delta(&tid, &msg);
         }
+        if let Some(hook) = self.acp_runtime.take_delegation_writeback(msg_id) {
+            self.apply_delegation_writeback(&hook, "failed", None, Some(err_text.to_owned()));
+        }
         self.emit("chat", None);
+    }
+
+    /// Updates a caller Bot message's matching `ChatContentPart::Subagent` card when a delegated
+    /// target Bot turn finishes (works even if the caller message has already transitioned to
+    /// `Completed`), and emits a `chat.delta` event on the caller thread.
+    pub(crate) fn apply_delegation_writeback(
+        &self,
+        hook: &DelegationWriteback,
+        status: &str,
+        summary: Option<String>,
+        error: Option<String>,
+    ) {
+        let now_ms = self.now_ms();
+        let updated = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_topic("chat", |db| {
+                    let Some(mut msg) = db.get_chat_message(&hook.caller_message_id)? else {
+                        return Ok(None);
+                    };
+                    let mut touched = false;
+                    for part in &mut msg.parts {
+                        if let ChatContentPart::Subagent {
+                            id,
+                            status: part_status,
+                            summary: part_summary,
+                            error: part_error,
+                            finished_at,
+                            ..
+                        } = part
+                            && id == &hook.subagent_id
+                        {
+                            *part_status = status.to_owned();
+                            if summary.is_some() {
+                                *part_summary = summary.clone();
+                            }
+                            if error.is_some() {
+                                *part_error = error.clone();
+                            }
+                            *finished_at = Some(now_ms);
+                            touched = true;
+                            break;
+                        }
+                    }
+                    if touched {
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        Ok(Some(msg))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .ok()
+                .flatten()
+        };
+        if let Some(msg) = updated {
+            self.emit_chat_delta(&hook.caller_thread_id, &msg);
+            self.emit("chat", None);
+        }
     }
 
     fn append_system_note_to_message(&self, msg_id: &str, thread_id: &str, note: &str) {

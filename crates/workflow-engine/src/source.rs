@@ -633,8 +633,14 @@ impl Document {
                 );
             }
             if kind == "bot_post" {
-                if let Some(Value::String(bot)) = args.get("bot").cloned() {
-                    args.insert("bot".into(), json!(bot.trim()));
+                match args.get("bot").cloned() {
+                    Some(Value::String(bot)) => {
+                        args.insert("bot".into(), json!(bot.trim()));
+                    }
+                    Some(Value::Null) | None => {
+                        args.insert("bot".into(), json!(""));
+                    }
+                    _ => {}
                 }
                 if args
                     .get("title")
@@ -647,8 +653,14 @@ impl Document {
                 }
             }
             if kind == "bot_ask" {
-                if let Some(Value::String(bot)) = args.get("bot").cloned() {
-                    args.insert("bot".into(), json!(bot.trim()));
+                match args.get("bot").cloned() {
+                    Some(Value::String(bot)) => {
+                        args.insert("bot".into(), json!(bot.trim()));
+                    }
+                    Some(Value::Null) | None => {
+                        args.insert("bot".into(), json!(""));
+                    }
+                    _ => {}
                 }
                 let from_with_timeout = match args.remove("timeout_seconds") {
                     Some(Value::Null) | None => None,
@@ -2607,11 +2619,21 @@ fn walk_stage_summary(
             } => {
                 has_notify = true;
                 let preview = title.as_deref().unwrap_or(message.as_str());
-                details.push(format!("• Posts to @{bot}: {preview}"));
+                let target = if bot.trim().is_empty() {
+                    "Project Bot".to_owned()
+                } else {
+                    format!("@{bot}")
+                };
+                details.push(format!("• Posts to {target}: {preview}"));
                 cur = next.as_deref();
             }
             WorkflowStep::BotAsk { bot, title, .. } => {
-                details.push(format!("• Asks @{bot}: {title}"));
+                let target = if bot.trim().is_empty() {
+                    "Project Bot".to_owned()
+                } else {
+                    format!("@{bot}")
+                };
+                details.push(format!("• Asks {target}: {title}"));
                 break;
             }
         }

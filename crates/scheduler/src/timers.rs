@@ -1,7 +1,8 @@
 //! Schedule timer due-evaluation, sleep-skip policy, and overlap admission.
 use canban_types::cron::parse_schedule;
 use canban_types::{
-    PendingAction, ResourceRef, ScheduleOverlap, ScheduleState, ScheduledRun, Snapshot,
+    Bot, BotSchedule, PendingAction, ResourceRef, ScheduleOverlap, ScheduleState, ScheduledRun,
+    Snapshot,
 };
 
 /// Maximum delay (2 minutes) within which an on-time runtime wakeup fires the scheduled tick.
@@ -188,6 +189,87 @@ pub fn evaluate_schedules(snapshot: &Snapshot, now_ms: u64) -> Vec<ScheduleActio
     actions
 }
 
+/// Deterministic timer action for a first-class [`BotSchedule`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BotScheduleAction {
+    /// Advance `next_run_at` without waking the Bot (e.g. initialized, slept past grace window, or Bot disabled).
+    AdvanceOnly {
+        schedule_id: String,
+        next_run_at: Option<u64>,
+        last_status: Option<String>,
+    },
+    /// Fire a due Bot schedule now and advance `next_run_at`.
+    Trigger {
+        schedule_id: String,
+        bot_id: String,
+        scheduled_at: u64,
+        next_run_at: Option<u64>,
+    },
+}
+
+/// Evaluates all [`BotSchedule`] records against `now_ms` and returns deterministic actions.
+pub fn evaluate_bot_schedules(snapshot: &Snapshot, now_ms: u64) -> Vec<BotScheduleAction> {
+    let mut actions = Vec::new();
+    for sched in &snapshot.bot_schedules {
+        if !sched.enabled {
+            continue;
+        }
+        let bot_enabled = snapshot
+            .bots
+            .iter()
+            .find(|b| b.id == sched.bot_id)
+            .is_some_and(|b| b.enabled);
+        let Some(due_at) = sched.next_run_at else {
+            let next = compute_next_run_at(&sched.cron, sched.timezone.as_deref(), now_ms);
+            if next.is_some() {
+                actions.push(BotScheduleAction::AdvanceOnly {
+                    schedule_id: sched.id.clone(),
+                    next_run_at: next,
+                    last_status: None,
+                });
+            }
+            continue;
+        };
+        if now_ms < due_at {
+            continue;
+        }
+        let next_after = compute_next_run_at(&sched.cron, sched.timezone.as_deref(), now_ms);
+        if !bot_enabled {
+            actions.push(BotScheduleAction::AdvanceOnly {
+                schedule_id: sched.id.clone(),
+                next_run_at: next_after,
+                last_status: Some("skipped_bot_disabled".to_owned()),
+            });
+            continue;
+        }
+        if now_ms.saturating_sub(due_at) > SCHEDULE_LATE_GRACE_MS {
+            actions.push(BotScheduleAction::AdvanceOnly {
+                schedule_id: sched.id.clone(),
+                next_run_at: next_after,
+                last_status: Some("skipped_late".to_owned()),
+            });
+            continue;
+        }
+        actions.push(BotScheduleAction::Trigger {
+            schedule_id: sched.id.clone(),
+            bot_id: sched.bot_id.clone(),
+            scheduled_at: due_at,
+            next_run_at: next_after,
+        });
+    }
+    actions
+}
+
+/// Earliest `next_run_at` among enabled [`BotSchedule`] records whose owning Bot is enabled.
+pub fn next_bot_schedule_deadline(schedules: &[BotSchedule], bots: &[Bot]) -> Option<u64> {
+    schedules
+        .iter()
+        .filter(|s| s.enabled)
+        .filter(|s| bots.iter().any(|b| b.id == s.bot_id && b.enabled))
+        .filter_map(|s| s.next_run_at)
+        .min()
+}
+
 /// Earliest `next_run_at` among enabled `ScheduleState` records.
 pub fn next_schedule_deadline(states: &[ScheduleState]) -> Option<u64> {
     states
@@ -212,16 +294,16 @@ pub fn next_pending_action_deadline(actions: &[PendingAction]) -> Option<u64> {
         .min()
 }
 
-/// Earliest wakeup deadline across enabled schedules and open `PendingAction` expirations.
+/// Earliest wakeup deadline across enabled schedules, Bot schedules, and open `PendingAction` expirations.
 pub fn next_timer_deadline(snapshot: &Snapshot) -> Option<u64> {
-    match (
+    [
         next_schedule_deadline(&snapshot.schedule_states),
+        next_bot_schedule_deadline(&snapshot.bot_schedules, &snapshot.bots),
         next_pending_action_deadline(&snapshot.pending_actions),
-    ) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    }
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
 /// Next queued Cardless `ScheduledRun` eligible for execution or Agent slot admission.

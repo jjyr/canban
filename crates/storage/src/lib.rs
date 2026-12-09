@@ -1029,6 +1029,11 @@ impl Db<'_> {
             global_env,
             scoped_env,
             bots: self.list_bots()?,
+            bot_schedules: self
+                .list_bot_schedules(None)?
+                .into_iter()
+                .take(200)
+                .collect(),
             chat_threads: self.list_chat_thread_summaries(200)?,
             pending_actions: self.list_pending_actions(Some(PendingActionStatus::Open), 200)?,
             acp_sessions: self.list_acp_sessions(200)?,

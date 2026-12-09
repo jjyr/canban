@@ -865,6 +865,8 @@ impl Snapshot {
             .map(|s| s.id.clone())
             .collect();
         let existing_bots: HashSet<String> = self.bots.iter().map(|b| b.id.clone()).collect();
+        let existing_bot_schedules: HashSet<String> =
+            self.bot_schedules.iter().map(|s| s.id.clone()).collect();
         let existing_chat_threads: HashSet<String> =
             self.chat_threads.iter().map(|t| t.id.clone()).collect();
         let existing_pending_actions: HashSet<String> =
@@ -1420,6 +1422,17 @@ impl Snapshot {
                 .or_insert_with(|| host_id.clone());
             self.pending_actions.push(pa);
         }
+
+        for mut bs in remote.bot_schedules {
+            remap_string(&mut bs.bot_id, &bot_map);
+            if existing_bot_schedules.contains(&bs.id) {
+                bs.id = qualify_host_id(&host_id, &bs.id);
+            }
+            self.entity_hosts
+                .entry(bs.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.bot_schedules.push(bs);
+        }
     }
 
     pub fn host_of<'a>(&'a self, entity_id: &str) -> &'a str {
@@ -1610,6 +1623,7 @@ impl Snapshot {
             .chain(self.schedule_states.iter().map(|s| s.id.as_str()))
             .chain(self.scheduled_runs.iter().map(|r| r.id.as_str()))
             .chain(self.bots.iter().map(|b| b.id.as_str()))
+            .chain(self.bot_schedules.iter().map(|s| s.id.as_str()))
             .chain(self.chat_threads.iter().map(|t| t.id.as_str()))
             .chain(self.pending_actions.iter().map(|p| p.id.as_str()))
             .chain(self.acp_sessions.iter().map(|s| s.id.as_str()))

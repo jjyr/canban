@@ -2,7 +2,7 @@
 
 use super::*;
 use canban_bots::{
-    Bot, BotMemory, BotScope, ChatThread, ChiefExportBundle, DEFAULT_ACP_AGENT,
+    Bot, BotMemory, BotSchedule, BotScope, ChatThread, ChiefExportBundle, DEFAULT_ACP_AGENT,
     DEFAULT_PROJECT_TOOLSETS, MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID, PermissionPolicy,
     PermissionPreset, ThreadOwner, allocate_project_bot_slug, bot_thread_id, is_reserved_bot_slug,
     is_valid_bot_slug, sanitize_bot_slug,
@@ -34,6 +34,13 @@ pub(crate) fn resolve_default_acp_agent(
     config: &Config,
     exec_runner: &dyn canban_exec::CommandRunner,
 ) -> String {
+    if let Some(explicit) = config
+        .default_acp_agent
+        .as_deref()
+        .and_then(canban_profiles::AcpBackendKind::parse)
+    {
+        return explicit.as_str().to_owned();
+    }
     let empty_env = std::collections::BTreeMap::new();
     let configured = canban_profiles::AcpBackendKind::parse(&config.default_agent).or_else(|| {
         config
@@ -773,5 +780,261 @@ impl AppServer {
             "server_id": self.identity,
             "exported_bundle": exported_bundle,
         }))
+    }
+
+    pub(super) fn persist_default_acp_agent(&self, next_agent: String) -> Result<()> {
+        let mut active = self.config.write().unwrap();
+        let path = self.home.join("config/agents.json");
+        let mut raw: Value = if path.exists() {
+            serde_json::from_slice(&std::fs::read(&path)?)?
+        } else {
+            serde_json::to_value(&*active)?
+        };
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("default_acp_agent".to_owned(), json!(&next_agent));
+        }
+        canban_context::atomic_with_durability(
+            &path,
+            &serde_json::to_vec_pretty(&raw)?,
+            self.fs_durability,
+        )?;
+        active.default_acp_agent = Some(next_agent);
+        drop(active);
+        self.emit("configuration", None);
+        Ok(())
+    }
+
+    pub(super) fn bot_schedule_list_rpc(&self, p: Value) -> Result<Value> {
+        let bot_id = p
+            .get("bot_id")
+            .and_then(Value::as_str)
+            .map(canonical_bot_id)
+            .filter(|s| !s.is_empty());
+        let schedules = self.store.lock().unwrap().db().list_bot_schedules(bot_id)?;
+        Ok(json!({ "schedules": schedules }))
+    }
+
+    pub(super) fn bot_schedule_create_rpc(&self, p: Value) -> Result<Value> {
+        let bot_id = canonical_bot_id(strp(&p, "bot_id")?).to_owned();
+        let name = strp(&p, "name")?.trim().to_owned();
+        if name.is_empty() {
+            bail!("Schedule name must be non-empty");
+        }
+        let cron = strp(&p, "cron")?.trim().to_owned();
+        if cron.is_empty() {
+            bail!("Cron expression must be non-empty");
+        }
+        let timezone = p
+            .get("timezone")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let prompt = strp(&p, "prompt")?.trim().to_owned();
+        if prompt.is_empty() {
+            bail!("Schedule prompt must be non-empty");
+        }
+        let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+
+        // Validate cron expression and timezone up front.
+        canban_types::cron::parse_schedule(&cron, timezone.as_deref())
+            .map_err(|err| anyhow::anyhow!("Invalid cron schedule '{cron}': {err}"))?;
+
+        let now_ms = self.now_ms();
+        let next_run_at = if enabled {
+            let next =
+                canban_scheduler::timers::compute_next_run_at(&cron, timezone.as_deref(), now_ms)
+                    .with_context(|| format!("Cron schedule '{cron}' has no upcoming run time"))?;
+            Some(next)
+        } else {
+            None
+        };
+
+        let schedule = self.store.lock().unwrap().write_topic("schedules", |db| {
+            let bot = db
+                .get_bot(&bot_id)?
+                .with_context(|| format!("Bot not found: {bot_id}"))?;
+            let sched = BotSchedule {
+                id: format!("bsched-{}", self.next_id()),
+                bot_id: bot.id,
+                name,
+                cron,
+                timezone,
+                prompt,
+                enabled,
+                next_run_at,
+                last_run_at: None,
+                last_status: None,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            db.save_bot_schedule(&sched)?;
+            Ok(sched)
+        })?;
+        self.emit("schedules", None);
+        Ok(json!({ "schedule": schedule }))
+    }
+
+    pub(super) fn bot_schedule_update_rpc(&self, p: Value) -> Result<Value> {
+        let id = strp(&p, "id")?.trim().to_owned();
+        if id.is_empty() {
+            bail!("Schedule id is required");
+        }
+        let now_ms = self.now_ms();
+        let schedule = self.store.lock().unwrap().write_topic("schedules", |db| {
+            let mut sched = db
+                .get_bot_schedule(&id)?
+                .with_context(|| format!("Bot schedule not found: {id}"))?;
+            let was_enabled = sched.enabled;
+            let mut timing_changed = false;
+
+            if let Some(name) = p.get("name").and_then(Value::as_str) {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    bail!("Schedule name must be non-empty");
+                }
+                sched.name = trimmed.to_owned();
+            }
+            if let Some(prompt) = p.get("prompt").and_then(Value::as_str) {
+                let trimmed = prompt.trim();
+                if trimmed.is_empty() {
+                    bail!("Schedule prompt must be non-empty");
+                }
+                sched.prompt = trimmed.to_owned();
+            }
+            if let Some(cron) = p.get("cron").and_then(Value::as_str) {
+                let trimmed = cron.trim();
+                if trimmed.is_empty() {
+                    bail!("Cron expression must be non-empty");
+                }
+                if sched.cron != trimmed {
+                    sched.cron = trimmed.to_owned();
+                    timing_changed = true;
+                }
+            }
+            if let Some(tz_val) = p.get("timezone") {
+                let next_tz = if tz_val.is_null() {
+                    None
+                } else {
+                    tz_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                };
+                if sched.timezone != next_tz {
+                    sched.timezone = next_tz;
+                    timing_changed = true;
+                }
+            }
+            if let Some(enabled) = p.get("enabled").and_then(Value::as_bool) {
+                sched.enabled = enabled;
+            }
+
+            if timing_changed || (!was_enabled && sched.enabled) || sched.enabled {
+                canban_types::cron::parse_schedule(&sched.cron, sched.timezone.as_deref())
+                    .map_err(|err| {
+                        anyhow::anyhow!("Invalid cron schedule '{}': {err}", sched.cron)
+                    })?;
+            }
+
+            if !sched.enabled {
+                sched.next_run_at = None;
+            } else if timing_changed || !was_enabled || sched.next_run_at.is_none() {
+                let next = canban_scheduler::timers::compute_next_run_at(
+                    &sched.cron,
+                    sched.timezone.as_deref(),
+                    now_ms,
+                )
+                .with_context(|| {
+                    format!("Cron schedule '{}' has no upcoming run time", sched.cron)
+                })?;
+                sched.next_run_at = Some(next);
+            }
+
+            sched.updated_at = now_ms;
+            db.save_bot_schedule(&sched)?;
+            Ok(sched)
+        })?;
+        self.emit("schedules", None);
+        Ok(json!({ "schedule": schedule }))
+    }
+
+    pub(super) fn bot_schedule_delete_rpc(&self, p: Value) -> Result<Value> {
+        let id = strp(&p, "id")?.trim().to_owned();
+        if id.is_empty() {
+            bail!("Schedule id is required");
+        }
+        let deleted = self
+            .store
+            .lock()
+            .unwrap()
+            .write_topic("schedules", |db| db.delete_bot_schedule(&id))?;
+        if deleted {
+            self.emit("schedules", None);
+        }
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub(super) fn bot_schedule_trigger_rpc(&self, p: Value) -> Result<Value> {
+        let id = strp(&p, "id")?.trim().to_owned();
+        if id.is_empty() {
+            bail!("Schedule id is required");
+        }
+        self.trigger_bot_schedule_now(&id)
+    }
+
+    pub(super) fn acp_runtimes_list_rpc(&self, _p: Value) -> Result<Value> {
+        let empty_env = std::collections::BTreeMap::new();
+        let default_agent = self.default_acp_agent();
+        let cached_caps = self.acp_agent_capabilities();
+        let specs = [
+            (canban_profiles::AcpBackendKind::Agy, "Antigravity (agy)"),
+            (canban_profiles::AcpBackendKind::Codex, "Codex (codex)"),
+            (canban_profiles::AcpBackendKind::Pi, "Pi (pi)"),
+        ];
+        let runtimes: Vec<Value> = specs
+            .into_iter()
+            .map(|(kind, label)| {
+                let id = kind.as_str();
+                let bin = canban_profiles::acp_binary_for_backend(kind);
+                let found_path = canban_profiles::find_local_executable_with_runner(
+                    bin,
+                    &empty_env,
+                    self.exec_runner.as_ref(),
+                );
+                let caps = cached_caps.get(id);
+                json!({
+                    "id": id,
+                    "name": label,
+                    "binary": bin,
+                    "installed": found_path.is_some(),
+                    "path": found_path.map(|p| p.to_string_lossy().into_owned()),
+                    "is_default": default_agent == id,
+                    "capabilities": caps,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "default_acp_agent": default_agent,
+            "runtimes": runtimes,
+        }))
+    }
+
+    pub(super) fn acp_runtimes_set_default_rpc(&self, p: Value) -> Result<Value> {
+        let raw = p
+            .get("agent")
+            .or_else(|| p.get("acp_agent"))
+            .or_else(|| p.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("agent is required")?;
+        let kind = canban_profiles::AcpBackendKind::parse(raw).with_context(|| {
+            format!("Unsupported ACP runtime '{raw}'; expected agy, codex, or pi")
+        })?;
+        let agent = kind.as_str().to_owned();
+        self.persist_default_acp_agent(agent.clone())?;
+        Ok(json!({ "default_acp_agent": agent }))
     }
 }

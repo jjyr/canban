@@ -1638,6 +1638,7 @@ impl AppServer {
         self.populate_terminal_contexts(&mut snapshot);
         self.project_observation_freshness(&mut snapshot);
         self.populate_reclaim_status(&mut snapshot);
+        snapshot.default_acp_agent = Some(self.default_acp_agent());
 
         let present_cards: std::collections::BTreeSet<&str> =
             snapshot.cards.iter().map(|c| c.id.as_str()).collect();

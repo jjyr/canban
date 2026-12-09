@@ -4,8 +4,8 @@
 
 use super::*;
 use canban_scheduler::timers::{
-    ScheduleAction, compute_next_run_at, evaluate_schedules, next_pending_action_deadline,
-    next_scheduled_run_at, next_timer_deadline,
+    BotScheduleAction, ScheduleAction, compute_next_run_at, evaluate_bot_schedules,
+    evaluate_schedules, next_pending_action_deadline, next_scheduled_run_at, next_timer_deadline,
 };
 use canban_types::cron::CronTimeZone;
 use std::collections::{BTreeMap, BTreeSet};
@@ -215,6 +215,23 @@ pub(super) fn reconcile_startup(db: Db<'_>, now_ms: u64) -> Result<()> {
                 );
             }
             db.save(&run)?;
+        }
+    }
+    for mut bsched in db.list_bot_schedules(None)? {
+        if !bsched.enabled {
+            if bsched.next_run_at.is_some() {
+                bsched.next_run_at = None;
+                bsched.updated_at = now_ms;
+                db.save_bot_schedule(&bsched)?;
+            }
+            continue;
+        }
+        let needs_advance = bsched.next_run_at.is_none_or(|due| due <= now_ms);
+        if needs_advance {
+            bsched.next_run_at =
+                compute_next_run_at(&bsched.cron, bsched.timezone.as_deref(), now_ms);
+            bsched.updated_at = now_ms;
+            db.save_bot_schedule(&bsched)?;
         }
     }
     Ok(())
@@ -690,9 +707,249 @@ impl AppServer {
     pub(super) fn pump_schedules(&self) -> Result<()> {
         self.reconcile_card_scheduled_runs()?;
         self.evaluate_and_fire_due_schedules()?;
+        self.evaluate_and_fire_due_bot_schedules()?;
         self.observe_and_reclaim_cardless_schedules()?;
         self.launch_queued_cardless_schedules()?;
         Ok(())
+    }
+
+    /// Evaluates due first-class [`canban_bots::BotSchedule`] timers deterministically,
+    /// atomically advances `next_run_at`, persists the scheduled prompt message to the
+    /// owning Bot's primary thread, and wakes its ACP turn.
+    pub(crate) fn evaluate_and_fire_due_bot_schedules(&self) -> Result<()> {
+        let snapshot = self.snapshot()?;
+        let now_ms = self.now_ms();
+        let actions = evaluate_bot_schedules(&snapshot, now_ms);
+        if actions.is_empty() {
+            return Ok(());
+        }
+
+        let mut fired: Vec<(String, String, canban_bots::ChatMessage, String, String)> = Vec::new();
+        let mut changed = false;
+        self.store.lock().unwrap().write(|db| {
+            let tick_ms = self.now_ms();
+            for action in actions {
+                match action {
+                    BotScheduleAction::AdvanceOnly {
+                        schedule_id,
+                        next_run_at,
+                        last_status,
+                    } => {
+                        if let Some(mut sched) = db.get_bot_schedule(&schedule_id)? {
+                            sched.next_run_at = next_run_at;
+                            if let Some(st) = last_status {
+                                sched.last_status = Some(st);
+                            }
+                            sched.updated_at = tick_ms;
+                            db.save_bot_schedule(&sched)?;
+                            changed = true;
+                        }
+                    }
+                    BotScheduleAction::Trigger {
+                        schedule_id,
+                        bot_id: _,
+                        scheduled_at: _,
+                        next_run_at,
+                    } => {
+                        let Some(mut sched) = db.get_bot_schedule(&schedule_id)? else {
+                            continue;
+                        };
+                        if !sched.enabled || sched.next_run_at.is_none_or(|due| due > tick_ms) {
+                            continue;
+                        }
+                        let Some(bot) = db.get_bot(&sched.bot_id)? else {
+                            sched.next_run_at = next_run_at;
+                            sched.last_status = Some("skipped_bot_missing".to_owned());
+                            sched.updated_at = tick_ms;
+                            db.save_bot_schedule(&sched)?;
+                            changed = true;
+                            continue;
+                        };
+                        if !bot.enabled {
+                            sched.next_run_at = next_run_at;
+                            sched.last_status = Some("skipped_bot_disabled".to_owned());
+                            sched.updated_at = tick_ms;
+                            db.save_bot_schedule(&sched)?;
+                            changed = true;
+                            continue;
+                        }
+                        sched.next_run_at = next_run_at;
+                        sched.last_run_at = Some(tick_ms);
+                        sched.last_status = Some("triggered".to_owned());
+                        sched.updated_at = tick_ms;
+                        db.save_bot_schedule(&sched)?;
+
+                        let owner = canban_bots::ThreadOwner::Bot {
+                            bot_id: bot.id.clone(),
+                        };
+                        let thread = match db.get_chat_thread_by_owner(&owner)? {
+                            Some(th) => th,
+                            None => {
+                                let th = canban_bots::ChatThread {
+                                    id: canban_bots::bot_thread_id(&bot.id),
+                                    owner,
+                                    scope_id: bot.scope_id.clone(),
+                                    bot_id: Some(bot.id.clone()),
+                                    title: bot.name.clone(),
+                                    pinned: bot.is_main(),
+                                    last_message_at: tick_ms,
+                                    last_sequence: 0,
+                                    archived: false,
+                                    created_at: tick_ms,
+                                };
+                                db.save_chat_thread(&th)?;
+                                th
+                            }
+                        };
+                        let msg = canban_bots::ChatMessage {
+                            id: format!("msg-{}", self.next_id()),
+                            thread_id: thread.id.clone(),
+                            sequence: 0,
+                            client_request_key: None,
+                            sender_kind: canban_bots::ChatSenderKind::System,
+                            sender_id: format!("schedule:{}", sched.id),
+                            profile_id: None,
+                            parts: vec![canban_bots::ChatContentPart::Text {
+                                text: sched.prompt.clone(),
+                            }],
+                            status: canban_bots::ChatMessageStatus::Completed,
+                            created_at: tick_ms,
+                            updated_at: tick_ms,
+                        };
+                        let (saved_msg, _) = db.append_chat_message(&msg)?;
+                        fired.push((sched.id, thread.id, saved_msg, bot.id, sched.prompt));
+                        changed = true;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        for (sched_id, thread_id, saved_msg, bot_id, prompt_text) in fired {
+            self.emit_chat_delta(&thread_id, &saved_msg);
+            if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
+                && let Err(err) = server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+                    thread_id,
+                    prompt_text,
+                    prompt_blocks: Vec::new(),
+                    bot_id: Some(bot_id),
+                    profile_id: None,
+                    cwd: None,
+                    source_trust: canban_bots::SourceTrust::TrustedOwner,
+                    force_new_context: false,
+                    extra_system_prompt: None,
+                })
+            {
+                let fail_now = self.now_ms();
+                let _ = self.store.lock().unwrap().write(|db| {
+                    if let Some(mut sched) = db.get_bot_schedule(&sched_id)? {
+                        sched.last_status = Some(format!("failed: {err}"));
+                        sched.updated_at = fail_now;
+                        db.save_bot_schedule(&sched)?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+        if changed {
+            self.emit("chat", None);
+            self.emit("schedules", None);
+        }
+        Ok(())
+    }
+
+    /// Manually triggers a [`canban_bots::BotSchedule`] immediately, appending its prompt to the
+    /// owning Bot's primary thread and waking its ACP turn.
+    pub(crate) fn trigger_bot_schedule_now(&self, schedule_id: &str) -> Result<Value> {
+        let now_ms = self.now_ms();
+        let (updated_sched, thread_id, saved_msg, bot_id, prompt_text) =
+            self.store.lock().unwrap().write(|db| {
+                let mut sched = db
+                    .get_bot_schedule(schedule_id)?
+                    .with_context(|| format!("Bot schedule not found: {schedule_id}"))?;
+                let bot = db
+                    .get_bot(&sched.bot_id)?
+                    .with_context(|| format!("Owning bot not found: {}", sched.bot_id))?;
+                if !bot.enabled {
+                    anyhow::bail!("Owning bot '{}' ({}) is disabled", bot.slug, bot.id);
+                }
+                sched.last_run_at = Some(now_ms);
+                sched.last_status = Some("triggered".to_owned());
+                if sched.enabled && sched.next_run_at.is_some_and(|due| due <= now_ms) {
+                    sched.next_run_at =
+                        compute_next_run_at(&sched.cron, sched.timezone.as_deref(), now_ms);
+                }
+                sched.updated_at = now_ms;
+                db.save_bot_schedule(&sched)?;
+
+                let owner = canban_bots::ThreadOwner::Bot {
+                    bot_id: bot.id.clone(),
+                };
+                let thread = match db.get_chat_thread_by_owner(&owner)? {
+                    Some(th) => th,
+                    None => {
+                        let th = canban_bots::ChatThread {
+                            id: canban_bots::bot_thread_id(&bot.id),
+                            owner,
+                            scope_id: bot.scope_id.clone(),
+                            bot_id: Some(bot.id.clone()),
+                            title: bot.name.clone(),
+                            pinned: bot.is_main(),
+                            last_message_at: now_ms,
+                            last_sequence: 0,
+                            archived: false,
+                            created_at: now_ms,
+                        };
+                        db.save_chat_thread(&th)?;
+                        th
+                    }
+                };
+                let msg = canban_bots::ChatMessage {
+                    id: format!("msg-{}", self.next_id()),
+                    thread_id: thread.id.clone(),
+                    sequence: 0,
+                    client_request_key: None,
+                    sender_kind: canban_bots::ChatSenderKind::System,
+                    sender_id: format!("schedule:{}", sched.id),
+                    profile_id: None,
+                    parts: vec![canban_bots::ChatContentPart::Text {
+                        text: sched.prompt.clone(),
+                    }],
+                    status: canban_bots::ChatMessageStatus::Completed,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                };
+                let (saved_msg, _) = db.append_chat_message(&msg)?;
+                let prompt = sched.prompt.clone();
+                Ok((sched, thread.id, saved_msg, bot.id, prompt))
+            })?;
+
+        self.emit_chat_delta(&thread_id, &saved_msg);
+        let mut assistant_message_id: Option<String> = None;
+        if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+            assistant_message_id =
+                server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+                    thread_id: thread_id.clone(),
+                    prompt_text,
+                    prompt_blocks: Vec::new(),
+                    bot_id: Some(bot_id),
+                    profile_id: None,
+                    cwd: None,
+                    source_trust: canban_bots::SourceTrust::TrustedOwner,
+                    force_new_context: false,
+                    extra_system_prompt: None,
+                })?;
+        }
+        self.emit("chat", None);
+        self.emit("schedules", None);
+
+        Ok(json!({
+            "triggered": true,
+            "schedule": updated_sched,
+            "thread_id": thread_id,
+            "message_id": saved_msg.id,
+            "assistant_message_id": assistant_message_id,
+        }))
     }
 
     fn reconcile_card_scheduled_runs(&self) -> Result<()> {
