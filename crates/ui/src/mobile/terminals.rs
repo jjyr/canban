@@ -357,15 +357,8 @@ pub(super) fn live_terminal(
 ) -> TerminalView {
     let target = computed(move || {
         entry.with(|entry| {
-            let entry = entry.as_ref()?;
-            let binding = entry.binding()?;
-            let core_id = binding["core_id"].as_str().filter(|id| !id.is_empty())?;
-            let terminal = binding["terminal"].as_str().filter(|id| !id.is_empty())?;
-            Some((
-                entry.host_id.clone(),
-                core_id.to_owned(),
-                terminal.to_owned(),
-            ))
+            let target = entry.as_ref()?.live_binding_target()?;
+            Some((target.host_id, target.core_id, target.terminal))
         })
     });
     let read_only = computed(move || {

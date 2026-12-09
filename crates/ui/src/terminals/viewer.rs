@@ -109,22 +109,13 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
             if ui.terminal_in_other_pane(&e.saved.id) {
                 return None;
             }
-            let b = e.binding()?;
-            Some((
-                b["id"].as_str().unwrap_or("").to_owned(),
-                b["core_id"].as_str().unwrap_or("").to_owned(),
-                b["terminal"].as_str().unwrap_or("").to_owned(),
-                b["read_only"] == true,
-                b["input_status"].as_str().unwrap_or("").to_owned(),
-                e.canvas_notice_status().to_owned(),
-            ))
+            e.live_binding_target()
         })
     });
     let binding_key = computed(move || {
         target.with(|t| {
-            t.as_ref().map(|(entry_id, core_id, terminal, _, _, _)| {
-                (entry_id.clone(), core_id.clone(), terminal.clone())
-            })
+            t.as_ref()
+                .map(|t| (t.host_id.clone(), t.core_id.clone(), t.terminal.clone()))
         })
     });
     let has_live_target = computed(move || binding_key.with(Option::is_some));
@@ -214,14 +205,14 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
         let status_fn = move || {
             target.with(|t| {
                 t.as_ref()
-                    .map(|(_, _, _, _, status, _)| status.clone())
+                    .map(|t| t.input_status.clone())
                     .unwrap_or_default()
             })
         };
         let notice_fn = move || {
             target.with(|t| {
                 t.as_ref()
-                    .map(|(_, _, _, _, _, notice)| notice.clone())
+                    .map(|t| t.notice_status.clone())
                     .unwrap_or_default()
             })
         };
@@ -292,17 +283,14 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
             canban_terminal::TerminalView::live(
                 move || {
                     binding_key.with(|t| {
-                        t.as_ref().map(|(entry_id, core_id, terminal)| {
-                            let host_id = ui
-                                .snapshot
-                                .with_untracked(|s| s.terminal_host(entry_id).to_owned());
+                        t.as_ref().map(|(host_id, core_id, terminal)| {
                             canban_terminal::LiveBinding {
-                                session_epoch: crate::terminals::host_connect_epoch(ui, &host_id),
+                                session_epoch: crate::terminals::host_connect_epoch(ui, host_id),
                                 host_id: host_id.clone(),
-                                config: crate::config_for_host(&host_id),
+                                config: crate::config_for_host(host_id),
                                 core_id: core_id.clone(),
                                 terminal: terminal.clone(),
-                                transport: crate::backend::terminal_transport(&host_id),
+                                transport: crate::backend::terminal_transport(host_id),
                             }
                         })
                     })
@@ -322,7 +310,7 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
                     );
                 }
             })
-            .read_only(move || target.with(|t| t.as_ref().is_none_or(|(_, _, _, ro, _, _)| *ro)))
+            .read_only(move || target.with(|t| t.as_ref().is_none_or(|t| t.read_only)))
             .input_status(status_fn)
             .notice_status(notice_fn)
             .hidden(move || !has_live_target.get())

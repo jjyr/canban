@@ -11,7 +11,7 @@ pub mod worktrees;
 use crate::presenter::*;
 use canban_notifications::OverviewRow;
 use canban_ui_kit::{tokens::*, *};
-pub use entries::{Entry, entries};
+pub use entries::{Entry, LiveBindingTarget, entries};
 use nsh_core::prelude::*;
 use serde_json::json;
 pub fn terminal_toolbar(ui: Ui) -> impl IntoElement {
@@ -1548,6 +1548,7 @@ pub fn bindings(ui: Ui) {
             || ui.worktree_remove_confirm.get().is_some()
             || ui.project_archive_confirm.get().is_some()
             || ui.project_restore_modal.get().is_some()
+            || ui.files.has_modal_open()
             || !ui.utility_popup.get().is_empty()
         {
             return;

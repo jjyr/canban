@@ -99,6 +99,7 @@ pub(super) struct Mounted {
     blur_requests: usize,
     last_focus_node: Option<NodeId>,
     refresh_animations: usize,
+    pub(super) file_requests: Vec<(u32, nsh_core::file_dialog::FileRequest)>,
 }
 
 impl Mounted {
@@ -160,6 +161,10 @@ impl Mounted {
                     MountItem::Refreshing {
                         refreshing: true, ..
                     } => self.refresh_animations += 1,
+                    MountItem::Command {
+                        command: Command::FileRequest { id, request },
+                        ..
+                    } => self.file_requests.push((id, *request)),
                     _ => {}
                 }
             }

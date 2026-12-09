@@ -1,21 +1,72 @@
 //! Host-scoped file picker and source documents shared by both panes.
+mod dialogs;
 mod find;
+mod menu;
 pub mod sidebar;
 use crate::presenter::Ui;
-use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave};
+use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave, WorkspaceFileSaveAs};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::editor::{
     Editor, EditorApi, EditorCommand, EditorPosition, EditorSearch, EditorSearchResult,
     EditorSelection,
 };
-use nsh_core::{keymap::When, prelude::*};
+use nsh_core::{file_dialog::SaveDialog, keymap::When, prelude::*};
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Target {
+    File(String),
+    Untitled(u64),
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Key {
-    host: String,
-    path: String,
+    pub(crate) host: String,
+    pub(crate) target: Target,
+}
+
+impl Key {
+    pub(crate) fn file(host: String, path: String) -> Self {
+        Self {
+            host,
+            target: Target::File(path),
+        }
+    }
+
+    pub(crate) fn untitled(host: String, seq: u64) -> Self {
+        Self {
+            host,
+            target: Target::Untitled(seq),
+        }
+    }
+
+    pub(crate) fn path(&self) -> Option<&str> {
+        match &self.target {
+            Target::File(path) => Some(path.as_str()),
+            Target::Untitled(_) => None,
+        }
+    }
+
+    pub(crate) fn is_untitled(&self) -> bool {
+        matches!(self.target, Target::Untitled(_))
+    }
+
+    pub(crate) fn display_name(&self) -> String {
+        match &self.target {
+            Target::File(path) => filename(path).to_owned(),
+            Target::Untitled(1) => "Untitled".to_owned(),
+            Target::Untitled(seq) => format!("Untitled-{seq}"),
+        }
+    }
+
+    pub(crate) fn default_save_filename(&self) -> String {
+        match &self.target {
+            Target::File(path) => filename(path).to_owned(),
+            Target::Untitled(1) => "untitled.txt".to_owned(),
+            Target::Untitled(seq) => format!("untitled-{seq}.txt"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -31,12 +82,29 @@ struct Document {
     scope: Scope,
     baseline: Signal<WorkspaceFile>,
     text: Signal<String>,
-    editing: Signal<bool>,
+    read_only: Signal<bool>,
+    focused: Signal<bool>,
     saving: Signal<bool>,
     changed: Signal<Option<WorkspaceFile>>,
     disk_view: Signal<bool>,
     selection: Signal<Vec<EditorSelection>>,
     jump: Signal<Option<(u32, u32)>>,
+    reload_epoch: Signal<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClosePrompt {
+    pub(crate) key: Key,
+    pub(crate) remaining: Vec<Key>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SaveAsDialogState {
+    pub(crate) key: Key,
+    pub(crate) path: String,
+    pub(crate) error: String,
+    pub(crate) overwrite_confirm_path: Option<String>,
+    pub(crate) close_after: Option<Vec<Key>>,
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +116,9 @@ pub(crate) struct State {
     docs: Signal<BTreeMap<Key, Document>>,
     tabs: Signal<Vec<Key>>,
     pub(crate) selected: Signal<Option<Key>>,
+    untitled_seq: Signal<u64>,
+    close_prompt: Signal<Option<ClosePrompt>>,
+    save_as_dialog: Signal<Option<SaveAsDialogState>>,
     picker: Signal<bool>,
     scope: Signal<Option<Scope>>,
     results: Signal<Vec<WorkspaceFileMatch>>,
@@ -67,6 +138,9 @@ impl State {
             docs: signal(BTreeMap::new()),
             tabs: signal(Vec::new()),
             selected: signal(None),
+            untitled_seq: signal(0),
+            close_prompt: signal(None),
+            save_as_dialog: signal(None),
             picker: signal(false),
             scope: signal(None),
             results: signal(Vec::new()),
@@ -93,6 +167,15 @@ impl State {
         self.picker.set(false);
         self.scope.set(None);
         self.search_epoch.update(|epoch| *epoch += 1);
+    }
+
+    pub(crate) fn has_modal_open(self) -> bool {
+        self.close_prompt.with(Option::is_some) || self.save_as_dialog.with(Option::is_some)
+    }
+
+    pub(crate) fn has_modal_open_untracked(self) -> bool {
+        self.close_prompt.with_untracked(Option::is_some)
+            || self.save_as_dialog.with_untracked(Option::is_some)
     }
 }
 
@@ -139,6 +222,17 @@ fn scope_label(ui: Ui, scope: &Scope) -> String {
     let host = ui
         .snapshot
         .with(|s| s.host_display_name(&scope.host).to_owned());
+    if scope.label.is_empty() {
+        host
+    } else {
+        format!("{host} · {}", scope.label)
+    }
+}
+
+fn scope_label_untracked(ui: Ui, scope: &Scope) -> String {
+    let host = ui
+        .snapshot
+        .with_untracked(|s| s.host_display_name(&scope.host).to_owned());
     if scope.label.is_empty() {
         host
     } else {
@@ -482,6 +576,28 @@ pub(crate) fn open_terminal_link(ui: Ui, scope: Scope, link: canban_terminal::Fi
     open(ui, scope, path.to_owned(), jump);
 }
 
+fn create_document(
+    ui: Ui,
+    scope: Scope,
+    file: WorkspaceFile,
+    jump: Option<(u32, u32)>,
+) -> Document {
+    ui.owner.run(|| Document {
+        editor: component_ref(),
+        scope,
+        text: signal(file.text.clone()),
+        baseline: signal(file),
+        read_only: signal(false),
+        focused: signal(false),
+        saving: signal(false),
+        changed: signal(None),
+        disk_view: signal(false),
+        selection: signal(Vec::new()),
+        jump: signal(jump),
+        reload_epoch: signal(0),
+    })
+}
+
 pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
     let epoch = ui.files.open_epoch.get_untracked().wrapping_add(1);
     ui.files.open_epoch.set(epoch);
@@ -504,10 +620,7 @@ pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
                 return;
             }
         };
-        let key = Key {
-            host: scope.host.clone(),
-            path: file.path.clone(),
-        };
+        let key = Key::file(scope.host.clone(), file.path.clone());
         let existing = ui.files.docs.with_untracked(|docs| docs.get(&key).cloned());
         if let Some(document) = existing {
             if !dirty(&document) {
@@ -525,18 +638,7 @@ pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
                 document.jump.set(jump);
             }
         } else {
-            let document = ui.owner.run(|| Document {
-                editor: component_ref(),
-                scope,
-                text: signal(file.text.clone()),
-                baseline: signal(file),
-                editing: signal(false),
-                saving: signal(false),
-                changed: signal(None),
-                disk_view: signal(false),
-                selection: signal(Vec::new()),
-                jump: signal(jump),
-            });
+            let document = create_document(ui, scope, file, jump);
             ui.files.docs.update(|docs| {
                 docs.insert(key.clone(), document);
             });
@@ -545,15 +647,64 @@ pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
     });
 }
 
-fn select_tab(ui: Ui, key: Key) {
-    ui.files.tabs.update(|tabs| {
-        if !tabs.contains(&key) {
-            tabs.push(key.clone());
+fn active_scope(ui: Ui) -> Scope {
+    ui.files
+        .selected
+        .with_untracked(|key| {
+            ui.files.docs.with_untracked(|docs| {
+                key.as_ref()
+                    .and_then(|key| docs.get(key))
+                    .map(|doc| doc.scope.clone())
+            })
+        })
+        .unwrap_or_else(|| default_scope(ui))
+}
+
+pub(crate) fn new_file(ui: Ui) {
+    let scope = active_scope(ui);
+    let mut seq = 0;
+    ui.files.untitled_seq.update(|next| {
+        *next += 1;
+        seq = *next;
+    });
+    let key = Key::untitled(scope.host.clone(), seq);
+    let doc = create_document(
+        ui,
+        scope,
+        WorkspaceFile {
+            path: String::new(),
+            text: String::new(),
+            revision: String::new(),
+        },
+        None,
+    );
+    let editor = doc.editor;
+    batch(|| {
+        ui.files.docs.update(|docs| {
+            docs.insert(key.clone(), doc);
+        });
+        select_tab(ui, key);
+    });
+    ui.spawn(async move {
+        next_frame().await;
+        if let Some(api) = editor.api::<EditorApi>() {
+            api.focus();
         }
     });
-    ui.files.selected.set(Some(key));
-    ui.files.workbench_tab.set(sidebar::WorkbenchTab::Files);
-    ui.files.sidebar_open.set(true);
+}
+
+fn select_tab(ui: Ui, key: Key) {
+    batch(|| {
+        ui.files.tabs.update(|tabs| {
+            if !tabs.contains(&key) {
+                tabs.push(key.clone());
+            }
+        });
+        ui.files.selected.set(Some(key));
+        ui.files.workbench_tab.set(sidebar::WorkbenchTab::Files);
+        ui.files.sidebar_open.set(true);
+        ui.files.sidebar_focused.set(true);
+    });
 }
 
 fn remove_tab(ui: Ui, key: &Key) {
@@ -569,24 +720,113 @@ fn remove_tab(ui: Ui, key: &Key) {
     });
 }
 
-fn close_tab(ui: Ui, key: &Key) {
-    if ui
-        .files
-        .docs
-        .with_untracked(|docs| docs.get(key).is_some_and(dirty))
-    {
-        ui.notify("Save the file before closing its tab");
-        return;
-    }
+fn force_close_tab(ui: Ui, key: &Key) {
     remove_tab(ui, key);
     ui.files.docs.update(|docs| {
         docs.remove(key);
     });
 }
 
+pub(crate) fn request_close_tabs(ui: Ui, mut keys: Vec<Key>) {
+    while !keys.is_empty() {
+        let key = keys.remove(0);
+        let doc = ui.files.docs.with_untracked(|docs| docs.get(&key).cloned());
+        let Some(doc) = doc else {
+            continue;
+        };
+        if is_modified_untracked(&key, &doc) {
+            select_tab(ui, key.clone());
+            ui.files.close_prompt.set(Some(ClosePrompt {
+                key,
+                remaining: keys,
+            }));
+            return;
+        }
+        force_close_tab(ui, &key);
+    }
+}
+
+pub(crate) fn request_close_tab(ui: Ui, key: Key) {
+    request_close_tabs(ui, vec![key]);
+}
+
+pub(crate) fn close_other_tabs(ui: Ui, keep: Key) {
+    let others = ui.files.tabs.with_untracked(|tabs| {
+        tabs.iter()
+            .filter(|key| *key != &keep)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    request_close_tabs(ui, others);
+}
+
+pub(crate) fn close_all_tabs(ui: Ui) {
+    let all = ui.files.tabs.with_untracked(Clone::clone);
+    request_close_tabs(ui, all);
+}
+
 fn dirty(doc: &Document) -> bool {
     doc.baseline
         .with(|file| doc.text.with(|text| &file.text != text))
+}
+
+fn dirty_untracked(doc: &Document) -> bool {
+    doc.baseline
+        .with_untracked(|file| doc.text.with_untracked(|text| &file.text != text))
+}
+
+fn is_modified(key: &Key, doc: &Document) -> bool {
+    match &key.target {
+        Target::File(_) => dirty(doc),
+        Target::Untitled(_) => doc.text.with(|text| !text.is_empty()),
+    }
+}
+
+fn is_modified_untracked(key: &Key, doc: &Document) -> bool {
+    match &key.target {
+        Target::File(_) => dirty_untracked(doc),
+        Target::Untitled(_) => doc.text.with_untracked(|text| !text.is_empty()),
+    }
+}
+
+fn can_save(key: &Key, doc: &Document) -> bool {
+    if doc.saving.get() || doc.disk_view.get() {
+        return false;
+    }
+    match &key.target {
+        Target::File(_) => dirty(doc),
+        Target::Untitled(_) => true,
+    }
+}
+
+fn can_save_untracked(key: &Key, doc: &Document) -> bool {
+    if doc.saving.get_untracked() || doc.disk_view.get_untracked() {
+        return false;
+    }
+    match &key.target {
+        Target::File(_) => dirty_untracked(doc),
+        Target::Untitled(_) => true,
+    }
+}
+
+fn can_revert_untracked(key: &Key, doc: &Document) -> bool {
+    !key.is_untitled() && !doc.saving.get_untracked() && dirty_untracked(doc)
+}
+
+fn any_saveable_untracked(ui: Ui) -> bool {
+    ui.files.tabs.with_untracked(|tabs| {
+        ui.files.docs.with_untracked(|docs| {
+            tabs.iter().any(|key| {
+                docs.get(key).is_some_and(|doc| {
+                    if key.is_untitled() {
+                        !doc.saving.get_untracked() && is_modified_untracked(key, doc)
+                    } else {
+                        can_save_untracked(key, doc)
+                    }
+                })
+            })
+        })
+    })
 }
 
 fn filename(path: &str) -> &str {
@@ -610,29 +850,33 @@ pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
                     let keys = ui.files.tabs.get();
                     let selected = ui.files.selected.get();
                     view().flex_row().h_full().children(keys.iter().map(|key| {
-                        let name = filename(&key.path);
+                        let name = key.display_name();
                         let title = if keys
                             .iter()
-                            .filter(|other| filename(&other.path) == name)
+                            .filter(|other| other.display_name() == name)
                             .count()
                             > 1
                         {
                             let host = ui
                                 .snapshot
-                                .with(|s| s.host_display_name(&key.host).to_owned());
+                                .with_untracked(|s| s.host_display_name(&key.host).to_owned());
                             format!("{name} · {host}")
                         } else {
-                            name.to_owned()
+                            name.clone()
                         };
                         let key_select = key.clone();
                         let key_close = key.clone();
                         let key_dirty = key.clone();
+                        let key_menu = key.clone();
                         let active = selected.as_ref() == Some(key);
                         view()
                             .flex_row()
                             .items_center()
                             .h_full()
                             .bg(if active { SELECTED } else { CLEAR })
+                            .on_context_menu(move |event: &nsh_core::ContextMenuEvent| {
+                                menu::open_tab_menu(ui, key_menu.clone(), event.position);
+                            })
                             .child(
                                 view()
                                     .focusable(true)
@@ -647,11 +891,10 @@ pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
                                         ..Default::default()
                                     })
                                     .child(label(move || {
-                                        if ui
-                                            .files
-                                            .docs
-                                            .with(|docs| docs.get(&key_dirty).is_some_and(dirty))
-                                        {
+                                        if ui.files.docs.with(|docs| {
+                                            docs.get(&key_dirty)
+                                                .is_some_and(|doc| is_modified(&key_dirty, doc))
+                                        }) {
                                             format!("• {title}")
                                         } else {
                                             title.clone()
@@ -662,26 +905,51 @@ pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
                             .child(chrome_button(
                                 Icon::Close,
                                 format!("Close {name}"),
-                                move |_| close_tab(ui, &key_close),
+                                move |_| request_close_tab(ui, key_close.clone()),
                             ))
                     }))
                 }))),
         )
+        .child(chrome_button(Icon::Note, "New File", move |_| new_file(ui)))
         .child(chrome_button(Icon::Plus, "Open File", move |_| {
             sidebar::picker(ui)
         }))
 }
 
 fn save(ui: Ui, key: Key, doc: Document) {
+    save_then_close(ui, key, doc, None);
+}
+
+fn save_then_close(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>) {
+    if key.is_untitled() {
+        save_as(ui, key, doc, close_after);
+        return;
+    }
+    if !dirty_untracked(&doc) && !doc.saving.get_untracked() {
+        if let Some(remaining) = close_after {
+            force_close_tab(ui, &key);
+            request_close_tabs(ui, remaining);
+        }
+        return;
+    }
     if doc.disk_view.get_untracked() {
         return;
     }
     let revision = doc.baseline.with_untracked(|file| file.revision.clone());
-    save_with_revision(ui, key, doc, revision);
+    save_with_revision(ui, key, doc, revision, close_after);
 }
 
-fn save_with_revision(ui: Ui, key: Key, doc: Document, revision: String) {
-    if doc.saving.get_untracked() || !dirty(&doc) {
+fn save_with_revision(
+    ui: Ui,
+    key: Key,
+    doc: Document,
+    revision: String,
+    close_after: Option<Vec<Key>>,
+) {
+    let Some(path) = key.path().map(str::to_owned) else {
+        return;
+    };
+    if doc.saving.get_untracked() || !dirty_untracked(&doc) {
         return;
     }
     let text = doc.text.get_untracked();
@@ -691,7 +959,7 @@ fn save_with_revision(ui: Ui, key: Key, doc: Document, revision: String) {
             .call_pane_rpc(
                 "workspace.file.save",
                 json!({
-                    "host_id": key.host, "path": key.path, "revision": revision, "text": text,
+                    "host_id": key.host, "path": path, "revision": revision, "text": text,
                 }),
             )
             .await
@@ -700,18 +968,331 @@ fn save_with_revision(ui: Ui, key: Key, doc: Document, revision: String) {
         match result {
             Ok(WorkspaceFileSave::Saved { revision }) => {
                 doc.baseline.set(WorkspaceFile {
-                    path: key.path,
+                    path,
                     text,
                     revision,
                 });
                 doc.changed.set(None);
                 doc.disk_view.set(false);
                 ui.notify("File saved");
+                if let Some(remaining) = close_after {
+                    force_close_tab(ui, &key);
+                    request_close_tabs(ui, remaining);
+                }
             }
             Ok(WorkspaceFileSave::Changed { file }) => doc.changed.set(Some(file)),
             Err(error) => ui.operation_error.set(error.to_string()),
         }
     });
+}
+
+fn save_as(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>) {
+    if doc.saving.get_untracked() {
+        return;
+    }
+    let file_name = key.default_save_filename();
+    let parent_dir = key
+        .path()
+        .and_then(|path| Path::new(path).parent())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            (!doc.scope.directory.is_empty()).then(|| Path::new(&doc.scope.directory).to_path_buf())
+        });
+
+    if key.host == "local" {
+        ui.native_modal.set(true);
+        if let Some(api) = doc.editor.api::<EditorApi>() {
+            api.blur();
+        }
+        ui.spawn(async move {
+            next_frame().await;
+            let mut dialog = SaveDialog::new()
+                .title("Save As")
+                .button_label("Save")
+                .file_name(file_name);
+            if let Some(dir) = parent_dir {
+                dialog = dialog.directory(dir);
+            }
+            let result = pick_save_path(dialog).await;
+            let _ = ui.native_modal.try_set(false);
+            match result {
+                Ok(Some(path)) => {
+                    let Some(target) = path.to_str().map(str::to_owned) else {
+                        let _ = ui
+                            .operation_error
+                            .try_set("The file path is not UTF-8".into());
+                        return;
+                    };
+                    perform_save_as(ui, key, doc, target, true, close_after, false);
+                }
+                Ok(None) => {
+                    if let Some(api) = doc.editor.api::<EditorApi>() {
+                        api.focus();
+                    }
+                }
+                Err(error) => {
+                    let _ = ui.operation_error.try_set(error);
+                }
+            }
+        });
+        return;
+    }
+
+    let default_path = match key.path() {
+        Some(path) => path.to_owned(),
+        None if !doc.scope.directory.is_empty() => {
+            format!(
+                "{}/{}",
+                doc.scope.directory.trim_end_matches('/'),
+                file_name
+            )
+        }
+        None => file_name,
+    };
+    ui.files.save_as_dialog.set(Some(SaveAsDialogState {
+        key,
+        path: default_path,
+        error: String::new(),
+        overwrite_confirm_path: None,
+        close_after,
+    }));
+}
+
+fn perform_save_as(
+    ui: Ui,
+    old_key: Key,
+    doc: Document,
+    target_path: String,
+    overwrite: bool,
+    close_after: Option<Vec<Key>>,
+    from_dialog: bool,
+) {
+    if doc.saving.get_untracked() {
+        return;
+    }
+    let text = doc.text.get_untracked();
+    let directory = doc.scope.directory.clone();
+    let host = old_key.host.clone();
+    doc.saving.set(true);
+    ui.spawn(async move {
+        let result = ui
+            .call_pane_rpc(
+                "workspace.file.save_as",
+                json!({
+                    "host_id": host,
+                    "directory": directory,
+                    "path": target_path,
+                    "text": text,
+                    "overwrite": overwrite,
+                }),
+            )
+            .await
+            .and_then(|value| Ok(serde_json::from_value::<WorkspaceFileSaveAs>(value)?));
+        doc.saving.set(false);
+        match result {
+            Ok(WorkspaceFileSaveAs::Saved { file }) => {
+                if from_dialog {
+                    ui.files.save_as_dialog.set(None);
+                }
+                let new_key = retarget_after_save_as(ui, &old_key, doc, file);
+                ui.notify("File saved");
+                if let Some(remaining) = close_after {
+                    force_close_tab(ui, &new_key);
+                    request_close_tabs(ui, remaining);
+                }
+            }
+            Ok(WorkspaceFileSaveAs::Exists { path }) => {
+                if from_dialog {
+                    ui.files.save_as_dialog.update(|slot| {
+                        if let Some(state) = slot {
+                            state.error.clear();
+                            state.overwrite_confirm_path = Some(path);
+                        }
+                    });
+                } else {
+                    ui.operation_error
+                        .set(format!("File already exists: {path}"));
+                }
+            }
+            Err(error) => {
+                let msg = error.to_string();
+                if from_dialog {
+                    ui.files.save_as_dialog.update(|slot| {
+                        if let Some(state) = slot {
+                            state.overwrite_confirm_path = None;
+                            state.error = msg;
+                        }
+                    });
+                } else {
+                    ui.operation_error.set(msg);
+                }
+            }
+        }
+    });
+}
+
+fn retarget_after_save_as(ui: Ui, old_key: &Key, doc: Document, file: WorkspaceFile) -> Key {
+    let new_key = Key::file(old_key.host.clone(), file.path.clone());
+    doc.baseline.set(file);
+    doc.changed.set(None);
+    doc.disk_view.set(false);
+    batch(|| {
+        let still_open = ui
+            .files
+            .docs
+            .with_untracked(|docs| docs.contains_key(old_key));
+        if !still_open || &new_key == old_key {
+            return;
+        }
+        let already_in_tabs = ui.files.tabs.with_untracked(|tabs| tabs.contains(&new_key));
+        ui.files.docs.update(|docs| {
+            docs.remove(old_key);
+            docs.insert(new_key.clone(), doc);
+        });
+        ui.files.tabs.update(|tabs| {
+            if already_in_tabs {
+                tabs.retain(|key| key != old_key);
+            } else if let Some(slot) = tabs.iter_mut().find(|key| *key == old_key) {
+                *slot = new_key.clone();
+            } else {
+                tabs.push(new_key.clone());
+            }
+        });
+        if ui.files.selected.get_untracked().as_ref() == Some(old_key) || already_in_tabs {
+            ui.files.selected.set(Some(new_key.clone()));
+        }
+    });
+    new_key
+}
+
+fn revert(doc: Document) {
+    let base = doc.baseline.with_untracked(|file| file.text.clone());
+    doc.text.set(base);
+    doc.changed.set(None);
+    doc.disk_view.set(false);
+}
+
+fn reload_from_disk(ui: Ui, key: Key, doc: Document) {
+    let Some(path) = key.path().map(str::to_owned) else {
+        return;
+    };
+    if doc.saving.get_untracked() {
+        return;
+    }
+    let epoch = doc.reload_epoch.get_untracked().wrapping_add(1);
+    doc.reload_epoch.set(epoch);
+    let directory = doc.scope.directory.clone();
+    let host = key.host.clone();
+    ui.spawn(async move {
+        let result = ui
+            .call_pane_rpc(
+                "workspace.file.read",
+                json!({
+                    "host_id": host,
+                    "directory": directory,
+                    "path": path,
+                }),
+            )
+            .await
+            .and_then(|value| Ok(serde_json::from_value::<WorkspaceFile>(value)?));
+        if doc.reload_epoch.try_get() != Some(epoch)
+            || !ui.files.docs.with_untracked(|docs| docs.contains_key(&key))
+        {
+            return;
+        }
+        match result {
+            Ok(file) => {
+                if !dirty_untracked(&doc) {
+                    if doc.baseline.with_untracked(|b| b.revision != file.revision) {
+                        doc.text.set(file.text.clone());
+                        doc.baseline.set(file);
+                    }
+                    doc.changed.set(None);
+                    doc.disk_view.set(false);
+                    ui.notify("Reloaded from disk");
+                } else if doc.baseline.with_untracked(|b| b.revision != file.revision) {
+                    doc.changed.set(Some(file));
+                    ui.notify("File changed on disk");
+                } else {
+                    ui.notify("Disk version unchanged");
+                }
+            }
+            Err(error) => {
+                ui.operation_error.set(error.to_string());
+            }
+        }
+    });
+}
+
+pub(crate) fn save_all(ui: Ui) {
+    let entries: Vec<(Key, Document)> = ui.files.tabs.with_untracked(|tabs| {
+        ui.files.docs.with_untracked(|docs| {
+            tabs.iter()
+                .filter_map(|key| docs.get(key).cloned().map(|doc| (key.clone(), doc)))
+                .collect()
+        })
+    });
+    let mut first_untitled = None;
+    for (key, doc) in entries {
+        if key.is_untitled() {
+            if first_untitled.is_none() && is_modified_untracked(&key, &doc) {
+                first_untitled = Some((key, doc));
+            }
+        } else if can_save_untracked(&key, &doc) {
+            save(ui, key, doc);
+        }
+    }
+    if let Some((key, doc)) = first_untitled {
+        select_tab(ui, key.clone());
+        save_as(ui, key, doc, None);
+    }
+}
+
+fn active_document(ui: Ui) -> Option<(Key, Document)> {
+    let key = ui.files.selected.get_untracked()?;
+    let doc = ui
+        .files
+        .docs
+        .with_untracked(|docs| docs.get(&key).cloned())?;
+    Some((key, doc))
+}
+
+pub(crate) fn save_active(ui: Ui) {
+    if let Some((key, doc)) = active_document(ui) {
+        save(ui, key, doc);
+    }
+}
+
+pub(crate) fn save_as_active(ui: Ui) {
+    if let Some((key, doc)) = active_document(ui) {
+        save_as(ui, key, doc, None);
+    }
+}
+
+pub(crate) fn reload_active(ui: Ui) {
+    if let Some((key, doc)) = active_document(ui) {
+        reload_from_disk(ui, key, doc);
+    }
+}
+
+pub(crate) fn revert_active(ui: Ui) {
+    if let Some((key, doc)) = active_document(ui)
+        && can_revert_untracked(&key, &doc)
+    {
+        revert(doc);
+    }
+}
+
+pub(crate) fn toggle_read_only_active(ui: Ui) {
+    if let Some((_, doc)) = active_document(ui) {
+        doc.read_only.update(|ro| *ro = !*ro);
+    }
+}
+
+pub(crate) fn close_active_tab(ui: Ui) {
+    if let Some((key, _)) = active_document(ui) {
+        request_close_tab(ui, key);
+    }
 }
 
 fn language(path: &str) -> Option<String> {
@@ -736,6 +1317,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let edit_doc = doc.clone();
     let value_doc = doc.clone();
     let snapshot_doc = doc.clone();
+    let focus_doc = doc.clone();
+    let blur_doc = doc.clone();
     let jump = doc.jump;
     let selection = doc.selection;
     let text = doc.text;
@@ -774,12 +1357,17 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     });
     let save_doc = doc.clone();
     let save_key = key.clone();
+    let save_as_doc = doc.clone();
+    let save_as_key = key.clone();
+    let close_key = key.clone();
     let find = find::FindBar::new(&doc);
     effect(move || {
         if !ui.files.sidebar_open.get()
             || !ui.files.sidebar_focused.get()
             || ui.files.workbench_tab.get() != sidebar::WorkbenchTab::Files
             || ui.focused_pane().quick_open.get()
+            || ui.files.has_modal_open()
+            || ui.native_modal.get()
         {
             return;
         }
@@ -788,24 +1376,47 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             ..Default::default()
         };
         find.bind(keys);
-        if save_doc.editing.get() {
+        {
             let doc = save_doc.clone();
             let key = save_key.clone();
             on_key_with("mod+s", keys, move |_| save(ui, key.clone(), doc.clone()));
         }
+        {
+            let doc = save_as_doc.clone();
+            let key = save_as_key.clone();
+            on_key_with("mod+shift+s", keys, move |_| {
+                save_as(ui, key.clone(), doc.clone(), None)
+            });
+        }
+        {
+            let key = close_key.clone();
+            on_key_with("mod+w", keys, move |_| request_close_tab(ui, key.clone()));
+        }
     });
     let scope = doc.scope.clone();
-    let path = key.path.clone();
+    let header_name = match &key.target {
+        Target::File(path) => path.clone(),
+        Target::Untitled(_) => key.display_name(),
+    };
     let bar_doc = doc.clone();
-    let buttons_doc = doc.clone();
     let reload_doc = doc.clone();
     let overwrite_key = key.clone();
-    let save_button_doc = doc.clone();
-    let save_button_key = key.clone();
+    let ro_indicator_doc = doc.clone();
+    let ro_unlock_doc = doc.clone();
+    let save_label_doc = doc.clone();
+    let save_btn_doc = doc.clone();
+    let save_btn_key = key.clone();
+    let save_disabled_doc = doc.clone();
+    let save_disabled_key = key.clone();
+    let menu_doc = doc.clone();
+    let menu_key = key.clone();
+    let lang = key.path().and_then(language).map(SharedString::from);
+
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
+        .on_press_down(move || ui.files.sidebar_focused.set(true))
         .child(
             view()
                 .flex_row()
@@ -816,66 +1427,46 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 .border_b_1()
                 .border_color(BORDER)
                 .child(
-                    muted(move || format!("{} · {path}", scope_label(ui, &scope)))
+                    muted(move || format!("{} · {header_name}", scope_label(ui, &scope)))
                         .flex_1()
                         .min_w(px(0.))
                         .truncate(),
+                )
+                .child(when(
+                    move || ro_indicator_doc.read_only.get(),
+                    move || {
+                        let doc = ro_unlock_doc.clone();
+                        compact_action("Read-Only", Variant::Quiet, move |_| {
+                            doc.read_only.set(false);
+                            if let Some(api) = editor.api::<EditorApi>() {
+                                api.focus();
+                            }
+                        })
+                        .accessibility_label("Disable read-only mode")
+                    },
+                ))
+                .child(
+                    action(
+                        move || {
+                            SharedString::from(if save_label_doc.saving.get() {
+                                "Saving…"
+                            } else {
+                                "Save"
+                            })
+                        },
+                        Variant::Quiet,
+                        move |_| save(ui, save_btn_key.clone(), save_btn_doc.clone()),
+                    )
+                    .accessibility_label("Save file")
+                    .disabled(move || !can_save(&save_disabled_key, &save_disabled_doc)),
                 )
                 .child(chrome_button(Icon::Search, "Find in File", move |_| {
                     ui.files.sidebar_focused.set(true);
                     find.show(false)
                 }))
-                .child(dynamic(move || {
-                    let save_doc = save_button_doc.clone();
-                    let edit_doc = buttons_doc.clone();
-                    let key = save_button_key.clone();
-                    if save_doc.editing.get() {
-                        let revert_doc = save_doc.clone();
-                        let save_disabled_doc = save_doc.clone();
-                        let is_dirty = dirty(&save_doc);
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .children(is_dirty.then(|| {
-                                action("Revert", Variant::Quiet, move |_| {
-                                    let base =
-                                        revert_doc.baseline.with_untracked(|f| f.text.clone());
-                                    revert_doc.text.set(base);
-                                    revert_doc.changed.set(None);
-                                    revert_doc.disk_view.set(false);
-                                })
-                                .disabled(move || save_doc.saving.get())
-                            }))
-                            .child({
-                                let click_doc = save_disabled_doc.clone();
-                                action(
-                                    if save_disabled_doc.saving.get() {
-                                        "Saving…"
-                                    } else {
-                                        "Save"
-                                    },
-                                    Variant::Quiet,
-                                    move |_| save(ui, key.clone(), click_doc.clone()),
-                                )
-                                .disabled(move || {
-                                    save_disabled_doc.saving.get()
-                                        || !dirty(&save_disabled_doc)
-                                        || save_disabled_doc.disk_view.get()
-                                })
-                            })
-                            .into_element()
-                    } else {
-                        action("Edit", Variant::Quiet, move |_| {
-                            ui.files.sidebar_focused.set(true);
-                            edit_doc.editing.set(true);
-                            if let Some(api) = editor.api::<EditorApi>() {
-                                api.focus();
-                            }
-                        })
-                        .accessibility_label("Edit source file")
-                        .into_element()
-                    }
+                .child(chrome_button(Icon::More, "Editor Actions", move |_| {
+                    ui.files.sidebar_focused.set(true);
+                    menu::open_document_menu(ui, menu_key.clone(), menu_doc.clone(), find);
                 })),
         )
         .child(find.view(ui))
@@ -903,24 +1494,31 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                             move |_| disk.update(|show| *show = !*show),
                         )
                     }))
-                    .child(action("Overwrite Disk", Variant::Quiet, move |_| {
-                        if let Some(file) = overwrite_doc.changed.get_untracked() {
-                            save_with_revision(
-                                ui,
-                                overwrite_key.clone(),
-                                overwrite_doc.clone(),
-                                file.revision,
-                            );
-                        }
-                    }))
-                    .child(action("Reload from Disk", Variant::Quiet, move |_| {
-                        if let Some(file) = doc.changed.get_untracked() {
-                            doc.text.set(file.text.clone());
-                            doc.baseline.set(file);
-                            doc.changed.set(None);
-                            disk.set(false);
-                        }
-                    }))
+                    .child(
+                        action("Overwrite Disk", Variant::Quiet, move |_| {
+                            if let Some(file) = overwrite_doc.changed.get_untracked() {
+                                save_with_revision(
+                                    ui,
+                                    overwrite_key.clone(),
+                                    overwrite_doc.clone(),
+                                    file.revision,
+                                    None,
+                                );
+                            }
+                        })
+                        .accessibility_label("Overwrite Disk"),
+                    )
+                    .child(
+                        action("Reload from Disk", Variant::Quiet, move |_| {
+                            if let Some(file) = doc.changed.get_untracked() {
+                                doc.text.set(file.text.clone());
+                                doc.baseline.set(file);
+                                doc.changed.set(None);
+                                disk.set(false);
+                            }
+                        })
+                        .accessibility_label("Reload from Disk"),
+                    )
             },
         ))
         .child(
@@ -931,13 +1529,13 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 .component_ref(&editor)
                 .accessibility_label("Source file")
                 .font_family(MONO_FONT)
-                .language(language(&key.path).map(SharedString::from))
+                .language(lang)
                 .search(move || find.search())
                 .on_search_change(move |r: &EditorSearchResult| find.update(r))
                 .line_numbers(true)
                 .highlighting(true)
                 .active_line(true)
-                .read_only(move || !edit_doc.editing.get() || edit_doc.disk_view.get())
+                .read_only(move || edit_doc.read_only.get() || edit_doc.disk_view.get())
                 .value(move || {
                     if value_doc.disk_view.get() {
                         return value_doc
@@ -951,6 +1549,11 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                         snapshot_doc.text.set(value.to_string());
                     }
                 })
+                .on_focus(move |_: &()| {
+                    focus_doc.focused.set(true);
+                    ui.files.sidebar_focused.set(true);
+                })
+                .on_blur(move |_: &()| blur_doc.focused.set(false))
                 .on_selection_change(move |selections: &Vec<EditorSelection>| {
                     selection.set(selections.clone())
                 }),
@@ -974,17 +1577,28 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .map(|doc| (key, doc))
         })
     });
-    dynamic(move || {
-        let Some((key, document)) = active.get() else {
-            return view()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(action("Open File…", Variant::Quiet, move |_| {
-                    sidebar::picker(ui)
-                }))
-                .into_element();
-        };
-        untracked(|| source_editor(ui, key, document).into_element())
-    })
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .child(dynamic(move || {
+            let Some((key, document)) = active.get() else {
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        action("Open File…", Variant::Quiet, move |_| sidebar::picker(ui))
+                            .accessibility_label("Open File…"),
+                    )
+                    .child(
+                        action("New File", Variant::Quiet, move |_| new_file(ui))
+                            .accessibility_label("New File"),
+                    )
+                    .into_element();
+            };
+            untracked(|| source_editor(ui, key, document).into_element())
+        }))
+        .child(dialogs::render(ui))
 }

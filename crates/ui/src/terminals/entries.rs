@@ -2,6 +2,16 @@
 use super::*;
 use canban_types::*;
 use serde_json::{Value, json};
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveBindingTarget {
+    pub host_id: String,
+    pub core_id: String,
+    pub terminal: String,
+    pub read_only: bool,
+    pub input_status: String,
+    pub notice_status: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub saved: TerminalEntry,
@@ -459,6 +469,33 @@ impl Entry {
             json!({"id":self.saved.id,"core_id":r.core_id.as_ref()?,"terminal":r.terminal.as_ref()?,"read_only":!input_status.is_empty(),"input_status":input_status}),
         )
     }
+    /// Resolves the live PTY binding target using this entry's authoritative `host_id`
+    /// rather than re-looking up `binding()["id"]` (which for Agent terminals is
+    /// `"{core_id}:{terminal}"` rather than a snapshot terminal ID).
+    pub fn live_binding_target(&self) -> Option<LiveBindingTarget> {
+        let b = self.binding()?;
+        let core_id = b["core_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        let terminal = b["terminal"]
+            .as_str()
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        let host_id = if self.host_id.is_empty() {
+            "local".to_owned()
+        } else {
+            self.host_id.clone()
+        };
+        Some(LiveBindingTarget {
+            host_id,
+            core_id,
+            terminal,
+            read_only: b["read_only"] == true,
+            input_status: b["input_status"].as_str().unwrap_or("").to_owned(),
+            notice_status: self.canvas_notice_status().to_owned(),
+        })
+    }
     pub fn cwd(&self) -> Option<String> {
         self.location.as_ref()?.cwd.clone()
     }
@@ -685,7 +722,7 @@ pub fn entries(s: &Snapshot) -> Vec<Entry> {
                     .map(|pid| s.project_host(pid))
                     .filter(|h| *h != "local")
             })
-            .unwrap_or("local")
+            .unwrap_or(resolved_terminal_host)
             .to_owned();
         let has_remote = s.has_remote_hosts();
         out.push(Entry {

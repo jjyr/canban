@@ -2618,5 +2618,126 @@ fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
         "Saving with the returned disk revision must allow explicit conflict overwrite"
     );
     world.hit("workspaces.files_conflict_keeps_disk");
+
+    let save_as_target = remote.join("src/copied.rs");
+    let save_as_params = json!({
+        "host_id": "remote-a",
+        "directory": remote,
+        "path": "src/copied.rs",
+        "text": "copied v1\n",
+        "overwrite": false,
+    });
+    world.failpoints("remote-a").arm(
+        failpoint,
+        canban_types::FailpointAction::FailOnce("save_as interrupted".into()),
+    );
+    ensure!(
+        world
+            .client_call("workspace.file.save_as", save_as_params.clone(), None)
+            .is_err(),
+        "Expected staged Save As publication to fail"
+    );
+    ensure!(
+        !save_as_target.exists() && std::fs::read_dir(remote.join("src"))?.count() == 1,
+        "Failed Save As must not create the target or leave staging files"
+    );
+    let created = world.client_call("workspace.file.save_as", save_as_params, None)?;
+    ensure!(
+        created["state"] == "saved"
+            && created["file"]["text"] == "copied v1\n"
+            && std::fs::read_to_string(&save_as_target)? == "copied v1\n"
+            && !local.join("src/copied.rs").exists(),
+        "Save As must create the file on the selected host without touching local"
+    );
+    let exists = world.client_call(
+        "workspace.file.save_as",
+        json!({
+            "host_id": "remote-a",
+            "directory": remote,
+            "path": "src/copied.rs",
+            "text": "copied v2\n",
+            "overwrite": false,
+        }),
+        None,
+    )?;
+    ensure!(
+        exists["state"] == "exists" && std::fs::read_to_string(&save_as_target)? == "copied v1\n",
+        "Save As without overwrite must report exists and preserve the disk file"
+    );
+    let replaced = world.client_call(
+        "workspace.file.save_as",
+        json!({
+            "host_id": "remote-a",
+            "directory": remote,
+            "path": "src/copied.rs",
+            "text": "copied v2\n",
+            "overwrite": true,
+        }),
+        None,
+    )?;
+    ensure!(
+        replaced["state"] == "saved" && std::fs::read_to_string(&save_as_target)? == "copied v2\n",
+        "Save As with overwrite must replace the target atomically"
+    );
+    ensure!(
+        world
+            .client_call(
+                "workspace.file.save_as",
+                json!({
+                    "host_id": "remote-a",
+                    "directory": remote,
+                    "path": "missing/sub/file.rs",
+                    "text": "nope\n",
+                    "overwrite": true,
+                }),
+                None,
+            )
+            .is_err()
+            && !remote.join("missing").exists(),
+        "Save As must fail when parent directory does not exist without creating directories"
+    );
+    ensure!(
+        world
+            .client_call(
+                "workspace.file.save_as",
+                json!({
+                    "host_id": "remote-a",
+                    "directory": remote,
+                    "path": "src/bin.rs",
+                    "text": "a\0b",
+                    "overwrite": true,
+                }),
+                None,
+            )
+            .is_err()
+            && world
+                .client_call(
+                    "workspace.file.save_as",
+                    json!({
+                        "host_id": "remote-a",
+                        "directory": remote,
+                        "path": "src/huge.rs",
+                        "text": "x".repeat(1024 * 1024 + 1),
+                        "overwrite": true,
+                    }),
+                    None,
+                )
+                .is_err()
+            && world
+                .client_call(
+                    "workspace.file.save_as",
+                    json!({
+                        "host_id": "remote-a",
+                        "directory": remote,
+                        "path": "src",
+                        "text": "dir",
+                        "overwrite": true,
+                    }),
+                    None,
+                )
+                .is_err(),
+        "Save As must reject binary data, >1 MiB payloads, and directory targets"
+    );
+    world.hit("workspaces.files_save_as");
     Ok(())
 }

@@ -3075,7 +3075,10 @@ impl MultiHostClient {
         // application snapshot or pass through recursive entity ID qualification.
         if matches!(
             method,
-            "workspace.file.search" | "workspace.file.read" | "workspace.file.save"
+            "workspace.file.search"
+                | "workspace.file.read"
+                | "workspace.file.save"
+                | "workspace.file.save_as"
         ) {
             return;
         }

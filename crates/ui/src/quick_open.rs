@@ -378,6 +378,8 @@ pub(crate) fn command_mode_choices(ui: Ui, raw_query: &str) -> Vec<SearchChoice>
                         Icon::Terminal
                     } else if c.id.contains("notifications") || c.id == "mark-all-read" {
                         Icon::Overview
+                    } else if c.id.starts_with("editor-") {
+                        Icon::Note
                     } else {
                         Icon::Keyboard
                     },

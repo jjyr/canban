@@ -3681,6 +3681,71 @@ steps:
                 opt_entry.card.as_ref().map(|c| &c.id)
             );
 
+            // 14g. Remote Card Agent terminal live-binding routing must use `Entry::host_id`
+            //      instead of re-looking up `binding()["id"]` (`"{core_id}:{terminal}"`), which
+            //      previously fell back to `"local"` and triggered `Relay error: Original core
+            //      identity changed` against the local AppServer.
+            let remote_agent_tid = "host::remote-a::c-shared:developer".to_owned();
+            local_snap
+                .entity_hosts
+                .insert(remote_agent_tid.clone(), "remote-a".into());
+            local_snap.conversations.push(serde_json::from_value(json!({
+                "id": remote_agent_tid,
+                "project_id": "host::remote-a::p-shared",
+                "card_id": "host::remote-a::c-shared",
+                "profile_id": "developer",
+                "provider": "codex",
+                "created_at": 4
+            }))?);
+            local_snap.terminals.push(serde_json::from_value(json!({
+                "id": remote_agent_tid,
+                "conversation_id": remote_agent_tid,
+                "number": 100,
+                "name": "Remote Agent",
+                "runtime": null,
+                "agent": {
+                    "project_id": "host::remote-a::p-shared",
+                    "card_id": "host::remote-a::c-shared",
+                    "card_number": 1,
+                    "number": 1,
+                    "stage": "develop",
+                    "state": "running",
+                    "core_id": "core-remote-agent",
+                    "terminal": "pty-remote-agent",
+                    "connection_state": "connected",
+                    "profile": {
+                        "id": "developer",
+                        "preset": "codex"
+                    }
+                },
+                "created_at": 4
+            }))?);
+            let entries_with_agent = canban_ui::terminals::entries(&local_snap);
+            let remote_agent_entry = entries_with_agent
+                .iter()
+                .find(|e| e.saved.id == remote_agent_tid)
+                .context("remote card agent terminal entry expected")?;
+            let raw_binding = remote_agent_entry
+                .binding()
+                .context("remote card agent binding expected")?;
+            let raw_binding_id = raw_binding["id"].as_str().unwrap_or_default();
+            ensure!(
+                raw_binding_id == "core-remote-agent:pty-remote-agent"
+                    && local_snap.terminal_host(raw_binding_id) == "local",
+                "regression precondition: agent binding id `{raw_binding_id}` should not resolve via Snapshot::terminal_host"
+            );
+            let live_target = remote_agent_entry
+                .live_binding_target()
+                .context("remote card agent live_binding_target expected")?;
+            ensure!(
+                live_target.host_id == "remote-a"
+                    && live_target.core_id == "core-remote-agent"
+                    && live_target.terminal == "pty-remote-agent"
+                    && !live_target.read_only,
+                "remote card agent live_binding_target must route to remote-a: {live_target:?}"
+            );
+            world.hit("client_pages.remote_agent_terminal_host_routing");
+
             world.hit("client_pages.cross_host_entity_scoping");
         }
 

@@ -154,6 +154,70 @@ pub const CATALOG: &[Command] = &[
         keywords: "workbench files board diff shell sidebar",
     },
     Command {
+        id: "editor-new-file",
+        title: "Editor: New File",
+        key: "",
+        display: "Editor",
+        context: "Editor",
+        keywords: "new untitled buffer file create",
+    },
+    Command {
+        id: "editor-save",
+        title: "Editor: Save",
+        key: "mod+s",
+        display: platform_str!("⌘S", "Ctrl+S"),
+        context: "Editor",
+        keywords: "save write file disk",
+    },
+    Command {
+        id: "editor-save-as",
+        title: "Editor: Save As…",
+        key: "mod+shift+s",
+        display: platform_str!("⇧⌘S", "Ctrl+Shift+S"),
+        context: "Editor",
+        keywords: "save as copy duplicate path",
+    },
+    Command {
+        id: "editor-save-all",
+        title: "Editor: Save All",
+        key: "",
+        display: "Editor",
+        context: "Editor",
+        keywords: "save all dirty tabs files",
+    },
+    Command {
+        id: "editor-reload",
+        title: "Editor: Reload from Disk",
+        key: "",
+        display: "Editor",
+        context: "Editor",
+        keywords: "reload refresh revert disk file",
+    },
+    Command {
+        id: "editor-revert",
+        title: "Editor: Revert Changes",
+        key: "",
+        display: "Editor",
+        context: "Editor",
+        keywords: "revert discard restore baseline",
+    },
+    Command {
+        id: "editor-toggle-read-only",
+        title: "Editor: Toggle Read-Only",
+        key: "",
+        display: "Editor",
+        context: "Editor",
+        keywords: "read only lock unlock edit",
+    },
+    Command {
+        id: "editor-close-tab",
+        title: "Editor: Close Tab",
+        key: "mod+w",
+        display: platform_str!("⌘W", "Ctrl+W"),
+        context: "Editor",
+        keywords: "close tab file",
+    },
+    Command {
         id: "open-other-pane",
         title: "Open in Other Pane…",
         key: "",
@@ -753,6 +817,46 @@ pub fn execute(ui: Ui, id: &str) {
         "open-editor" => {
             ui.quick_open.set(false);
             crate::files::sidebar::toggle(ui);
+            return;
+        }
+        "editor-new-file" => {
+            ui.quick_open.set(false);
+            crate::files::new_file(ui);
+            return;
+        }
+        "editor-save" => {
+            ui.quick_open.set(false);
+            crate::files::save_active(ui);
+            return;
+        }
+        "editor-save-as" => {
+            ui.quick_open.set(false);
+            crate::files::save_as_active(ui);
+            return;
+        }
+        "editor-save-all" => {
+            ui.quick_open.set(false);
+            crate::files::save_all(ui);
+            return;
+        }
+        "editor-reload" => {
+            ui.quick_open.set(false);
+            crate::files::reload_active(ui);
+            return;
+        }
+        "editor-revert" => {
+            ui.quick_open.set(false);
+            crate::files::revert_active(ui);
+            return;
+        }
+        "editor-toggle-read-only" => {
+            ui.quick_open.set(false);
+            crate::files::toggle_read_only_active(ui);
+            return;
+        }
+        "editor-close-tab" => {
+            ui.quick_open.set(false);
+            crate::files::close_active_tab(ui);
             return;
         }
         "open-other-pane" => {
@@ -1703,7 +1807,8 @@ pub fn bindings(ui: Ui) {
                         || ui.worktree_promote.get_untracked().is_some()
                         || ui.worktree_remove_confirm.get_untracked().is_some()
                         || ui.project_archive_confirm.get_untracked().is_some()
-                        || ui.project_restore_modal.get_untracked().is_some())
+                        || ui.project_restore_modal.get_untracked().is_some()
+                        || ui.files.has_modal_open_untracked())
                 {
                     return;
                 }
@@ -1752,6 +1857,7 @@ pub fn bindings(ui: Ui) {
                 && ui.worktree_remove_confirm.get_untracked().is_none()
                 && ui.project_archive_confirm.get_untracked().is_none()
                 && ui.project_restore_modal.get_untracked().is_none()
+                && !ui.files.has_modal_open_untracked()
             {
                 ui.files.leave_picker();
                 ui.project_picker.set(false);
