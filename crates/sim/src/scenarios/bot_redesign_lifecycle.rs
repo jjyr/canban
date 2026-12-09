@@ -1879,6 +1879,167 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("bot_redesign.worktree_mcp_and_rich_embed");
 
+        // -------------------------------------------------------------------------
+        // Part 9: Automatic pre/post-turn Git observation (Project Bot milestone vs
+        // iterative dirty-only dedup, and Global Bot skip)
+        // -------------------------------------------------------------------------
+        // 9a. Project Bot milestone (commit without any MCP call) auto-attaches RichEmbed.
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": proj_bot_id,
+                "permission_mode": "strict",
+            }),
+        )?;
+        world
+            .acp("local-server")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Committed directly via native git." }
+                })],
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
+        let obs_send_1 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": proj_thread_id,
+                "client_request_key": format!("obs-milestone-{seed}"),
+                "text": "Commit a change directly.",
+                "trigger_turn": true,
+            }),
+        )?;
+        let obs_asst_1 = obs_send_1["assistant_message_id"]
+            .as_str()
+            .context("obs_asst_1")?
+            .to_owned();
+        let obs_perm_1 = wait_for_open_permission(world, &proj_thread_id)?;
+        world
+            .exec_runner("local-server")
+            .unwrap()
+            .commit_in_worktree(&dir, "auto observed native commit")?;
+        resolve_permission_allow(world, &obs_perm_1, "obs-perm-allow-1")?;
+        let obs_msg_1 = wait_for_msg_terminal(world, &proj_thread_id, &obs_asst_1)?;
+        let obs_embeds_1: Vec<&canban_bots::RichEmbed> = obs_msg_1
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::RichEmbed(e) if e.kind == "worktree" => Some(e),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            obs_embeds_1.len() == 1,
+            "Project Bot milestone commit without MCP must auto-attach 1 worktree RichEmbed, got {}: {:?}",
+            obs_embeds_1.len(),
+            obs_msg_1.parts
+        );
+        ensure!(
+            obs_embeds_1[0].payload["branch"].as_str() == Some("main"),
+            "auto-observed embed branch mismatch: {:?}",
+            obs_embeds_1[0]
+        );
+
+        // 9b. Iterative dirty-only edit on the SAME active worktree/branch skips duplicate card.
+        world.acp("local-server").unwrap().enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Edited file iteratively without committing." }
+            })],
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        let obs_send_2 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": proj_thread_id,
+                "client_request_key": format!("obs-dirty-dedup-{seed}"),
+                "text": "Tweak a file without committing.",
+                "trigger_turn": true,
+            }),
+        )?;
+        let obs_asst_2 = obs_send_2["assistant_message_id"]
+            .as_str()
+            .context("obs_asst_2")?
+            .to_owned();
+        let obs_perm_2 = wait_for_open_permission(world, &proj_thread_id)?;
+        world
+            .exec_runner("local-server")
+            .unwrap()
+            .write_worktree_file(&dir, "iterative_dirty.txt", "dirty tweak")?;
+        resolve_permission_allow(world, &obs_perm_2, "obs-perm-allow-2")?;
+        let obs_msg_2 = wait_for_msg_terminal(world, &proj_thread_id, &obs_asst_2)?;
+        let obs_embeds_2_count = obs_msg_2
+            .parts
+            .iter()
+            .filter(|p| matches!(p, ChatContentPart::RichEmbed(e) if e.kind == "worktree"))
+            .count();
+        ensure!(
+            obs_embeds_2_count == 0,
+            "iterative dirty-only edit on the same active branch must NOT duplicate worktree RichEmbed, got {}: {:?}",
+            obs_embeds_2_count,
+            obs_msg_2.parts
+        );
+
+        // 9c. Global Bot (Mentat / main) skips automatic pre/post-turn Git observation.
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "permission_mode": "strict",
+            }),
+        )?;
+        world
+            .acp("local-server")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Global bot reply." }
+                })],
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
+        let global_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("obs-global-skip-{seed}"),
+                "text": "Summarize repo status.",
+                "trigger_turn": true,
+            }),
+        )?;
+        let global_asst = global_send["assistant_message_id"]
+            .as_str()
+            .context("global_asst")?
+            .to_owned();
+        let global_perm = wait_for_open_permission(world, MAIN_THREAD_ID)?;
+        world
+            .exec_runner("local-server")
+            .unwrap()
+            .commit_in_worktree(&dir, "unrelated commit during global bot turn")?;
+        resolve_permission_allow(world, &global_perm, "obs-global-perm-allow")?;
+        let global_msg = wait_for_msg_terminal(world, MAIN_THREAD_ID, &global_asst)?;
+        let global_embeds_count = global_msg
+            .parts
+            .iter()
+            .filter(|p| matches!(p, ChatContentPart::RichEmbed(e) if e.kind == "worktree"))
+            .count();
+        ensure!(
+            global_embeds_count == 0,
+            "Global Bot must skip automatic Git observation and attach 0 worktree RichEmbeds, got {}: {:?}",
+            global_embeds_count,
+            global_msg.parts
+        );
+        world.hit("bot_redesign.git_observe_milestone_dedup_and_global_skip");
+
         // Final quiescence & universal invariants.
         world.heal_and_quiesce(10_000)?;
         oracle.check_step_invariants(world)?;

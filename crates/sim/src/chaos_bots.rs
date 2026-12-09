@@ -3,8 +3,13 @@
 //! Materialized into [`BotChaosOp`] so `chaos::shrink` can replay and minimize failing sequences
 //! deterministically. Records honest coverage counters (`chaos.bots.*`) only when each operation
 //! genuinely executes.
+use std::path::Path;
+
 use anyhow::{Result, ensure};
-use canban_bots::{CHIEF_BOT_ID, CHIEF_THREAD_ID, PendingAction, PendingActionStatus};
+use canban_bots::{
+    BotScope, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatMessage, ChatMessageStatus,
+    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus,
+};
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
@@ -13,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
+    exec::SimGitRepo,
     world::SimWorld,
 };
 
@@ -65,11 +71,15 @@ pub enum BotChaosOp {
         op_pick: u8,
         tag: u32,
     },
+    ProjectBotGitObserve {
+        op_pick: u8,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
-    match rng.random_range(0..11) {
+    match rng.random_range(0..16) {
         0 => BotChaosOp::CreateSpecialistBot { tag },
         1 => BotChaosOp::UpdateBotMemory {
             bot_pick: rng.random_range(0..16),
@@ -90,31 +100,102 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             thread_pick: rng.random_range(0..16),
             new_context: rng.random_bool(0.50),
         },
-        6 => BotChaosOp::McpToolCall {
+        6 | 7 => BotChaosOp::McpToolCall {
             untrusted: rng.random_bool(0.45),
             tool_pick: rng.random_range(0..4),
             tag,
         },
-        7 => BotChaosOp::ResolveOpenActionCas {
+        8 => BotChaosOp::ResolveOpenActionCas {
             action_pick: rng.random_range(0..16),
             approve: rng.random_bool(0.75),
             tag,
         },
-        8 => BotChaosOp::MarkChatRead {
+        9 => BotChaosOp::MarkChatRead {
             thread_pick: rng.random_range(0..16),
         },
-        9 => BotChaosOp::UpdateBotConfig {
+        10 => BotChaosOp::UpdateBotConfig {
             bot_pick: rng.random_range(0..16),
             preset_auto: rng.random_bool(0.50),
             model_pick: rng.random_range(0..3),
             mode_pick: rng.random_range(0..3),
         },
-        _ => BotChaosOp::BotScheduleOp {
+        11 | 12 => BotChaosOp::BotScheduleOp {
             bot_pick: rng.random_range(0..16),
             op_pick: rng.random_range(0..3),
             tag,
         },
+        _ => BotChaosOp::ProjectBotGitObserve {
+            op_pick: rng.random_range(0..2),
+            tag,
+        },
     }
+}
+
+fn wait_chaos_open_permission(world: &mut SimWorld, host: &str, thread_id: &str) -> Option<String> {
+    let h = host.to_owned();
+    let tid = thread_id.to_owned();
+    let mut found = None;
+    let _ = world.wait_until(2_500, |w| {
+        let Some(srv) = w.server(&h) else {
+            return Ok(true);
+        };
+        let Ok(snap) = srv.snapshot() else {
+            return Ok(false);
+        };
+        if let Some(act) = snap
+            .pending_actions
+            .iter()
+            .find(|a| a.kind == "permission" && a.thread_id == tid && a.status.is_open())
+        {
+            found = Some(act.id.clone());
+            return Ok(true);
+        }
+        Ok(false)
+    });
+    found
+}
+
+fn wait_chaos_msg_completed(
+    world: &mut SimWorld,
+    host: &str,
+    thread_id: &str,
+    msg_id: &str,
+) -> Option<ChatMessage> {
+    let h = host.to_owned();
+    let tid = thread_id.to_owned();
+    let mid = msg_id.to_owned();
+    let mut found = None;
+    let _ = world.wait_until(3_000, |w| {
+        let Some(srv) = w.server(&h) else {
+            return Ok(true);
+        };
+        let Ok(res) = srv.call(
+            "chat.messages.list",
+            json!({ "thread_id": tid, "limit": 50 }),
+        ) else {
+            return Ok(false);
+        };
+        let Ok(msgs) = serde_json::from_value::<Vec<ChatMessage>>(res["messages"].clone()) else {
+            return Ok(false);
+        };
+        if let Some(msg) = msgs.into_iter().find(|m| m.id == mid)
+            && msg.status != ChatMessageStatus::Streaming
+        {
+            if msg.status == ChatMessageStatus::Completed {
+                found = Some(msg);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    });
+    found
+}
+
+fn count_worktree_embeds(msg: &ChatMessage) -> usize {
+    msg.parts
+        .iter()
+        .filter(|p| matches!(p, ChatContentPart::RichEmbed(e) if e.kind == "worktree"))
+        .count()
 }
 
 fn pick_live_host(world: &SimWorld) -> Option<String> {
@@ -552,6 +633,345 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     }
                 }
                 _ => {}
+            }
+        }
+        BotChaosOp::ProjectBotGitObserve { op_pick, tag } => {
+            // Prefer a live host other than `remote-a` (which owns workflow delivery / PR merge
+            // batches) so our Bot git mutations never collide with delivery-batch assertions.
+            let target_host = if world.server("local-server").is_some() {
+                "local-server".to_owned()
+            } else if world.server("remote-b").is_some() {
+                "remote-b".to_owned()
+            } else {
+                host.clone()
+            };
+            let Some(tsrv) = world.server(&target_host) else {
+                return Ok(());
+            };
+            let Ok(tsnap) = tsrv.snapshot() else {
+                return Ok(());
+            };
+            let Some(proj_bot) = tsnap
+                .bots
+                .iter()
+                .find(|b| b.scope == BotScope::Project && b.enabled && b.scope_id.is_some())
+            else {
+                return Ok(());
+            };
+            let Some(project_id) = proj_bot.scope_id.clone() else {
+                return Ok(());
+            };
+            let Some(project) = tsnap.projects.iter().find(|p| p.id == project_id).cloned() else {
+                return Ok(());
+            };
+            if project.directory.trim().is_empty() || !Path::new(&project.directory).exists() {
+                return Ok(());
+            }
+            // Lazily ensure this non-workflow host project has a registered SimGitRepo.
+            if let Some(exec) = world.exec_runner(&target_host)
+                && exec.head_sha(&project.directory).is_none()
+            {
+                exec.register_git_repo(&project.directory, SimGitRepo::default());
+            }
+            let proj_bot_id = proj_bot.id.clone();
+            let proj_thread_id = canban_bots::bot_thread_id(&proj_bot_id);
+
+            // Always exercise fast in-process Project Bot `canban_worktree_list` + `canban_worktree_status` MCP.
+            if let Some(tsrv) = world.server(&target_host) {
+                let now_ms = tsrv.now_ms() as i64;
+                let session_id = format!("chaos-wt-mcp-{tag}");
+                if let Ok(token) = tsrv.mcp_registry().issue_token(
+                    &session_id,
+                    McpTokenClaims {
+                        actor_kind: McpActorKind::Bot,
+                        bot_id: Some(proj_bot_id.clone()),
+                        scope_id: Some(project_id.clone()),
+                        resource_ref: None,
+                        source_trust: McpSourceTrust::TrustedOwner,
+                        enabled_toolsets: vec!["core".into(), "git".into()],
+                        issued_at: now_ms,
+                        expires_at: now_ms + 60_000,
+                    },
+                ) {
+                    let list_req = JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.to_owned(),
+                        id: Some(JsonRpcId::Number(i64::from(*tag) + 100)),
+                        method: "tools/call".to_owned(),
+                        params: json!({
+                            "name": "canban_worktree_list",
+                            "arguments": {},
+                        }),
+                    };
+                    let status_req = JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.to_owned(),
+                        id: Some(JsonRpcId::Number(i64::from(*tag) + 101)),
+                        method: "tools/call".to_owned(),
+                        params: json!({
+                            "name": "canban_worktree_status",
+                            "arguments": { "path": project.directory },
+                        }),
+                    };
+                    if let Some(list_resp) = tsrv.mcp_call_in_process(&token, list_req)
+                        && list_resp.error.is_none()
+                        && let Some(status_resp) = tsrv.mcp_call_in_process(&token, status_req)
+                        && status_resp.error.is_none()
+                    {
+                        let text = status_resp
+                            .result
+                            .as_ref()
+                            .and_then(|r| r["content"][0]["text"].as_str())
+                            .unwrap_or("");
+                        let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+                        if parsed["branch"].as_str().is_some() {
+                            world.hit("chaos.bots.worktree_mcp");
+                        }
+                    }
+                    let _ = tsrv.mcp_registry().revoke_session(&session_id);
+                }
+            }
+
+            match op_pick % 2 {
+                0 => {
+                    // End-to-end Project Bot pre/post-turn Git observation:
+                    // Turn 1 (milestone commit) -> must auto-attach worktree RichEmbed.
+                    // Turn 2 (dirty-only edit on same active branch) -> must NOT duplicate card.
+                    let has_open_action = tsnap.pending_actions.iter().any(|a| {
+                        a.thread_id == proj_thread_id && a.status == PendingActionStatus::Open
+                    });
+                    if has_open_action {
+                        return Ok(());
+                    }
+                    if world
+                        .server_call(
+                            &target_host,
+                            "bot.update",
+                            json!({ "bot_id": proj_bot_id, "permission_mode": "strict" }),
+                        )
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    if let Some(acp) = world.acp(&target_host) {
+                        acp.enqueue_turn(SimAcpScriptedTurn {
+                            updates: vec![json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos commit {tag}") }
+                            })],
+                            permission_request: Some(SimAcpPermissionSpec::default()),
+                            ..SimAcpScriptedTurn::default()
+                        });
+                    } else {
+                        return Ok(());
+                    }
+                    let Ok(send1) = world.server_call(
+                        &target_host,
+                        "chat.send",
+                        json!({
+                            "thread_id": proj_thread_id,
+                            "client_request_key": format!("chaos-obs-m-{tag}"),
+                            "text": format!("Chaos git commit {tag}"),
+                            "trigger_turn": true,
+                        }),
+                    ) else {
+                        return Ok(());
+                    };
+                    let Some(asst1) = send1["assistant_message_id"].as_str().map(str::to_owned)
+                    else {
+                        return Ok(());
+                    };
+                    let Some(perm1) =
+                        wait_chaos_open_permission(world, &target_host, &proj_thread_id)
+                    else {
+                        return Ok(());
+                    };
+                    if let Some(exec) = world.exec_runner(&target_host)
+                        && exec
+                            .commit_in_worktree(&project.directory, &format!("chaos commit {tag}"))
+                            .is_err()
+                    {
+                        let _ = world.server_call(
+                            &target_host,
+                            "action.resolve",
+                            json!({
+                                "action_id": perm1,
+                                "resolution_request_key": format!("chaos-obs-m-allow-{tag}"),
+                                "decision": "approve",
+                                "option_id": "allow_once",
+                                "choice": "approve",
+                            }),
+                        );
+                        return Ok(());
+                    }
+                    let _ = world.server_call(
+                        &target_host,
+                        "action.resolve",
+                        json!({
+                            "action_id": perm1,
+                            "resolution_request_key": format!("chaos-obs-m-allow-{tag}"),
+                            "decision": "approve",
+                            "option_id": "allow_once",
+                            "choice": "approve",
+                        }),
+                    );
+                    let Some(msg1) =
+                        wait_chaos_msg_completed(world, &target_host, &proj_thread_id, &asst1)
+                    else {
+                        return Ok(());
+                    };
+                    let c1 = count_worktree_embeds(&msg1);
+                    ensure!(
+                        c1 >= 1,
+                        "CHAOS GIT OBSERVE VIOLATION: Project Bot milestone commit did not attach worktree RichEmbed! parts={:?}",
+                        msg1.parts
+                    );
+                    world.hit("chaos.bots.git_observe_milestone");
+
+                    // Turn 2: iterative dirty-only edit on the SAME active branch/HEAD -> 0 embeds.
+                    if let Some(acp) = world.acp(&target_host) {
+                        acp.enqueue_turn(SimAcpScriptedTurn {
+                            updates: vec![json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos dirty edit {tag}") }
+                            })],
+                            permission_request: Some(SimAcpPermissionSpec::default()),
+                            ..SimAcpScriptedTurn::default()
+                        });
+                    } else {
+                        return Ok(());
+                    }
+                    let Ok(send2) = world.server_call(
+                        &target_host,
+                        "chat.send",
+                        json!({
+                            "thread_id": proj_thread_id,
+                            "client_request_key": format!("chaos-obs-d-{tag}"),
+                            "text": format!("Chaos dirty edit {tag}"),
+                            "trigger_turn": true,
+                        }),
+                    ) else {
+                        return Ok(());
+                    };
+                    let Some(asst2) = send2["assistant_message_id"].as_str().map(str::to_owned)
+                    else {
+                        return Ok(());
+                    };
+                    let Some(perm2) =
+                        wait_chaos_open_permission(world, &target_host, &proj_thread_id)
+                    else {
+                        return Ok(());
+                    };
+                    if let Some(exec) = world.exec_runner(&target_host) {
+                        let _ = exec.write_worktree_file(
+                            &project.directory,
+                            &format!("chaos_dirty_{tag}.txt"),
+                            &format!("dirty {tag}"),
+                        );
+                    }
+                    let _ = world.server_call(
+                        &target_host,
+                        "action.resolve",
+                        json!({
+                            "action_id": perm2,
+                            "resolution_request_key": format!("chaos-obs-d-allow-{tag}"),
+                            "decision": "approve",
+                            "option_id": "allow_once",
+                            "choice": "approve",
+                        }),
+                    );
+                    let Some(msg2) =
+                        wait_chaos_msg_completed(world, &target_host, &proj_thread_id, &asst2)
+                    else {
+                        return Ok(());
+                    };
+                    let c2 = count_worktree_embeds(&msg2);
+                    ensure!(
+                        c2 == 0,
+                        "CHAOS GIT OBSERVE VIOLATION: iterative dirty-only edit duplicated worktree RichEmbed! parts={:?}",
+                        msg2.parts
+                    );
+                    world.hit("chaos.bots.git_observe_dedup");
+                }
+                _ => {
+                    // Global Bot (Mentat / main) must skip automatic pre/post-turn Git observation.
+                    let has_open_action = tsnap.pending_actions.iter().any(|a| {
+                        a.thread_id == MAIN_THREAD_ID && a.status == PendingActionStatus::Open
+                    });
+                    if has_open_action {
+                        return Ok(());
+                    }
+                    if world
+                        .server_call(
+                            &target_host,
+                            "bot.update",
+                            json!({ "bot_id": MAIN_BOT_ID, "permission_mode": "strict" }),
+                        )
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    if let Some(acp) = world.acp(&target_host) {
+                        acp.enqueue_turn(SimAcpScriptedTurn {
+                            updates: vec![json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos global reply {tag}") }
+                            })],
+                            permission_request: Some(SimAcpPermissionSpec::default()),
+                            ..SimAcpScriptedTurn::default()
+                        });
+                    } else {
+                        return Ok(());
+                    }
+                    let Ok(send_g) = world.server_call(
+                        &target_host,
+                        "chat.send",
+                        json!({
+                            "thread_id": MAIN_THREAD_ID,
+                            "client_request_key": format!("chaos-obs-g-{tag}"),
+                            "text": format!("Chaos global prompt {tag}"),
+                            "trigger_turn": true,
+                        }),
+                    ) else {
+                        return Ok(());
+                    };
+                    let Some(asst_g) = send_g["assistant_message_id"].as_str().map(str::to_owned)
+                    else {
+                        return Ok(());
+                    };
+                    let Some(perm_g) =
+                        wait_chaos_open_permission(world, &target_host, MAIN_THREAD_ID)
+                    else {
+                        return Ok(());
+                    };
+                    if let Some(exec) = world.exec_runner(&target_host) {
+                        let _ = exec.commit_in_worktree(
+                            &project.directory,
+                            &format!("chaos global unrelated commit {tag}"),
+                        );
+                    }
+                    let _ = world.server_call(
+                        &target_host,
+                        "action.resolve",
+                        json!({
+                            "action_id": perm_g,
+                            "resolution_request_key": format!("chaos-obs-g-allow-{tag}"),
+                            "decision": "approve",
+                            "option_id": "allow_once",
+                            "choice": "approve",
+                        }),
+                    );
+                    let Some(msg_g) =
+                        wait_chaos_msg_completed(world, &target_host, MAIN_THREAD_ID, &asst_g)
+                    else {
+                        return Ok(());
+                    };
+                    let cg = count_worktree_embeds(&msg_g);
+                    ensure!(
+                        cg == 0,
+                        "CHAOS GIT OBSERVE VIOLATION: Global Bot attached worktree RichEmbed despite skip rule! parts={:?}",
+                        msg_g.parts
+                    );
+                    world.hit("chaos.bots.global_observe_skipped");
+                }
             }
         }
     }

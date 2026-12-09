@@ -637,6 +637,9 @@ impl ChaosProfile {
             }
         }
 
+        // Ensure Bots/Chat/ACP/MCP/Worktree observation are exercised across every swarm profile.
+        weights[44] += 6;
+
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {
             weights[10] = 0;

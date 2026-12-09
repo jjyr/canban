@@ -2421,67 +2421,100 @@ impl AppServer {
     }
 
     /// Captures a lightweight, deterministic pre-turn Git snapshot (worktrees, branches, HEAD SHAs,
-    /// and dirty fingerprints) for the scoped project or all registered projects (capped at 16).
+    /// and dirty fingerprints) for a Project Bot's scoped project. Global bots (no `scope_project_id`)
+    /// skip automatic Git observation entirely to avoid scanning unrelated repositories.
     pub(crate) fn capture_turn_git_snapshot(
         &self,
         scope_project_id: Option<&str>,
     ) -> Vec<ProjectGitTurnSnapshot> {
-        let projects: Vec<Project> = {
-            let store = self.store.lock().unwrap();
-            let db = store.db();
-            if let Some(pid) = scope_project_id.map(str::trim).filter(|s| !s.is_empty()) {
-                db.get::<Project>(pid).ok().into_iter().collect()
-            } else {
-                db.list::<Project>()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .take(16)
-                    .collect()
-            }
+        let Some(pid) = scope_project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
         };
+        let project = {
+            let store = self.store.lock().unwrap();
+            store.db().get::<Project>(pid).ok()
+        };
+        let Some(project) = project else {
+            return Vec::new();
+        };
+        let dir = project.directory.trim();
+        if dir.is_empty() || !Path::new(dir).exists() {
+            return Vec::new();
+        }
         let ops = self.ops();
-        let mut out = Vec::new();
-        for project in projects {
-            let dir = project.directory.trim();
-            if dir.is_empty() || !Path::new(dir).exists() {
-                continue;
-            }
-            let git_wts = ops.list_git_worktrees(Path::new(dir));
-            if git_wts.is_empty() {
-                continue;
-            }
-            let mut entries = Vec::with_capacity(git_wts.len());
-            for gw in git_wts {
-                let wt_path = Path::new(&gw.path);
-                let head = run_git_with_runner(self, wt_path, &["rev-parse", "HEAD"])
-                    .ok()
-                    .filter(|o| o.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                    .unwrap_or_default();
-                let dirty_fp = run_git_with_runner(
-                    self,
-                    wt_path,
-                    &["status", "--porcelain", "--untracked-files=all"],
-                )
+        let git_wts = ops.list_git_worktrees(Path::new(dir));
+        if git_wts.is_empty() {
+            return Vec::new();
+        }
+        let mut entries = Vec::with_capacity(git_wts.len());
+        for gw in git_wts {
+            let wt_path = Path::new(&gw.path);
+            let dirty_fp = run_git_with_runner(self, wt_path, &["status", "--porcelain"])
                 .ok()
                 .filter(|o| o.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
                 .unwrap_or_default();
-                entries.push(WorktreeGitFingerprint {
-                    path: gw.path,
-                    branch: gw.branch,
-                    head,
-                    dirty_fingerprint: dirty_fp,
-                });
-            }
-            out.push(ProjectGitTurnSnapshot { project, entries });
+            entries.push(WorktreeGitFingerprint {
+                path: gw.path,
+                branch: gw.branch,
+                head: gw.head.unwrap_or_default(),
+                dirty_fingerprint: dirty_fp,
+            });
         }
-        out
+        vec![ProjectGitTurnSnapshot { project, entries }]
     }
 
-    /// Compares post-turn Git state against `before` and automatically attaches/updates
-    /// `RichEmbed(kind: "worktree")` on `msg_id` for any worktree or branch created, switched,
-    /// committed, or modified during the ACP turn.
+    /// Returns the `(project_id, worktree_path, branch)` of the most recent `worktree` `RichEmbed`
+    /// already present in `thread_id` (excluding `exclude_msg_id`), if any.
+    fn latest_thread_worktree_embed_key(
+        &self,
+        thread_id: &str,
+        exclude_msg_id: &str,
+    ) -> Option<(String, String, String)> {
+        let messages = {
+            let store = self.store.lock().unwrap();
+            store
+                .db()
+                .list_chat_messages_page(thread_id, None, None, 40)
+                .unwrap_or_default()
+        };
+        for msg in messages.iter().rev() {
+            if msg.id == exclude_msg_id {
+                continue;
+            }
+            for part in msg.parts.iter().rev() {
+                if let ChatContentPart::RichEmbed(embed) = part
+                    && embed.kind == "worktree"
+                {
+                    let pid = embed
+                        .payload
+                        .get("project_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let wpath = embed
+                        .payload
+                        .get("worktree_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let br = embed
+                        .payload
+                        .get("branch")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    return Some((pid, wpath, br));
+                }
+            }
+        }
+        None
+    }
+
+    /// Compares post-turn Git state against `before` for a Project Bot and attaches
+    /// `RichEmbed(kind: "worktree")` on `msg_id` for milestone changes (new worktree, branch switch,
+    /// new commit, or first observation of that worktree/branch in the thread). Iterative dirty-only
+    /// edits on the already-active worktree/branch skip duplicate cards and emit a workspace refresh.
     pub(crate) fn attach_observed_git_changes_to_message(
         &self,
         thread_id: &str,
@@ -2492,6 +2525,7 @@ impl AppServer {
             return;
         }
         let ops = self.ops();
+        let latest_embed_key = self.latest_thread_worktree_embed_key(thread_id, msg_id);
         for snap in before {
             let project = &snap.project;
             let dir = project.directory.trim();
@@ -2513,34 +2547,28 @@ impl AppServer {
                 .filter(|w| w.project_id == project.id)
                 .collect();
 
+            let mut refreshed_workspace = false;
             for gw in after_wts {
                 let wt_path = Path::new(&gw.path);
-                let head = run_git_with_runner(self, wt_path, &["rev-parse", "HEAD"])
+                let head = gw.head.unwrap_or_default();
+                let dirty_fp = run_git_with_runner(self, wt_path, &["status", "--porcelain"])
                     .ok()
                     .filter(|o| o.success())
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
                     .unwrap_or_default();
-                let dirty_fp = run_git_with_runner(
-                    self,
-                    wt_path,
-                    &["status", "--porcelain", "--untracked-files=all"],
-                )
-                .ok()
-                .filter(|o| o.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                .unwrap_or_default();
 
                 let prev = snap
                     .entries
                     .iter()
                     .find(|e| paths_match(&ops, &e.path, &gw.path));
-                let changed = match prev {
-                    None => true,
-                    Some(p) => {
-                        p.branch != gw.branch || p.head != head || p.dirty_fingerprint != dirty_fp
-                    }
+                let (is_milestone, dirty_changed) = match prev {
+                    None => (true, false),
+                    Some(p) => (
+                        p.branch != gw.branch || p.head != head,
+                        p.dirty_fingerprint != dirty_fp,
+                    ),
                 };
-                if !changed {
+                if !is_milestone && !dirty_changed {
                     continue;
                 }
 
@@ -2552,6 +2580,17 @@ impl AppServer {
                     .clone()
                     .or_else(|| managed_rec.map(|m| m.branch.clone()))
                     .unwrap_or_else(|| "HEAD".to_owned());
+
+                let same_as_latest = latest_embed_key.as_ref().is_some_and(|(pid, wpath, br)| {
+                    pid == &project.id
+                        && br == &resolved_branch
+                        && paths_match(&ops, wpath, &gw.path)
+                });
+                if !is_milestone && same_as_latest {
+                    refreshed_workspace = true;
+                    continue;
+                }
+
                 let base_ref = managed_rec
                     .map(|m| m.base_branch.as_str())
                     .filter(|s| !s.is_empty())
@@ -2592,6 +2631,9 @@ impl AppServer {
                     open_pr.as_ref(),
                 );
                 self.attach_rich_embed_to_message(thread_id, msg_id, embed);
+            }
+            if refreshed_workspace {
+                self.emit("workspaces", Some(project.id.clone()));
             }
         }
     }

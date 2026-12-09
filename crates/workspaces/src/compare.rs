@@ -202,18 +202,21 @@ pub struct PrTrackingTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitWorktree {
     pub path: String,
+    pub head: Option<String>,
     pub branch: Option<String>,
 }
 
 pub(crate) fn parse_worktree_list_porcelain_z(raw: &str) -> Vec<GitWorktree> {
     let mut out = Vec::new();
     let mut path: Option<String> = None;
+    let mut head: Option<String> = None;
     let mut branch: Option<String> = None;
     let mut bare = false;
     let mut prunable = false;
 
     let flush = |out: &mut Vec<GitWorktree>,
                  path: &mut Option<String>,
+                 head: &mut Option<String>,
                  branch: &mut Option<String>,
                  bare: &mut bool,
                  prunable: &mut bool| {
@@ -224,9 +227,11 @@ pub(crate) fn parse_worktree_list_porcelain_z(raw: &str) -> Vec<GitWorktree> {
         {
             out.push(GitWorktree {
                 path: p,
+                head: head.take(),
                 branch: branch.take(),
             });
         } else {
+            *head = None;
             *branch = None;
         }
         *bare = false;
@@ -235,11 +240,23 @@ pub(crate) fn parse_worktree_list_porcelain_z(raw: &str) -> Vec<GitWorktree> {
 
     for field in raw.split('\0') {
         if field.is_empty() {
-            flush(&mut out, &mut path, &mut branch, &mut bare, &mut prunable);
+            flush(
+                &mut out,
+                &mut path,
+                &mut head,
+                &mut branch,
+                &mut bare,
+                &mut prunable,
+            );
             continue;
         }
         if let Some(p) = field.strip_prefix("worktree ") {
             path = Some(p.to_owned());
+        } else if let Some(h) = field.strip_prefix("HEAD ") {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() {
+                head = Some(trimmed.to_owned());
+            }
         } else if let Some(b) = field.strip_prefix("branch ") {
             branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_owned());
         } else if field == "bare" {
@@ -248,7 +265,14 @@ pub(crate) fn parse_worktree_list_porcelain_z(raw: &str) -> Vec<GitWorktree> {
             prunable = true;
         }
     }
-    flush(&mut out, &mut path, &mut branch, &mut bare, &mut prunable);
+    flush(
+        &mut out,
+        &mut path,
+        &mut head,
+        &mut branch,
+        &mut bare,
+        &mut prunable,
+    );
     out
 }
 
@@ -2027,14 +2051,17 @@ mod tests {
             vec![
                 GitWorktree {
                     path: "/repo".into(),
+                    head: Some("1111111".into()),
                     branch: Some("main".into()),
                 },
                 GitWorktree {
                     path: "/repo/.worktrees/fix-overpay".into(),
+                    head: Some("2222222".into()),
                     branch: Some("fix/overpay".into()),
                 },
                 GitWorktree {
                     path: "/repo/.worktrees/detached".into(),
+                    head: Some("3333333".into()),
                     branch: None,
                 },
             ]
