@@ -4717,7 +4717,7 @@ pub fn project_agents_screen(ui: Ui) -> impl IntoElement {
                             .items_center()
                             .pt_1()
                             .child(compact_action(
-                                "Global Agents & Identities…",
+                                "ACP Runtimes…",
                                 Variant::Quiet,
                                 move |_| ui.open_settings_section("agents"),
                             ))

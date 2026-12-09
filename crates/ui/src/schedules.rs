@@ -1718,6 +1718,8 @@ pub fn render(ui: Ui) -> AnyElement {
     });
 
     let selected_dirty = computed(move || selected_item.get().is_some_and(|i| i.dirty));
+    let has_bot_schedules =
+        computed(move || ui.snapshot.with(|snap| !snap.bot_schedules.is_empty()));
 
     view()
         .flex_1()
@@ -1767,8 +1769,17 @@ pub fn render(ui: Ui) -> AnyElement {
             },
         ))
         .child(when(
-            move || filtered_items.with(Vec::is_empty),
+            move || filtered_items.with(Vec::is_empty) && !has_bot_schedules.get(),
             move || empty_state(ui),
+        ))
+        .child(when(
+            move || filtered_items.with(Vec::is_empty) && has_bot_schedules.get(),
+            move || {
+                scroll()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(bot_schedules_section(ui))
+            },
         ))
         .child(when(
             move || !filtered_items.with(Vec::is_empty),
@@ -1937,100 +1948,299 @@ fn master_list(ui: Ui, items: Memo<Vec<ScheduleItem>>) -> impl IntoElement {
                     new_scheduled_workflow(ui)
                 })),
         )
-        .child(scroll().flex_1().min_h(px(0.)).child(view().child(each(
-            move || items.get(),
-            |item| {
-                format!(
-                    "{}:{}:{}:{}",
-                    item.key,
-                    item.effective_enabled,
-                    item.active_blocked,
-                    item.latest_run.as_ref().map_or("", |r| r.state.as_str())
-                )
-            },
-            move |item_sig, _| {
-                let key = item_sig.with_untracked(|i| i.key.clone());
-                let sid = item_sig.with_untracked(|i| i.schedule_id.clone());
-                let lkey = item_sig.with_untracked(|i| i.legacy_key.clone());
-                let select_key = key.clone();
-                let card_key = key.clone();
-                let card_sid = sid.clone();
-                let card_lkey = lkey;
-                let is_selected = computed(move || {
-                    let cur = s.selected.get();
-                    cur == card_key || cur == card_sid || cur == card_lkey
-                });
+        .child(
+            scroll().flex_1().min_h(px(0.)).child(
+                view()
+                    .child(each(
+                        move || items.get(),
+                        |item| {
+                            format!(
+                                "{}:{}:{}:{}",
+                                item.key,
+                                item.effective_enabled,
+                                item.active_blocked,
+                                item.latest_run.as_ref().map_or("", |r| r.state.as_str())
+                            )
+                        },
+                        move |item_sig, _| {
+                            let key = item_sig.with_untracked(|i| i.key.clone());
+                            let sid = item_sig.with_untracked(|i| i.schedule_id.clone());
+                            let lkey = item_sig.with_untracked(|i| i.legacy_key.clone());
+                            let select_key = key.clone();
+                            let card_key = key.clone();
+                            let card_sid = sid.clone();
+                            let card_lkey = lkey;
+                            let is_selected = computed(move || {
+                                let cur = s.selected.get();
+                                cur == card_key || cur == card_sid || cur == card_lkey
+                            });
 
-                let dot_color = computed(move || {
-                    let enabled = item_sig.with(|i| i.effective_enabled);
-                    let blocked = item_sig.with(|i| i.active_blocked);
-                    let latest_failed = item_sig
-                        .with(|i| i.latest_run.as_ref().is_some_and(|r| r.state == "failed"));
-                    let latest_unknown = item_sig
-                        .with(|i| i.latest_run.as_ref().is_some_and(|r| r.state == "unknown"));
-                    let active_run = ui.snapshot.with(|snap| {
-                        let s_id = item_sig.with(|i| i.schedule_id.clone());
-                        snap.scheduled_runs
-                            .iter()
-                            .any(|r| r.schedule_id == s_id && r.active())
+                            let dot_color = computed(move || {
+                                let enabled = item_sig.with(|i| i.effective_enabled);
+                                let blocked = item_sig.with(|i| i.active_blocked);
+                                let latest_failed = item_sig.with(|i| {
+                                    i.latest_run.as_ref().is_some_and(|r| r.state == "failed")
+                                });
+                                let latest_unknown = item_sig.with(|i| {
+                                    i.latest_run.as_ref().is_some_and(|r| r.state == "unknown")
+                                });
+                                let active_run = ui.snapshot.with(|snap| {
+                                    let s_id = item_sig.with(|i| i.schedule_id.clone());
+                                    snap.scheduled_runs
+                                        .iter()
+                                        .any(|r| r.schedule_id == s_id && r.active())
+                                });
+                                if blocked || latest_unknown {
+                                    ATTENTION
+                                } else if active_run {
+                                    ACCENT
+                                } else if latest_failed {
+                                    DANGER
+                                } else if enabled {
+                                    SUCCESS
+                                } else {
+                                    MUTED
+                                }
+                            });
+
+                            press_target()
+                                .w_full()
+                                .flex_row()
+                                .items_stretch()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .bg(move || if is_selected.get() { SELECTED } else { CLEAR })
+                                .hover(|st| st.bg(CARD_HOVER))
+                                .selected(move || is_selected.get())
+                                .accessibility_label(move || {
+                                    item_sig.with(|it| {
+                                        Some(
+                                            format!(
+                                                "{} · {} · {} · {}",
+                                                it.scope_name,
+                                                it.workflow_name,
+                                                it.cron_str(),
+                                                if it.effective_enabled {
+                                                    "Enabled"
+                                                } else {
+                                                    "Paused"
+                                                }
+                                            )
+                                            .into(),
+                                        )
+                                    })
+                                })
+                                .on_press(move || {
+                                    s.confirm_delete.set(None);
+                                    s.selected.set(select_key.clone());
+                                })
+                                .child(
+                                    view()
+                                        .w(px(3.))
+                                        .flex_shrink_0()
+                                        .bg(move || if is_selected.get() { ACCENT } else { CLEAR }),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .px_3p5()
+                                        .py_2p5()
+                                        .gap_1()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w(px(0.))
+                                                .child(
+                                                    view()
+                                                        .w(px(7.))
+                                                        .h(px(7.))
+                                                        .rounded_full()
+                                                        .flex_shrink_0()
+                                                        .bg(move || dot_color.get()),
+                                                )
+                                                .child(
+                                                    label(move || {
+                                                        item_sig.with(|i| {
+                                                            let suffix =
+                                                                if i.dirty { " •" } else { "" };
+                                                            if i.rule_id == "schedule" {
+                                                                format!(
+                                                                    "{}{suffix}",
+                                                                    i.workflow_name
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{} / {}{suffix}",
+                                                                    i.workflow_name, i.rule_id
+                                                                )
+                                                            }
+                                                        })
+                                                    })
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate()
+                                                    .flex_1()
+                                                    .min_w(px(0.)),
+                                                )
+                                                .child(
+                                                    muted(move || {
+                                                        let has_remote = ui
+                                                            .snapshot
+                                                            .with(|snap| snap.has_remote_hosts());
+                                                        item_sig.with(|i| {
+                                                            if i.is_global() && !has_remote {
+                                                                "Global".to_owned()
+                                                            } else {
+                                                                i.scope_name.clone()
+                                                            }
+                                                        })
+                                                    })
+                                                    .text_size(px(11.))
+                                                    .flex_shrink_0(),
+                                                ),
+                                        )
+                                        .child(
+                                            muted(move || {
+                                                item_sig.with(|i| {
+                                                    let cron = i.cron_str();
+                                                    let expr =
+                                                        if cron.is_empty() { "—" } else { cron };
+                                                    if let Some(next_ms) = i.next_run_at {
+                                                        let next_str = format_run_ts(
+                                                            next_ms,
+                                                            i.rule.timezone.as_deref(),
+                                                        );
+                                                        format!("{expr} · Next {next_str}")
+                                                    } else if !i.effective_enabled {
+                                                        format!("{expr} · Paused")
+                                                    } else {
+                                                        expr.to_owned()
+                                                    }
+                                                })
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.))
+                                            .truncate(),
+                                        ),
+                                )
+                        },
+                    ))
+                    .child(bot_schedules_section(ui)),
+            ),
+        )
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BotScheduleRow {
+    id: String,
+    thread_id: String,
+    bot_name: String,
+    name: String,
+    cron: String,
+    enabled: bool,
+}
+
+fn bot_schedules_section(ui: Ui) -> impl IntoElement {
+    let rows = computed(move || {
+        ui.snapshot.with(|snap| {
+            let mut list: Vec<BotScheduleRow> = snap
+                .bot_schedules
+                .iter()
+                .map(|sc| {
+                    let bare = crate::chats::state::strip_host_prefix(&sc.bot_id);
+                    let bot = snap.bots.iter().find(|b| {
+                        b.id == sc.bot_id || crate::chats::state::strip_host_prefix(&b.id) == bare
                     });
-                    if blocked || latest_unknown {
-                        ATTENTION
-                    } else if active_run {
-                        ACCENT
-                    } else if latest_failed {
-                        DANGER
-                    } else if enabled {
-                        SUCCESS
+                    let bot_name = bot
+                        .map(crate::chats::state::bot_display_name)
+                        .unwrap_or_else(|| bare.to_owned());
+                    let thread_id = snap
+                        .chat_threads
+                        .iter()
+                        .find(|t| {
+                            t.bot_id.as_deref() == Some(sc.bot_id.as_str())
+                                || bot.is_some_and(|b| t.bot_id.as_deref() == Some(b.id.as_str()))
+                        })
+                        .map(|t| t.id.clone())
+                        .unwrap_or_else(|| canban_types::bot_thread_id(&sc.bot_id));
+                    let name = if sc.name.trim().is_empty() {
+                        "Schedule".to_owned()
                     } else {
-                        MUTED
+                        sc.name.clone()
+                    };
+                    BotScheduleRow {
+                        id: sc.id.clone(),
+                        thread_id,
+                        bot_name,
+                        name,
+                        cron: sc.cron.clone(),
+                        enabled: sc.enabled,
                     }
-                });
+                })
+                .collect();
+            list.sort_by(|a, b| {
+                b.enabled
+                    .cmp(&a.enabled)
+                    .then_with(|| a.bot_name.cmp(&b.bot_name))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            list
+        })
+    });
 
-                press_target()
+    dynamic(move || {
+        let list = rows.get();
+        if list.is_empty() {
+            return view().into_element();
+        }
+        let mut col = view().w_full().flex_col().child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_4()
+                .py_2p5()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(
+                    label(format!("Bot Schedules · {}", list.len()))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
+        );
+        for row in list {
+            let tid = row.thread_id.clone();
+            let sid = row.id.clone();
+            let next_enabled = !row.enabled;
+            col = col.child(
+                view()
                     .w_full()
                     .flex_row()
-                    .items_stretch()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pr_2()
                     .border_b_1()
                     .border_color(BORDER)
-                    .bg(move || if is_selected.get() { SELECTED } else { CLEAR })
-                    .hover(|st| st.bg(CARD_HOVER))
-                    .selected(move || is_selected.get())
-                    .accessibility_label(move || {
-                        item_sig.with(|it| {
-                            Some(
-                                format!(
-                                    "{} · {} · {} · {}",
-                                    it.scope_name,
-                                    it.workflow_name,
-                                    it.cron_str(),
-                                    if it.effective_enabled {
-                                        "Enabled"
-                                    } else {
-                                        "Paused"
-                                    }
-                                )
-                                .into(),
-                            )
-                        })
-                    })
-                    .on_press(move || {
-                        s.confirm_delete.set(None);
-                        s.selected.set(select_key.clone());
-                    })
                     .child(
-                        view()
-                            .w(px(3.))
-                            .flex_shrink_0()
-                            .bg(move || if is_selected.get() { ACCENT } else { CLEAR }),
-                    )
-                    .child(
-                        view()
+                        press_target()
                             .flex_1()
                             .min_w(px(0.))
-                            .px_3p5()
+                            .px_4()
                             .py_2p5()
+                            .hover(|s| s.bg(INSET))
                             .gap_1()
+                            .on_press(move || {
+                                crate::chats::state::open_thread(ui, tid.clone());
+                                crate::chats::state::open_drawer(
+                                    ui,
+                                    crate::chats::state::DrawerTab::Settings,
+                                );
+                            })
                             .child(
                                 view()
                                     .flex_row()
@@ -2043,67 +2253,36 @@ fn master_list(ui: Ui, items: Memo<Vec<ScheduleItem>>) -> impl IntoElement {
                                             .h(px(7.))
                                             .rounded_full()
                                             .flex_shrink_0()
-                                            .bg(move || dot_color.get()),
+                                            .bg(if row.enabled { SUCCESS } else { MUTED }),
                                     )
                                     .child(
-                                        label(move || {
-                                            item_sig.with(|i| {
-                                                let suffix = if i.dirty { " •" } else { "" };
-                                                if i.rule_id == "schedule" {
-                                                    format!("{}{suffix}", i.workflow_name)
-                                                } else {
-                                                    format!(
-                                                        "{} / {}{suffix}",
-                                                        i.workflow_name, i.rule_id
-                                                    )
-                                                }
-                                            })
-                                        })
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .truncate()
-                                        .flex_1()
-                                        .min_w(px(0.)),
+                                        label(row.name)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .flex_1()
+                                            .min_w(px(0.)),
                                     )
-                                    .child(
-                                        muted(move || {
-                                            let has_remote =
-                                                ui.snapshot.with(|snap| snap.has_remote_hosts());
-                                            item_sig.with(|i| {
-                                                if i.is_global() && !has_remote {
-                                                    "Global".to_owned()
-                                                } else {
-                                                    i.scope_name.clone()
-                                                }
-                                            })
-                                        })
-                                        .text_size(px(11.))
-                                        .flex_shrink_0(),
-                                    ),
+                                    .child(muted(row.bot_name).text_size(px(11.)).flex_shrink_0()),
                             )
                             .child(
-                                muted(move || {
-                                    item_sig.with(|i| {
-                                        let cron = i.cron_str();
-                                        let expr = if cron.is_empty() { "—" } else { cron };
-                                        if let Some(next_ms) = i.next_run_at {
-                                            let next_str =
-                                                format_run_ts(next_ms, i.rule.timezone.as_deref());
-                                            format!("{expr} · Next {next_str}")
-                                        } else if !i.effective_enabled {
-                                            format!("{expr} · Paused")
-                                        } else {
-                                            expr.to_owned()
-                                        }
-                                    })
-                                })
-                                .font_family(MONO_FONT)
-                                .text_size(px(11.))
-                                .truncate(),
+                                muted(row.cron)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .truncate(),
                             ),
                     )
-            },
-        ))))
+                    .child(compact_action(
+                        if row.enabled { "On" } else { "Off" },
+                        Variant::Quiet,
+                        move |_| {
+                            crate::chats::state::toggle_bot_schedule(ui, sid.clone(), next_enabled);
+                        },
+                    )),
+            );
+        }
+        col.into_element()
+    })
 }
 
 #[derive(Clone, PartialEq)]

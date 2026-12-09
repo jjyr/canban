@@ -219,7 +219,7 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
                 .snapshot
                 .with(|s| crate::chats::state::thread_scope_project_id(s, &tid));
             if scoped.is_some() && ui.files.workbench_project.get_untracked().is_some() {
-                ui.files.workbench_project.set(None);
+                let _ = ui.files.workbench_project.try_set(None);
             }
         }
     });
@@ -291,8 +291,11 @@ pub(super) fn resolved_project_id_untracked(ui: Ui) -> Option<String> {
         let scoped = ui
             .snapshot
             .with_untracked(|s| crate::chats::state::thread_scope_project_id(s, &tid));
-        if scoped.is_some() {
-            return scoped;
+        if let Some(pid) = scoped {
+            return ui
+                .snapshot
+                .with_untracked(|s| s.projects.iter().any(|p| p.id == pid))
+                .then_some(pid);
         }
         return ui.files.workbench_project.get_untracked().filter(|pid| {
             ui.snapshot
@@ -320,11 +323,19 @@ fn resolve_workbench_project(ui: Ui) -> WorkbenchProjectContext {
             .snapshot
             .with(|s| crate::chats::state::thread_scope_project_id(s, &tid));
         if let Some(pid) = scoped {
-            let project_name = ui.snapshot.with(|s| s.project_display_name(&pid));
-            return WorkbenchProjectContext::Locked {
-                project_id: pid,
-                project_name,
-            };
+            let found = ui.snapshot.with(|s| {
+                s.projects
+                    .iter()
+                    .any(|p| p.id == pid)
+                    .then(|| s.project_display_name(&pid))
+            });
+            if let Some(project_name) = found {
+                return WorkbenchProjectContext::Locked {
+                    project_id: pid,
+                    project_name,
+                };
+            }
+            return WorkbenchProjectContext::Unselected;
         }
         if let Some(pid) = ui.files.workbench_project.get() {
             let found = ui.snapshot.with(|s| {
@@ -414,7 +425,7 @@ fn workbench_project_picker(ui: Ui) -> impl IntoElement {
                         .items_center()
                         .gap_1p5()
                         .on_press(move || {
-                            ui.files.workbench_project.set(Some(pid_press.clone()));
+                            let _ = ui.files.workbench_project.try_set(Some(pid_press.clone()));
                         })
                         .child(
                             icon_tinted(Icon::Folder, MUTED)
@@ -526,7 +537,7 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                                     .flex_shrink_0()
                                     .children(is_override.then(|| {
                                         compact_action("Change", Variant::Quiet, move |_| {
-                                            ui.files.workbench_project.set(None);
+                                            let _ = ui.files.workbench_project.try_set(None);
                                         })
                                     }))
                                     .child(compact_action(
@@ -599,6 +610,35 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
 
 fn workbench_diff(ui: Ui) -> impl IntoElement {
     let ctx = computed(move || resolve_workbench_project(ui));
+    let diff_project = signal(String::new());
+    let diff_card = signal(String::new());
+    let diff_ui = Ui {
+        project: diff_project,
+        card: diff_card,
+        review_state: crate::review::State::new(),
+        ..ui
+    };
+
+    effect(move || {
+        let pane = ui.focused_pane();
+        let page = pane.page.get();
+        let next_card = if page == "card" {
+            pane.card.get()
+        } else {
+            String::new()
+        };
+        let next_pid = match ctx.get() {
+            WorkbenchProjectContext::Locked { project_id, .. }
+            | WorkbenchProjectContext::Selected { project_id, .. } => project_id,
+            WorkbenchProjectContext::Unselected => String::new(),
+        };
+        if diff_project.get_untracked() != next_pid || diff_card.get_untracked() != next_card {
+            batch(move || {
+                let _ = diff_project.try_set(next_pid);
+                let _ = diff_card.try_set(next_card);
+            });
+        }
+    });
 
     view()
         .flex_1()
@@ -621,9 +661,6 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                     } => (project_id, project_name),
                     WorkbenchProjectContext::Unselected => unreachable!(),
                 };
-                if ui.project.get_untracked() != pid {
-                    ui.project.set(pid.clone());
-                }
                 let pid_open = pid.clone();
                 view()
                     .flex_1()
@@ -655,7 +692,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                                     .flex_shrink_0()
                                     .children(is_override.then(|| {
                                         compact_action("Change", Variant::Quiet, move |_| {
-                                            ui.files.workbench_project.set(None);
+                                            let _ = ui.files.workbench_project.try_set(None);
                                         })
                                     }))
                                     .child(compact_action("Open Git", Variant::Quiet, move |_| {
@@ -665,7 +702,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                                     })),
                             ),
                     )
-                    .child(crate::review::screen(ui))
+                    .child(crate::review::screen(diff_ui))
                     .into_element()
             }
         }))
@@ -684,11 +721,23 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
             c @ (WorkbenchProjectContext::Locked { .. }
             | WorkbenchProjectContext::Selected { .. }) => {
                 let is_override = c.is_selected_override();
-                let project_name = match c {
-                    WorkbenchProjectContext::Locked { project_name, .. }
-                    | WorkbenchProjectContext::Selected { project_name, .. } => project_name,
+                let (pid, project_name) = match c {
+                    WorkbenchProjectContext::Locked {
+                        project_id,
+                        project_name,
+                    }
+                    | WorkbenchProjectContext::Selected {
+                        project_id,
+                        project_name,
+                    } => (project_id, project_name),
                     WorkbenchProjectContext::Unselected => unreachable!(),
                 };
+                let project_filter = ui.snapshot.with_untracked(|s| {
+                    s.projects
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| (s.project_host(&p.id).to_owned(), p.directory.clone()))
+                });
                 view()
                     .flex_1()
                     .min_w(px(0.))
@@ -713,7 +762,7 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
                             )
                             .children(is_override.then(|| {
                                 compact_action("Change", Variant::Quiet, move |_| {
-                                    ui.files.workbench_project.set(None);
+                                    let _ = ui.files.workbench_project.try_set(None);
                                 })
                             })),
                     )
@@ -725,9 +774,9 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
                             .items_center()
                             .border_b_1()
                             .border_color(BORDER)
-                            .child(chrome(ui)),
+                            .child(chrome_scoped(ui, project_filter.clone())),
                     )
-                    .child(screen(ui))
+                    .child(screen_scoped(ui, project_filter))
                     .into_element()
             }
         }))

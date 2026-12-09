@@ -265,20 +265,23 @@ fn terminal_scope(ui: Ui, id: &str, use_cwd: bool) -> Option<Scope> {
 }
 
 fn default_scope(ui: Ui) -> Scope {
-    match ui.page.get_untracked().as_str() {
+    let pane = ui.focused_pane();
+    match pane.page.get_untracked().as_str() {
         "terminals" | "terminal" => {
-            if let Some(scope) = terminal_scope(ui, &ui.terminal_selection.get_untracked(), false) {
+            if let Some(scope) =
+                terminal_scope(pane, &pane.terminal_selection.get_untracked(), false)
+            {
                 return scope;
             }
         }
         "card" => {
-            if let Some(scope) = terminal_scope(ui, &ui.card_tab.get_untracked(), false) {
+            if let Some(scope) = terminal_scope(pane, &pane.card_tab.get_untracked(), false) {
                 return scope;
             }
-            if let Some(card) = ui.current_card()
+            if let Some(card) = pane.current_card()
                 && let Some(workspace) = card.workspace.as_ref()
             {
-                let host = ui
+                let host = pane
                     .snapshot
                     .with_untracked(|s| s.card_host(&card.id).to_owned());
                 return make_scope(
@@ -289,9 +292,9 @@ fn default_scope(ui: Ui) -> Scope {
             }
         }
         "review" => {
-            let directory = ui.review_state.checkout_cwd.get_untracked();
+            let directory = pane.review_state.checkout_cwd.get_untracked();
             if !directory.is_empty() {
-                return make_scope(ui.active_project_host(), directory.clone(), directory);
+                return make_scope(pane.active_project_host(), directory.clone(), directory);
             }
         }
         "chats" => {
@@ -314,13 +317,13 @@ fn default_scope(ui: Ui) -> Scope {
         }
         _ => {}
     }
-    ui.current_project().map_or_else(
+    pane.current_project().map_or_else(
         || {
             let host =
                 crate::backend::resolve_target_host("workspace.file.search", &json!({}), None);
             make_scope(host, String::new(), String::new())
         },
-        |project| make_scope(ui.active_project_host(), project.directory, project.name),
+        |project| make_scope(pane.active_project_host(), project.directory, project.name),
     )
 }
 
@@ -853,7 +856,26 @@ fn filename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
+fn path_in_directory(path: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
+    let dir = dir.trim_end_matches(['/', '\\']);
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+}
+
+fn doc_matches_project(key: &Key, doc: &Document, host: &str, directory: &str) -> bool {
+    if key.host != host {
+        return false;
+    }
+    path_in_directory(&doc.scope.directory, directory)
+        || key.path().is_some_and(|p| path_in_directory(p, directory))
+}
+
+pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<(String, String)>) -> impl IntoElement {
     view()
         .h_full()
         .min_w(px(0.))
@@ -867,7 +889,20 @@ pub(crate) fn chrome(ui: Ui) -> impl IntoElement {
                 .flex_1()
                 .min_w(px(0.))
                 .child(view().flex_row().h_full().child(dynamic(move || {
-                    let keys = ui.files.tabs.get();
+                    let all_keys = ui.files.tabs.get();
+                    let keys: Vec<Key> = if let Some((ref host, ref dir)) = project_filter {
+                        ui.files.docs.with(|docs| {
+                            all_keys
+                                .into_iter()
+                                .filter(|k| {
+                                    docs.get(k)
+                                        .is_some_and(|doc| doc_matches_project(k, doc, host, dir))
+                                })
+                                .collect()
+                        })
+                    } else {
+                        all_keys
+                    };
                     let selected = ui.files.selected.get();
                     view().flex_row().h_full().children(keys.iter().map(|key| {
                         let name = key.display_name();
@@ -1589,12 +1624,34 @@ pub fn active_editor(ui: Ui) -> Option<std::rc::Rc<EditorApi>> {
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
+    screen_scoped(ui, None)
+}
+
+pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<(String, String)>) -> impl IntoElement {
     let active = computed(move || {
-        ui.files.selected.get().and_then(|key| {
-            ui.files
-                .docs
-                .with(|docs| docs.get(&key).cloned())
-                .map(|doc| (key, doc))
+        let selected = ui.files.selected.get();
+        let tabs = ui.files.tabs.get();
+        ui.files.docs.with(|docs| {
+            let matches = |key: &Key, doc: &Document| match project_filter.as_ref() {
+                Some((host, dir)) => doc_matches_project(key, doc, host, dir),
+                None => true,
+            };
+            if let Some(key) = selected
+                && let Some(doc) = docs.get(&key)
+                && matches(&key, doc)
+            {
+                return Some((key, doc.clone()));
+            }
+            if project_filter.is_some() {
+                for key in tabs {
+                    if let Some(doc) = docs.get(&key)
+                        && matches(&key, doc)
+                    {
+                        return Some((key, doc.clone()));
+                    }
+                }
+            }
+            None
         })
     });
     view()

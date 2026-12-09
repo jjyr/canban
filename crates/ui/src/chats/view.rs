@@ -3112,7 +3112,7 @@ fn composer(ui: Ui) -> impl IntoElement {
         let tid = ui.chats.selected_thread.get();
         ui.snapshot
             .with(|s| state::thread_scope_project_id(s, &tid))
-            .unwrap_or_else(|| ui.project.get())
+            .unwrap_or_default()
     });
 
     let (source, reference_error) = crate::references::attach(

@@ -314,6 +314,29 @@ fn local_candidates_with_format(
     format: ReferenceFormat,
 ) -> Vec<EditorCompletionItem> {
     if trigger == '@' {
+        let mut bots: Vec<&canban_types::Bot> =
+            snapshot.bots.iter().filter(|b| b.enabled).collect();
+        if !bots.is_empty() {
+            bots.sort_by(|a, b| {
+                crate::chats::state::is_main_bot(b)
+                    .cmp(&crate::chats::state::is_main_bot(a))
+                    .then_with(|| a.slug.cmp(&b.slug))
+            });
+            return bots
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let display = crate::chats::state::bot_display_name(b);
+                    let agent = b.acp_agent.trim();
+                    let detail = if agent.is_empty() {
+                        display
+                    } else {
+                        format!("{display} · {agent}")
+                    };
+                    item(b.slug.clone(), detail, format!("@{} ", b.slug), range, i)
+                })
+                .collect();
+        }
         let project = snapshot.projects.iter().find(|p| p.id == target);
         return profiles
             .iter()
