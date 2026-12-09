@@ -823,6 +823,47 @@ impl Db<'_> {
         Ok(changed)
     }
 
+    /// Reconciles any in-flight delegated `ChatContentPart::Subagent` parts (`id` starting with
+    /// `"delegate-"` and `status == "delegated"`) left unfinished across a daemon crash/restart.
+    pub fn mark_inflight_delegations_interrupted(&self, now_ms: u64) -> Result<usize> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLS} FROM chat_messages \
+             WHERE parts_json LIKE '%\"subagent\"%' AND parts_json LIKE '%\"delegated\"%'"
+        ))?;
+        let rows = stmt.query_map([], message_from_row)?;
+        let msgs: Vec<ChatMessage> = rows.collect::<std::result::Result<_, _>>()?;
+        let mut updated_count = 0usize;
+        for mut msg in msgs {
+            let mut touched = false;
+            for part in &mut msg.parts {
+                if let ChatContentPart::Subagent {
+                    id,
+                    status,
+                    error,
+                    finished_at,
+                    ..
+                } = part
+                    && id.starts_with("delegate-")
+                    && status == "delegated"
+                    && finished_at.is_none()
+                {
+                    *status = "interrupted".to_owned();
+                    if error.is_none() {
+                        *error = Some("Interrupted by daemon restart".to_owned());
+                    }
+                    *finished_at = Some(now_ms);
+                    touched = true;
+                }
+            }
+            if touched {
+                msg.updated_at = now_ms;
+                self.update_chat_message(&msg)?;
+                updated_count += 1;
+            }
+        }
+        Ok(updated_count)
+    }
+
     // --- Chat Read Cursors ---
 
     pub fn get_chat_read(&self, thread_id: &str) -> Result<Option<ChatReadCursor>> {

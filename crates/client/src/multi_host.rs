@@ -2564,6 +2564,7 @@ impl MultiHostClient {
             if method.starts_with("utilities.")
                 || method.starts_with("update.")
                 || method.starts_with("workflow.default.")
+                || method.starts_with("acp.runtimes.")
                 || method == "host.discover"
                 || method == "host.discover_canban"
                 || method == "activity.record"

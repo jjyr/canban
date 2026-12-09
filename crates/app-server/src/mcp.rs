@@ -831,6 +831,10 @@ impl AppMcpExecutor<'_> {
                     .evaluate_route(&bots, target, caller_trust)
                     .with_context(|| format!("Target bot not found or disabled: {target}"))?;
 
+                let sender_id = claims.bot_id.as_deref().unwrap_or("system");
+                self.server
+                    .validate_delegation_chain(sender_id, &decision.target_bot_id)?;
+
                 // Untrusted callers routing to another bot require explicit human approval
                 // to prevent prompt-injection laundering into privileged bots like `* Chief`.
                 // When re-executing after `mcp_approval` CAS succeeds (`already_approved`),
@@ -896,18 +900,28 @@ impl AppMcpExecutor<'_> {
                 } else {
                     json!({})
                 };
-                if params
-                    .get("bot_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-                    && claims.actor_kind != canban_mcp::McpActorKind::System
-                    && let Some(caller) = claims.bot_id.as_deref()
-                    && crate::bots::canonical_bot_id(caller) != canban_bots::MAIN_BOT_ID
-                    && let Some(obj) = params.as_object_mut()
-                {
-                    obj.insert("bot_id".into(), json!(caller));
+                if claims.actor_kind != canban_mcp::McpActorKind::System {
+                    let caller = claims
+                        .bot_id
+                        .as_deref()
+                        .context("Only Bots or System actors may list Bot schedules")?;
+                    let caller_id = crate::bots::canonical_bot_id(caller);
+                    if caller_id != canban_bots::MAIN_BOT_ID {
+                        if let Some(requested) = params
+                            .get("bot_id")
+                            .and_then(Value::as_str)
+                            .map(crate::bots::canonical_bot_id)
+                            .filter(|s| !s.is_empty())
+                            && requested != caller_id
+                        {
+                            bail!(
+                                "Bot '{caller_id}' is not permitted to list schedules for another bot ('{requested}')"
+                            );
+                        }
+                        if let Some(obj) = params.as_object_mut() {
+                            obj.insert("bot_id".into(), json!(caller_id));
+                        }
+                    }
                 }
                 let res = self.server.bot_schedule_list_rpc(params)?;
                 Ok(McpToolCallResult::json(res))
@@ -932,9 +946,11 @@ impl AppMcpExecutor<'_> {
                             .map(str::to_owned)
                     })
                     .context("bot_id is required to create a bot schedule")?;
-                if claims.actor_kind != canban_mcp::McpActorKind::System
-                    && let Some(caller) = claims.bot_id.as_deref()
-                {
+                if claims.actor_kind != canban_mcp::McpActorKind::System {
+                    let caller = claims
+                        .bot_id
+                        .as_deref()
+                        .context("Only Bots or System actors may create Bot schedules")?;
                     let caller_id = crate::bots::canonical_bot_id(caller);
                     if caller_id != canban_bots::MAIN_BOT_ID && target_bot_id != caller_id {
                         bail!(
@@ -955,9 +971,11 @@ impl AppMcpExecutor<'_> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("id is required to update a bot schedule")?;
-                if claims.actor_kind != canban_mcp::McpActorKind::System
-                    && let Some(caller) = claims.bot_id.as_deref()
-                {
+                if claims.actor_kind != canban_mcp::McpActorKind::System {
+                    let caller = claims
+                        .bot_id
+                        .as_deref()
+                        .context("Only Bots or System actors may update Bot schedules")?;
                     let caller_id = crate::bots::canonical_bot_id(caller);
                     if caller_id != canban_bots::MAIN_BOT_ID
                         && let Some(existing) = self
@@ -985,9 +1003,11 @@ impl AppMcpExecutor<'_> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("id is required to delete a bot schedule")?;
-                if claims.actor_kind != canban_mcp::McpActorKind::System
-                    && let Some(caller) = claims.bot_id.as_deref()
-                {
+                if claims.actor_kind != canban_mcp::McpActorKind::System {
+                    let caller = claims
+                        .bot_id
+                        .as_deref()
+                        .context("Only Bots or System actors may delete Bot schedules")?;
                     let caller_id = crate::bots::canonical_bot_id(caller);
                     if caller_id != canban_bots::MAIN_BOT_ID
                         && let Some(existing) = self
@@ -1451,6 +1471,45 @@ impl AppServer {
         Ok(Some(serde_json::to_value(res)?))
     }
 
+    /// Validates that delegating from `sender_id` to `target_bot_id` does not form a self-loop,
+    /// ancestor cycle, or exceed [`crate::acp_runtime::MAX_DELEGATION_DEPTH`], returning the next
+    /// delegation chain to attach to the target Bot's ACP turn.
+    pub(crate) fn validate_delegation_chain(
+        &self,
+        sender_id: &str,
+        target_bot_id: &str,
+    ) -> Result<Vec<String>> {
+        let canonical_target = crate::bots::canonical_bot_id(target_bot_id);
+        if sender_id == "system" {
+            return Ok(vec![canonical_target.to_owned()]);
+        }
+        let canonical_sender = crate::bots::canonical_bot_id(sender_id);
+        if canonical_sender == canonical_target {
+            bail!("Bot '{canonical_sender}' cannot delegate to itself");
+        }
+        let mut chain = self
+            .acp_runtime
+            .active_delegation_chain_for_bot(canonical_sender);
+        if chain.is_empty() {
+            chain.push(canonical_sender.to_owned());
+        }
+        if chain.iter().any(|b| b == canonical_target) {
+            bail!(
+                "Cross-bot delegation cycle detected: {} -> {canonical_target}",
+                chain.join(" -> ")
+            );
+        }
+        if chain.len() >= crate::acp_runtime::MAX_DELEGATION_DEPTH {
+            bail!(
+                "Cross-bot delegation depth limit ({}) exceeded: {} -> {canonical_target}",
+                crate::acp_runtime::MAX_DELEGATION_DEPTH,
+                chain.join(" -> ")
+            );
+        }
+        chain.push(canonical_target.to_owned());
+        Ok(chain)
+    }
+
     /// Delivers a routed message to a target Bot's thread, propagating `source_trust`,
     /// emitting a `bot.message` event for workflow subscriptions, and automatically waking
     /// the target Bot's ACP turn with a `Subagent` completion writeback hook.
@@ -1463,8 +1522,11 @@ impl AppServer {
     ) -> Result<Value> {
         let now_ms = self.now_ms();
         let canonical_target_id = crate::bots::canonical_bot_id(target_bot_id);
+        let next_delegation_chain =
+            self.validate_delegation_chain(sender_id, canonical_target_id)?;
         let caller_active = if sender_id != "system" {
-            self.acp_runtime.active_message_for_bot(sender_id)
+            self.acp_runtime
+                .active_message_for_bot(crate::bots::canonical_bot_id(sender_id))
         } else {
             None
         };
@@ -1590,6 +1652,7 @@ impl AppServer {
 
         // Automatically wake the target Bot's ACP turn while preserving `propagated_trust` taint.
         let mut assistant_message_id: Option<String> = None;
+        let mut wakeup_error: Option<String> = None;
         if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
             let turn_req = crate::acp_runtime::AcpTurnRequest {
                 thread_id: thread_id.clone(),
@@ -1602,24 +1665,38 @@ impl AppServer {
                 force_new_context: false,
                 extra_system_prompt: None,
             };
-            match server_arc.spawn_acp_turn_with_delegation(turn_req, delegation_hook.clone()) {
-                Ok(aid) => {
-                    assistant_message_id = aid;
+            match server_arc.spawn_acp_turn_with_delegation(
+                turn_req,
+                delegation_hook.clone(),
+                next_delegation_chain,
+            ) {
+                Ok(Some(aid)) => {
+                    assistant_message_id = Some(aid);
+                }
+                Ok(None) => {
+                    let msg = "ACP runtime unavailable".to_owned();
+                    wakeup_error = Some(msg.clone());
+                    if let Some(hook) = delegation_hook {
+                        self.apply_delegation_writeback(&hook, "failed", None, Some(msg));
+                    }
                 }
                 Err(err) => {
+                    let msg = err.to_string();
+                    wakeup_error = Some(msg.clone());
                     if let Some(hook) = delegation_hook {
-                        self.apply_delegation_writeback(
-                            &hook,
-                            "failed",
-                            None,
-                            Some(err.to_string()),
-                        );
+                        self.apply_delegation_writeback(&hook, "failed", None, Some(msg));
                     }
                 }
             }
+        } else {
+            let msg = "ACP server handle unavailable".to_owned();
+            wakeup_error = Some(msg.clone());
+            if let Some(hook) = delegation_hook {
+                self.apply_delegation_writeback(&hook, "failed", None, Some(msg));
+            }
         }
 
-        Ok(json!({
+        let mut response = json!({
             "routed": true,
             "target_bot_id": resolved_target_id,
             "target_slug": target_slug,
@@ -1627,7 +1704,13 @@ impl AppServer {
             "message_id": saved_msg.id,
             "assistant_message_id": assistant_message_id,
             "propagated_trust": propagated_trust,
-        }))
+        });
+        if let Some(err_str) = wakeup_error
+            && let Some(obj) = response.as_object_mut()
+        {
+            obj.insert("wakeup_error".into(), json!(err_str));
+        }
+        Ok(response)
     }
 
     /// Binds `$CANBAN_HOME/mcp.sock` (mode `0600`) and spawns its isolated accept loop on `handle`.

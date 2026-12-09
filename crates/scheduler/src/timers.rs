@@ -207,15 +207,23 @@ pub enum BotScheduleAction {
     },
 }
 
-/// Evaluates all [`BotSchedule`] records against `now_ms` and returns deterministic actions.
+/// Evaluates all [`BotSchedule`] records in `snapshot` against `now_ms` and returns deterministic actions.
 pub fn evaluate_bot_schedules(snapshot: &Snapshot, now_ms: u64) -> Vec<BotScheduleAction> {
+    evaluate_bot_schedules_slice(&snapshot.bot_schedules, &snapshot.bots, now_ms)
+}
+
+/// Evaluates an uncapped slice of [`BotSchedule`] records against `bots` and `now_ms`.
+pub fn evaluate_bot_schedules_slice(
+    schedules: &[BotSchedule],
+    bots: &[Bot],
+    now_ms: u64,
+) -> Vec<BotScheduleAction> {
     let mut actions = Vec::new();
-    for sched in &snapshot.bot_schedules {
+    for sched in schedules {
         if !sched.enabled {
             continue;
         }
-        let bot_enabled = snapshot
-            .bots
+        let bot_enabled = bots
             .iter()
             .find(|b| b.id == sched.bot_id)
             .is_some_and(|b| b.enabled);

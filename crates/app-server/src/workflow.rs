@@ -211,7 +211,7 @@ pub(super) fn resolve_bot_and_thread(
     now_ms: u64,
 ) -> Result<(Bot, ChatThread)> {
     let trimmed_ref = bot_ref
-        .map(str::trim)
+        .map(|s| s.trim().trim_start_matches('@').trim())
         .filter(|s| !s.is_empty())
         .map(crate::bots::canonical_bot_id);
     let bot = if let Some(raw) = trimmed_ref {

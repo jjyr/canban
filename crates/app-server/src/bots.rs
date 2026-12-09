@@ -433,6 +433,7 @@ impl AppServer {
             }))
         })?;
         self.emit("chat", None);
+        self.emit("schedules", None);
         Ok(result)
     }
 
@@ -563,6 +564,7 @@ impl AppServer {
             self.invalidate_bot_sessions(&bot_id);
         }
         self.emit("chat", None);
+        self.emit("schedules", None);
         Ok(result)
     }
 
@@ -583,6 +585,7 @@ impl AppServer {
             }))
         })?;
         self.emit("chat", None);
+        self.emit("schedules", None);
         Ok(result)
     }
 
@@ -638,6 +641,7 @@ impl AppServer {
         })?;
         self.invalidate_bot_sessions(&bot_id);
         self.emit("chat", None);
+        self.emit("schedules", None);
         Ok(result)
     }
 

@@ -25,6 +25,9 @@ use std::collections::BTreeMap;
 /// Default TTL (2 hours) for short-lived per-session MCP bearer tokens.
 const DEFAULT_MCP_TOKEN_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 
+/// Maximum nested cross-bot delegation depth allowed before rejecting potential loops.
+pub(crate) const MAX_DELEGATION_DEPTH: usize = 4;
+
 /// Summary of startup crash reconciliation performed on ACP/Chat/Action state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReconcileReport {
@@ -80,6 +83,41 @@ pub(crate) struct DelegationWriteback {
     pub subagent_id: String,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveTurnContext {
+    assistant_msg_id: String,
+    bot_id: Option<String>,
+    delegation_chain: Vec<String>,
+}
+
+/// Drop guard that releases an active per-thread turn reservation and ensures any unconsumed
+/// [`DelegationWriteback`] is marked `"failed"` if the spawned task panics or is aborted.
+struct ActiveTurnGuard {
+    server: Arc<AppServer>,
+    thread_id: String,
+    assistant_msg_id: String,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.server
+            .acp_runtime
+            .release_active_turn(&self.thread_id, &self.assistant_msg_id);
+        if let Some(hook) = self
+            .server
+            .acp_runtime
+            .take_delegation_writeback(&self.assistant_msg_id)
+        {
+            self.server.apply_delegation_writeback(
+                &hook,
+                "failed",
+                None,
+                Some("Delegated turn terminated unexpectedly".to_owned()),
+            );
+        }
+    }
+}
+
 /// Per-`AppServer` ACP runtime state (zero process-global mutable statics).
 pub struct AcpRuntime {
     transport: RwLock<Arc<dyn AgentTransport>>,
@@ -87,6 +125,7 @@ pub struct AcpRuntime {
     pending_permissions: Mutex<BTreeMap<String, Arc<PendingPermissionEntry>>>,
     capabilities: Mutex<BTreeMap<String, AcpAgentCapabilities>>,
     delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
+    active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
 }
 
 impl AcpRuntime {
@@ -97,7 +136,68 @@ impl AcpRuntime {
             pending_permissions: Mutex::new(BTreeMap::new()),
             capabilities: Mutex::new(BTreeMap::new()),
             delegation_writebacks: Mutex::new(BTreeMap::new()),
+            active_turns: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn try_acquire_active_turn(
+        &self,
+        thread_id: &str,
+        bot_id: Option<String>,
+        delegation_chain: Vec<String>,
+    ) -> Result<()> {
+        let mut active = self.active_turns.lock().unwrap();
+        let live_busy = self
+            .live_sessions
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .is_some_and(|s| s.active_turn);
+        if active.contains_key(thread_id) || live_busy {
+            anyhow::bail!("Thread '{thread_id}' already has an active ACP turn");
+        }
+        active.insert(
+            thread_id.to_owned(),
+            ActiveTurnContext {
+                assistant_msg_id: String::new(),
+                bot_id,
+                delegation_chain,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn bind_active_turn_message(
+        &self,
+        thread_id: &str,
+        assistant_msg_id: &str,
+        bot_id: Option<String>,
+    ) {
+        if let Some(ctx) = self.active_turns.lock().unwrap().get_mut(thread_id) {
+            ctx.assistant_msg_id = assistant_msg_id.to_owned();
+            if bot_id.is_some() {
+                ctx.bot_id = bot_id;
+            }
+        }
+    }
+
+    pub(crate) fn release_active_turn(&self, thread_id: &str, assistant_msg_id: &str) {
+        let mut active = self.active_turns.lock().unwrap();
+        if active.get(thread_id).is_some_and(|c| {
+            c.assistant_msg_id == assistant_msg_id || c.assistant_msg_id.is_empty()
+        }) {
+            active.remove(thread_id);
+        }
+    }
+
+    pub(crate) fn active_delegation_chain_for_bot(&self, bot_id: &str) -> Vec<String> {
+        self.active_turns
+            .lock()
+            .unwrap()
+            .values()
+            .find(|ctx| ctx.bot_id.as_deref() == Some(bot_id))
+            .map(|ctx| ctx.delegation_chain.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn register_delegation_writeback(
@@ -159,6 +259,7 @@ impl AcpRuntime {
         self.live_sessions.lock().unwrap().clear();
         self.pending_permissions.lock().unwrap().clear();
         self.delegation_writebacks.lock().unwrap().clear();
+        self.active_turns.lock().unwrap().clear();
     }
 
     pub fn active_message_for_bot(&self, bot_id: &str) -> Option<(String, String)> {
@@ -183,6 +284,7 @@ impl AcpRuntime {
 /// and [`AppServer::reconcile_startup_state`].
 pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileReport> {
     let interrupted_messages = db.mark_streaming_messages_interrupted(now_ms)?;
+    let _ = db.mark_inflight_delegations_interrupted(now_ms)?;
     let interrupted_sessions = db.mark_active_acp_sessions_interrupted(now_ms)?;
     let superseded_permissions = db.supersede_orphaned_permission_actions(now_ms)?;
     Ok(ReconcileReport {
@@ -902,20 +1004,31 @@ impl AppServer {
     /// Returns the created streaming assistant `ChatMessage` ID immediately after persisting
     /// the initial `streaming` row so callers can correlate deltas.
     pub fn spawn_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<Option<String>> {
-        self.spawn_acp_turn_with_delegation(req, None)
+        self.spawn_acp_turn_with_delegation(req, None, Vec::new())
     }
 
     /// Spawns an ACP prompt turn asynchronously, optionally registering a [`DelegationWriteback`]
-    /// hook so the caller Bot's `Subagent` part is updated when the target turn finishes.
+    /// hook and `delegation_chain` so the caller Bot's `Subagent` part is updated when the target
+    /// turn finishes and nested delegations cannot form cycles.
     pub(crate) fn spawn_acp_turn_with_delegation(
         self: &Arc<Self>,
         req: AcpTurnRequest,
         delegation: Option<DelegationWriteback>,
+        delegation_chain: Vec<String>,
     ) -> Result<Option<String>> {
         let handle = self.runtime_handle.lock().unwrap().clone();
         let Some(handle) = handle else {
             return Ok(None);
         };
+        let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
+        self.acp_runtime.try_acquire_active_turn(
+            &canonical_tid,
+            req.bot_id
+                .as_deref()
+                .map(|b| bots::canonical_bot_id(b).to_owned()),
+            delegation_chain,
+        )?;
+        let prepared = self.prepare_acp_turn(&req);
         let (
             assistant_msg_id,
             acp_session_id,
@@ -926,14 +1039,31 @@ impl AppServer {
             thread,
             prev_session,
             compacted_ctx,
-        ) = self.prepare_acp_turn(&req)?;
+        ) = match prepared {
+            Ok(val) => val,
+            Err(err) => {
+                self.acp_runtime.release_active_turn(&canonical_tid, "");
+                return Err(err);
+            }
+        };
+        self.acp_runtime.bind_active_turn_message(
+            &canonical_tid,
+            &assistant_msg_id,
+            bot_opt.as_ref().map(|b| b.id.clone()),
+        );
         if let Some(hook) = delegation {
             self.acp_runtime
                 .register_delegation_writeback(assistant_msg_id.clone(), hook);
         }
         let server = Arc::clone(self);
         let msg_id_for_task = assistant_msg_id.clone();
+        let guard = ActiveTurnGuard {
+            server: Arc::clone(self),
+            thread_id: canonical_tid,
+            assistant_msg_id: assistant_msg_id.clone(),
+        };
         handle.spawn(async move {
+            let _turn_guard = guard;
             if let Err(err) = server
                 .drive_acp_turn(
                     req,
@@ -958,6 +1088,15 @@ impl AppServer {
     /// Runs an ACP prompt turn to completion directly on the caller's async task (useful in DST
     /// and deterministic in-process verification).
     pub async fn run_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<ChatMessage> {
+        let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
+        self.acp_runtime.try_acquire_active_turn(
+            &canonical_tid,
+            req.bot_id
+                .as_deref()
+                .map(|b| bots::canonical_bot_id(b).to_owned()),
+            Vec::new(),
+        )?;
+        let prepared = self.prepare_acp_turn(&req);
         let (
             assistant_msg_id,
             acp_session_id,
@@ -968,7 +1107,23 @@ impl AppServer {
             thread,
             prev_session,
             compacted_ctx,
-        ) = self.prepare_acp_turn(&req)?;
+        ) = match prepared {
+            Ok(val) => val,
+            Err(err) => {
+                self.acp_runtime.release_active_turn(&canonical_tid, "");
+                return Err(err);
+            }
+        };
+        self.acp_runtime.bind_active_turn_message(
+            &canonical_tid,
+            &assistant_msg_id,
+            bot_opt.as_ref().map(|b| b.id.clone()),
+        );
+        let _turn_guard = ActiveTurnGuard {
+            server: Arc::clone(self),
+            thread_id: canonical_tid,
+            assistant_msg_id: assistant_msg_id.clone(),
+        };
         if let Err(err) = self
             .drive_acp_turn(
                 req,
@@ -1968,6 +2123,11 @@ impl AppServer {
     pub fn cancel_acp_turn(&self, thread_id: &str) -> Result<bool> {
         let thread_id = bots::canonical_thread_id(thread_id);
         let now_ms = self.now_ms();
+        self.acp_runtime
+            .active_turns
+            .lock()
+            .unwrap()
+            .remove(thread_id);
         let live = self
             .acp_runtime
             .live_sessions

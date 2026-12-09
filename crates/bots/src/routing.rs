@@ -81,13 +81,24 @@ impl RoutingRules {
         target_slug_or_id: &str,
         caller_trust: SourceTrust,
     ) -> Option<RoutingDecision> {
-        let needle = target_slug_or_id
+        let raw_needle = target_slug_or_id
             .trim()
             .trim_start_matches('@')
             .to_ascii_lowercase();
+        let needle = if raw_needle == "chief" {
+            crate::MAIN_BOT_SLUG
+        } else {
+            raw_needle.as_str()
+        };
+        let raw_id = target_slug_or_id.trim();
+        let canonical_id = if raw_id.eq_ignore_ascii_case("chief") {
+            crate::MAIN_BOT_ID
+        } else {
+            raw_id
+        };
         let bot = bots
             .iter()
-            .find(|b| b.enabled && (b.slug == needle || b.id == target_slug_or_id.trim()))?;
+            .find(|b| b.enabled && (b.slug == needle || b.id == canonical_id))?;
         let propagated_trust = SourceTrust::combine(caller_trust, SourceTrust::TrustedOwner);
         let require_approval = self.require_approval_for_untrusted_routing
             && propagated_trust == SourceTrust::UntrustedExternal;

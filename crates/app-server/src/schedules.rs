@@ -4,8 +4,9 @@
 
 use super::*;
 use canban_scheduler::timers::{
-    BotScheduleAction, ScheduleAction, compute_next_run_at, evaluate_bot_schedules,
-    evaluate_schedules, next_pending_action_deadline, next_scheduled_run_at, next_timer_deadline,
+    BotScheduleAction, ScheduleAction, compute_next_run_at, evaluate_bot_schedules_slice,
+    evaluate_schedules, next_bot_schedule_deadline, next_pending_action_deadline,
+    next_scheduled_run_at, next_timer_deadline,
 };
 use canban_types::cron::CronTimeZone;
 use std::collections::{BTreeMap, BTreeSet};
@@ -638,6 +639,17 @@ impl AppServer {
         {
             consider(at);
         }
+        if snapshot.bot_schedules.len() >= 200
+            && let Ok((all_scheds, all_bots)) = {
+                let store = self.store.lock().unwrap();
+                let db = store.db();
+                db.list_bot_schedules(None)
+                    .and_then(|s| db.list_bots().map(|b| (s, b)))
+            }
+            && let Some(at) = next_bot_schedule_deadline(&all_scheds, &all_bots)
+        {
+            consider(at);
+        }
         for run in &snapshot.scheduled_runs {
             if run.creates_card {
                 continue;
@@ -717,9 +729,13 @@ impl AppServer {
     /// atomically advances `next_run_at`, persists the scheduled prompt message to the
     /// owning Bot's primary thread, and wakes its ACP turn.
     pub(crate) fn evaluate_and_fire_due_bot_schedules(&self) -> Result<()> {
-        let snapshot = self.snapshot()?;
         let now_ms = self.now_ms();
-        let actions = evaluate_bot_schedules(&snapshot, now_ms);
+        let (all_schedules, all_bots) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            (db.list_bot_schedules(None)?, db.list_bots()?)
+        };
+        let actions = evaluate_bot_schedules_slice(&all_schedules, &all_bots, now_ms);
         if actions.is_empty() {
             return Ok(());
         }
@@ -925,23 +941,45 @@ impl AppServer {
             })?;
 
         self.emit_chat_delta(&thread_id, &saved_msg);
+        let mut updated_sched = updated_sched;
         let mut assistant_message_id: Option<String> = None;
+        let mut spawn_err: Option<anyhow::Error> = None;
         if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
-            assistant_message_id =
-                server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
-                    thread_id: thread_id.clone(),
-                    prompt_text,
-                    prompt_blocks: Vec::new(),
-                    bot_id: Some(bot_id),
-                    profile_id: None,
-                    cwd: None,
-                    source_trust: canban_bots::SourceTrust::TrustedOwner,
-                    force_new_context: false,
-                    extra_system_prompt: None,
-                })?;
+            match server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+                thread_id: thread_id.clone(),
+                prompt_text,
+                prompt_blocks: Vec::new(),
+                bot_id: Some(bot_id),
+                profile_id: None,
+                cwd: None,
+                source_trust: canban_bots::SourceTrust::TrustedOwner,
+                force_new_context: false,
+                extra_system_prompt: None,
+            }) {
+                Ok(aid) => {
+                    assistant_message_id = aid;
+                }
+                Err(err) => {
+                    let fail_now = self.now_ms();
+                    let fail_status = format!("failed: {err}");
+                    let _ = self.store.lock().unwrap().write(|db| {
+                        if let Some(mut sched) = db.get_bot_schedule(&updated_sched.id)? {
+                            sched.last_status = Some(fail_status.clone());
+                            sched.updated_at = fail_now;
+                            db.save_bot_schedule(&sched)?;
+                            updated_sched = sched;
+                        }
+                        Ok(())
+                    });
+                    spawn_err = Some(err);
+                }
+            }
         }
         self.emit("chat", None);
         self.emit("schedules", None);
+        if let Some(err) = spawn_err {
+            return Err(err);
+        }
 
         Ok(json!({
             "triggered": true,
