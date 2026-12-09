@@ -92,8 +92,11 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
             tags: Vec::new(),
         });
     }
-    for bot in s.bots.iter().filter(|b| b.enabled) {
+    for bot in s.bots.iter() {
         let is_main = crate::chats::state::is_main_bot(bot);
+        if !bot.enabled && !is_main && bot.scope != BotScope::Specialist {
+            continue;
+        }
         let thread_id = s
             .chat_threads
             .iter()

@@ -162,6 +162,15 @@ fn current_theme_name(ui: Ui) -> String {
 }
 
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
+    effect(move || {
+        let loaded = ui
+            .chats
+            .acp_runtimes
+            .with_untracked(|s| s.loaded || s.loading);
+        if !loaded {
+            crate::chats::state::refresh_acp_runtimes(ui);
+        }
+    });
     let hosts_memo = computed(move || mobile_hosts(ui));
 
     let sync_memo = computed(move || {
@@ -413,6 +422,126 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     })
                     .into_element();
 
+                let acp_runtimes_section = {
+                    let rt_state = ui.chats.acp_runtimes.get();
+                    let entries = if rt_state.runtimes.is_empty() {
+                        crate::chats::state::AcpRuntimesState::fallback_preview().runtimes
+                    } else {
+                        rt_state.runtimes
+                    };
+                    let refresh_btn = press_target()
+                        .px_2()
+                        .py_1()
+                        .active(|s| s.opacity(0.65))
+                        .child(
+                            text("Refresh")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ACCENT),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            crate::chats::state::refresh_acp_runtimes(ui);
+                        })
+                        .into_element();
+                    let rt_rows: Vec<AnyElement> = entries
+                        .into_iter()
+                        .map(|rt| {
+                            let rid = rt.id.clone();
+                            let icon_kind = match rt.id.as_str() {
+                                "agy" => Icon::Agy,
+                                "codex" => Icon::Codex,
+                                "pi" => Icon::Pi,
+                                _ => Icon::Agent,
+                            };
+                            let title = if rt.name.trim().is_empty() {
+                                rt.id.clone()
+                            } else {
+                                rt.name.clone()
+                            };
+                            let subtitle = rt
+                                .path
+                                .as_deref()
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or(&rt.binary)
+                                .to_owned();
+                            let mut trailing =
+                                view().flex_row().items_center().gap_1p5().flex_shrink_0();
+                            trailing = trailing.child(status(
+                                if rt.installed { "Installed" } else { "Missing" },
+                                if rt.installed {
+                                    Tone::Success
+                                } else {
+                                    Tone::Neutral
+                                },
+                            ));
+                            if rt.is_default {
+                                trailing = trailing.child(status("Default", Tone::Info));
+                            } else {
+                                trailing = trailing.child(mobile_inline_button(
+                                    "Set Default",
+                                    Variant::Secondary,
+                                    move |_| {
+                                        trigger_haptic(Haptic::Selection);
+                                        crate::chats::state::set_default_acp_runtime(
+                                            ui,
+                                            rid.clone(),
+                                        );
+                                    },
+                                ));
+                            }
+                            view()
+                                .w_full()
+                                .min_h(px(54.))
+                                .px_4()
+                                .py_2p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(
+                                            icon_tinted(
+                                                icon_kind,
+                                                if rt.installed { TEXT } else { MUTED },
+                                            )
+                                            .w(px(17.))
+                                            .h(px(17.))
+                                            .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .gap_0p5()
+                                                .child(mobile_title(title).truncate())
+                                                .child(
+                                                    mobile_footnote(subtitle)
+                                                        .font_family(MONO_FONT)
+                                                        .truncate(),
+                                                ),
+                                        ),
+                                )
+                                .child(trailing)
+                                .into_element()
+                        })
+                        .collect();
+                    view()
+                        .w_full()
+                        .child(
+                            view()
+                                .px_4()
+                                .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
+                        )
+                        .child(hairline_list_inset(rt_rows, 44.0))
+                };
+
                 let prefs_section = view()
                     .w_full()
                     .child(view().px_4().child(section_header("PREFERENCES", None)))
@@ -484,6 +613,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .w_full()
                     .gap_6()
                     .child(hosts_section)
+                    .child(acp_runtimes_section)
                     .child(prefs_section)
                     .child(sync_section)
                     .into_element()

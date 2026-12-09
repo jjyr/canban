@@ -6689,7 +6689,6 @@ pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
             is_project: false,
             enabled: true,
             name: "Main".into(),
-            acp_agent: "agy".into(),
             role_instruction:
                 "Coordinate projects, surface pending actions, and route bots across hosts.".into(),
             permission_preset: PermissionPreset::Strict,

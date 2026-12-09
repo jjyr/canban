@@ -2,8 +2,9 @@ use crate::presenter::{Ui, dispatch_complete};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, Bot, BotMemory, BotScope, ChatContentPart, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, PendingActionStatus, PermissionPreset, Profile,
-    ResourceRef, Snapshot, ThreadOwner, bot_thread_id,
+    ChatSenderKind, ChatThread, ChatThreadSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
+    PendingActionStatus, PermissionPreset, Profile, ResourceRef, Snapshot, ThreadOwner,
+    bot_thread_id,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -232,7 +233,6 @@ pub struct BotSettingsDraft {
     pub is_project: bool,
     pub enabled: bool,
     pub name: String,
-    pub acp_agent: String,
     pub role_instruction: String,
     pub permission_preset: PermissionPreset,
     pub saving: bool,
@@ -690,7 +690,10 @@ pub fn extract_message_copy_text(msg: &ChatMessage) -> String {
 }
 
 pub fn open_main(ui: Ui) {
-    let tid = ui.snapshot.with_untracked(find_main_thread_id);
+    let Some(snap) = ui.snapshot.try_get() else {
+        return;
+    };
+    let tid = find_main_thread_id(&snap);
     open_thread(ui, tid);
 }
 
@@ -820,28 +823,30 @@ pub fn update_bot_acp_config(
 }
 
 pub fn open_thread(ui: Ui, thread_id: String) {
-    let prev_tid = ui.chats.selected_thread.get_untracked();
-    let prev_draft = ui.chats.draft.get_untracked();
+    let Some(prev_tid) = ui.chats.selected_thread.try_get() else {
+        return;
+    };
+    let prev_draft = ui.chats.draft.try_get().unwrap_or_default();
     let selected = thread_id.clone();
     batch(move || {
         if !prev_tid.is_empty() && prev_tid != selected {
-            ui.chats.drafts_by_thread.update(|map| {
+            let mut next_draft = String::new();
+            if let Some(mut map) = ui.chats.drafts_by_thread.try_get() {
                 if prev_draft.is_empty() {
                     map.remove(&prev_tid);
                 } else {
                     map.insert(prev_tid, prev_draft);
                 }
-            });
-            let next_draft = ui
-                .chats
-                .drafts_by_thread
-                .with_untracked(|map| map.get(&selected).cloned().unwrap_or_default());
-            ui.chats.draft.set(next_draft);
+                next_draft = map.get(&selected).cloned().unwrap_or_default();
+                let _ = ui.chats.drafts_by_thread.try_set(map);
+            }
+            let _ = ui.chats.draft.try_set(next_draft);
         }
-        ui.chats.selected_thread.set(selected);
-        ui.chats.pending_send_key.set(None);
-        ui.chats.drawer_open.set(false);
-        if ui.page.get_untracked() != "chats" {
+        let _ = ui.chats.selected_thread.try_set(selected);
+        let _ = ui.chats.pending_send_key.try_set(None);
+        let _ = ui.chats.acp_picker_open.try_set(false);
+        let _ = ui.chats.drawer_open.try_set(false);
+        if ui.page.try_get().as_deref() != Some("chats") {
             ui.navigate("chats");
         }
     });
@@ -1099,17 +1104,29 @@ fn current_thread_images(ui: Ui, thread_id: &str) -> Vec<ChatImageAttachment> {
 fn clear_thread_composer(ui: Ui, thread_id: &str) {
     let tid = thread_id.to_owned();
     batch(move || {
-        if ui.chats.selected_thread.get_untracked() == tid {
+        if ui.chats.selected_thread.try_get().as_deref() == Some(tid.as_str()) {
             let _ = ui.chats.draft.try_set(String::new());
         }
-        ui.chats.drafts_by_thread.update(|m| {
+        if let Some(mut m) = ui.chats.drafts_by_thread.try_get() {
             m.remove(&tid);
-        });
-        ui.chats.images_by_thread.update(|m| {
+            let _ = ui.chats.drafts_by_thread.try_set(m);
+        }
+        if let Some(mut m) = ui.chats.images_by_thread.try_get() {
             m.remove(&tid);
-        });
+            let _ = ui.chats.images_by_thread.try_set(m);
+        }
         let _ = ui.chats.pending_send_key.try_set(None);
     });
+}
+
+pub fn selected_bot_is_enabled(ui: Ui) -> bool {
+    let Some(tid) = ui.chats.selected_thread.try_get() else {
+        return false;
+    };
+    ui.snapshot
+        .try_get()
+        .map(|s| bot_for_thread(&s, &tid).is_none_or(|b| b.enabled))
+        .unwrap_or(true)
 }
 
 pub fn is_selected_thread_streaming(ui: Ui) -> bool {
@@ -1135,6 +1152,9 @@ pub fn is_selected_thread_streaming(ui: Ui) -> bool {
 /// - Streaming + composer non-empty: push into FIFO queue and clear composer.
 /// - Streaming + composer empty + queue non-empty: immediately steer by popping/combining queue (`chat.steer`).
 pub fn handle_submit_shortcut(ui: Ui) {
+    if !selected_bot_is_enabled(ui) {
+        return;
+    }
     let available = ui.chats.acp_runtimes.with_untracked(|r| {
         ui.profiles
             .with_untracked(|p| has_available_acp_runtime(r, p))
@@ -1174,6 +1194,9 @@ pub fn handle_submit_shortcut(ui: Ui) {
 /// Exact `Shift+Cmd+Enter` shortcut semantics:
 /// Immediately steer with composer content if non-empty, otherwise pop/combine queue and steer.
 pub fn handle_steer_shortcut(ui: Ui) {
+    if !selected_bot_is_enabled(ui) {
+        return;
+    }
     let available = ui.chats.acp_runtimes.with_untracked(|r| {
         ui.profiles
             .with_untracked(|p| has_available_acp_runtime(r, p))
@@ -1310,6 +1333,9 @@ pub fn remove_queued_head(ui: Ui, thread_id: String) {
 }
 
 pub fn send_text_prompt(ui: Ui, text: String) {
+    if !selected_bot_is_enabled(ui) {
+        return;
+    }
     let tid = ui.chats.selected_thread.get_untracked();
     let trimmed = text.trim().to_owned();
     if tid.is_empty() || trimmed.is_empty() {
@@ -1319,6 +1345,9 @@ pub fn send_text_prompt(ui: Ui, text: String) {
 }
 
 pub fn send_message(ui: Ui) {
+    if !selected_bot_is_enabled(ui) {
+        return;
+    }
     let thread_id = ui.chats.selected_thread.get_untracked();
     if thread_id.is_empty() {
         return;
@@ -1701,10 +1730,6 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
     let bot_id = bot.id.clone();
     let is_main = is_main_bot(&bot);
     let is_project = bot.scope == BotScope::Project;
-    let acp_agent = ui
-        .chats
-        .acp_runtimes
-        .with_untracked(|r| bot_effective_acp_agent(&bot, r));
     batch(move || {
         // Mutual exclusion: opening Bot Drawer closes right Workbench.
         ui.files.sidebar_open.set(false);
@@ -1719,7 +1744,6 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
             is_project,
             enabled: bot.enabled,
             name: bot.name.clone(),
-            acp_agent,
             role_instruction: bot.role_instruction.clone(),
             permission_preset: bot.permission_policy.preset(),
             saving: false,
@@ -1814,9 +1838,48 @@ pub fn create_new_bot(ui: Ui) {
                 let _ = ui.chats.new_bot.try_set(d);
             }
             let _ = ui.chats.new_bot_open.try_set(false);
+            // Optimistically hydrate the newly created bot & thread into `ui.snapshot`
+            // so `init()`'s thread-existence effect does not snap back to `Main` before
+            // the async snapshot refresh lands.
+            let created_bot = serde_json::from_value::<Bot>(val["bot"].clone()).ok();
+            let created_thread = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
+            let target_tid = created_thread
+                .as_ref()
+                .map(|t| t.id.clone())
+                .or_else(|| val["thread"]["id"].as_str().map(str::to_owned));
+            if (created_bot.is_some() || created_thread.is_some())
+                && let Some(mut snap) = ui.snapshot.try_get()
+            {
+                if let Some(bot) = created_bot
+                    && !snap.bots.iter().any(|b| b.id == bot.id)
+                {
+                    snap.bots.push(bot);
+                }
+                if let Some(th) = created_thread
+                    && !snap.chat_threads.iter().any(|t| t.id == th.id)
+                {
+                    snap.chat_threads.push(ChatThreadSummary {
+                        id: th.id,
+                        owner: th.owner,
+                        scope_id: th.scope_id,
+                        bot_id: th.bot_id,
+                        title: th.title,
+                        pinned: th.pinned,
+                        last_message_at: th.last_message_at,
+                        last_sequence: th.last_sequence,
+                        last_read_sequence: 0,
+                        unread_count: 0,
+                        last_preview: None,
+                        active_acp_state: None,
+                        archived: th.archived,
+                        created_at: th.created_at,
+                    });
+                }
+                let _ = ui.snapshot.try_set(snap);
+            }
             ui.notify("Bot created");
-            if let Some(tid) = val["thread"]["id"].as_str() {
-                open_thread(ui, tid.to_owned());
+            if let Some(tid) = target_tid {
+                open_thread(ui, tid);
             } else if let Some(e) = ui.chats.epoch.try_get() {
                 let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
             }

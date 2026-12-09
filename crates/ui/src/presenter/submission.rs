@@ -64,6 +64,7 @@ pub fn immediate(method: &str) -> bool {
             | "bot.schedule.delete"
             | "acp.runtimes.set_default"
             | "chat.send"
+            | "chat.steer"
             | "chat.cancel"
             | "chat.mark_read"
             | "action.resolve"

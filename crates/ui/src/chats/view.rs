@@ -34,6 +34,7 @@ struct ChannelRow {
     slug: String,
     display_name: String,
     scope: BotScope,
+    enabled: bool,
     unread_count: u64,
     active_state: Option<AcpSessionState>,
     is_main: bool,
@@ -56,7 +57,6 @@ struct HeaderModel {
     project_id: Option<String>,
     acp_pill_label: String,
     acp_agent_id: String,
-    runtimes: AcpRuntimesState,
     drawer_open: bool,
 }
 
@@ -74,6 +74,7 @@ struct FeedModel {
     is_main: bool,
     bot_display_name: String,
     bot_scope: Option<BotScope>,
+    bot_enabled: bool,
     bot_names: BTreeMap<String, String>,
     main_name: String,
     messages: Vec<ChatMessage>,
@@ -88,6 +89,7 @@ struct FeedModel {
 #[derive(Clone, PartialEq, Eq)]
 struct ComposerFooterModel {
     thread_id: String,
+    bot_enabled: bool,
     supports_image: bool,
     has_acp_runtime: bool,
     streaming: bool,
@@ -111,10 +113,10 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
         let mut bots = Vec::new();
 
         for bot in &snap.bots {
-            if !bot.enabled {
+            let is_main = state::is_main_bot(bot);
+            if !bot.enabled && !is_main && bot.scope != BotScope::Specialist {
                 continue;
             }
-            let is_main = state::is_main_bot(bot);
             let thread = snap.chat_threads.iter().find(|t| {
                 t.bot_id.as_deref() == Some(bot.id.as_str())
                     || (is_main && state::is_main_thread_id(&t.id))
@@ -128,6 +130,7 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
                 slug: bot.slug.clone(),
                 display_name: state::bot_display_name(bot),
                 scope: bot.scope,
+                enabled: bot.enabled,
                 unread_count: thread.map(|t| t.unread_count).unwrap_or(0),
                 active_state: thread.and_then(|t| t.active_acp_state),
                 is_main,
@@ -165,7 +168,6 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
 fn build_header_model(ui: Ui) -> HeaderModel {
     let thread_id = ui.chats.selected_thread.get();
     let drawer_open = ui.chats.drawer_open.get();
-    let runtimes = ui.chats.acp_runtimes.get();
     ui.snapshot.with(|snap| {
         let bot = state::bot_for_thread(snap, &thread_id);
         let is_main =
@@ -184,13 +186,13 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             .filter(|b| b.scope == BotScope::Project)
             .and_then(|b| b.scope_id.clone())
             .filter(|id| !id.trim().is_empty());
-        let (acp_pill_label, acp_agent_id) = match &bot {
+        let (acp_pill_label, acp_agent_id) = ui.chats.acp_runtimes.with(|runtimes| match &bot {
             Some(b) => (
-                state::bot_acp_pill_label(b, &runtimes),
-                state::bot_effective_acp_agent(b, &runtimes),
+                state::bot_acp_pill_label(b, runtimes),
+                state::bot_effective_acp_agent(b, runtimes),
             ),
             None => (String::new(), String::new()),
-        };
+        });
         HeaderModel {
             title,
             is_main,
@@ -198,7 +200,6 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             project_id,
             acp_pill_label,
             acp_agent_id,
-            runtimes,
             drawer_open,
         }
     })
@@ -295,7 +296,6 @@ fn acp_runtime_dropdown_pill(
     bot: Bot,
     pill_label: String,
     agent_id: String,
-    runtimes: AcpRuntimesState,
 ) -> impl IntoElement {
     let open = ui.chats.acp_picker_open;
     let trigger = press_target()
@@ -328,7 +328,6 @@ fn acp_runtime_dropdown_pill(
         );
 
     let bot_for_body = bot.clone();
-    let rt_for_body = runtimes.clone();
 
     nsh_base::popover()
         .open(move || Some(open.get()))
@@ -350,21 +349,14 @@ fn acp_runtime_dropdown_pill(
         .trigger(trigger)
         .child(when(
             move || open.get(),
-            move || acp_runtime_popover_body(ui, bot_for_body.clone(), rt_for_body.clone(), open),
+            move || acp_runtime_popover_body(ui, bot_for_body.clone(), open),
         ))
 }
 
-fn acp_runtime_popover_body(
-    ui: Ui,
-    bot: Bot,
-    initial_runtimes: AcpRuntimesState,
-    open: Signal<bool>,
-) -> impl IntoElement {
+fn acp_runtime_popover_body(ui: Ui, bot: Bot, open: Signal<bool>) -> impl IntoElement {
     let runtimes = ui.chats.acp_runtimes.get();
     let rt_state = if runtimes.loaded {
         runtimes
-    } else if initial_runtimes.loaded {
-        initial_runtimes
     } else {
         AcpRuntimesState::fallback_preview()
     };
@@ -692,7 +684,6 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                             bot,
                             h.acp_pill_label,
                             h.acp_agent_id,
-                            h.runtimes,
                         ));
                     }
                     left.into_element()
@@ -911,6 +902,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     m.needs_you,
                     main.active_state.is_some_and(AcpSessionState::is_active),
                     true,
+                    true,
                     move || state::open_thread(ui, tid.clone()),
                 ));
             } else {
@@ -921,6 +913,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     selected,
                     m.needs_you,
                     false,
+                    true,
                     true,
                     move || state::open_thread(ui, tid.clone()),
                 ));
@@ -942,6 +935,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     row.unread_count as usize,
                     row.active_state.is_some_and(AcpSessionState::is_active),
                     false,
+                    row.enabled,
                     move || state::open_thread(ui, tid.clone()),
                 ));
             }
@@ -958,6 +952,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     row.unread_count as usize,
                     row.active_state.is_some_and(AcpSessionState::is_active),
                     false,
+                    row.enabled,
                     move || state::open_thread(ui, tid.clone()),
                 ));
             }
@@ -1006,6 +1001,7 @@ fn channel_item(
     badge_count: usize,
     streaming: bool,
     is_main: bool,
+    enabled: bool,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
     let title: SharedString = title.into();
@@ -1036,7 +1032,13 @@ fn channel_item(
                         } else {
                             Icon::Agent
                         },
-                        if selected || is_main { ACCENT } else { MUTED },
+                        if !enabled {
+                            MUTED
+                        } else if selected || is_main {
+                            ACCENT
+                        } else {
+                            MUTED
+                        },
                     )
                     .w(px(13.))
                     .h(px(13.))
@@ -1045,6 +1047,7 @@ fn channel_item(
                 .child(
                     label(title)
                         .text_size(px(13.))
+                        .text_color(if enabled { TEXT } else { MUTED })
                         .font_weight(if selected || is_main {
                             FontWeight::SEMIBOLD
                         } else {
@@ -1055,10 +1058,12 @@ fn channel_item(
                 ),
         );
 
-    if streaming {
+    if !enabled {
+        row = row.child(status("Disabled", Tone::Neutral));
+    } else if streaming {
         row = row.child(live_dot(ACCENT));
     }
-    if badge_count > 0 {
+    if enabled && badge_count > 0 {
         row = row.child(status(
             badge_count.to_string(),
             if is_main { Tone::Attention } else { Tone::Info },
@@ -1359,11 +1364,13 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 .collect();
             let streaming_phase =
                 state::streaming_phase_and_start(snap, &thread_id, &thread_state.messages);
+            let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
             FeedModel {
                 thread_id,
                 is_main,
                 bot_display_name,
                 bot_scope: bot.map(|b| b.scope),
+                bot_enabled,
                 bot_names,
                 main_name,
                 messages: thread_state.messages,
@@ -1441,17 +1448,21 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                             last_user_text = Some(text);
                                         }
                                     }
-                                    let retry_prompt = match msg.status {
-                                        ChatMessageStatus::Failed
-                                        | ChatMessageStatus::Interrupted => {
-                                            if msg.sender_kind == ChatSenderKind::User {
-                                                Some(state::extract_message_copy_text(msg))
-                                            } else {
-                                                last_user_text.clone()
+                                    let retry_prompt = if f.bot_enabled {
+                                        match msg.status {
+                                            ChatMessageStatus::Failed
+                                            | ChatMessageStatus::Interrupted => {
+                                                if msg.sender_kind == ChatSenderKind::User {
+                                                    Some(state::extract_message_copy_text(msg))
+                                                } else {
+                                                    last_user_text.clone()
+                                                }
+                                                .filter(|t| !t.trim().is_empty())
                                             }
-                                            .filter(|t| !t.trim().is_empty())
+                                            _ => None,
                                         }
-                                        _ => None,
+                                    } else {
+                                        None
                                     };
                                     let grouped = msg_idx > 0
                                         && is_grouped_with_prev(&f.messages[msg_idx - 1], msg);
@@ -1611,9 +1622,12 @@ fn empty_thread_state(ui: Ui, f: &FeedModel) -> impl IntoElement {
         .justify_center()
         .gap_2();
     for prompt in starters {
-        chips = chips.child(compact_action(prompt, Variant::Secondary, move |_| {
-            state::send_text_prompt(ui, prompt.to_owned());
-        }));
+        chips = chips.child(
+            compact_action(prompt, Variant::Secondary, move |_| {
+                state::send_text_prompt(ui, prompt.to_owned());
+            })
+            .disabled(!f.bot_enabled),
+        );
     }
 
     view()
@@ -3197,10 +3211,12 @@ fn composer(ui: Ui) -> impl IntoElement {
         });
         ui.snapshot.with(|snap| {
             let bot = state::bot_for_thread(snap, &thread_id);
+            let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
             let supports_image = state::bot_supports_image(&runtimes, bot.as_ref());
             let streaming = msg_streaming || state::thread_is_streaming(snap, &thread_id, &[]);
             ComposerFooterModel {
                 thread_id,
+                bot_enabled,
                 supports_image,
                 has_acp_runtime,
                 streaming,
@@ -3384,7 +3400,18 @@ fn composer(ui: Ui) -> impl IntoElement {
                     }
 
                     let mut right = view().flex_row().items_center().gap_1p5().flex_shrink_0();
-                    if !fm.has_acp_runtime {
+                    if !fm.bot_enabled {
+                        right =
+                            right
+                                .child(status("Disabled", Tone::Neutral))
+                                .child(compact_action(
+                                    "Bot Settings",
+                                    Variant::Secondary,
+                                    move |_| {
+                                        state::open_drawer(ui, DrawerTab::Settings);
+                                    },
+                                ));
+                    } else if !fm.has_acp_runtime {
                         right =
                             right.child(compact_action("Setup ACP", Variant::Primary, move |_| {
                                 ui.open_settings_section("agents")
