@@ -73,6 +73,7 @@ struct FeedModel {
     is_main: bool,
     bot_display_name: String,
     bot_scope: Option<BotScope>,
+    workspace_name: Option<String>,
     bot_enabled: bool,
     bot_names: BTreeMap<String, String>,
     main_name: String,
@@ -83,6 +84,9 @@ struct FeedModel {
     streaming_phase: Option<(String, u64)>,
     has_acp_runtime: bool,
     installed_runtime_count: usize,
+    has_projects: bool,
+    has_schedules: bool,
+    has_open_needs: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1326,12 +1330,29 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 state::streaming_phase_and_start(snap, &thread_id, &thread_state.messages);
             let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
             let bot_id = bot.as_ref().map(|b| b.id.clone());
+            let workspace_name = bot.as_ref().and_then(|b| {
+                if b.scope == BotScope::Project {
+                    b.scope_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())
+                        .map(|pid| snap.project_display_name(pid))
+                } else {
+                    None
+                }
+            });
+            let has_projects = !snap.projects.is_empty();
+            let has_schedules = !snap.bot_schedules.is_empty() || !snap.schedule_states.is_empty();
+            let has_open_needs = snap
+                .pending_actions
+                .iter()
+                .any(|a| a.status == PendingActionStatus::Open);
             FeedModel {
                 thread_id,
                 bot_id,
                 is_main,
                 bot_display_name,
                 bot_scope: bot.map(|b| b.scope),
+                workspace_name,
                 bot_enabled,
                 bot_names,
                 main_name,
@@ -1342,6 +1363,9 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 streaming_phase,
                 has_acp_runtime,
                 installed_runtime_count,
+                has_projects,
+                has_schedules,
+                has_open_needs,
             }
         })
     });
@@ -1566,44 +1590,86 @@ fn checklist_row(
 }
 
 fn empty_thread_state(ui: Ui, f: &FeedModel) -> impl IntoElement {
-    let starters: [&'static str; 3] = if f.bot_scope == Some(BotScope::Project) {
-        ["Summarize repo", "List open cards", "Propose a card"]
-    } else if f.is_main {
-        ["Daily briefing", "Show open needs", "Check schedules"]
-    } else {
-        [
-            "Introduce your role",
-            "Check schedules",
-            "Summarize context",
-        ]
-    };
+    let mut root = view().w_full().py_8().items_center().gap_3().child(
+        label(f.bot_display_name.clone())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(16.)),
+    );
 
-    let mut chips = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_center()
-        .gap_2();
-    for prompt in starters {
-        chips = chips.child(
-            compact_action(prompt, Variant::Secondary, move |_| {
-                state::send_text_prompt(ui, prompt.to_owned());
-            })
-            .disabled(!f.bot_enabled),
-        );
+    if f.bot_scope == Some(BotScope::Project) {
+        if let Some(ws) = f.workspace_name.as_deref().filter(|s| !s.is_empty()) {
+            root = root.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon_tinted(Icon::Folder, MUTED).w(px(13.)).h(px(13.)))
+                    .child(muted(ws.to_owned()).text_size(px(12.5))),
+            );
+        }
+        let mut chips = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_2();
+        for prompt in ["Summarize repo", "Recent changes", "Open cards"] {
+            chips = chips.child(
+                compact_action(prompt, Variant::Secondary, move |_| {
+                    state::send_text_prompt(ui, prompt.to_owned());
+                })
+                .disabled(!f.bot_enabled),
+            );
+        }
+        return root.child(view().pt_1().child(chips));
     }
 
-    view()
-        .w_full()
-        .py_8()
-        .items_center()
-        .gap_3()
-        .child(
-            label(f.bot_display_name.clone())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(16.)),
-        )
-        .child(view().pt_1().child(chips))
+    if f.is_main {
+        let mut chips = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_2();
+        if f.has_projects || f.has_schedules || f.has_open_needs {
+            chips = chips.child(
+                compact_action("Daily briefing", Variant::Secondary, move |_| {
+                    state::send_text_prompt(ui, "Daily briefing".to_owned());
+                })
+                .disabled(!f.bot_enabled),
+            );
+            if f.has_schedules {
+                chips = chips.child(
+                    compact_action("Check schedules", Variant::Secondary, move |_| {
+                        state::send_text_prompt(ui, "Check schedules".to_owned());
+                    })
+                    .disabled(!f.bot_enabled),
+                );
+            }
+            if f.has_open_needs {
+                chips = chips.child(
+                    compact_action("Open needs", Variant::Secondary, move |_| {
+                        state::send_text_prompt(ui, "Show open needs".to_owned());
+                    })
+                    .disabled(!f.bot_enabled),
+                );
+            }
+        } else {
+            chips = chips
+                .child(
+                    compact_action("Create a schedule", Variant::Secondary, move |_| {
+                        state::send_text_prompt(ui, "Help me create a daily schedule".to_owned());
+                    })
+                    .disabled(!f.bot_enabled),
+                )
+                .child(compact_action("+ New Bot", Variant::Secondary, move |_| {
+                    state::open_new_bot_modal(ui);
+                }));
+        }
+        return root.child(view().pt_1().child(chips));
+    }
+
+    root
 }
 
 fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {

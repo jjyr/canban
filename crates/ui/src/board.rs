@@ -208,20 +208,58 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                     )
                     .into_element();
                 }
-                let create = entry_card(
-                    Icon::Plus,
-                    "Create a Project",
-                    "Organize Cards and Agent work around a source directory.",
-                    move |_| ui.navigate("new-project"),
-                );
-                if !ui.onboarded.get() {
-                    return view()
-                        .gap_3()
-                        .child(crate::agents_setup::onboarding_banner(ui))
-                        .child(create)
-                        .into_element();
-                }
-                return create.into_element();
+                let runtimes = ui.chats.acp_runtimes.get();
+                let profiles = ui.profiles.get();
+                let acp_ok = crate::chats::state::has_available_acp_runtime(&runtimes, &profiles);
+                return view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .child(
+                        label("No Projects")
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(15.)),
+                    )
+                    .child(compact_action(
+                        "+ New Project",
+                        Variant::Primary,
+                        move |_| ui.navigate("new-project"),
+                    ))
+                    .children((!acp_ok).then(|| {
+                        view()
+                            .w_full()
+                            .max_w(px(420.))
+                            .mt_2()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(canban_ui_kit::tokens::BORDER)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(status_dot(canban_ui_kit::tokens::ATTENTION))
+                                    .child(
+                                        label("ACP Runtime")
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(px(12.5)),
+                                    )
+                                    .child(muted("None detected").text_size(px(12.))),
+                            )
+                            .child(compact_action(
+                                "ACP Runtimes",
+                                Variant::Secondary,
+                                move |_| ui.open_settings_section("agents"),
+                            ))
+                    }))
+                    .into_element();
             };
             untracked(|| {
                 let width = signal(0f32);
