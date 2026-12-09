@@ -1200,11 +1200,37 @@ impl AppServer {
                 };
 
                 let (provider_id, fresh) = if let Some(prev_pid) = prior_provider_id {
-                    match sess
-                        .session_load(launch_cfg.session_load_params(&prev_pid))
-                        .await
-                    {
+                    let mut load_fut = sess.session_load(launch_cfg.session_load_params(&prev_pid));
+                    let load_res = loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut load_fut => break res,
+                            ev = sess.next_event() => {
+                                if matches!(ev, Some(AcpEvent::Closed { .. }) | None) {
+                                    break Err(anyhow::anyhow!(
+                                        "ACP session closed during session/load"
+                                    ));
+                                }
+                                // Discard historical `session/update` replay notifications emitted
+                                // during `session/load` so they neither fill the bounded event
+                                // channel nor leak into the upcoming turn's assistant message.
+                            }
+                        }
+                    };
+                    match load_res {
                         Ok(loaded) => {
+                            // Drain any replay notifications already buffered ahead of the
+                            // `session/load` response before starting the new turn.
+                            while let Some(ev) = sess.try_next_event() {
+                                if let AcpEvent::Closed { reason } = ev {
+                                    anyhow::bail!(
+                                        "{}",
+                                        reason.unwrap_or_else(|| {
+                                            "ACP session closed after session/load".to_owned()
+                                        })
+                                    );
+                                }
+                            }
                             let resolved = if loaded.session_id.trim().is_empty() {
                                 prev_pid
                             } else {
@@ -1280,6 +1306,31 @@ impl AppServer {
             prompt: prompt_blocks,
             meta: None,
         };
+
+        // Discard any stale out-of-band notifications buffered between warm turns or after
+        // `session/new` / `session/load` before starting `session/prompt`.
+        while let Some(ev) = session.try_next_event() {
+            if let AcpEvent::Closed { reason } = ev {
+                let err_msg =
+                    reason.unwrap_or_else(|| "ACP session closed before session/prompt".to_owned());
+                let removed = {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if live_map
+                        .get(&thread.id)
+                        .is_some_and(|e| e.acp_session_id == active_mcp_session_id)
+                    {
+                        live_map.remove(&thread.id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = removed {
+                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                }
+                self.mcp_registry.revoke_session(&active_mcp_session_id);
+                anyhow::bail!(err_msg);
+            }
+        }
 
         // Drive `session_prompt` concurrently with consuming `session.next_event()`.
         let mut prompt_fut = session.session_prompt(prompt_params);

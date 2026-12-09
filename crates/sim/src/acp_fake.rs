@@ -50,6 +50,9 @@ pub struct SimAcpSessionRecord {
     pub meta: Option<Value>,
     pub prompt_history: Vec<String>,
     pub image_blocks: Vec<(String, String)>,
+    /// Historical `session/update` payloads emitted on earlier turns, replayed by `session/load`
+    /// ahead of the JSON-RPC response per the ACP specification.
+    pub replay_history: Vec<Value>,
     pub load_count: usize,
     pub cancelled: bool,
     pub created_at_ms: u64,
@@ -406,6 +409,7 @@ async fn run_sim_acp_agent(
                             meta,
                             prompt_history: Vec::new(),
                             image_blocks: Vec::new(),
+                            replay_history: Vec::new(),
                             load_count: 0,
                             cancelled: false,
                             created_at_ms: now_ms,
@@ -446,18 +450,35 @@ async fn run_sim_acp_agent(
                         .unwrap_or_default()
                         .to_owned();
                     let now_ms = clock.now_ms();
-                    let found = {
+                    let replay_updates = {
                         let mut st = state.lock().unwrap();
                         if let Some(rec) = st.sessions.get_mut(&session_id) {
                             rec.load_count += 1;
                             rec.cancelled = false;
                             rec.last_active_ms = now_ms;
-                            true
+                            Some(rec.replay_history.clone())
                         } else {
-                            false
+                            None
                         }
                     };
-                    if found {
+                    if let Some(history) = replay_updates {
+                        for replay_update in history {
+                            let replay_note = json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": replay_update,
+                                }
+                            });
+                            if write_json_line(&mut agent_tx, &replay_note, chunk)
+                                .await
+                                .is_err()
+                            {
+                                reader_task.abort();
+                                return;
+                            }
+                        }
                         let note = json!({
                             "jsonrpc": JSONRPC_VERSION,
                             "method": "session/update",
@@ -523,6 +544,12 @@ async fn run_sim_acp_agent(
                             .extend(prompt_images.iter().cloned());
                     }
                     if let Some(rec) = st.sessions.get_mut(&session_id) {
+                        if !prompt_text.is_empty() {
+                            rec.replay_history.push(json!({
+                                "sessionUpdate": "user_message_chunk",
+                                "content": { "type": "text", "text": prompt_text },
+                            }));
+                        }
                         rec.prompt_history.push(prompt_text);
                         rec.image_blocks.extend(prompt_images);
                         rec.cancelled = false;
@@ -547,6 +574,9 @@ async fn run_sim_acp_agent(
 
                 // Emit first update (or all updates before permission/EOF).
                 if let Some(first_update) = turn.updates.first() {
+                    if let Some(rec) = state.lock().unwrap().sessions.get_mut(&session_id) {
+                        rec.replay_history.push(first_update.clone());
+                    }
                     let note = json!({
                         "jsonrpc": JSONRPC_VERSION,
                         "method": "session/update",
@@ -654,6 +684,9 @@ async fn run_sim_acp_agent(
 
                 if !cancelled {
                     for update in turn.updates.iter().skip(1) {
+                        if let Some(rec) = state.lock().unwrap().sessions.get_mut(&session_id) {
+                            rec.replay_history.push(update.clone());
+                        }
                         let note = json!({
                             "jsonrpc": JSONRPC_VERSION,
                             "method": "session/update",
@@ -855,6 +888,7 @@ async fn run_sim_codex_app_server_agent(
                             meta: None,
                             prompt_history: Vec::new(),
                             image_blocks: Vec::new(),
+                            replay_history: Vec::new(),
                             load_count: 0,
                             cancelled: false,
                             created_at_ms: now_ms,

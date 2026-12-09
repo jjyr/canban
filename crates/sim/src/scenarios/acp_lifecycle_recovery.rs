@@ -327,6 +327,30 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected session/load to be called on provider_sid_1 (load_count={})",
             rec_after_load.load_count
         );
+        let msgs4: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let assistant4 = msgs4
+            .iter()
+            .find(|m| m.id == aid4)
+            .context("assistant4 message missing after session/load")?;
+        let text4: String = assistant4
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            text4 == "Recovered seamlessly via session/load.",
+            "session/load recovery corrupted new assistant message: got {text4:?}"
+        );
         world.hit("acp.session_load_recovered");
         oracle.check_step_invariants(world)?;
 
@@ -1008,6 +1032,101 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|p| matches!(p, ChatContentPart::ToolCall { id, .. } if id == "sub-acp-1" || id == "step-read-1")),
             "subagent call and nested child step must not leak as flat ToolCall parts: {:?}",
             agy_sub_assistant.parts
+        );
+
+        // Verify ACP stdio `session/load` history replay isolation on `agy_thread_id`:
+        // Evict the warm `agy` session so the next turn must reconnect via `session/load`.
+        // `SimAcp` replays all prior `user_message_chunk`, `agent_message_chunk`, and tool/subagent
+        // updates ahead of the `session/load` response (matching real `agy acp --stdio`).
+        // The new assistant message must contain ONLY the new turn's output.
+        let agy_provider_sid = {
+            let snap = world.server("local-server").unwrap().snapshot()?;
+            snap.acp_sessions
+                .iter()
+                .find(|s| s.thread_id == agy_thread_id)
+                .and_then(|s| s.provider_session_id.clone())
+                .context("expected provider_session_id for agy_thread_id before session/load")?
+        };
+        let _ = world.server_call(
+            "local-server",
+            "chat.cancel",
+            json!({ "thread_id": agy_thread_id }),
+        )?;
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Fresh agy reply after session/load." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let agy_reload_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "client_request_key": format!("acp-agy-reload-{seed}"),
+                "text": "Follow up after agy session/load",
+            }),
+        )?;
+        let agy_reload_aid = agy_reload_send["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for agy session/load turn")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": agy_thread_id, "limit": 20 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == agy_reload_aid && m.status == ChatMessageStatus::Completed))
+        })?;
+        let agy_rec = acp
+            .session_record(&agy_provider_sid)
+            .context("expected SimAcpSessionRecord for agy_provider_sid")?;
+        ensure!(
+            agy_rec.load_count >= 1,
+            "expected ACP stdio session/load on agy_provider_sid (load_count={})",
+            agy_rec.load_count
+        );
+        ensure!(
+            agy_rec.replay_history.len() >= 3,
+            "expected SimAcp to have recorded prior turn updates for agy session/load replay (len={})",
+            agy_rec.replay_history.len()
+        );
+        let agy_reload_msgs: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": agy_thread_id, "limit": 20 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let agy_reload_assistant = agy_reload_msgs
+            .iter()
+            .find(|m| m.id == agy_reload_aid)
+            .context("agy reload assistant message missing")?;
+        let agy_reload_text: String = agy_reload_assistant
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            agy_reload_text == "Fresh agy reply after session/load.",
+            "ACP session/load history replay leaked into new agy assistant message: got {agy_reload_text:?}"
+        );
+        ensure!(
+            !agy_reload_assistant.parts.iter().any(|p| matches!(
+                p,
+                ChatContentPart::ToolCall { .. } | ChatContentPart::Subagent { .. }
+            )),
+            "ACP session/load history replay leaked prior-turn tool/subagent parts into new agy message: {:?}",
+            agy_reload_assistant.parts
         );
 
         // Native `codex app-server` `collabAgentToolCall` started -> delta -> completed.
