@@ -1691,6 +1691,67 @@ pub fn run(seed: u64) -> Result<u64> {
             "canban_report_workspace must succeed on valid worktree path: {reported_wt}"
         );
 
+        // 8d-bis. Cross-project scope isolation (Project-A bot cannot target Project-B) AND
+        //         unscoped Main bot (`Mentat`, `scope_id: None`) can call `canban_report_workspace`
+        //         with only `path` (inferring project automatically).
+        let other_dir = world.project_dir("bot-scope-other-proj")?;
+        world
+            .exec_runner("local-server")
+            .unwrap()
+            .register_git_repo(&other_dir, crate::exec::SimGitRepo::default());
+        let other_proj = world.client_call(
+            "project.create",
+            json!({ "host_id": "local", "name": "Other Project", "directory": other_dir }),
+            None,
+        )?;
+        let other_pid = other_proj["id"].as_str().context("other_pid")?.to_owned();
+        {
+            let srv = world.server("local-server").unwrap();
+            let scope_err = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(
+                        450,
+                        "canban_worktree_list",
+                        json!({ "project_id": other_pid }),
+                    ),
+                )
+                .context("cross-project list resp")?,
+            )
+            .expect_err("project-scoped bot must not access another project's worktrees");
+            ensure!(
+                scope_err.to_string().contains("scoped to project"),
+                "expected cross-project scope rejection, got: {scope_err:#}"
+            );
+
+            let t = srv.now_ms() as i64;
+            let main_git_tok = srv.mcp_registry().issue_token(
+                "sess-main-git-infer",
+                McpTokenClaims {
+                    actor_kind: McpActorKind::Bot,
+                    bot_id: Some(MAIN_BOT_ID.to_owned()),
+                    scope_id: None,
+                    resource_ref: None,
+                    source_trust: McpSourceTrust::TrustedOwner,
+                    enabled_toolsets: vec!["core".into(), "git".into()],
+                    issued_at: t,
+                    expires_at: t + 600_000,
+                },
+            )?;
+            let inferred_report = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &main_git_tok,
+                    mcp_tool_call(451, "canban_report_workspace", json!({ "path": wt_path })),
+                )
+                .context("unscoped main report resp")?,
+            )?;
+            ensure!(
+                inferred_report["reported"].as_bool() == Some(true)
+                    && inferred_report["project_id"].as_str() == Some(pid.as_str()),
+                "unscoped Main bot must infer project_id from path: {inferred_report}"
+            );
+        }
+
         // 8e. `UntrustedExternal` hard wall blocks write tools (`canban_worktree_create`,
         //     `canban_worktree_remove`) while permitting read-only `canban_report_workspace`.
         let wt_untrusted_tok = {

@@ -692,6 +692,29 @@ impl AppMcpExecutor<'_> {
         canban_bots::CHIEF_THREAD_ID.to_owned()
     }
 
+    fn enforce_bot_project_scope(&self, project_id: &str, claims: &McpTokenClaims) -> Result<()> {
+        if claims.actor_kind == canban_mcp::McpActorKind::System {
+            return Ok(());
+        }
+        let is_main = claims.bot_id.as_deref().map(crate::bots::canonical_bot_id)
+            == Some(canban_bots::MAIN_BOT_ID);
+        if is_main {
+            return Ok(());
+        }
+        if let Some(scoped) = claims
+            .scope_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ensure!(
+                project_id == scoped,
+                "Bot is scoped to project '{scoped}' and cannot access project '{project_id}'"
+            );
+        }
+        Ok(())
+    }
+
     fn resolve_project_for_mcp(
         &self,
         arguments: &Value,
@@ -708,10 +731,92 @@ impl AppMcpExecutor<'_> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty()))
             .context("project_id is required")?;
-        let store = self.server.store.lock().unwrap();
-        let db = store.db();
-        let pid = super::resolve_project_id(db, raw)?;
-        db.get::<Project>(&pid)
+        let project = {
+            let store = self.server.store.lock().unwrap();
+            let db = store.db();
+            let pid = super::resolve_project_id(db, raw)?;
+            db.get::<Project>(&pid)?
+        };
+        self.enforce_bot_project_scope(&project.id, claims)?;
+        Ok(project)
+    }
+
+    fn resolve_project_for_mcp_or_infer(
+        &self,
+        arguments: &Value,
+        claims: &McpTokenClaims,
+    ) -> Result<Project> {
+        let has_explicit_or_scoped = arguments
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || claims
+                .scope_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        if has_explicit_or_scoped {
+            return self.resolve_project_for_mcp(arguments, claims);
+        }
+        if let Some(wt_id) = arguments
+            .get("worktree_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let project = {
+                let store = self.server.store.lock().unwrap();
+                let db = store.db();
+                let wt: ManagedWorktree = db.get(wt_id)?;
+                db.get::<Project>(&wt.project_id)?
+            };
+            self.enforce_bot_project_scope(&project.id, claims)?;
+            return Ok(project);
+        }
+        if let Some(raw_path) = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ensure!(
+                !Path::new(raw_path)
+                    .components()
+                    .any(|comp| matches!(comp, std::path::Component::ParentDir)),
+                "Worktree path cannot contain '..'"
+            );
+            let (projects, managed) = {
+                let store = self.server.store.lock().unwrap();
+                let db = store.db();
+                (db.list::<Project>()?, db.list::<ManagedWorktree>()?)
+            };
+            let ops = self.server.ops();
+            if let Some(wt) = managed
+                .iter()
+                .find(|w| paths_match(&ops, &w.path, raw_path))
+                && let Some(proj) = projects.iter().find(|p| p.id == wt.project_id)
+            {
+                self.enforce_bot_project_scope(&proj.id, claims)?;
+                return Ok(proj.clone());
+            }
+            for proj in &projects {
+                if paths_match(&ops, &proj.directory, raw_path) {
+                    self.enforce_bot_project_scope(&proj.id, claims)?;
+                    return Ok(proj.clone());
+                }
+                let git_wts = ops.list_git_worktrees(Path::new(&proj.directory));
+                if git_wts
+                    .iter()
+                    .any(|gw| paths_match(&ops, &gw.path, raw_path))
+                {
+                    self.enforce_bot_project_scope(&proj.id, claims)?;
+                    return Ok(proj.clone());
+                }
+            }
+            bail!("Path '{raw_path}' does not belong to any registered Project worktree");
+        }
+        bail!("project_id is required")
     }
 
     fn list_project_managed_worktrees(&self, project_id: &str) -> Result<Vec<ManagedWorktree>> {
@@ -857,7 +962,7 @@ impl AppMcpExecutor<'_> {
         arguments: &Value,
         claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
-        let project = self.resolve_project_for_mcp(arguments, claims)?;
+        let project = self.resolve_project_for_mcp_or_infer(arguments, claims)?;
         let managed = self.list_project_managed_worktrees(&project.id)?;
         let ops = self.server.ops();
         let target =
@@ -917,25 +1022,7 @@ impl AppMcpExecutor<'_> {
             .get("force")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let project = if let Some(wt_id) = arguments
-            .get("worktree_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && arguments
-                .get("project_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            && claims.scope_id.is_none()
-        {
-            let store = self.server.store.lock().unwrap();
-            let wt: ManagedWorktree = store.db().get(wt_id)?;
-            store.db().get::<Project>(&wt.project_id)?
-        } else {
-            self.resolve_project_for_mcp(arguments, claims)?
-        };
+        let project = self.resolve_project_for_mcp_or_infer(arguments, claims)?;
         let managed = self.list_project_managed_worktrees(&project.id)?;
         let ops = self.server.ops();
         let target =
@@ -948,8 +1035,16 @@ impl AppMcpExecutor<'_> {
             "Refusing to remove the main repository directory"
         );
         let worktrees_root = self.server.home.join("worktrees");
+        let canon_root = ops
+            .host
+            .canonical(&worktrees_root)
+            .unwrap_or_else(|_| worktrees_root.clone());
+        let canon_target = ops
+            .host
+            .canonical(Path::new(&target.path))
+            .unwrap_or_else(|_| PathBuf::from(&target.path));
         ensure!(
-            Path::new(&target.path).starts_with(&worktrees_root),
+            canon_target.starts_with(&canon_root),
             "Refusing to remove path outside managed worktrees: {}",
             target.path
         );
@@ -968,7 +1063,7 @@ impl AppMcpExecutor<'_> {
         arguments: &Value,
         claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
-        let project = self.resolve_project_for_mcp(arguments, claims)?;
+        let project = self.resolve_project_for_mcp_or_infer(arguments, claims)?;
         let title = arguments
             .get("title")
             .and_then(Value::as_str)
@@ -983,7 +1078,16 @@ impl AppMcpExecutor<'_> {
         let wt_path = Path::new(&target.path);
         let _permit = self.server.check();
         let (_, _, live_branch) = ops.worktree_status(wt_path)?;
-        let branch = live_branch
+        let explicit_branch = arguments
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_git_branch_name)
+            .transpose()?
+            .map(str::to_owned);
+        let branch = explicit_branch
+            .or(live_branch)
             .or(target.branch)
             .context("Could not determine current branch for Pull Request")?;
         let branch = validate_git_branch_name(&branch)?.to_owned();
@@ -1018,8 +1122,8 @@ impl AppMcpExecutor<'_> {
         let client = self.server.github_client()?.refreshing();
         let remote_name = self.server.resolve_sync_remote(&ops, &project);
 
-        // Push the branch using `exec_runner` (never `Command::new`).
-        let refspec = format!("HEAD:refs/heads/{branch}");
+        // Push the exact target branch ref using `exec_runner` (never `Command::new`).
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         let push_out = run_git_with_runner(
             self.server,
             wt_path,
@@ -1098,7 +1202,7 @@ impl AppMcpExecutor<'_> {
         arguments: &Value,
         claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
-        let project = self.resolve_project_for_mcp(arguments, claims)?;
+        let project = self.resolve_project_for_mcp_or_infer(arguments, claims)?;
         let managed = self.list_project_managed_worktrees(&project.id)?;
         let ops = self.server.ops();
         let target =
@@ -2527,10 +2631,14 @@ fn resolve_worktree_target(
             });
         }
         if paths_match(ops, raw_path, &project.directory) {
+            let validated_branch = req_branch
+                .map(validate_git_branch_name)
+                .transpose()?
+                .map(str::to_owned);
             return Ok(ResolvedWorktreeTarget {
                 worktree_id: None,
                 path: project.directory.clone(),
-                branch: req_branch.map(str::to_owned),
+                branch: validated_branch,
                 base_branch: project.target_branch.clone(),
             });
         }

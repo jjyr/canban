@@ -318,6 +318,9 @@ fn default_scope(ui: Ui) -> Scope {
                     })
                 })
             {
+                if let Some(wt) = sidebar::active_worktree_for_project_untracked(ui, &pid) {
+                    return make_scope(host, wt.worktree_path, format!("{name} · {}", wt.branch));
+                }
                 return make_scope(host, dir, name);
             }
             let host =
@@ -332,7 +335,17 @@ fn default_scope(ui: Ui) -> Scope {
                 crate::backend::resolve_target_host("workspace.file.search", &json!({}), None);
             make_scope(host, String::new(), String::new())
         },
-        |project| make_scope(pane.active_project_host(), project.directory, project.name),
+        |project| {
+            if let Some(wt) = sidebar::active_worktree_for_project_untracked(ui, &project.id) {
+                make_scope(
+                    pane.active_project_host(),
+                    wt.worktree_path,
+                    format!("{} · {}", project.name, wt.branch),
+                )
+            } else {
+                make_scope(pane.active_project_host(), project.directory, project.name)
+            }
+        },
     )
 }
 

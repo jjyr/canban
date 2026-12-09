@@ -845,6 +845,10 @@ pub fn open_thread(ui: Ui, thread_id: String) {
                 let _ = ui.chats.drafts_by_thread.try_set(map);
             }
             let _ = ui.chats.draft.try_set(next_draft);
+            let _ = ui.files.workbench_worktree.try_set(None);
+            if scoped_project.is_none() {
+                let _ = ui.files.workbench_project.try_set(None);
+            }
         }
         if scoped_project.is_some() {
             let _ = ui.files.workbench_project.try_set(None);

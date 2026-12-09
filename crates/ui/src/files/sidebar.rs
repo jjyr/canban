@@ -138,6 +138,22 @@ pub(crate) fn button(ui: Ui) -> impl IntoElement {
 pub(super) fn picker(ui: Ui) {
     let target = ui.focused_pane();
     show_picker(target);
+    if let Some(pid) = resolved_project_id_untracked(ui)
+        && let Some(wt) = active_worktree_for_project_untracked(ui, &pid)
+        && let Some((host, name)) = ui.snapshot.with_untracked(|s| {
+            s.projects
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| (s.project_host(&p.id).to_owned(), p.name.clone()))
+        })
+    {
+        target.files.scope.set(Some(make_scope(
+            host,
+            wt.worktree_path,
+            format!("{name} · {}", wt.branch),
+        )));
+        return;
+    }
     if let Some(scope) = ui.files.selected.with_untracked(|key| {
         ui.files.docs.with_untracked(|docs| {
             key.as_ref()
@@ -252,7 +268,8 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
 fn workbench_panel(ui: Ui) -> impl IntoElement {
     effect(move || {
         let pane = ui.focused_pane();
-        if pane.page.get() == "chats" {
+        let page = pane.page.get();
+        let active_pid = if page == "chats" {
             let tid = pane.chats.selected_thread.get();
             let scoped = ui
                 .snapshot
@@ -260,6 +277,15 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
             if scoped.is_some() && ui.files.workbench_project.get_untracked().is_some() {
                 let _ = ui.files.workbench_project.try_set(None);
             }
+            scoped.or_else(|| ui.files.workbench_project.get())
+        } else {
+            let active = pane.project.get();
+            (!active.is_empty()).then_some(active)
+        };
+        if let Some(wt) = ui.files.workbench_worktree.get_untracked()
+            && active_pid.as_deref() != Some(wt.project_id.as_str())
+        {
+            let _ = ui.files.workbench_worktree.try_set(None);
         }
     });
 
@@ -464,7 +490,11 @@ fn workbench_project_picker(ui: Ui) -> impl IntoElement {
                         .items_center()
                         .gap_1p5()
                         .on_press(move || {
-                            let _ = ui.files.workbench_project.try_set(Some(pid_press.clone()));
+                            let pid_next = pid_press.clone();
+                            batch(move || {
+                                let _ = ui.files.workbench_worktree.try_set(None);
+                                let _ = ui.files.workbench_project.try_set(Some(pid_next));
+                            });
                         })
                         .child(
                             icon_tinted(Icon::Folder, MUTED)
@@ -576,7 +606,10 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                                     .flex_shrink_0()
                                     .children(is_override.then(|| {
                                         compact_action("Change", Variant::Quiet, move |_| {
-                                            let _ = ui.files.workbench_project.try_set(None);
+                                            batch(move || {
+                                                let _ = ui.files.workbench_worktree.try_set(None);
+                                                let _ = ui.files.workbench_project.try_set(None);
+                                            });
                                         })
                                     }))
                                     .child(compact_action(
@@ -654,7 +687,7 @@ fn active_worktree_for_project(ui: Ui, project_id: &str) -> Option<WorkbenchWork
         .filter(|wt| wt.project_id == project_id && !wt.worktree_path.is_empty())
 }
 
-fn active_worktree_for_project_untracked(
+pub(super) fn active_worktree_for_project_untracked(
     ui: Ui,
     project_id: &str,
 ) -> Option<WorkbenchWorktreeTarget> {
@@ -702,14 +735,20 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
             batch(move || {
                 let _ = diff_project.try_set(next_pid);
                 let _ = diff_card.try_set(next_card);
+                if proj_changed {
+                    // Clear stale foreign project context before `review::screen` mounts so
+                    // `clear_foreign_project_selection` does not wipe the newly-targeted `checkout_cwd`.
+                    diff_ui.review_state.read_context.with(String::clear);
+                    let _ = diff_ui.review_state.active_draft_scope.try_set(None);
+                }
                 let _ = diff_ui.review_state.checkout_cwd.try_set(next_cwd);
-                if cwd_changed {
+                if proj_changed || cwd_changed {
                     let _ = diff_ui.review_state.review_card_id.try_set(String::new());
                     let _ = diff_ui.review_state.mode.try_set("git".to_owned());
                     let _ = diff_ui.review_state.base_ref.try_set(String::new());
                 }
             });
-            if cwd_changed && diff_ui.has_rpc_dispatcher() {
+            if cwd_changed && !proj_changed && diff_ui.has_rpc_dispatcher() {
                 crate::review::load_refs_and_compare(diff_ui, true);
             }
         }
@@ -736,18 +775,21 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                     } => (project_id, project_name),
                     WorkbenchProjectContext::Unselected => unreachable!(),
                 };
-                let active_wt = active_worktree_for_project(ui, &pid);
-                let header_label = match &active_wt {
-                    Some(wt) => format!("📁 {project_name} · ⎇ {}", wt.branch),
-                    None => project_name,
-                };
+                let pid_header = pid.clone();
+                let name_header = project_name.clone();
                 let pid_open = pid.clone();
                 view()
                     .flex_1()
                     .min_h(px(0.))
                     .min_w(px(0.))
                     .flex_col()
-                    .child(
+                    .child(dynamic(move || {
+                        let active_wt = active_worktree_for_project(ui, &pid_header);
+                        let header_label = match &active_wt {
+                            Some(wt) => format!("📁 {name_header} · ⎇ {}", wt.branch),
+                            None => name_header.clone(),
+                        };
+                        let pid_git = pid_open.clone();
                         view()
                             .px_3()
                             .py_1p5()
@@ -785,11 +827,12 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                                     }))
                                     .child(compact_action("Open Git", Variant::Quiet, move |_| {
                                         let pane = ui.focused_pane();
-                                        pane.project.set(pid_open.clone());
+                                        pane.project.set(pid_git.clone());
                                         crate::review::open_compare(pane);
                                     })),
-                            ),
-                    )
+                            )
+                            .into_element()
+                    }))
                     .child(crate::review::screen(diff_ui))
                     .into_element()
             }

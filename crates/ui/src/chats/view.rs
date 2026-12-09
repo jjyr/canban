@@ -56,7 +56,6 @@ struct HeaderModel {
     acp_pill_label: String,
     acp_agent_id: String,
     drawer_open: bool,
-    latest_worktree: Option<crate::files::WorkbenchWorktreeTarget>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -178,21 +177,6 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             ),
             None => (String::new(), String::new()),
         });
-        let latest_worktree = ui.chats.threads.with(|threads| {
-            threads.get(&thread_id).and_then(|st| {
-                st.messages.iter().rev().find_map(|msg| {
-                    msg.parts.iter().rev().find_map(|part| {
-                        let ChatContentPart::RichEmbed(embed) = part else {
-                            return None;
-                        };
-                        if embed.kind != "worktree" {
-                            return None;
-                        }
-                        worktree_target_from_embed(embed)
-                    })
-                })
-            })
-        });
         HeaderModel {
             title,
             is_main,
@@ -200,7 +184,6 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             acp_pill_label,
             acp_agent_id,
             drawer_open,
-            latest_worktree,
         }
     })
 }
@@ -606,6 +589,24 @@ fn dropdown_option_row(
 
 pub fn chrome_bar(ui: Ui) -> impl IntoElement {
     let header = computed(move || build_header_model(ui));
+    let latest_worktree = computed(move || {
+        let thread_id = ui.chats.selected_thread.get();
+        ui.chats.threads.with(|threads| {
+            threads.get(&thread_id).and_then(|st| {
+                st.messages.iter().rev().find_map(|msg| {
+                    msg.parts.iter().rev().find_map(|part| {
+                        let ChatContentPart::RichEmbed(embed) = part else {
+                            return None;
+                        };
+                        if embed.kind != "worktree" {
+                            return None;
+                        }
+                        worktree_target_from_embed(embed)
+                    })
+                })
+            })
+        })
+    });
     let collapsed = computed(move || ui.chats.sidebar_collapsed.get());
     view()
         .flex_1()
@@ -686,17 +687,26 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                             h.acp_agent_id,
                         ));
                     }
-                    if let Some(wt) = h.latest_worktree {
-                        let chip_label = format!("⎇ {}", wt.branch);
-                        left = left.child(compact_action(chip_label, Variant::Quiet, move |_| {
+                    left.into_element()
+                }))
+                .child(dynamic(move || {
+                    let Some(wt) = latest_worktree.get() else {
+                        return view().into_element();
+                    };
+                    let chip_label = format!("⎇ {}", wt.branch);
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .window_drag(false)
+                        .child(compact_action(chip_label, Variant::Quiet, move |_| {
                             crate::files::sidebar::open_worktree_tab(
                                 ui,
                                 wt.clone(),
                                 WorkbenchTab::Diff,
                             );
-                        }));
-                    }
-                    left.into_element()
+                        }))
+                        .into_element()
                 }))
                 .child(view().flex_1().h_full().window_drag(true))
                 .child(dynamic(move || {
