@@ -4135,7 +4135,7 @@ fn new_bot_modal(ui: Ui) -> impl IntoElement {
                                                         d.error.clear();
                                                     });
                                                 },
-                                                "Release Bot",
+                                                "Bot",
                                             )),
                                     )
                                     .child(acp_agent_selector_list(

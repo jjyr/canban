@@ -860,7 +860,7 @@ fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
                 .w_full()
                 .gap_1p5()
                 .child(section_header("DISPLAY NAME", None))
-                .child(mobile_field(name_sig, "Release Bot")),
+                .child(mobile_field(name_sig, "Bot")),
         )
         .child(
             view()
