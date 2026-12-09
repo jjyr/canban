@@ -112,6 +112,7 @@ pub(crate) struct State {
     pub sidebar_open: Signal<bool>,
     pub sidebar_focused: Signal<bool>,
     pub workbench_tab: Signal<sidebar::WorkbenchTab>,
+    pub workbench_project: Signal<Option<String>>,
     pub shell_terminal_id: Signal<String>,
     docs: Signal<BTreeMap<Key, Document>>,
     tabs: Signal<Vec<Key>>,
@@ -134,6 +135,7 @@ impl State {
             sidebar_open: signal(false),
             sidebar_focused: signal(false),
             workbench_tab: signal(sidebar::WorkbenchTab::Files),
+            workbench_project: signal(None),
             shell_terminal_id: signal(String::new()),
             docs: signal(BTreeMap::new()),
             tabs: signal(Vec::new()),
@@ -291,6 +293,24 @@ fn default_scope(ui: Ui) -> Scope {
             if !directory.is_empty() {
                 return make_scope(ui.active_project_host(), directory.clone(), directory);
             }
+        }
+        "chats" => {
+            if let Some(pid) = sidebar::resolved_project_id_untracked(ui)
+                && let Some((host, dir, name)) = ui.snapshot.with_untracked(|s| {
+                    s.projects.iter().find(|p| p.id == pid).map(|p| {
+                        (
+                            s.project_host(&p.id).to_owned(),
+                            p.directory.clone(),
+                            p.name.clone(),
+                        )
+                    })
+                })
+            {
+                return make_scope(host, dir, name);
+            }
+            let host =
+                crate::backend::resolve_target_host("workspace.file.search", &json!({}), None);
+            return make_scope(host, String::new(), String::new());
         }
         _ => {}
     }

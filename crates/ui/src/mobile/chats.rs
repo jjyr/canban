@@ -1,6 +1,6 @@
 //! Mobile Chats root tab & pushed Chat thread view:
 //! - Root list: pinned Main, decoupled ACP runtime cold-start check,
-//!   `PROJECTS`, `BOTS` (`+ New Bot`), and Primary Host conflict banner.
+//!   unified `BOTS` (`+ New Bot`), and Primary Host conflict banner.
 //! - Pushed thread (`MobileRoute::Chat { thread_id }`): ultra-minimal flat canvas with unified
 //!   ACP runtime/model/mode pill, collapsible sticky `Needs You (N)` bar (global for `Main`,
 //!   per-Bot filtered for Project/Custom Bots), rich Markdown rendering (Copy action),
@@ -391,7 +391,6 @@ struct ChatsListModel {
     has_acp_runtime: bool,
     show_onboarding: bool,
     main: Option<BotChannelRow>,
-    projects: Vec<BotChannelRow>,
     bots: Vec<BotChannelRow>,
 }
 
@@ -450,21 +449,15 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
         };
 
         let mut main: Option<BotChannelRow> = None;
-        let mut projects = Vec::new();
         let mut bots = Vec::new();
 
         for bot in s.bots.iter() {
             let main_bot = is_main_bot(bot);
-            if !bot.enabled && !main_bot && bot.scope != BotScope::Specialist {
-                continue;
-            }
             let row = make_row(bot);
             if main_bot || bot.scope == BotScope::Global {
                 if main.is_none() {
                     main = Some(row);
                 }
-            } else if bot.scope == BotScope::Project {
-                projects.push(row);
             } else {
                 bots.push(row);
             }
@@ -502,8 +495,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             });
         }
 
-        projects.sort_by(|a, b| a.slug.cmp(&b.slug));
-        bots.sort_by(|a, b| a.slug.cmp(&b.slug));
+        bots.sort_by(|a, b| b.enabled.cmp(&a.enabled).then_with(|| a.slug.cmp(&b.slug)));
 
         let show_onboarding = !has_acp_runtime;
 
@@ -512,7 +504,6 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             has_acp_runtime,
             show_onboarding,
             main,
-            projects,
             bots,
         }
     })
@@ -612,6 +603,12 @@ fn channel_row(row: BotChannelRow, state: MobileState) -> AnyElement {
                         .items_center()
                         .gap_1p5()
                         .children((row.enabled && is_active).then(|| live_dot(ACCENT)))
+                        .children((row.scope == BotScope::Project).then(|| {
+                            icon_tinted(Icon::Folder, MUTED)
+                                .w(px(13.))
+                                .h(px(13.))
+                                .flex_shrink_0()
+                        }))
                         .child(
                             mobile_title(title)
                                 .text_color(if !row.enabled {
@@ -999,23 +996,6 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         );
                     }
 
-                    if !m.projects.is_empty() {
-                        let rows: Vec<AnyElement> = m
-                            .projects
-                            .into_iter()
-                            .map(|row| channel_row(row, state))
-                            .collect();
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .gap_1()
-                                .child(view().px_3().child(section_header("PROJECTS", None)))
-                                .child(hairline_divider())
-                                .child(hairline_list_inset(rows, 16.0))
-                                .child(hairline_divider()),
-                        );
-                    }
-
                     let new_bot_btn = press_target()
                         .px_2()
                         .py_1()
@@ -1110,6 +1090,7 @@ struct ChatThreadViewModel {
     bot_permission_preset: PermissionPreset,
     bot_enabled: bool,
     bot_scope: Option<BotScope>,
+    workspace_name: Option<String>,
     title: String,
     acp_label: String,
     has_acp_runtime: bool,
@@ -1186,6 +1167,14 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         let scope_id = thread
             .and_then(|t| t.scope_id.clone())
             .or_else(|| bot.and_then(|b| b.scope_id.clone()));
+        let workspace_name = if bot_scope == Some(BotScope::Project) {
+            scope_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .map(|pid| s.project_display_name(pid))
+        } else {
+            None
+        };
         let card_id = thread
             .and_then(|t| (t.owner.owner_kind() == "card").then(|| t.owner.owner_id().to_owned()));
         let active_acp_state = s
@@ -1236,6 +1225,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             bot_permission_preset,
             bot_enabled,
             bot_scope,
+            workspace_name,
             title,
             acp_label,
             has_acp_runtime,
@@ -1285,6 +1275,7 @@ fn bot_settings_sheet_body(
     let bot_id = m.bot_id.clone().unwrap_or_else(|| MAIN_BOT_ID.to_owned());
     let is_main = m.is_main;
     let is_project = m.bot_scope == Some(BotScope::Project);
+    let workspace_name = m.workspace_name.clone();
 
     let close_all = Rc::new(move || {
         let _ = open.try_set(false);
@@ -1534,6 +1525,39 @@ fn bot_settings_sheet_body(
                                 .into_element()
                         } else {
                             mobile_field(slug_sig, "bot-slug").into_element()
+                        }),
+                )
+                .children(
+                    workspace_name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .map(|ws_name| {
+                            view()
+                                .w_full()
+                                .gap_1p5()
+                                .child(section_header("WORKSPACE", None))
+                                .child(
+                                    view()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(RADIUS))
+                                        .bg(INSET)
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            icon_tinted(Icon::Folder, MUTED)
+                                                .w(px(14.))
+                                                .h(px(14.))
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            text(ws_name)
+                                                .text_size(px(14.))
+                                                .text_color(TEXT)
+                                                .truncate(),
+                                        ),
+                                )
                         }),
                 )
                 .child(

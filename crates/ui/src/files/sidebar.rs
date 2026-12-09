@@ -211,6 +211,19 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
 }
 
 fn workbench_panel(ui: Ui) -> impl IntoElement {
+    effect(move || {
+        let pane = ui.focused_pane();
+        if pane.page.get() == "chats" {
+            let tid = pane.chats.selected_thread.get();
+            let scoped = ui
+                .snapshot
+                .with(|s| crate::chats::state::thread_scope_project_id(s, &tid));
+            if scoped.is_some() && ui.files.workbench_project.get_untracked().is_some() {
+                ui.files.workbench_project.set(None);
+            }
+        }
+    });
+
     let tab = computed(move || ui.files.workbench_tab.get());
     let mut tabs = view().flex_row().items_center().gap_1();
     for item in WorkbenchTab::ALL {
@@ -252,61 +265,108 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct MiniCardRow {
-    id: String,
-    number: u64,
-    title: String,
-    stage: String,
+enum WorkbenchProjectContext {
+    Locked {
+        project_id: String,
+        project_name: String,
+    },
+    Selected {
+        project_id: String,
+        project_name: String,
+    },
+    Unselected,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct MiniBoardModel {
-    project_name: String,
-    cards: Vec<MiniCardRow>,
+impl WorkbenchProjectContext {
+    fn is_selected_override(&self) -> bool {
+        matches!(self, Self::Selected { .. })
+    }
 }
 
-fn workbench_board(ui: Ui) -> impl IntoElement {
-    let model = computed(move || {
-        let active_pid = ui.focused_pane().project.get();
-        let chat_pid = if ui.focused_pane().page.get() == "chats" {
-            let tid = ui.focused_pane().chats.selected_thread.get();
+pub(super) fn resolved_project_id_untracked(ui: Ui) -> Option<String> {
+    let pane = ui.focused_pane();
+    let page = pane.page.get_untracked();
+    if page == "chats" {
+        let tid = pane.chats.selected_thread.get_untracked();
+        let scoped = ui
+            .snapshot
+            .with_untracked(|s| crate::chats::state::thread_scope_project_id(s, &tid));
+        if scoped.is_some() {
+            return scoped;
+        }
+        return ui.files.workbench_project.get_untracked().filter(|pid| {
             ui.snapshot
-                .with(|s| crate::chats::state::thread_scope_project_id(s, &tid))
-        } else {
-            None
-        };
-        let pid = chat_pid.unwrap_or(active_pid);
-        ui.snapshot.with(|s| {
-            let resolved_pid = if pid.is_empty() {
-                s.projects.first().map(|p| p.id.clone()).unwrap_or_default()
-            } else {
-                pid
-            };
-            let project_name = if resolved_pid.is_empty() {
-                "Board".to_owned()
-            } else {
-                s.project_display_name(&resolved_pid)
-            };
-            let cards = s
-                .cards
-                .iter()
-                .filter(|c| {
-                    c.project_id == resolved_pid
-                        && c.removed_at.is_none()
-                        && c.archived_at.is_none()
-                })
-                .take(40)
-                .map(|c| MiniCardRow {
-                    id: c.id.clone(),
-                    number: c.number,
-                    title: c.title.clone(),
-                    stage: c.stage.clone(),
-                })
-                .collect();
-            MiniBoardModel {
+                .with_untracked(|s| s.projects.iter().any(|p| p.id == *pid))
+        });
+    }
+    let active = pane.project.get_untracked();
+    if !active.is_empty()
+        && ui
+            .snapshot
+            .with_untracked(|s| s.projects.iter().any(|p| p.id == active))
+    {
+        Some(active)
+    } else {
+        None
+    }
+}
+
+fn resolve_workbench_project(ui: Ui) -> WorkbenchProjectContext {
+    let pane = ui.focused_pane();
+    let page = pane.page.get();
+    if page == "chats" {
+        let tid = pane.chats.selected_thread.get();
+        let scoped = ui
+            .snapshot
+            .with(|s| crate::chats::state::thread_scope_project_id(s, &tid));
+        if let Some(pid) = scoped {
+            let project_name = ui.snapshot.with(|s| s.project_display_name(&pid));
+            return WorkbenchProjectContext::Locked {
+                project_id: pid,
                 project_name,
-                cards,
+            };
+        }
+        if let Some(pid) = ui.files.workbench_project.get() {
+            let found = ui.snapshot.with(|s| {
+                s.projects
+                    .iter()
+                    .any(|p| p.id == pid)
+                    .then(|| s.project_display_name(&pid))
+            });
+            if let Some(project_name) = found {
+                return WorkbenchProjectContext::Selected {
+                    project_id: pid,
+                    project_name,
+                };
             }
+        }
+        return WorkbenchProjectContext::Unselected;
+    }
+    let active = pane.project.get();
+    if !active.is_empty() {
+        let found = ui.snapshot.with(|s| {
+            s.projects
+                .iter()
+                .any(|p| p.id == active)
+                .then(|| s.project_display_name(&active))
+        });
+        if let Some(project_name) = found {
+            return WorkbenchProjectContext::Locked {
+                project_id: active,
+                project_name,
+            };
+        }
+    }
+    WorkbenchProjectContext::Unselected
+}
+
+fn workbench_project_picker(ui: Ui) -> impl IntoElement {
+    let projects = computed(move || {
+        ui.snapshot.with(|s| {
+            s.projects
+                .iter()
+                .map(|p| (p.id.clone(), s.project_display_name(&p.id)))
+                .collect::<Vec<(String, String)>>()
         })
     });
 
@@ -325,28 +385,24 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                 .items_center()
                 .justify_between()
                 .child(
-                    label(move || model.with(|m| m.project_name.clone()))
+                    label("Projects")
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(12.5))
-                        .truncate(),
-                )
-                .child(compact_action("Full Board", Variant::Quiet, move |_| {
-                    ui.focused_pane().open_board();
-                })),
+                        .text_size(px(12.5)),
+                ),
         )
         .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
-            let m = model.get();
-            if m.cards.is_empty() {
+            let list = projects.get();
+            if list.is_empty() {
                 return view()
                     .p_5()
                     .items_center()
-                    .child(muted("No cards").text_size(px(12.5)))
+                    .child(muted("No projects").text_size(px(12.5)))
                     .into_element();
             }
-            let mut list = view().px_2().py_1().gap_0();
-            for card in m.cards {
-                let cid = card.id.clone();
-                list = list.child(
+            let mut col = view().px_2().py_1().gap_0();
+            for (pid, name) in list {
+                let pid_press = pid.clone();
+                col = col.child(
                     press_target()
                         .w_full()
                         .px_2()
@@ -356,74 +412,325 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                         .hover(|s| s.bg(INSET))
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .on_press(move || {
-                            let pane = ui.focused_pane();
-                            pane.open_card(cid.clone());
+                            ui.files.workbench_project.set(Some(pid_press.clone()));
                         })
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w(px(0.))
-                                .flex_1()
-                                .child(muted(format!("#{}", card.number)).text_size(px(11.5)))
-                                .child(
-                                    label(card.title)
-                                        .text_size(px(12.5))
-                                        .truncate()
-                                        .min_w(px(0.)),
-                                ),
+                            icon_tinted(Icon::Folder, MUTED)
+                                .w(px(13.))
+                                .h(px(13.))
+                                .flex_shrink_0(),
                         )
-                        .child(status(card.stage, Tone::Neutral)),
+                        .child(label(name).text_size(px(12.5)).truncate().min_w(px(0.))),
                 );
             }
-            list.into_element()
+            col.into_element()
         })))
 }
 
-fn workbench_diff(ui: Ui) -> impl IntoElement {
+#[derive(Clone, PartialEq, Eq)]
+struct MiniCardRow {
+    id: String,
+    number: u64,
+    title: String,
+    stage: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MiniBoardModel {
+    project_id: String,
+    project_name: String,
+    is_override: bool,
+    cards: Vec<MiniCardRow>,
+}
+
+fn workbench_board(ui: Ui) -> impl IntoElement {
+    let ctx = computed(move || resolve_workbench_project(ui));
+
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
         .flex_col()
-        .child(
-            view()
-                .px_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(BORDER)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(muted("Diff").text_size(px(12.)))
-                .child(compact_action("Open Git", Variant::Quiet, move |_| {
-                    crate::review::open_compare(ui.focused_pane());
-                })),
-        )
-        .child(crate::review::screen(ui))
+        .child(dynamic(move || match ctx.get() {
+            WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
+            c @ (WorkbenchProjectContext::Locked { .. }
+            | WorkbenchProjectContext::Selected { .. }) => {
+                let is_override = c.is_selected_override();
+                let (pid, project_name) = match c {
+                    WorkbenchProjectContext::Locked {
+                        project_id,
+                        project_name,
+                    }
+                    | WorkbenchProjectContext::Selected {
+                        project_id,
+                        project_name,
+                    } => (project_id, project_name),
+                    WorkbenchProjectContext::Unselected => unreachable!(),
+                };
+                let pid_for_cards = pid.clone();
+                let model = computed(move || {
+                    let cards = ui.snapshot.with(|s| {
+                        s.cards
+                            .iter()
+                            .filter(|c| {
+                                c.project_id == pid_for_cards
+                                    && c.removed_at.is_none()
+                                    && c.archived_at.is_none()
+                            })
+                            .take(40)
+                            .map(|c| MiniCardRow {
+                                id: c.id.clone(),
+                                number: c.number,
+                                title: c.title.clone(),
+                                stage: c.stage.clone(),
+                            })
+                            .collect()
+                    });
+                    MiniBoardModel {
+                        project_id: pid_for_cards.clone(),
+                        project_name: project_name.clone(),
+                        is_override,
+                        cards,
+                    }
+                });
+                let pid_open = pid.clone();
+                view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .flex_col()
+                    .child(
+                        view()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                label(move || model.with(|m| m.project_name.clone()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.5))
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .children(is_override.then(|| {
+                                        compact_action("Change", Variant::Quiet, move |_| {
+                                            ui.files.workbench_project.set(None);
+                                        })
+                                    }))
+                                    .child(compact_action(
+                                        "Full Board",
+                                        Variant::Quiet,
+                                        move |_| {
+                                            let pane = ui.focused_pane();
+                                            pane.project.set(pid_open.clone());
+                                            pane.open_board();
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
+                        let m = model.get();
+                        let _ = (&m.project_id, m.is_override);
+                        if m.cards.is_empty() {
+                            return view()
+                                .p_5()
+                                .items_center()
+                                .child(muted("No cards").text_size(px(12.5)))
+                                .into_element();
+                        }
+                        let mut list = view().px_2().py_1().gap_0();
+                        for card in m.cards {
+                            let cid = card.id.clone();
+                            list = list.child(
+                                press_target()
+                                    .w_full()
+                                    .px_2()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(BORDER)
+                                    .hover(|s| s.bg(INSET))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_press(move || {
+                                        let pane = ui.focused_pane();
+                                        pane.open_card(cid.clone());
+                                    })
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w(px(0.))
+                                            .flex_1()
+                                            .child(
+                                                muted(format!("#{}", card.number))
+                                                    .text_size(px(11.5)),
+                                            )
+                                            .child(
+                                                label(card.title)
+                                                    .text_size(px(12.5))
+                                                    .truncate()
+                                                    .min_w(px(0.)),
+                                            ),
+                                    )
+                                    .child(status(card.stage, Tone::Neutral)),
+                            );
+                        }
+                        list.into_element()
+                    })))
+                    .into_element()
+            }
+        }))
+}
+
+fn workbench_diff(ui: Ui) -> impl IntoElement {
+    let ctx = computed(move || resolve_workbench_project(ui));
+
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex_col()
+        .child(dynamic(move || match ctx.get() {
+            WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
+            c @ (WorkbenchProjectContext::Locked { .. }
+            | WorkbenchProjectContext::Selected { .. }) => {
+                let is_override = c.is_selected_override();
+                let (pid, project_name) = match c {
+                    WorkbenchProjectContext::Locked {
+                        project_id,
+                        project_name,
+                    }
+                    | WorkbenchProjectContext::Selected {
+                        project_id,
+                        project_name,
+                    } => (project_id, project_name),
+                    WorkbenchProjectContext::Unselected => unreachable!(),
+                };
+                if ui.project.get_untracked() != pid {
+                    ui.project.set(pid.clone());
+                }
+                let pid_open = pid.clone();
+                view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .flex_col()
+                    .child(
+                        view()
+                            .px_3()
+                            .py_1p5()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                label(project_name)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.5))
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .children(is_override.then(|| {
+                                        compact_action("Change", Variant::Quiet, move |_| {
+                                            ui.files.workbench_project.set(None);
+                                        })
+                                    }))
+                                    .child(compact_action("Open Git", Variant::Quiet, move |_| {
+                                        let pane = ui.focused_pane();
+                                        pane.project.set(pid_open.clone());
+                                        crate::review::open_compare(pane);
+                                    })),
+                            ),
+                    )
+                    .child(crate::review::screen(ui))
+                    .into_element()
+            }
+        }))
 }
 
 fn workbench_files(ui: Ui) -> impl IntoElement {
+    let ctx = computed(move || resolve_workbench_project(ui));
+
     view()
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
         .flex_col()
-        .child(
-            view()
-                .h(px(36.))
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .border_b_1()
-                .border_color(BORDER)
-                .child(chrome(ui)),
-        )
-        .child(screen(ui))
+        .child(dynamic(move || match ctx.get() {
+            WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
+            c @ (WorkbenchProjectContext::Locked { .. }
+            | WorkbenchProjectContext::Selected { .. }) => {
+                let is_override = c.is_selected_override();
+                let project_name = match c {
+                    WorkbenchProjectContext::Locked { project_name, .. }
+                    | WorkbenchProjectContext::Selected { project_name, .. } => project_name,
+                    WorkbenchProjectContext::Unselected => unreachable!(),
+                };
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .flex_col()
+                    .child(
+                        view()
+                            .px_3()
+                            .py_1p5()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                label(project_name)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.5))
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            )
+                            .children(is_override.then(|| {
+                                compact_action("Change", Variant::Quiet, move |_| {
+                                    ui.files.workbench_project.set(None);
+                                })
+                            })),
+                    )
+                    .child(
+                        view()
+                            .h(px(36.))
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .child(chrome(ui)),
+                    )
+                    .child(screen(ui))
+                    .into_element()
+            }
+        }))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -434,7 +741,7 @@ struct ShellTabRow {
 
 fn create_auxiliary_shell(ui: Ui) {
     let pane = ui.focused_pane();
-    let project_id = pane.project.get_untracked();
+    let project_id = resolved_project_id_untracked(ui).unwrap_or_default();
     let card_id = if pane.page.get_untracked() == "card" {
         pane.card.get_untracked()
     } else {
@@ -444,10 +751,16 @@ fn create_auxiliary_shell(ui: Ui) {
         pane.current_card()
             .and_then(|c| c.workspace.map(|w| w.path))
             .unwrap_or_default()
+    } else if !project_id.is_empty() {
+        ui.snapshot.with_untracked(|s| {
+            s.projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .map(|p| p.directory.clone())
+                .unwrap_or_default()
+        })
     } else {
-        pane.current_project()
-            .map(|p| p.directory)
-            .unwrap_or_default()
+        String::new()
     };
     let mut params = json!({});
     if !project_id.is_empty() {

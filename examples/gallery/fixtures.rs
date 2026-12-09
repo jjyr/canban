@@ -6687,6 +6687,7 @@ pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
             slug: "main".into(),
             is_main: true,
             is_project: false,
+            workspace_name: None,
             enabled: true,
             name: "Main".into(),
             role_instruction:

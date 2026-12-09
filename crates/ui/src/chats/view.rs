@@ -43,7 +43,6 @@ struct ChannelRow {
 #[derive(Clone, PartialEq, Eq)]
 struct SidebarModel {
     main: Option<ChannelRow>,
-    projects: Vec<ChannelRow>,
     bots: Vec<ChannelRow>,
     needs_you: usize,
     selected_thread: String,
@@ -54,7 +53,6 @@ struct HeaderModel {
     title: String,
     is_main: bool,
     bot: Option<Bot>,
-    project_id: Option<String>,
     acp_pill_label: String,
     acp_agent_id: String,
     drawer_open: bool,
@@ -109,14 +107,10 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
     ui.snapshot.with(|snap| {
         let needs_you = state::needs_you_count(snap);
         let mut main = None;
-        let mut projects = Vec::new();
         let mut bots = Vec::new();
 
         for bot in &snap.bots {
             let is_main = state::is_main_bot(bot);
-            if !bot.enabled && !is_main && bot.scope != BotScope::Specialist {
-                continue;
-            }
             let thread = snap.chat_threads.iter().find(|t| {
                 t.bot_id.as_deref() == Some(bot.id.as_str())
                     || (is_main && state::is_main_thread_id(&t.id))
@@ -135,29 +129,19 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
                 active_state: thread.and_then(|t| t.active_acp_state),
                 is_main,
             };
-            if is_main {
+            if is_main || bot.scope == BotScope::Global {
                 if main.is_none() {
                     main = Some(row);
                 }
             } else {
-                match bot.scope {
-                    BotScope::Global => {
-                        if main.is_none() {
-                            main = Some(row);
-                        }
-                    }
-                    BotScope::Project => projects.push(row),
-                    BotScope::Specialist => bots.push(row),
-                }
+                bots.push(row);
             }
         }
 
-        projects.sort_by(|a, b| a.slug.cmp(&b.slug));
-        bots.sort_by(|a, b| a.slug.cmp(&b.slug));
+        bots.sort_by(|a, b| b.enabled.cmp(&a.enabled).then_with(|| a.slug.cmp(&b.slug)));
 
         SidebarModel {
             main,
-            projects,
             bots,
             needs_you,
             selected_thread,
@@ -181,11 +165,6 @@ fn build_header_model(ui: Ui) -> HeaderModel {
         } else {
             "Chats".to_owned()
         };
-        let project_id = bot
-            .as_ref()
-            .filter(|b| b.scope == BotScope::Project)
-            .and_then(|b| b.scope_id.clone())
-            .filter(|id| !id.trim().is_empty());
         let (acp_pill_label, acp_agent_id) = ui.chats.acp_runtimes.with(|runtimes| match &bot {
             Some(b) => (
                 state::bot_acp_pill_label(b, runtimes),
@@ -197,7 +176,6 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             title,
             is_main,
             bot,
-            project_id,
             acp_pill_label,
             acp_agent_id,
             drawer_open,
@@ -644,7 +622,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
             },
         ))
         .child(
-            // Right section aligned flush with main chat area: optional sidebar toggle + Bot Name + unified ACP dropdown pill + optional Board link + Bot Settings.
+            // Right section aligned flush with main chat area: optional sidebar toggle + Bot Name + unified ACP dropdown pill + Bot Settings.
             view()
                 .flex_1()
                 .min_w(px(0.))
@@ -694,25 +672,19 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                     if h.bot.is_none() {
                         return view().into_element();
                     }
-                    let mut right = view()
+                    let right = view()
                         .flex_row()
                         .items_center()
                         .gap_1()
                         .flex_shrink_0()
-                        .window_drag(false);
-                    if let Some(pid) = h.project_id {
-                        right = right.child(compact_action("Board", Variant::Quiet, move |_| {
-                            ui.project.set(pid.clone());
-                            ui.open_board();
+                        .window_drag(false)
+                        .child(chrome_button(Icon::Settings, "Bot Settings", move |_| {
+                            if h.drawer_open {
+                                ui.chats.drawer_open.set(false);
+                            } else {
+                                state::open_drawer(ui, DrawerTab::Settings);
+                            }
                         }));
-                    }
-                    right = right.child(chrome_button(Icon::Settings, "Bot Settings", move |_| {
-                        if h.drawer_open {
-                            ui.chats.drawer_open.set(false);
-                        } else {
-                            state::open_drawer(ui, DrawerTab::Settings);
-                        }
-                    }));
                     right.into_element()
                 })),
         )
@@ -902,6 +874,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     m.needs_you,
                     main.active_state.is_some_and(AcpSessionState::is_active),
                     true,
+                    BotScope::Global,
                     true,
                     move || state::open_thread(ui, tid.clone()),
                 ));
@@ -914,28 +887,8 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     m.needs_you,
                     false,
                     true,
+                    BotScope::Global,
                     true,
-                    move || state::open_thread(ui, tid.clone()),
-                ));
-            }
-
-            col = col.child(sidebar_section_heading(
-                "PROJECTS",
-                "Add Project",
-                move || {
-                    ui.navigate("new-project");
-                },
-            ));
-            for row in m.projects {
-                let selected = m.selected_thread == row.thread_id;
-                let tid = row.thread_id.clone();
-                col = col.child(channel_item(
-                    row.display_name,
-                    selected,
-                    row.unread_count as usize,
-                    row.active_state.is_some_and(AcpSessionState::is_active),
-                    false,
-                    row.enabled,
                     move || state::open_thread(ui, tid.clone()),
                 ));
             }
@@ -952,6 +905,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     row.unread_count as usize,
                     row.active_state.is_some_and(AcpSessionState::is_active),
                     false,
+                    row.scope,
                     row.enabled,
                     move || state::open_thread(ui, tid.clone()),
                 ));
@@ -995,16 +949,25 @@ fn sidebar_section_heading(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn channel_item(
     title: impl Into<SharedString>,
     selected: bool,
     badge_count: usize,
     streaming: bool,
     is_main: bool,
+    scope: BotScope,
     enabled: bool,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
     let title: SharedString = title.into();
+    let leading_icon = if is_main {
+        Icon::MessageSquare
+    } else if scope == BotScope::Project {
+        Icon::Folder
+    } else {
+        Icon::Agent
+    };
     let mut row = press_target()
         .w_full()
         .min_h(px(30.))
@@ -1027,11 +990,7 @@ fn channel_item(
                 .flex_1()
                 .child(
                     icon_tinted(
-                        if is_main {
-                            Icon::MessageSquare
-                        } else {
-                            Icon::Agent
-                        },
+                        leading_icon,
                         if !enabled {
                             MUTED
                         } else if selected || is_main {
@@ -3638,6 +3597,7 @@ fn bot_settings_panel(ui: Ui) -> impl IntoElement {
     let preset = computed(move || ui.chats.bot_settings.with(|s| s.permission_preset));
     let is_main = computed(move || ui.chats.bot_settings.with(|s| s.is_main));
     let is_project = computed(move || ui.chats.bot_settings.with(|s| s.is_project));
+    let workspace_name = computed(move || ui.chats.bot_settings.with(|s| s.workspace_name.clone()));
     let enabled = computed(move || ui.chats.bot_settings.with(|s| s.enabled));
     let saving = computed(move || ui.chats.bot_settings.with(|s| s.saving));
     let confirm_delete = computed(move || ui.chats.bot_settings.with(|s| s.confirm_delete));
@@ -3708,6 +3668,32 @@ fn bot_settings_panel(ui: Ui) -> impl IntoElement {
                     }
                 })),
         )
+        .child(when(
+            move || workspace_name.with(|w| w.as_ref().is_some_and(|n| !n.is_empty())),
+            move || {
+                let name = workspace_name.get().unwrap_or_default();
+                view()
+                    .gap_1()
+                    .child(muted("Workspace").text_size(px(11.5)))
+                    .child(
+                        view()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(RADIUS))
+                            .bg(INSET)
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                icon_tinted(Icon::Folder, MUTED)
+                                    .w(px(13.))
+                                    .h(px(13.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(label(name).text_size(px(12.5)).text_color(TEXT).truncate()),
+                    )
+            },
+        ))
         .child(
             view()
                 .gap_1()

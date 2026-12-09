@@ -231,6 +231,7 @@ pub struct BotSettingsDraft {
     pub slug: String,
     pub is_main: bool,
     pub is_project: bool,
+    pub workspace_name: Option<String>,
     pub enabled: bool,
     pub name: String,
     pub role_instruction: String,
@@ -828,6 +829,9 @@ pub fn open_thread(ui: Ui, thread_id: String) {
     };
     let prev_draft = ui.chats.draft.try_get().unwrap_or_default();
     let selected = thread_id.clone();
+    let scoped_project = ui
+        .snapshot
+        .with_untracked(|s| thread_scope_project_id(s, &selected));
     batch(move || {
         if !prev_tid.is_empty() && prev_tid != selected {
             let mut next_draft = String::new();
@@ -841,6 +845,9 @@ pub fn open_thread(ui: Ui, thread_id: String) {
                 let _ = ui.chats.drafts_by_thread.try_set(map);
             }
             let _ = ui.chats.draft.try_set(next_draft);
+        }
+        if scoped_project.is_some() {
+            let _ = ui.files.workbench_project.try_set(None);
         }
         let _ = ui.chats.selected_thread.try_set(selected);
         let _ = ui.chats.pending_send_key.try_set(None);
@@ -1730,6 +1737,14 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
     let bot_id = bot.id.clone();
     let is_main = is_main_bot(&bot);
     let is_project = bot.scope == BotScope::Project;
+    let workspace_name = if is_project {
+        bot.scope_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|pid| ui.snapshot.with_untracked(|s| s.project_display_name(pid)))
+    } else {
+        None
+    };
     batch(move || {
         // Mutual exclusion: opening Bot Drawer closes right Workbench.
         ui.files.sidebar_open.set(false);
@@ -1742,6 +1757,7 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
             slug: bot.slug.clone(),
             is_main,
             is_project,
+            workspace_name,
             enabled: bot.enabled,
             name: bot.name.clone(),
             role_instruction: bot.role_instruction.clone(),
@@ -2277,6 +2293,13 @@ pub fn thread_scope_project_id(snapshot: &Snapshot, thread_id: &str) -> Option<S
         .and_then(|t| match &t.owner {
             ThreadOwner::Resource(r) => r.scope_id.clone(),
             ThreadOwner::Bot { .. } => t.scope_id.clone(),
+        })
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            bot_for_thread(snapshot, thread_id)
+                .filter(|b| b.scope == BotScope::Project)
+                .and_then(|b| b.scope_id)
+                .filter(|id| !id.trim().is_empty())
         })
 }
 
