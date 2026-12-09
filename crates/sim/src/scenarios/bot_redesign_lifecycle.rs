@@ -1653,7 +1653,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "canban_worktree_status must report dirty + files_changed >= 1: {wt_status}"
         );
 
-        // 8d. `canban_report_workspace` rejects outside-repo paths and accepts valid worktree paths.
+        // 8d. `canban_worktree_status` rejects outside-repo paths and accepts valid worktree paths.
         let outside_dir = tempfile::tempdir()?;
         {
             let srv = world.server("local-server").unwrap();
@@ -1662,13 +1662,13 @@ pub fn run(seed: u64) -> Result<u64> {
                     &wt_trusted_tok,
                     mcp_tool_call(
                         44,
-                        "canban_report_workspace",
+                        "canban_worktree_status",
                         json!({ "path": outside_dir.path().to_string_lossy() }),
                     ),
                 )
-                .context("outside path report resp")?,
+                .context("outside path status resp")?,
             )
-            .expect_err("canban_report_workspace must reject paths outside project git worktrees");
+            .expect_err("canban_worktree_status must reject paths outside project git worktrees");
             ensure!(
                 err.to_string().contains("does not belong"),
                 "expected outside-repo rejection, got: {err:#}"
@@ -1679,16 +1679,15 @@ pub fn run(seed: u64) -> Result<u64> {
             parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
-                    mcp_tool_call(45, "canban_report_workspace", json!({ "path": wt_path })),
+                    mcp_tool_call(45, "canban_worktree_status", json!({ "path": wt_path })),
                 )
-                .context("valid report workspace resp")?,
+                .context("valid worktree status resp")?,
             )?
         };
         ensure!(
-            reported_wt["reported"].as_bool() == Some(true)
-                && reported_wt["branch"].as_str() == Some("feat/mcp-wt-demo")
+            reported_wt["branch"].as_str() == Some("feat/mcp-wt-demo")
                 && reported_wt["files_changed"].as_u64().unwrap_or(0) >= 1,
-            "canban_report_workspace must succeed on valid worktree path: {reported_wt}"
+            "canban_worktree_status must succeed on valid worktree path: {reported_wt}"
         );
 
         // 8d-bis. Cross-project scope isolation (Project-A bot cannot target Project-B) AND
@@ -1741,12 +1740,12 @@ pub fn run(seed: u64) -> Result<u64> {
             let inferred_report = parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &main_git_tok,
-                    mcp_tool_call(451, "canban_report_workspace", json!({ "path": wt_path })),
+                    mcp_tool_call(451, "canban_worktree_status", json!({ "path": wt_path })),
                 )
-                .context("unscoped main report resp")?,
+                .context("unscoped main status resp")?,
             )?;
             ensure!(
-                inferred_report["reported"].as_bool() == Some(true)
+                inferred_report["branch"].as_str() == Some("feat/mcp-wt-demo")
                     && inferred_report["project_id"].as_str() == Some(pid.as_str()),
                 "unscoped Main bot must infer project_id from path: {inferred_report}"
             );
@@ -1806,13 +1805,13 @@ pub fn run(seed: u64) -> Result<u64> {
             let allowed_report = parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_untrusted_tok,
-                    mcp_tool_call(48, "canban_report_workspace", json!({ "path": wt_path })),
+                    mcp_tool_call(48, "canban_worktree_status", json!({ "path": wt_path })),
                 )
-                .context("untrusted report resp")?,
+                .context("untrusted status resp")?,
             )?;
             ensure!(
-                allowed_report["reported"].as_bool() == Some(true),
-                "UntrustedExternal must still permit read-only canban_report_workspace: {allowed_report}"
+                allowed_report["branch"].as_str() == Some("feat/mcp-wt-demo"),
+                "UntrustedExternal must still permit read-only canban_worktree_status: {allowed_report}"
             );
         }
 

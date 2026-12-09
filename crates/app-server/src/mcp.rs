@@ -593,21 +593,6 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             }),
             high_risk_write: true,
         },
-        McpToolSpec {
-            name: "canban_report_workspace".into(),
-            toolset: "git".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Report the active git worktree or branch you are working on so Canban displays live Diff/Files/Shell/PR controls for the user. Call this whenever you create, check out, or finish editing a branch or worktree.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "path": { "type": "string" },
-                    "branch": { "type": "string" }
-                }
-            }),
-            high_risk_write: false,
-        },
         // --- permission ---
         McpToolSpec {
             name: "canban_resolve_permission".into(),
@@ -1194,63 +1179,6 @@ impl AppMcpExecutor<'_> {
             "worktree_path": target.path,
             "branch": branch,
             "base_branch": base_branch,
-        })))
-    }
-
-    fn execute_report_workspace(
-        &self,
-        arguments: &Value,
-        claims: &McpTokenClaims,
-    ) -> Result<McpToolCallResult> {
-        let project = self.resolve_project_for_mcp_or_infer(arguments, claims)?;
-        let managed = self.list_project_managed_worktrees(&project.id)?;
-        let ops = self.server.ops();
-        let target =
-            resolve_worktree_target(self.server, &ops, &project, &managed, arguments, false)?;
-        let wt_path = Path::new(&target.path);
-        let _permit = self.server.check();
-        let (state, dirty, live_branch) = ops.worktree_status(wt_path)?;
-        let resolved_branch = live_branch
-            .or(target.branch)
-            .unwrap_or_else(|| "HEAD".to_owned());
-        let base_ref = target
-            .base_branch
-            .as_deref()
-            .or(project.target_branch.as_deref());
-        let (files_changed, insertions, deletions) =
-            collect_worktree_diff_stats(self.server, wt_path, base_ref);
-        let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
-
-        let embed = build_worktree_rich_embed(
-            &project,
-            target.worktree_id.as_deref(),
-            &target.path,
-            &resolved_branch,
-            base_ref,
-            &state,
-            dirty,
-            files_changed,
-            insertions,
-            deletions,
-            open_pr.as_ref(),
-        );
-        self.server
-            .attach_rich_embed_to_caller_message(claims, embed);
-
-        Ok(McpToolCallResult::json(json!({
-            "reported": true,
-            "project_id": project.id,
-            "project_name": project.name,
-            "worktree_id": target.worktree_id,
-            "path": target.path,
-            "branch": resolved_branch,
-            "base_branch": base_ref,
-            "state": state,
-            "dirty": dirty,
-            "files_changed": files_changed,
-            "insertions": insertions,
-            "deletions": deletions,
-            "open_pr": open_pr,
         })))
     }
 
@@ -1860,7 +1788,6 @@ impl AppMcpExecutor<'_> {
             "canban_worktree_status" => self.execute_worktree_status(&arguments, claims),
             "canban_worktree_remove" => self.execute_worktree_remove(&arguments, claims),
             "canban_pr_create" => self.execute_pr_create(&arguments, claims),
-            "canban_report_workspace" => self.execute_report_workspace(&arguments, claims),
             "canban_resolve_permission" => {
                 let res = self.server.resolve_action_rpc(arguments)?;
                 Ok(McpToolCallResult::json(res))
@@ -2439,25 +2366,20 @@ impl AppServer {
         serve_mcp_stream(self, stream, stop_rx).await
     }
 
-    /// Attaches or updates a [`RichEmbed`] part on the calling Bot's active streaming message
-    /// (resolved via [`AcpRuntime::active_message_for_bot`]) and emits a live chat delta.
-    pub(crate) fn attach_rich_embed_to_caller_message(
+    /// Attaches or updates a [`RichEmbed`] part on a specific chat message and emits a live delta.
+    pub(crate) fn attach_rich_embed_to_message(
         &self,
-        claims: &McpTokenClaims,
+        thread_id: &str,
+        msg_id: &str,
         embed: RichEmbed,
     ) -> Option<(String, String)> {
-        let caller_bot_id = claims.bot_id.as_deref()?;
-        let canonical_bot = crate::bots::canonical_bot_id(caller_bot_id);
-        let (caller_thread_id, caller_msg_id) =
-            self.acp_runtime.active_message_for_bot(canonical_bot)?;
         let now_ms = self.now_ms();
-
         let updated_msg = self
             .store
             .lock()
             .unwrap()
             .write_topic("chat", |db| {
-                let Some(mut msg) = db.get_chat_message(&caller_msg_id)? else {
+                let Some(mut msg) = db.get_chat_message(msg_id)? else {
                     return Ok(None);
                 };
                 let mut replaced = false;
@@ -2479,10 +2401,212 @@ impl AppServer {
             })
             .ok()??;
 
-        self.emit_chat_delta(&caller_thread_id, &updated_msg);
+        self.emit_chat_delta(thread_id, &updated_msg);
         self.emit("chat", None);
-        Some((caller_thread_id, caller_msg_id))
+        Some((thread_id.to_owned(), msg_id.to_owned()))
     }
+
+    /// Attaches or updates a [`RichEmbed`] part on the calling Bot's active streaming message
+    /// (resolved via [`AcpRuntime::active_message_for_bot`]) and emits a live chat delta.
+    pub(crate) fn attach_rich_embed_to_caller_message(
+        &self,
+        claims: &McpTokenClaims,
+        embed: RichEmbed,
+    ) -> Option<(String, String)> {
+        let caller_bot_id = claims.bot_id.as_deref()?;
+        let canonical_bot = crate::bots::canonical_bot_id(caller_bot_id);
+        let (caller_thread_id, caller_msg_id) =
+            self.acp_runtime.active_message_for_bot(canonical_bot)?;
+        self.attach_rich_embed_to_message(&caller_thread_id, &caller_msg_id, embed)
+    }
+
+    /// Captures a lightweight, deterministic pre-turn Git snapshot (worktrees, branches, HEAD SHAs,
+    /// and dirty fingerprints) for the scoped project or all registered projects (capped at 16).
+    pub(crate) fn capture_turn_git_snapshot(
+        &self,
+        scope_project_id: Option<&str>,
+    ) -> Vec<ProjectGitTurnSnapshot> {
+        let projects: Vec<Project> = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            if let Some(pid) = scope_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+                db.get::<Project>(pid).ok().into_iter().collect()
+            } else {
+                db.list::<Project>()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(16)
+                    .collect()
+            }
+        };
+        let ops = self.ops();
+        let mut out = Vec::new();
+        for project in projects {
+            let dir = project.directory.trim();
+            if dir.is_empty() || !Path::new(dir).exists() {
+                continue;
+            }
+            let git_wts = ops.list_git_worktrees(Path::new(dir));
+            if git_wts.is_empty() {
+                continue;
+            }
+            let mut entries = Vec::with_capacity(git_wts.len());
+            for gw in git_wts {
+                let wt_path = Path::new(&gw.path);
+                let head = run_git_with_runner(self, wt_path, &["rev-parse", "HEAD"])
+                    .ok()
+                    .filter(|o| o.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .unwrap_or_default();
+                let dirty_fp = run_git_with_runner(
+                    self,
+                    wt_path,
+                    &["status", "--porcelain", "--untracked-files=all"],
+                )
+                .ok()
+                .filter(|o| o.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+                entries.push(WorktreeGitFingerprint {
+                    path: gw.path,
+                    branch: gw.branch,
+                    head,
+                    dirty_fingerprint: dirty_fp,
+                });
+            }
+            out.push(ProjectGitTurnSnapshot { project, entries });
+        }
+        out
+    }
+
+    /// Compares post-turn Git state against `before` and automatically attaches/updates
+    /// `RichEmbed(kind: "worktree")` on `msg_id` for any worktree or branch created, switched,
+    /// committed, or modified during the ACP turn.
+    pub(crate) fn attach_observed_git_changes_to_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        before: &[ProjectGitTurnSnapshot],
+    ) {
+        if before.is_empty() {
+            return;
+        }
+        let ops = self.ops();
+        for snap in before {
+            let project = &snap.project;
+            let dir = project.directory.trim();
+            if dir.is_empty() || !Path::new(dir).exists() {
+                continue;
+            }
+            let after_wts = ops.list_git_worktrees(Path::new(dir));
+            if after_wts.is_empty() {
+                continue;
+            }
+            let managed: Vec<ManagedWorktree> = self
+                .store
+                .lock()
+                .unwrap()
+                .db()
+                .list::<ManagedWorktree>()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| w.project_id == project.id)
+                .collect();
+
+            for gw in after_wts {
+                let wt_path = Path::new(&gw.path);
+                let head = run_git_with_runner(self, wt_path, &["rev-parse", "HEAD"])
+                    .ok()
+                    .filter(|o| o.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .unwrap_or_default();
+                let dirty_fp = run_git_with_runner(
+                    self,
+                    wt_path,
+                    &["status", "--porcelain", "--untracked-files=all"],
+                )
+                .ok()
+                .filter(|o| o.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+
+                let prev = snap
+                    .entries
+                    .iter()
+                    .find(|e| paths_match(&ops, &e.path, &gw.path));
+                let changed = match prev {
+                    None => true,
+                    Some(p) => {
+                        p.branch != gw.branch || p.head != head || p.dirty_fingerprint != dirty_fp
+                    }
+                };
+                if !changed {
+                    continue;
+                }
+
+                let managed_rec = managed
+                    .iter()
+                    .find(|m| paths_match(&ops, &m.path, &gw.path));
+                let resolved_branch = gw
+                    .branch
+                    .clone()
+                    .or_else(|| managed_rec.map(|m| m.branch.clone()))
+                    .unwrap_or_else(|| "HEAD".to_owned());
+                let base_ref = managed_rec
+                    .map(|m| m.base_branch.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or(project.target_branch.as_deref());
+                let dirty = !dirty_fp.is_empty();
+                let (mut files_changed, mut insertions, mut deletions) =
+                    collect_worktree_diff_stats(self, wt_path, base_ref);
+                if files_changed == 0
+                    && let Some(p) = prev
+                    && !p.head.is_empty()
+                    && !head.is_empty()
+                    && p.head != head
+                {
+                    let range = format!("{}..{}", p.head, head);
+                    if let Ok(out) =
+                        run_git_with_runner(self, wt_path, &["diff", "--shortstat", &range])
+                        && out.success()
+                    {
+                        let (f, ins, del) =
+                            parse_git_shortstat(&String::from_utf8_lossy(&out.stdout));
+                        files_changed = f;
+                        insertions = ins;
+                        deletions = del;
+                    }
+                }
+                let open_pr = find_open_pr_for_branch(self, project, &resolved_branch);
+                let embed = build_worktree_rich_embed(
+                    project,
+                    managed_rec.map(|m| m.id.as_str()),
+                    &gw.path,
+                    &resolved_branch,
+                    base_ref,
+                    "available",
+                    dirty,
+                    files_changed,
+                    insertions,
+                    deletions,
+                    open_pr.as_ref(),
+                );
+                self.attach_rich_embed_to_message(thread_id, msg_id, embed);
+            }
+        }
+    }
+}
+
+pub(crate) struct WorktreeGitFingerprint {
+    path: String,
+    branch: Option<String>,
+    head: String,
+    dirty_fingerprint: String,
+}
+
+pub(crate) struct ProjectGitTurnSnapshot {
+    project: Project,
+    entries: Vec<WorktreeGitFingerprint>,
 }
 
 struct ResolvedWorktreeTarget {

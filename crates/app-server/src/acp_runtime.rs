@@ -1792,6 +1792,10 @@ impl AppServer {
             }
         }
 
+        // Capture pre-turn Git state so any branch switch, new worktree, commit, or diff made
+        // directly via shell by the ACP agent automatically surfaces a clickable worktree embed.
+        let git_before = self.capture_turn_git_snapshot(thread.scope_id.as_deref());
+
         // Drive `session_prompt` concurrently with consuming `session.next_event()`.
         let mut prompt_fut = session.session_prompt(prompt_params);
         let final_res: Result<canban_acp::AcpSessionPromptResult> = loop {
@@ -1855,6 +1859,13 @@ impl AppServer {
                     }
                     _ => (ChatMessageStatus::Completed, AcpSessionState::Idle),
                 };
+                if msg_status == ChatMessageStatus::Completed {
+                    self.attach_observed_git_changes_to_message(
+                        &thread.id,
+                        &assistant_msg_id,
+                        &git_before,
+                    );
+                }
                 self.finalize_acp_turn(
                     &assistant_msg_id,
                     &thread.id,
