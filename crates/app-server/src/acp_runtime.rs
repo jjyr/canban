@@ -16,6 +16,7 @@ use canban_bots::{
     AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ContextCompactionBuilder,
     DiffFileStat, PendingAction, PendingActionStatus, PlanStep, ResourceRef, SourceTrust,
+    SubagentStep,
 };
 use canban_mcp::{McpActorKind, McpResourceRef, McpSourceTrust, McpTokenClaims};
 use std::collections::BTreeMap;
@@ -105,6 +106,23 @@ impl AcpRuntime {
         self.live_sessions.lock().unwrap().clear();
         self.pending_permissions.lock().unwrap().clear();
     }
+
+    pub fn active_message_for_bot(&self, bot_id: &str) -> Option<(String, String)> {
+        self.live_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(thread_id, sess)| {
+                if sess.active_turn
+                    && sess.bot_id.as_deref() == Some(bot_id)
+                    && let Some(msg_id) = sess.active_msg_id.as_ref()
+                {
+                    Some((thread_id.clone(), msg_id.clone()))
+                } else {
+                    None
+                }
+            })
+    }
 }
 
 /// Pure SQLite startup crash reconciliation helper invoked during `AppServer::open_with_env`
@@ -143,10 +161,145 @@ fn map_resource_ref_to_mcp(r: &ResourceRef) -> McpResourceRef {
     }
 }
 
+fn is_terminal_subagent_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "done" | "failed" | "error" | "cancelled" | "canceled" | "interrupted"
+    )
+}
+
+fn is_subagent_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "invoke_subagent" | "spawn_agent" | "subagent" | "task"
+    ) || lower.starts_with("invoke_subagent")
+        || lower.starts_with("spawn_agent")
+}
+
+fn extract_str_field<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        val.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn extract_summary_from_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    extract_str_field(val, &["summary", "text", "result", "output", "message"]).map(str::to_owned)
+}
+
+fn extract_step_detail(
+    arguments: &Value,
+    output: Option<&Value>,
+    error: Option<&str>,
+) -> Option<String> {
+    if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(err.to_owned());
+    }
+    if let Some(out) = output.and_then(extract_summary_from_value) {
+        return Some(out);
+    }
+    if let Some(s) = arguments.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    extract_str_field(
+        arguments,
+        &[
+            "command", "path", "file", "query", "pattern", "target", "url",
+        ],
+    )
+    .map(str::to_owned)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_subagent_part(
+    parts: &mut Vec<ChatContentPart>,
+    subagent_id: String,
+    role: Option<String>,
+    model: Option<String>,
+    status: String,
+    task: Option<String>,
+    latest_activity: Option<String>,
+    summary: Option<String>,
+    error: Option<String>,
+    target_thread_id: Option<String>,
+    now_ms: u64,
+) {
+    let terminal = is_terminal_subagent_status(&status);
+    if let Some(ChatContentPart::Subagent {
+        role: existing_role,
+        model: existing_model,
+        status: existing_status,
+        task: existing_task,
+        latest_activity: existing_activity,
+        summary: existing_summary,
+        error: existing_error,
+        started_at,
+        finished_at,
+        target_thread_id: existing_target_thread_id,
+        ..
+    }) = parts
+        .iter_mut()
+        .find(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &subagent_id))
+    {
+        if let Some(r) = role.filter(|s| !s.is_empty()) {
+            *existing_role = r;
+        }
+        if model.is_some() {
+            *existing_model = model;
+        }
+        *existing_status = status;
+        if let Some(t) = task.filter(|s| !s.is_empty()) {
+            *existing_task = t;
+        }
+        if latest_activity.is_some() {
+            *existing_activity = latest_activity;
+        }
+        if summary.is_some() {
+            *existing_summary = summary;
+        }
+        if error.is_some() {
+            *existing_error = error;
+        }
+        if started_at.is_none() {
+            *started_at = Some(now_ms);
+        }
+        if terminal && finished_at.is_none() {
+            *finished_at = Some(now_ms);
+        }
+        if target_thread_id.is_some() {
+            *existing_target_thread_id = target_thread_id;
+        }
+    } else {
+        parts.push(ChatContentPart::Subagent {
+            id: subagent_id,
+            role: role
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "subagent".to_owned()),
+            model,
+            status,
+            task: task.unwrap_or_default(),
+            latest_activity,
+            steps: Vec::new(),
+            summary,
+            error,
+            started_at: Some(now_ms),
+            finished_at: terminal.then_some(now_ms),
+            target_thread_id,
+        });
+    }
+}
+
 /// Apply an incoming ACP `session/update` JSON payload onto `parts`, returning `true` if modified.
-pub(crate) fn apply_session_update_to_parts(
+pub(crate) fn apply_session_update_to_parts_at(
     parts: &mut Vec<ChatContentPart>,
     update: &Value,
+    now_ms: u64,
 ) -> bool {
     let kind = update
         .get("sessionUpdate")
@@ -227,6 +380,64 @@ pub(crate) fn apply_session_update_to_parts(
             }
             true
         }
+        "subagent_update" | "subagent_started" | "subagent_delta" | "subagent_completed" => {
+            let subagent_id = extract_str_field(
+                update,
+                &[
+                    "subagentId",
+                    "subagent_id",
+                    "toolCallId",
+                    "tool_call_id",
+                    "id",
+                ],
+            )
+            .unwrap_or("subagent")
+            .to_owned();
+            let default_status = if kind == "subagent_completed" {
+                "completed"
+            } else {
+                "running"
+            };
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_status)
+                .to_owned();
+            let role =
+                extract_str_field(update, &["role", "agentRole", "agent"]).map(str::to_owned);
+            let model = extract_str_field(update, &["model"]).map(str::to_owned);
+            let task =
+                extract_str_field(update, &["task", "prompt", "description"]).map(str::to_owned);
+            let latest_activity =
+                extract_str_field(update, &["latestActivity", "latest_activity", "activity"])
+                    .map(str::to_owned);
+            let summary = update
+                .get("summary")
+                .or_else(|| update.get("rawOutput"))
+                .or_else(|| update.get("output"))
+                .and_then(extract_summary_from_value);
+            let error = update.get("error").and_then(extract_summary_from_value);
+            let target_thread_id =
+                extract_str_field(update, &["targetThreadId", "target_thread_id"])
+                    .map(str::to_owned);
+
+            upsert_subagent_part(
+                parts,
+                subagent_id,
+                role,
+                model,
+                status,
+                task,
+                latest_activity,
+                summary,
+                error,
+                target_thread_id,
+                now_ms,
+            );
+            true
+        }
         "tool_call" | "tool_call_update" => {
             let call_id = update
                 .get("toolCallId")
@@ -235,12 +446,13 @@ pub(crate) fn apply_session_update_to_parts(
                 .and_then(Value::as_str)
                 .unwrap_or("tool-call")
                 .to_owned();
-            let name = update
+            let raw_name = update
                 .get("title")
                 .or_else(|| update.get("name"))
                 .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_owned();
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let name = raw_name.unwrap_or("tool").to_owned();
             let status = update
                 .get("status")
                 .and_then(Value::as_str)
@@ -255,10 +467,119 @@ pub(crate) fn apply_session_update_to_parts(
                 .get("rawOutput")
                 .or_else(|| update.get("output"))
                 .cloned();
-            let error = update
-                .get("error")
+            let error = update.get("error").and_then(extract_summary_from_value);
+
+            // 1. If this tool call belongs to an existing Subagent via `parentToolCallId`,
+            //    nest it into `Subagent.steps` and update `latest_activity`.
+            if let Some(parent_id) =
+                extract_str_field(update, &["parentToolCallId", "parent_tool_call_id"])
+                && let Some(ChatContentPart::Subagent {
+                    steps,
+                    latest_activity,
+                    ..
+                }) = parts
+                    .iter_mut()
+                    .find(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == parent_id))
+            {
+                let detail = extract_step_detail(&arguments, output.as_ref(), error.as_deref());
+                if let Some(existing_step) = steps.iter_mut().find(|s| s.id == call_id) {
+                    if raw_name.is_some() {
+                        existing_step.name = name.clone();
+                    }
+                    existing_step.status = status;
+                    if detail.is_some() {
+                        existing_step.detail = detail.clone();
+                    }
+                    let active_label = match existing_step.detail.as_deref() {
+                        Some(d) if !d.is_empty() && existing_step.name != "tool" => {
+                            format!("{}: {d}", existing_step.name)
+                        }
+                        Some(d) if !d.is_empty() => d.to_owned(),
+                        _ => existing_step.name.clone(),
+                    };
+                    *latest_activity = Some(active_label);
+                } else {
+                    let active_label = match detail.as_deref() {
+                        Some(d) if !d.is_empty() && name != "tool" => format!("{name}: {d}"),
+                        Some(d) if !d.is_empty() => d.to_owned(),
+                        _ => name.clone(),
+                    };
+                    steps.push(SubagentStep {
+                        id: call_id,
+                        name,
+                        status,
+                        detail,
+                    });
+                    *latest_activity = Some(active_label);
+                }
+                return true;
+            }
+
+            // 2. If this tool call represents a Subagent spawn/update, upsert `ChatContentPart::Subagent`.
+            let existing_subagent = parts
+                .iter()
+                .any(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &call_id));
+            let is_subagent_kind = update
+                .get("kind")
                 .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("subagent"));
+            let is_subagent_call = existing_subagent
+                || is_subagent_kind
+                || raw_name.is_some_and(is_subagent_tool_name);
+
+            if is_subagent_call {
+                let role = extract_str_field(
+                    &arguments,
+                    &[
+                        "role",
+                        "agent",
+                        "subagent_type",
+                        "subagent",
+                        "agentRole",
+                        "name",
+                    ],
+                )
+                .or_else(|| extract_str_field(update, &["role", "agentRole", "agent"]))
+                .or_else(|| raw_name.filter(|n| !is_subagent_tool_name(n)))
                 .map(str::to_owned);
+                let model = extract_str_field(&arguments, &["model"])
+                    .or_else(|| extract_str_field(update, &["model"]))
+                    .map(str::to_owned);
+                let task = extract_str_field(
+                    &arguments,
+                    &["task", "prompt", "description", "instruction"],
+                )
+                .or_else(|| extract_str_field(update, &["task", "prompt", "description"]))
+                .map(str::to_owned);
+                let latest_activity =
+                    extract_str_field(update, &["latestActivity", "latest_activity"])
+                        .map(str::to_owned);
+                let summary = update
+                    .get("summary")
+                    .or(output.as_ref())
+                    .and_then(extract_summary_from_value);
+                let target_thread_id =
+                    extract_str_field(update, &["targetThreadId", "target_thread_id"])
+                        .or_else(|| {
+                            extract_str_field(&arguments, &["targetThreadId", "target_thread_id"])
+                        })
+                        .map(str::to_owned);
+
+                upsert_subagent_part(
+                    parts,
+                    call_id,
+                    role,
+                    model,
+                    status,
+                    task,
+                    latest_activity,
+                    summary,
+                    error,
+                    target_thread_id,
+                    now_ms,
+                );
+                return true;
+            }
 
             if let Some(ChatContentPart::ToolCall {
                 name: existing_name,
@@ -1089,7 +1410,7 @@ impl AppServer {
                     if msg.status != ChatMessageStatus::Streaming {
                         return Ok(None);
                     }
-                    if apply_session_update_to_parts(&mut msg.parts, update) {
+                    if apply_session_update_to_parts_at(&mut msg.parts, update, now_ms) {
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
                         Ok(Some(msg))

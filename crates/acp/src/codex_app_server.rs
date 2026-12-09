@@ -864,6 +864,14 @@ fn translate_codex_notification(
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or("codex-item");
+            if matches!(
+                item_type,
+                "collabAgentToolCall" | "agent_spawn" | "subagent"
+            ) {
+                return Some(build_codex_subagent_update(
+                    session_id, item, item_id, "running",
+                ));
+            }
             let (title, raw_input) = match item_type {
                 "commandExecution" => (
                     item.get("command")
@@ -977,8 +985,54 @@ fn translate_codex_notification(
                         update: upd,
                     })
                 }
+                "collabAgentToolCall" | "agent_spawn" | "subagent" => {
+                    let default_status = match item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed")
+                    {
+                        "failed" | "declined" | "error" => "failed",
+                        "cancelled" | "canceled" | "interrupted" => "cancelled",
+                        _ => "completed",
+                    };
+                    Some(build_codex_subagent_update(
+                        session_id,
+                        item,
+                        item_id,
+                        default_status,
+                    ))
+                }
                 _ => None,
             }
+        }
+        "item/collabAgentToolCall/delta"
+        | "collabAgentToolCall/delta"
+        | "collabAgentToolCall"
+        | "agent_spawn"
+        | "subagent_started"
+        | "subagent_delta"
+        | "subagent_completed"
+        | "subagent/started"
+        | "subagent/delta"
+        | "subagent/completed"
+        | "subagent/update" => {
+            let src = params.get("item").unwrap_or(params);
+            let default_id = params
+                .get("itemId")
+                .or_else(|| params.get("subagentId"))
+                .or_else(|| params.get("callId"))
+                .and_then(Value::as_str)
+                .unwrap_or("codex-subagent");
+            let default_status = match method {
+                "subagent_completed" | "subagent/completed" => "completed",
+                _ => "running",
+            };
+            Some(build_codex_subagent_update(
+                session_id,
+                src,
+                default_id,
+                default_status,
+            ))
         }
         "turn/plan/updated" => {
             let entries: Vec<Value> = params
@@ -1004,6 +1058,145 @@ fn translate_codex_notification(
         }
         _ => None,
     }
+}
+
+fn normalize_codex_subagent_status(raw: &str) -> &str {
+    match raw.trim() {
+        "inProgress" | "in_progress" | "started" | "running" => "running",
+        "completed" | "done" | "succeeded" => "completed",
+        "failed" | "declined" | "error" => "failed",
+        "cancelled" | "canceled" | "interrupted" => "cancelled",
+        other if !other.is_empty() => other,
+        _ => "running",
+    }
+}
+
+fn extract_codex_text_field(val: &Value) -> Option<String> {
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            val.get("summary")
+                .or_else(|| val.get("text"))
+                .or_else(|| val.get("message"))
+                .or_else(|| val.get("result"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn build_codex_subagent_update(
+    session_id: String,
+    src: &Value,
+    default_id: &str,
+    default_status: &str,
+) -> AcpSessionUpdateParams {
+    let subagent_id = src
+        .get("subagentId")
+        .or_else(|| src.get("subagent_id"))
+        .or_else(|| src.get("callId"))
+        .or_else(|| src.get("itemId"))
+        .or_else(|| src.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_id);
+
+    let args = src.get("arguments").or_else(|| src.get("rawInput"));
+
+    let role = src
+        .get("role")
+        .or_else(|| src.get("agentRole"))
+        .or_else(|| src.get("agent_role"))
+        .or_else(|| src.get("agent"))
+        .or_else(|| src.get("agentType"))
+        .or_else(|| src.get("subagentType"))
+        .or_else(|| {
+            args.and_then(|a| {
+                a.get("role")
+                    .or_else(|| a.get("agent"))
+                    .or_else(|| a.get("agent_type"))
+            })
+        })
+        .or_else(|| src.get("tool"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let model = src
+        .get("model")
+        .or_else(|| args.and_then(|a| a.get("model")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let status = src
+        .get("status")
+        .and_then(Value::as_str)
+        .map(normalize_codex_subagent_status)
+        .unwrap_or(default_status);
+
+    let task = src
+        .get("task")
+        .or_else(|| src.get("prompt"))
+        .or_else(|| src.get("description"))
+        .or_else(|| {
+            args.and_then(|a| {
+                a.get("task")
+                    .or_else(|| a.get("prompt"))
+                    .or_else(|| a.get("description"))
+            })
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let latest_activity = src
+        .get("latestActivity")
+        .or_else(|| src.get("latest_activity"))
+        .or_else(|| src.get("activity"))
+        .or_else(|| src.get("delta"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let summary = src
+        .get("summary")
+        .or_else(|| src.get("result"))
+        .or_else(|| src.get("output"))
+        .or_else(|| src.get("aggregatedOutput"))
+        .and_then(extract_codex_text_field);
+
+    let error = src.get("error").and_then(extract_codex_text_field);
+
+    let mut update = json!({
+        "sessionUpdate": "subagent_update",
+        "subagentId": subagent_id,
+        "status": status,
+    });
+    if let Some(r) = role {
+        update["role"] = Value::String(r.to_owned());
+    }
+    if let Some(m) = model {
+        update["model"] = Value::String(m.to_owned());
+    }
+    if let Some(t) = task {
+        update["task"] = Value::String(t.to_owned());
+    }
+    if let Some(a) = latest_activity {
+        update["latestActivity"] = Value::String(a.to_owned());
+    }
+    if let Some(s) = summary {
+        update["summary"] = Value::String(s);
+    }
+    if let Some(e) = error {
+        update["error"] = Value::String(e);
+    }
+
+    AcpSessionUpdateParams { session_id, update }
 }
 
 async fn fail_all_pending(

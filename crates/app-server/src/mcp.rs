@@ -1263,7 +1263,12 @@ impl AppServer {
         propagated_trust: SourceTrust,
     ) -> Result<Value> {
         let now_ms = self.now_ms();
-        let (thread_id, saved_msg, target_slug) =
+        let caller_active = if sender_id != "system" {
+            self.acp_runtime.active_message_for_bot(sender_id)
+        } else {
+            None
+        };
+        let (thread_id, saved_msg, target_slug, caller_updated) =
             self.store.lock().unwrap().write_topic("chat", |db| {
                 let bot = db
                     .get_bot(target_bot_id)?
@@ -1307,6 +1312,37 @@ impl AppServer {
                 };
                 let (inserted, _) = db.append_chat_message(&msg)?;
 
+                let mut caller_updated: Option<(String, ChatMessage)> = None;
+                if let Some((ref caller_thread_id, ref caller_msg_id)) = caller_active
+                    && let Some(mut caller_msg) = db.get_chat_message(caller_msg_id)?
+                    && caller_msg.status == ChatMessageStatus::Streaming
+                {
+                    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let message_preview = if single_line.chars().count() <= 160 {
+                        single_line
+                    } else {
+                        let truncated: String = single_line.chars().take(159).collect();
+                        format!("{truncated}…")
+                    };
+                    caller_msg.parts.push(ChatContentPart::Subagent {
+                        id: format!("delegate-{}", inserted.id),
+                        role: bot.name.clone(),
+                        model: None,
+                        status: "delegated".to_owned(),
+                        task: message_preview,
+                        latest_activity: None,
+                        steps: Vec::new(),
+                        summary: None,
+                        error: None,
+                        started_at: Some(now_ms),
+                        finished_at: None,
+                        target_thread_id: Some(thread.id.clone()),
+                    });
+                    caller_msg.updated_at = now_ms;
+                    db.update_chat_message(&caller_msg)?;
+                    caller_updated = Some((caller_thread_id.clone(), caller_msg));
+                }
+
                 // Append a cardless `bot.message` event carrying `source_trust` metadata for workflow rules.
                 let mut ev = canban_timeline::event_at(
                     bot.scope_id.as_deref().unwrap_or(GLOBAL_PROJECT_ID),
@@ -1332,10 +1368,13 @@ impl AppServer {
                     Some(&self.last_cardless_prune_at),
                 )?;
 
-                Ok((thread.id, inserted, bot.slug))
+                Ok((thread.id, inserted, bot.slug, caller_updated))
             })?;
 
         let _ = self.pump_workflow_bot_outputs();
+        if let Some((caller_thread_id, caller_msg)) = caller_updated {
+            self.emit_chat_delta(&caller_thread_id, &caller_msg);
+        }
         self.emit_chat_delta(&thread_id, &saved_msg);
         self.emit("chat", None);
 

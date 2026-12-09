@@ -2824,6 +2824,16 @@ fn render_mobile_message(
                 let live = action_map.get(&card.action_id);
                 row = row.child(render_mobile_action_card(ui, card, live));
             }
+            ChatContentPart::Subagent {
+                role, status, task, ..
+            } => {
+                let summary = if task.is_empty() {
+                    format!("{role} ({status})")
+                } else {
+                    format!("{role} ({status}): {task}")
+                };
+                row = row.child(mobile_footnote(summary));
+            }
         }
     }
 

@@ -981,6 +981,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.chat_steer_verified",
     "acp.agy_profile_resolution_no_fallback",
     "acp.codex_app_server_framing",
+    "acp.subagent_lifecycle_verified",
     "mcp.sock_isolation_verified",
     "mcp.token_forged_expired_revoked_rejected",
     "mcp.auto_vs_require_approval_verified",
@@ -1083,6 +1084,7 @@ const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.chat_steer_verified",
     "acp.agy_profile_resolution_no_fallback",
     "acp.codex_app_server_framing",
+    "acp.subagent_lifecycle_verified",
 ];
 
 const MCP_SECURITY_REQUIRED_COVERAGE: &[&str] = &[

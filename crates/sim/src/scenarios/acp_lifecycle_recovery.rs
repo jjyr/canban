@@ -889,6 +889,225 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("acp.codex_app_server_framing");
 
+        // 7. Unified Subagent lifecycle across standard ACP (`invoke_subagent` + child
+        //    `parentToolCallId` tool calls) and native `codex app-server` (`collabAgentToolCall`).
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "sub-acp-1",
+                    "title": "invoke_subagent",
+                    "kind": "subagent",
+                    "status": "running",
+                    "rawInput": {
+                        "role": "researcher",
+                        "model": "claude-sonnet-4",
+                        "task": "Inspect ACP subagent routing",
+                    }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "step-read-1",
+                    "parentToolCallId": "sub-acp-1",
+                    "title": "read_file",
+                    "status": "running",
+                    "rawInput": { "path": "crates/app-server/src/acp_runtime.rs" }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "step-read-1",
+                    "parentToolCallId": "sub-acp-1",
+                    "status": "completed",
+                    "rawOutput": "Read 240 lines",
+                }),
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "sub-acp-1",
+                    "status": "completed",
+                    "rawOutput": "ACP subagent wiring verified",
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Subagent research complete." }
+                }),
+            ],
+            ..SimAcpScriptedTurn::default()
+        });
+        let agy_sub_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "client_request_key": format!("acp-subagent-std-{seed}"),
+                "text": "Delegate research to subagent",
+            }),
+        )?;
+        let agy_sub_aid = agy_sub_send["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for standard ACP subagent turn")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": agy_thread_id, "limit": 20 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == agy_sub_aid && m.status == ChatMessageStatus::Completed))
+        })?;
+        let agy_sub_msgs: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": agy_thread_id, "limit": 20 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let agy_sub_assistant = agy_sub_msgs
+            .iter()
+            .find(|m| m.id == agy_sub_aid)
+            .context("standard ACP subagent assistant message missing")?;
+        ensure!(
+            agy_sub_assistant.parts.iter().any(|p| matches!(
+                p,
+                ChatContentPart::Subagent {
+                    id,
+                    role,
+                    model,
+                    status,
+                    task,
+                    latest_activity,
+                    steps,
+                    summary,
+                    started_at,
+                    finished_at,
+                    ..
+                } if id == "sub-acp-1"
+                    && role == "researcher"
+                    && model.as_deref() == Some("claude-sonnet-4")
+                    && status == "completed"
+                    && task == "Inspect ACP subagent routing"
+                    && latest_activity.as_deref().is_some_and(|a| a.contains("read_file"))
+                    && steps.len() == 1
+                    && steps[0].id == "step-read-1"
+                    && steps[0].status == "completed"
+                    && summary.as_deref() == Some("ACP subagent wiring verified")
+                    && started_at.is_some()
+                    && finished_at.is_some()
+                    && finished_at >= started_at
+            )),
+            "standard ACP subagent part missing expected nested steps/fields: {:?}",
+            agy_sub_assistant.parts
+        );
+        ensure!(
+            !agy_sub_assistant
+                .parts
+                .iter()
+                .any(|p| matches!(p, ChatContentPart::ToolCall { id, .. } if id == "sub-acp-1" || id == "step-read-1")),
+            "subagent call and nested child step must not leak as flat ToolCall parts: {:?}",
+            agy_sub_assistant.parts
+        );
+
+        // Native `codex app-server` `collabAgentToolCall` started -> delta -> completed.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "subagent_update",
+                    "subagentId": "sub-codex-1",
+                    "role": "reviewer",
+                    "model": "gpt-5.3-codex",
+                    "status": "running",
+                    "task": "Review subagent schema",
+                }),
+                json!({
+                    "sessionUpdate": "subagent_update",
+                    "subagentId": "sub-codex-1",
+                    "role": "reviewer",
+                    "status": "running",
+                    "latestActivity": "Checking crates/bots/src/lib.rs",
+                }),
+                json!({
+                    "sessionUpdate": "subagent_update",
+                    "subagentId": "sub-codex-1",
+                    "role": "reviewer",
+                    "status": "completed",
+                    "summary": "Schema and wire mapping look clean.",
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Codex subagent review finished." }
+                }),
+            ],
+            ..SimAcpScriptedTurn::default()
+        });
+        let codex_sub_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": codex_thread_id,
+                "client_request_key": format!("acp-subagent-codex-{seed}"),
+                "text": "Run codex collabAgentToolCall subagent",
+            }),
+        )?;
+        let codex_sub_aid = codex_sub_send["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for codex subagent turn")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": codex_thread_id, "limit": 20 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == codex_sub_aid && m.status == ChatMessageStatus::Completed))
+        })?;
+        let codex_sub_msgs: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": codex_thread_id, "limit": 20 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let codex_sub_assistant = codex_sub_msgs
+            .iter()
+            .find(|m| m.id == codex_sub_aid)
+            .context("codex subagent assistant message missing")?;
+        ensure!(
+            codex_sub_assistant.parts.iter().any(|p| matches!(
+                p,
+                ChatContentPart::Subagent {
+                    id,
+                    role,
+                    model,
+                    status,
+                    task,
+                    latest_activity,
+                    summary,
+                    started_at,
+                    finished_at,
+                    ..
+                } if id == "sub-codex-1"
+                    && role == "reviewer"
+                    && model.as_deref() == Some("gpt-5.3-codex")
+                    && status == "completed"
+                    && task == "Review subagent schema"
+                    && latest_activity.as_deref() == Some("Checking crates/bots/src/lib.rs")
+                    && summary.as_deref() == Some("Schema and wire mapping look clean.")
+                    && started_at.is_some()
+                    && finished_at.is_some()
+                    && finished_at >= started_at
+            )),
+            "codex collabAgentToolCall subagent part missing expected fields: {:?}",
+            codex_sub_assistant.parts
+        );
+        world.hit("acp.subagent_lifecycle_verified");
+
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))

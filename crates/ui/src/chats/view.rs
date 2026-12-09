@@ -1996,6 +1996,16 @@ fn render_part(
             col.into_element()
         }
         ChatContentPart::ToolCall { .. } => render_single_tool_row(ui, part_key, part),
+        ChatContentPart::Subagent {
+            role, status, task, ..
+        } => {
+            let summary = if task.is_empty() {
+                format!("{role} ({status})")
+            } else {
+                format!("{role} ({status}): {task}")
+            };
+            muted(summary).text_size(px(12.)).into_element()
+        }
         ChatContentPart::DiffSummary {
             summary,
             files_changed,

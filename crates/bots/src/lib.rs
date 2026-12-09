@@ -526,6 +526,15 @@ pub struct PlanStep {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubagentStep {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiffFileStat {
     pub path: String,
     #[serde(default)]
@@ -618,6 +627,29 @@ pub enum ChatContentPart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    Subagent {
+        id: String,
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        status: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest_activity: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<SubagentStep>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_thread_id: Option<String>,
+    },
     DiffSummary {
         summary: String,
         #[serde(default)]
@@ -682,6 +714,29 @@ impl ChatMessage {
             }
             ChatContentPart::ToolCall { name, .. } if !name.trim().is_empty() => {
                 Some(std::borrow::Cow::Borrowed(name.trim()))
+            }
+            ChatContentPart::Subagent {
+                role,
+                task,
+                summary,
+                ..
+            } => {
+                let role_trimmed = role.trim();
+                let detail = summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let t = task.trim();
+                        (!t.is_empty()).then_some(t)
+                    });
+                let preview = match (role_trimmed.is_empty(), detail) {
+                    (false, Some(d)) => format!("[Subagent: {role_trimmed}] {d}"),
+                    (false, None) => format!("[Subagent: {role_trimmed}]"),
+                    (true, Some(d)) => format!("[Subagent] {d}"),
+                    (true, None) => "[Subagent]".to_owned(),
+                };
+                Some(std::borrow::Cow::Owned(preview))
             }
             _ => None,
         })?;

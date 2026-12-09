@@ -853,6 +853,17 @@ fn render_message_row(
                 content = content.child(render_action_card(ui, card, live_action));
                 idx += 1;
             }
+            ChatContentPart::Subagent {
+                role, status, task, ..
+            } => {
+                let summary = if task.is_empty() {
+                    format!("{role} ({status})")
+                } else {
+                    format!("{role} ({status}): {task}")
+                };
+                content = content.child(muted(summary).text_size(px(12.)));
+                idx += 1;
+            }
         }
     }
 

@@ -1262,6 +1262,91 @@ fn codex_notification_from_update(
                 }
             }))
         }
+        "subagent_update" => {
+            let subagent_id = update
+                .get("subagentId")
+                .or_else(|| update.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or(default_item_id);
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running");
+            let is_terminal = matches!(
+                status,
+                "completed" | "done" | "failed" | "error" | "cancelled" | "canceled"
+            );
+            if is_terminal {
+                let mut item = json!({
+                    "type": "collabAgentToolCall",
+                    "id": subagent_id,
+                    "status": status,
+                });
+                for key in [
+                    "role",
+                    "model",
+                    "task",
+                    "latestActivity",
+                    "summary",
+                    "error",
+                ] {
+                    if let Some(v) = update.get(key) {
+                        item[key] = v.clone();
+                    }
+                }
+                Some(json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": item,
+                    }
+                }))
+            } else if update.get("latestActivity").is_some() && update.get("task").is_none() {
+                let activity = update
+                    .get("latestActivity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut params = json!({
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": subagent_id,
+                    "subagentId": subagent_id,
+                    "status": status,
+                    "latestActivity": activity,
+                    "delta": activity,
+                });
+                if let Some(role) = update.get("role") {
+                    params["role"] = role.clone();
+                }
+                Some(json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": "item/collabAgentToolCall/delta",
+                    "params": params,
+                }))
+            } else {
+                let mut item = json!({
+                    "type": "collabAgentToolCall",
+                    "id": subagent_id,
+                    "status": status,
+                });
+                for key in ["role", "model", "task", "latestActivity"] {
+                    if let Some(v) = update.get(key) {
+                        item[key] = v.clone();
+                    }
+                }
+                Some(json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": "item/started",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": item,
+                    }
+                }))
+            }
+        }
         _ => None,
     }
 }
