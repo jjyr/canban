@@ -572,9 +572,9 @@ pub fn run(seed: u64) -> Result<u64> {
         world.wait_until(15_000, |w| {
             let snap = w.server("local-server").unwrap().snapshot()?;
             if let Some(term) = snap.terminals.iter().find(|t| {
-                t.agent
-                    .as_ref()
-                    .is_some_and(|a| a.card_id == promoted_card_id && a.state == "running")
+                t.agent.as_ref().is_some_and(|a| {
+                    a.card_id == promoted_card_id && a.profile.id == "agy" && a.state == "running"
+                })
             }) {
                 bot_agent_tid = term.id.clone();
                 return Ok(true);

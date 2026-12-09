@@ -26,7 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use canban_bots::{
     BotSchedule, ChatContentPart, ChatMessage, ChatMessageStatus, MAIN_BOT_ID, MAIN_BOT_SLUG,
-    MAIN_THREAD_ID, PendingAction, bot_thread_id,
+    MAIN_THREAD_ID, bot_thread_id,
 };
 use canban_mcp::{
     ERR_UNAUTHORIZED, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust,
@@ -1505,11 +1505,6 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Final quiescence & universal invariants.
         world.heal_and_quiesce(10_000)?;
-        let _: Vec<PendingAction> = world
-            .server("local-server")
-            .unwrap()
-            .snapshot()?
-            .pending_actions;
         oracle.check_step_invariants(world)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))

@@ -1193,15 +1193,27 @@ impl AppServer {
                         let cbid = bots::canonical_bot_id(candidate);
                         db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?)
                     };
+                    let mut matched = found.is_some();
                     if found.is_none()
                         && let Some(pid) = thread.scope_id.as_deref()
                     {
-                        found = db.list_bots()?.into_iter().find(|b| {
+                        let explicit_valid_acp = req
+                            .profile_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|rp| self.resolve_acp_profile(&config, rp).is_ok());
+                        let project_bot = db.list_bots()?.into_iter().find(|b| {
                             b.scope == canban_bots::BotScope::Project
                                 && b.scope_id.as_deref() == Some(pid)
                         });
+                        if let Some(pb) = project_bot
+                            && (pb.enabled || !explicit_valid_acp)
+                        {
+                            found = Some(pb);
+                            matched = !explicit_valid_acp;
+                        }
                     }
-                    let matched = found.is_some();
                     (found, matched)
                 }
             };
