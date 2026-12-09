@@ -620,9 +620,9 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                     muted(move || {
                                         let actionable = stats.get().3;
                                         if actionable == 0 {
-                                            "* Chief: nothing blocked ✓".into()
+                                            "Main: nothing blocked ✓".into()
                                         } else {
-                                            format!("{actionable} waiting in * Chief")
+                                            format!("{actionable} waiting in Main")
                                         }
                                     })
                                     .text_size(px(12.)),

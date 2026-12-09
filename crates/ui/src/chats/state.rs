@@ -1,27 +1,155 @@
 use crate::presenter::{Ui, dispatch_complete};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
-    AcpSessionState, Bot, BotMemory, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatMessage,
-    ChatMessageStatus, ChatSenderKind, DEFAULT_PROJECT_TOOLSETS, PendingActionStatus,
-    PermissionPolicy, Profile, ResourceRef, Snapshot, ThreadOwner, bot_thread_id,
+    AcpSessionState, Bot, BotMemory, BotScope, ChatContentPart, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, PendingActionStatus, PermissionPreset, Profile,
+    ResourceRef, Snapshot, ThreadOwner, bot_thread_id,
 };
 use nsh_core::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-pub const ALL_BOT_TOOLSETS: &[&str] = &[
-    "core",
-    "bot_routing",
-    "schedule",
-    "workflow",
-    "kanban",
-    "git",
-    "cross_host",
-    "permission",
-];
+pub const LEGACY_CHIEF_BOT_ID: &str = "chief";
+pub const LEGACY_CHIEF_THREAD_ID: &str = "thread:bot:chief";
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpChoiceOption {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpRuntimeCapabilities {
+    #[serde(default)]
+    pub models: Vec<AcpChoiceOption>,
+    #[serde(default)]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub modes: Vec<AcpChoiceOption>,
+    #[serde(default)]
+    pub current_mode_id: Option<String>,
+    #[serde(default)]
+    pub supports_image: bool,
+    #[serde(default)]
+    pub supports_load: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpRuntimeEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub binary: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub capabilities: Option<AcpRuntimeCapabilities>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcpRuntimesState {
+    pub default_acp_agent: String,
+    pub runtimes: Vec<AcpRuntimeEntry>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: String,
+}
+
+impl AcpRuntimesState {
+    pub fn fallback_preview() -> Self {
+        Self {
+            default_acp_agent: "agy".to_owned(),
+            runtimes: vec![
+                AcpRuntimeEntry {
+                    id: "agy".to_owned(),
+                    name: "Antigravity (agy)".to_owned(),
+                    binary: "agy".to_owned(),
+                    installed: true,
+                    path: Some("/usr/local/bin/agy".to_owned()),
+                    is_default: true,
+                    capabilities: Some(AcpRuntimeCapabilities {
+                        models: vec![
+                            AcpChoiceOption {
+                                id: "gemini-2.5-pro".to_owned(),
+                                name: "Gemini 2.5 Pro".to_owned(),
+                            },
+                            AcpChoiceOption {
+                                id: "claude-sonnet-4".to_owned(),
+                                name: "Claude Sonnet 4".to_owned(),
+                            },
+                        ],
+                        current_model_id: Some("gemini-2.5-pro".to_owned()),
+                        modes: vec![
+                            AcpChoiceOption {
+                                id: "code".to_owned(),
+                                name: "Code".to_owned(),
+                            },
+                            AcpChoiceOption {
+                                id: "plan".to_owned(),
+                                name: "Plan".to_owned(),
+                            },
+                        ],
+                        current_mode_id: Some("code".to_owned()),
+                        supports_image: true,
+                        supports_load: true,
+                    }),
+                },
+                AcpRuntimeEntry {
+                    id: "codex".to_owned(),
+                    name: "Codex (codex)".to_owned(),
+                    binary: "codex".to_owned(),
+                    installed: true,
+                    path: Some("/usr/local/bin/codex".to_owned()),
+                    is_default: false,
+                    capabilities: Some(AcpRuntimeCapabilities {
+                        models: vec![AcpChoiceOption {
+                            id: "gpt-5.4".to_owned(),
+                            name: "GPT-5.4".to_owned(),
+                        }],
+                        current_model_id: Some("gpt-5.4".to_owned()),
+                        modes: vec![],
+                        current_mode_id: None,
+                        supports_image: true,
+                        supports_load: true,
+                    }),
+                },
+                AcpRuntimeEntry {
+                    id: "pi".to_owned(),
+                    name: "Pi (pi)".to_owned(),
+                    binary: "pi".to_owned(),
+                    installed: false,
+                    path: None,
+                    is_default: false,
+                    capabilities: None,
+                },
+            ],
+            loading: false,
+            loaded: true,
+            error: String::new(),
+        }
+    }
+
+    pub fn runtime(&self, id: &str) -> Option<&AcpRuntimeEntry> {
+        let needle = id.trim().to_ascii_lowercase();
+        self.runtimes
+            .iter()
+            .find(|r| r.id.eq_ignore_ascii_case(&needle))
+    }
+
+    pub fn installed_count(&self) -> usize {
+        self.runtimes.iter().filter(|r| r.installed).count()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChiefFilter {
@@ -99,13 +227,24 @@ pub struct ThreadMessagesState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BotSettingsDraft {
     pub bot_id: String,
+    pub slug: String,
+    pub is_main: bool,
+    pub is_project: bool,
+    pub enabled: bool,
     pub name: String,
-    pub profile_id: String,
+    pub acp_agent: String,
     pub role_instruction: String,
-    pub permission_policy: PermissionPolicy,
+    pub permission_preset: PermissionPreset,
     pub saving: bool,
     pub dirty: bool,
     pub error: String,
+    pub new_schedule_open: bool,
+    pub new_schedule_name: String,
+    pub new_schedule_cron: String,
+    pub new_schedule_prompt: String,
+    pub schedule_busy: bool,
+    pub schedule_error: String,
+    pub confirm_delete: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,9 +262,9 @@ pub struct BotMemoryDraft {
 pub struct NewBotDraft {
     pub name: String,
     pub slug: String,
-    pub profile_id: String,
+    pub acp_agent: String,
     pub role_instruction: String,
-    pub enabled_toolsets: Vec<String>,
+    pub permission_preset: PermissionPreset,
     pub saving: bool,
     pub error: String,
 }
@@ -147,6 +286,8 @@ pub struct State {
     pub expanded_tools: Signal<BTreeSet<String>>,
     pub expanded_thinking: Signal<BTreeSet<String>>,
     pub threads: Signal<BTreeMap<String, ThreadMessagesState>>,
+    pub acp_runtimes: Signal<AcpRuntimesState>,
+    pub acp_picker_open: Signal<bool>,
     pub drawer_open: Signal<bool>,
     pub drawer_tab: Signal<DrawerTab>,
     pub bot_settings: Signal<BotSettingsDraft>,
@@ -162,7 +303,7 @@ pub struct State {
 impl State {
     pub fn new() -> Self {
         Self {
-            selected_thread: signal(CHIEF_THREAD_ID.to_owned()),
+            selected_thread: signal(MAIN_THREAD_ID.to_owned()),
             sidebar_collapsed: signal(false),
             chief_filter: signal(ChiefFilter::All),
             needs_you_collapsed: signal(false),
@@ -177,6 +318,8 @@ impl State {
             expanded_tools: signal(BTreeSet::new()),
             expanded_thinking: signal(BTreeSet::new()),
             threads: signal(BTreeMap::new()),
+            acp_runtimes: signal(AcpRuntimesState::default()),
+            acp_picker_open: signal(false),
             drawer_open: signal(false),
             drawer_tab: signal(DrawerTab::Settings),
             bot_settings: signal(BotSettingsDraft::default()),
@@ -198,6 +341,7 @@ impl State {
             needs_you_collapsed: signal(false),
             draft: signal(String::new()),
             pending_send_key: signal(None),
+            acp_picker_open: signal(false),
             drawer_open: signal(false),
             drawer_tab: signal(DrawerTab::Settings),
             new_bot_open: signal(false),
@@ -228,26 +372,36 @@ pub fn needs_you_count(snapshot: &Snapshot) -> usize {
         .count()
 }
 
+pub fn is_main_thread_id(thread_id: &str) -> bool {
+    let bare = strip_host_prefix(thread_id);
+    bare == MAIN_THREAD_ID || bare == LEGACY_CHIEF_THREAD_ID
+}
+
 pub fn is_chief_thread_id(thread_id: &str) -> bool {
-    let bare = thread_id
-        .split_once("::")
-        .map_or(thread_id, |(_, rest)| rest);
-    bare == CHIEF_THREAD_ID
+    is_main_thread_id(thread_id)
+}
+
+pub fn is_main_bot_id(bot_id: &str) -> bool {
+    let bare = strip_host_prefix(bot_id);
+    bare == MAIN_BOT_ID || bare == LEGACY_CHIEF_BOT_ID
+}
+
+pub fn is_main_bot(bot: &Bot) -> bool {
+    is_main_bot_id(&bot.id)
 }
 
 pub fn is_chief_bot(bot: &Bot) -> bool {
-    strip_host_prefix(&bot.id) == CHIEF_BOT_ID
+    is_main_bot(bot)
 }
 
 pub fn bot_display_name(bot: &Bot) -> String {
-    let name = bot.name.trim();
-    if is_chief_bot(bot) {
-        if name.is_empty() {
-            "* Chief".to_owned()
-        } else if name.starts_with("* ") {
-            name.to_owned()
+    let raw = bot.name.trim();
+    let name = raw.strip_prefix("* ").map(str::trim).unwrap_or(raw);
+    if is_main_bot(bot) {
+        if name.is_empty() || name.eq_ignore_ascii_case("chief") {
+            "Main".to_owned()
         } else {
-            format!("* {name}")
+            name.to_owned()
         }
     } else if name.is_empty() {
         format!("@{}", bot.slug)
@@ -256,73 +410,100 @@ pub fn bot_display_name(bot: &Bot) -> String {
     }
 }
 
-pub fn chief_display_name(snapshot: &Snapshot) -> String {
+pub fn main_display_name(snapshot: &Snapshot) -> String {
     snapshot
         .bots
         .iter()
-        .find(|b| is_chief_bot(b))
+        .find(|b| is_main_bot(b))
         .map(bot_display_name)
-        .unwrap_or_else(|| "* Chief".to_owned())
+        .unwrap_or_else(|| "Main".to_owned())
 }
 
-pub fn profile_backend_label(profile: &Profile) -> String {
-    if let Some(preset) = profile.preset.as_deref().filter(|s| !s.trim().is_empty()) {
-        return preset.trim().to_owned();
+pub fn chief_display_name(snapshot: &Snapshot) -> String {
+    main_display_name(snapshot)
+}
+
+pub fn bot_effective_acp_agent(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
+    let agent = bot.acp_agent.trim();
+    if !agent.is_empty() {
+        return agent.to_owned();
     }
-    let (_, name) = crate::profiles::provider(profile);
-    name
-}
-
-pub fn profile_model_label(profile: &Profile) -> Option<String> {
-    if profile.is_orchestrator() {
-        let m = profile.effective_model();
-        (!m.trim().is_empty()).then_some(m)
-    } else {
-        profile
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+    if !runtimes.default_acp_agent.trim().is_empty() {
+        return runtimes.default_acp_agent.clone();
     }
+    "agy".to_owned()
 }
 
-pub fn profile_pill_label(profiles: &[Profile], profile_id: &str) -> Option<String> {
-    let profile = profiles
-        .iter()
-        .find(|p| p.enabled && p.id == profile_id)
+pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
+    let agent = bot_effective_acp_agent(bot, runtimes);
+    let caps = runtimes
+        .runtime(&agent)
+        .and_then(|r| r.capabilities.as_ref());
+    let model = bot
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            if profile_id.trim().is_empty() {
-                None
-            } else {
-                profiles.iter().find(|p| p.id == profile_id)
-            }
-        })?;
-    let backend = profile_backend_label(profile);
-    match profile_model_label(profile) {
-        Some(model) if !backend.is_empty() => Some(format!("{backend} · {model}")),
-        Some(model) => Some(model),
-        None if !backend.is_empty() => Some(format!("{} · {backend}", profile.id)),
-        None => Some(profile.id.clone()),
+            caps.and_then(|c| c.current_model_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let mode = bot
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            caps.and_then(|c| c.current_mode_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let mut parts = vec![agent];
+    if let Some(m) = model {
+        parts.push(m.to_owned());
+    }
+    if let Some(md) = mode {
+        parts.push(md.to_owned());
+    }
+    parts.join(" · ")
+}
+
+/// Returns `false` only when the Bot's ACP runtime explicitly reports `supports_image == false`.
+pub fn bot_supports_image(runtimes: &AcpRuntimesState, bot: Option<&Bot>) -> bool {
+    let Some(bot) = bot else {
+        return true;
+    };
+    let agent = bot_effective_acp_agent(bot, runtimes);
+    match runtimes
+        .runtime(&agent)
+        .and_then(|r| r.capabilities.as_ref())
+    {
+        Some(caps) => caps.supports_image,
+        None => true,
     }
 }
 
-pub fn has_configured_acp_profile(profiles: &[Profile]) -> bool {
-    profiles.iter().any(|p| p.enabled)
+pub fn has_available_acp_runtime(runtimes: &AcpRuntimesState, profiles: &[Profile]) -> bool {
+    if runtimes.loaded {
+        runtimes.installed_count() > 0
+    } else {
+        profiles.iter().any(|p| p.enabled)
+    }
 }
 
-pub fn find_chief_thread_id(snapshot: &Snapshot) -> String {
+pub fn find_main_thread_id(snapshot: &Snapshot) -> String {
     snapshot
         .chat_threads
         .iter()
-        .find(|t| {
-            t.bot_id
-                .as_deref()
-                .is_some_and(|id| strip_host_prefix(id) == CHIEF_BOT_ID)
-                || is_chief_thread_id(&t.id)
-        })
+        .find(|t| t.bot_id.as_deref().is_some_and(is_main_bot_id) || is_main_thread_id(&t.id))
         .map(|t| t.id.clone())
-        .unwrap_or_else(|| CHIEF_THREAD_ID.to_owned())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned())
+}
+
+pub fn find_chief_thread_id(snapshot: &Snapshot) -> String {
+    find_main_thread_id(snapshot)
 }
 
 pub fn strip_host_prefix(id: &str) -> &str {
@@ -508,9 +689,134 @@ pub fn extract_message_copy_text(msg: &ChatMessage) -> String {
     chunks.join("\n\n")
 }
 
-pub fn open_chief(ui: Ui) {
-    let tid = ui.snapshot.with_untracked(find_chief_thread_id);
+pub fn open_main(ui: Ui) {
+    let tid = ui.snapshot.with_untracked(find_main_thread_id);
     open_thread(ui, tid);
+}
+
+pub fn open_chief(ui: Ui) {
+    open_main(ui);
+}
+
+pub fn refresh_acp_runtimes(ui: Ui) {
+    if !ui.has_rpc_dispatcher() {
+        let already_loaded = ui.chats.acp_runtimes.with_untracked(|s| s.loaded);
+        if !already_loaded {
+            ui.chats
+                .acp_runtimes
+                .set(AcpRuntimesState::fallback_preview());
+        }
+        return;
+    }
+    let loading = ui.chats.acp_runtimes.with_untracked(|s| s.loading);
+    if loading {
+        return;
+    }
+    ui.chats.acp_runtimes.update(|s| {
+        s.loading = true;
+        s.error.clear();
+    });
+    ui.spawn(async move {
+        let res = ui.call_pane_rpc("acp.runtimes.list", json!({})).await;
+        match res {
+            Ok(val) => {
+                let default_acp_agent = val["default_acp_agent"]
+                    .as_str()
+                    .unwrap_or("agy")
+                    .to_owned();
+                let runtimes: Vec<AcpRuntimeEntry> =
+                    serde_json::from_value(val["runtimes"].clone()).unwrap_or_default();
+                let _ = ui.chats.acp_runtimes.try_set(AcpRuntimesState {
+                    default_acp_agent,
+                    runtimes,
+                    loading: false,
+                    loaded: true,
+                    error: String::new(),
+                });
+            }
+            Err(err) => {
+                if let Some(mut st) = ui.chats.acp_runtimes.try_get() {
+                    st.loading = false;
+                    st.error = err.to_string();
+                    let _ = ui.chats.acp_runtimes.try_set(st);
+                }
+            }
+        }
+    });
+}
+
+pub fn set_default_acp_runtime(ui: Ui, agent: String) {
+    let agent = agent.trim().to_owned();
+    if agent.is_empty() {
+        return;
+    }
+    if !ui.has_rpc_dispatcher() {
+        ui.chats.acp_runtimes.update(|st| {
+            st.default_acp_agent = agent.clone();
+            for r in &mut st.runtimes {
+                r.is_default = r.id == agent;
+            }
+        });
+        ui.notify("Default ACP runtime updated");
+        return;
+    }
+    dispatch_complete(
+        ui,
+        "acp.runtimes.set_default",
+        json!({ "agent": agent }),
+        move |res| match res {
+            Ok(_) => {
+                ui.notify("Default ACP runtime updated");
+                refresh_acp_runtimes(ui);
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(err);
+            }
+        },
+    );
+}
+
+pub fn update_bot_acp_config(
+    ui: Ui,
+    bot_id: String,
+    acp_agent: Option<String>,
+    model: Option<Option<String>>,
+    mode: Option<Option<String>>,
+) {
+    if bot_id.is_empty() {
+        return;
+    }
+    let mut params = json!({ "bot_id": bot_id });
+    if let Some(agent) = acp_agent {
+        params["acp_agent"] = json!(agent);
+        if model.is_none() {
+            params["model"] = Value::Null;
+        }
+        if mode.is_none() {
+            params["mode"] = Value::Null;
+        }
+    }
+    if let Some(m) = model {
+        params["model"] = match m {
+            Some(v) if !v.trim().is_empty() => json!(v.trim()),
+            _ => Value::Null,
+        };
+    }
+    if let Some(md) = mode {
+        params["mode"] = match md {
+            Some(v) if !v.trim().is_empty() => json!(v.trim()),
+            _ => Value::Null,
+        };
+    }
+    dispatch_complete(ui, "bot.update", params, move |res| match res {
+        Ok(_) => {
+            ui.notify("Runtime updated");
+            refresh_acp_runtimes(ui);
+        }
+        Err(err) => {
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
 }
 
 pub fn open_thread(ui: Ui, thread_id: String) {
@@ -665,6 +971,13 @@ pub fn init(ui: Ui) {
         };
         if !resolved_tid.is_empty() {
             load_thread_messages(ui, resolved_tid, true);
+        }
+        let loaded = ui
+            .chats
+            .acp_runtimes
+            .with_untracked(|s| s.loaded || s.loading);
+        if !loaded {
+            refresh_acp_runtimes(ui);
         }
     });
 }
@@ -822,10 +1135,11 @@ pub fn is_selected_thread_streaming(ui: Ui) -> bool {
 /// - Streaming + composer non-empty: push into FIFO queue and clear composer.
 /// - Streaming + composer empty + queue non-empty: immediately steer by popping/combining queue (`chat.steer`).
 pub fn handle_submit_shortcut(ui: Ui) {
-    if !ui
-        .profiles
-        .with_untracked(|p| has_configured_acp_profile(p))
-    {
+    let available = ui.chats.acp_runtimes.with_untracked(|r| {
+        ui.profiles
+            .with_untracked(|p| has_available_acp_runtime(r, p))
+    });
+    if !available {
         return;
     }
     let tid = ui.chats.selected_thread.get_untracked();
@@ -860,10 +1174,11 @@ pub fn handle_submit_shortcut(ui: Ui) {
 /// Exact `Shift+Cmd+Enter` shortcut semantics:
 /// Immediately steer with composer content if non-empty, otherwise pop/combine queue and steer.
 pub fn handle_steer_shortcut(ui: Ui) {
-    if !ui
-        .profiles
-        .with_untracked(|p| has_configured_acp_profile(p))
-    {
+    let available = ui.chats.acp_runtimes.with_untracked(|r| {
+        ui.profiles
+            .with_untracked(|p| has_available_acp_runtime(r, p))
+    });
+    if !available {
         return;
     }
     steer_now(ui);
@@ -1308,35 +1623,6 @@ pub fn cancel_streaming(ui: Ui, thread_id: String) {
     );
 }
 
-pub fn promote_message_to_card(ui: Ui, thread_id: String, message_id: String) {
-    if thread_id.is_empty() || message_id.is_empty() {
-        return;
-    }
-    dispatch_complete(
-        ui,
-        "chat.promote_to_card",
-        json!({
-            "thread_id": thread_id,
-            "message_id": message_id,
-        }),
-        move |res| match res {
-            Ok(val) => {
-                ui.notify("Card created");
-                if let Some(card_id) = val["card"]["id"]
-                    .as_str()
-                    .or_else(|| val["card_id"].as_str())
-                    .or_else(|| val["id"].as_str())
-                {
-                    ui.open_card(card_id.to_owned());
-                }
-            }
-            Err(err) => {
-                let _ = ui.operation_error.try_set(err);
-            }
-        },
-    );
-}
-
 pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_label: String) {
     if action_id.is_empty() {
         return;
@@ -1413,21 +1699,39 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
         return;
     };
     let bot_id = bot.id.clone();
+    let is_main = is_main_bot(&bot);
+    let is_project = bot.scope == BotScope::Project;
+    let acp_agent = ui
+        .chats
+        .acp_runtimes
+        .with_untracked(|r| bot_effective_acp_agent(&bot, r));
     batch(move || {
         // Mutual exclusion: opening Bot Drawer closes right Workbench.
         ui.files.sidebar_open.set(false);
         ui.files.sidebar_focused.set(false);
+        ui.chats.acp_picker_open.set(false);
         ui.chats.drawer_tab.set(tab);
         ui.chats.drawer_open.set(true);
         ui.chats.bot_settings.set(BotSettingsDraft {
             bot_id: bot.id.clone(),
+            slug: bot.slug.clone(),
+            is_main,
+            is_project,
+            enabled: bot.enabled,
             name: bot.name.clone(),
-            profile_id: bot.profile_id.clone(),
+            acp_agent,
             role_instruction: bot.role_instruction.clone(),
-            permission_policy: bot.permission_policy.clone(),
+            permission_preset: bot.permission_policy.preset(),
             saving: false,
             dirty: false,
             error: String::new(),
+            new_schedule_open: false,
+            new_schedule_name: String::new(),
+            new_schedule_cron: "0 9 * * *".to_owned(),
+            new_schedule_prompt: String::new(),
+            schedule_busy: false,
+            schedule_error: String::new(),
+            confirm_delete: false,
         });
     });
     if tab == DrawerTab::Memory {
@@ -1436,22 +1740,31 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
 }
 
 pub fn open_new_bot_modal(ui: Ui) {
-    let default_profile = ui.profiles.with_untracked(|ps| {
-        ps.iter()
-            .find(|p| p.enabled)
-            .map(|p| p.id.clone())
-            .unwrap_or_default()
+    let loaded = ui
+        .chats
+        .acp_runtimes
+        .with_untracked(|s| s.loaded || s.loading);
+    if !loaded {
+        refresh_acp_runtimes(ui);
+    }
+    let default_agent = ui.chats.acp_runtimes.with_untracked(|r| {
+        if !r.default_acp_agent.trim().is_empty() {
+            r.default_acp_agent.clone()
+        } else {
+            r.runtimes
+                .iter()
+                .find(|rt| rt.installed)
+                .map(|rt| rt.id.clone())
+                .unwrap_or_else(|| "agy".to_owned())
+        }
     });
     batch(move || {
         ui.chats.new_bot.set(NewBotDraft {
             name: String::new(),
             slug: String::new(),
-            profile_id: default_profile,
+            acp_agent: default_agent,
             role_instruction: String::new(),
-            enabled_toolsets: DEFAULT_PROJECT_TOOLSETS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+            permission_preset: PermissionPreset::Strict,
             saving: false,
             error: String::new(),
         });
@@ -1461,16 +1774,6 @@ pub fn open_new_bot_modal(ui: Ui) {
 
 pub fn close_new_bot_modal(ui: Ui) {
     ui.chats.new_bot_open.set(false);
-}
-
-pub fn toggle_new_bot_toolset(ui: Ui, toolset: &'static str) {
-    ui.chats.new_bot.update(|draft| {
-        if let Some(pos) = draft.enabled_toolsets.iter().position(|t| t == toolset) {
-            draft.enabled_toolsets.remove(pos);
-        } else {
-            draft.enabled_toolsets.push(toolset.to_owned());
-        }
-    });
 }
 
 pub fn create_new_bot(ui: Ui) {
@@ -1493,15 +1796,15 @@ pub fn create_new_bot(ui: Ui) {
         "name": name,
         "scope": "specialist",
         "role_instruction": draft.role_instruction,
-        "enabled_toolsets": draft.enabled_toolsets,
+        "permission_mode": draft.permission_preset.as_str(),
     });
     let slug = draft.slug.trim();
     if !slug.is_empty() {
         params["slug"] = json!(slug);
     }
-    let profile_id = draft.profile_id.trim();
-    if !profile_id.is_empty() {
-        params["profile_id"] = json!(profile_id);
+    let acp_agent = draft.acp_agent.trim();
+    if !acp_agent.is_empty() {
+        params["acp_agent"] = json!(acp_agent);
     }
     dispatch_complete(ui, "bot.create", params, move |res| match res {
         Ok(val) => {
@@ -1596,36 +1899,6 @@ pub fn load_bot_memory(ui: Ui, bot_id: String) {
     });
 }
 
-pub fn select_bot_profile(ui: Ui, profile_id: String) {
-    let trimmed = profile_id.trim().to_owned();
-    if trimmed.is_empty() {
-        return;
-    }
-    let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-    ui.chats.bot_settings.update(|s| {
-        s.profile_id = trimmed.clone();
-        s.error.clear();
-    });
-    if bot_id.is_empty() {
-        return;
-    }
-    let params = json!({
-        "bot_id": bot_id,
-        "profile_id": trimmed,
-    });
-    dispatch_complete(ui, "bot.update", params, move |res| match res {
-        Ok(_) => {
-            ui.notify("AI engine updated");
-        }
-        Err(err) => {
-            if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.error = err.to_string();
-                let _ = ui.chats.bot_settings.try_set(s);
-            }
-        }
-    });
-}
-
 pub fn save_bot_settings(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
     if draft.bot_id.is_empty() || draft.saving {
@@ -1635,13 +1908,18 @@ pub fn save_bot_settings(ui: Ui) {
         s.saving = true;
         s.error.clear();
     });
-    let params = json!({
+    let mut params = json!({
         "bot_id": draft.bot_id,
         "name": draft.name.trim(),
-        "profile_id": draft.profile_id.trim(),
         "role_instruction": draft.role_instruction,
-        "permission_policy": draft.permission_policy,
+        "permission_mode": draft.permission_preset.as_str(),
     });
+    if !draft.is_main {
+        let slug = draft.slug.trim();
+        if !slug.is_empty() {
+            params["slug"] = json!(slug);
+        }
+    }
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
@@ -1655,11 +1933,165 @@ pub fn save_bot_settings(ui: Ui) {
         Err(err) => {
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
                 s.saving = false;
-                s.error = err.to_string();
+                s.error = err;
                 let _ = ui.chats.bot_settings.try_set(s);
             }
         }
     });
+}
+
+pub fn toggle_bot_enabled(ui: Ui) {
+    let draft = ui.chats.bot_settings.get_untracked();
+    if draft.bot_id.is_empty() || draft.is_main || draft.is_project || draft.saving {
+        return;
+    }
+    let next_enabled = !draft.enabled;
+    ui.chats.bot_settings.update(|s| {
+        s.saving = true;
+        s.error.clear();
+    });
+    dispatch_complete(
+        ui,
+        "bot.update",
+        json!({ "bot_id": draft.bot_id, "enabled": next_enabled }),
+        move |res| match res {
+            Ok(_) => {
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.enabled = next_enabled;
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+                ui.notify(if next_enabled {
+                    "Bot enabled"
+                } else {
+                    "Bot disabled"
+                });
+            }
+            Err(err) => {
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.error = err;
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+            }
+        },
+    );
+}
+
+pub fn delete_bot(ui: Ui) {
+    let draft = ui.chats.bot_settings.get_untracked();
+    if draft.bot_id.is_empty() || draft.is_main || draft.is_project || draft.saving {
+        return;
+    }
+    ui.chats.bot_settings.update(|s| {
+        s.saving = true;
+        s.error.clear();
+    });
+    dispatch_complete(
+        ui,
+        "bot.delete",
+        json!({ "bot_id": draft.bot_id }),
+        move |res| match res {
+            Ok(_) => {
+                let _ = ui.chats.drawer_open.try_set(false);
+                ui.notify("Bot deleted");
+                open_main(ui);
+            }
+            Err(err) => {
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.confirm_delete = false;
+                    s.error = err;
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+            }
+        },
+    );
+}
+
+pub fn create_bot_schedule(ui: Ui) {
+    let draft = ui.chats.bot_settings.get_untracked();
+    if draft.bot_id.is_empty() || draft.schedule_busy {
+        return;
+    }
+    let name = draft.new_schedule_name.trim().to_owned();
+    let cron = draft.new_schedule_cron.trim().to_owned();
+    let prompt = draft.new_schedule_prompt.trim().to_owned();
+    if name.is_empty() || cron.is_empty() || prompt.is_empty() {
+        ui.chats.bot_settings.update(|s| {
+            s.schedule_error = "Name, cron, and prompt are required".into();
+        });
+        return;
+    }
+    ui.chats.bot_settings.update(|s| {
+        s.schedule_busy = true;
+        s.schedule_error.clear();
+    });
+    dispatch_complete(
+        ui,
+        "bot.schedule.create",
+        json!({
+            "bot_id": draft.bot_id,
+            "name": name,
+            "cron": cron,
+            "prompt": prompt,
+            "enabled": true,
+        }),
+        move |res| match res {
+            Ok(_) => {
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.schedule_busy = false;
+                    s.new_schedule_open = false;
+                    s.new_schedule_name.clear();
+                    s.new_schedule_cron = "0 9 * * *".to_owned();
+                    s.new_schedule_prompt.clear();
+                    s.schedule_error.clear();
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+                ui.notify("Schedule created");
+            }
+            Err(err) => {
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.schedule_busy = false;
+                    s.schedule_error = err;
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+            }
+        },
+    );
+}
+
+pub fn toggle_bot_schedule(ui: Ui, schedule_id: String, enabled: bool) {
+    if schedule_id.is_empty() {
+        return;
+    }
+    dispatch_complete(
+        ui,
+        "bot.schedule.update",
+        json!({ "id": schedule_id, "enabled": enabled }),
+        move |res| {
+            if let Err(err) = res {
+                let _ = ui.operation_error.try_set(err);
+            }
+        },
+    );
+}
+
+pub fn delete_bot_schedule(ui: Ui, schedule_id: String) {
+    if schedule_id.is_empty() {
+        return;
+    }
+    dispatch_complete(
+        ui,
+        "bot.schedule.delete",
+        json!({ "id": schedule_id }),
+        move |res| match res {
+            Ok(_) => ui.notify("Schedule deleted"),
+            Err(err) => {
+                let _ = ui.operation_error.try_set(err);
+            }
+        },
+    );
 }
 
 pub fn save_bot_memory(ui: Ui) {

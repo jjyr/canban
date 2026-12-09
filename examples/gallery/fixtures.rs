@@ -6046,9 +6046,9 @@ fn option_c_profiles() -> Vec<canban_types::Profile> {
 
 pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
     use canban_types::{
-        AcpSessionState, ActionCard, ActionCardOption, Bot, BotScope, CHIEF_BOT_ID,
-        CHIEF_THREAD_ID, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
-        ChatThreadSummary, DiffFileStat, EmbedField, PendingAction, PendingActionStatus,
+        AcpSessionState, ActionCard, ActionCardOption, Bot, BotSchedule, BotScope, ChatContentPart,
+        ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary, DiffFileStat,
+        EmbedField, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus,
         PermissionPolicy, PlanStep, ResourceRef, RichEmbed, SourceTrust, SubagentStep, ThreadOwner,
         bot_thread_id, resource_thread_id,
     };
@@ -6057,37 +6057,67 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
     let (mut snap, hosts) = multi_host_workspace(false);
     snap.chief_conflict = chief_conflict;
 
-    let mut chief = Bot::default_chief(now_ms.saturating_sub(86_400_000));
-    chief.name = "Jarvis".into();
-    chief.profile_id = "planner".into();
+    let mut main_bot = Bot::default_main(now_ms.saturating_sub(86_400_000), "agy");
+    main_bot.model = Some("gemini-2.5-pro".into());
+    main_bot.mode = Some("code".into());
     let mut project_bot = Bot::default_project_bot(
         "bot-proj-canban",
         "canban",
         "remote-linux-core",
         "Canban Core",
-        "agy",
+        "codex",
         now_ms.saturating_sub(43_200_000),
     );
-    project_bot.profile_id = "developer".into();
+    project_bot.model = Some("gpt-5.4".into());
     let qa_bot = Bot {
         id: "bot-spec-qa".into(),
         slug: "qa".into(),
         name: "QA Triage".into(),
         scope: BotScope::Specialist,
         scope_id: None,
-        profile_id: "reviewer".into(),
+        profile_id: "agy".into(),
         acp_agent: "agy".into(),
-        model: None,
-        mode: None,
+        model: Some("claude-sonnet-4".into()),
+        mode: Some("plan".into()),
         role_instruction: "Verify regressions and summarize failing simulation seeds.".into(),
         enabled_toolsets: vec!["core".into(), "kanban".into(), "git".into()],
-        permission_policy: PermissionPolicy::default(),
+        permission_policy: PermissionPolicy::strict(),
         external_bindings: std::collections::BTreeMap::new(),
         enabled: true,
         created_at: now_ms.saturating_sub(21_600_000),
         updated_at: now_ms.saturating_sub(3_600_000),
     };
-    snap.bots = vec![chief, project_bot.clone(), qa_bot.clone()];
+    snap.bots = vec![main_bot, project_bot.clone(), qa_bot.clone()];
+    snap.bot_schedules = vec![
+        BotSchedule {
+            id: "bsched-daily-brief".into(),
+            bot_id: MAIN_BOT_ID.into(),
+            name: "Morning Briefing".into(),
+            cron: "0 9 * * 1-5".into(),
+            timezone: Some("America/Los_Angeles".into()),
+            prompt: "Summarize open approvals, overnight runs, and blocked cards.".into(),
+            enabled: true,
+            next_run_at: Some(now_ms + 3_600_000),
+            last_run_at: Some(now_ms.saturating_sub(82_800_000)),
+            last_status: Some("ok".into()),
+            created_at: now_ms.saturating_sub(172_800_000),
+            updated_at: now_ms.saturating_sub(3_600_000),
+        },
+        BotSchedule {
+            id: "bsched-qa-nightly".into(),
+            bot_id: qa_bot.id.clone(),
+            name: "Nightly DST Sweep".into(),
+            cron: "0 2 * * *".into(),
+            timezone: None,
+            prompt: "Check overnight simulation corpus and report any failing seeds.".into(),
+            enabled: false,
+            next_run_at: None,
+            last_run_at: None,
+            last_status: None,
+            created_at: now_ms.saturating_sub(86_400_000),
+            updated_at: now_ms.saturating_sub(86_400_000),
+        },
+    ];
 
     let project_thread_id = bot_thread_id(&project_bot.id);
     let qa_thread_id = bot_thread_id(&qa_bot.id);
@@ -6096,12 +6126,12 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
     let chief_messages = vec![
         ChatMessage {
             id: "msg-chief-1".into(),
-            thread_id: CHIEF_THREAD_ID.into(),
+            thread_id: MAIN_THREAD_ID.into(),
             sequence: 1,
             client_request_key: None,
             sender_kind: ChatSenderKind::Bot,
-            sender_id: CHIEF_BOT_ID.into(),
-            profile_id: Some("planner".into()),
+            sender_id: MAIN_BOT_ID.into(),
+            profile_id: Some("agy".into()),
             parts: vec![
                 ChatContentPart::Text {
                     text: "Morning briefing: 2 cards ready for review, 1 scheduled nightly run completed on Home Linux.".into(),
@@ -6131,7 +6161,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
         },
         ChatMessage {
             id: "msg-chief-2".into(),
-            thread_id: CHIEF_THREAD_ID.into(),
+            thread_id: MAIN_THREAD_ID.into(),
             sequence: 2,
             client_request_key: Some("req-chief-2".into()),
             sender_kind: ChatSenderKind::User,
@@ -6146,11 +6176,11 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
         },
         ChatMessage {
             id: "msg-chief-3".into(),
-            thread_id: CHIEF_THREAD_ID.into(),
+            thread_id: MAIN_THREAD_ID.into(),
             sequence: 3,
             client_request_key: None,
             sender_kind: ChatSenderKind::Bot,
-            sender_id: CHIEF_BOT_ID.into(),
+            sender_id: MAIN_BOT_ID.into(),
             profile_id: Some("planner".into()),
             parts: vec![
                 ChatContentPart::Thinking {
@@ -6339,13 +6369,13 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
 
     snap.chat_threads = vec![
         ChatThreadSummary {
-            id: CHIEF_THREAD_ID.into(),
+            id: MAIN_THREAD_ID.into(),
             owner: ThreadOwner::Bot {
-                bot_id: CHIEF_BOT_ID.into(),
+                bot_id: MAIN_BOT_ID.into(),
             },
             scope_id: None,
-            bot_id: Some(CHIEF_BOT_ID.into()),
-            title: "Jarvis".into(),
+            bot_id: Some(MAIN_BOT_ID.into()),
+            title: "Main".into(),
             pinned: true,
             last_message_at: now_ms.saturating_sub(120_000),
             last_sequence: 3,
@@ -6400,9 +6430,9 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
             host_id: "local".into(),
             kind: "card_proposal".into(),
             status: PendingActionStatus::Open,
-            thread_id: CHIEF_THREAD_ID.into(),
+            thread_id: MAIN_THREAD_ID.into(),
             message_id: Some("msg-chief-3".into()),
-            bot_id: Some(CHIEF_BOT_ID.into()),
+            bot_id: Some(MAIN_BOT_ID.into()),
             scope_id: Some("remote-linux-core".into()),
             resource_ref: Some(ResourceRef {
                 kind: "project".into(),
@@ -6459,10 +6489,13 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
     ui.snapshot.set(snap);
     ui.chats.drawer_open.set(false);
     ui.chats.draft.set(String::new());
-    ui.chats.selected_thread.set(CHIEF_THREAD_ID.into());
+    ui.chats
+        .acp_runtimes
+        .set(canban_ui::chats::state::AcpRuntimesState::fallback_preview());
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
     ui.chats.threads.update(|map| {
         map.insert(
-            CHIEF_THREAD_ID.into(),
+            MAIN_THREAD_ID.into(),
             canban_ui::chats::state::ThreadMessagesState {
                 messages: chief_messages,
                 loading: false,
@@ -6578,27 +6611,26 @@ pub fn option_c_chats_streaming(ui: canban_ui::presenter::Ui) {
         .set("Prioritize mobile chat queue & steer controls.".into());
 }
 
-/// Option C Cold-Start Onboarding fixture: no AI Engines configured and no projects exist.
+/// Cold-Start Onboarding fixture: no ACP runtime installed (decoupled from Projects/Bots).
 pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
     use canban_types::{
-        Bot, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatThreadSummary, Snapshot, ThreadOwner,
+        Bot, ChatThreadSummary, MAIN_BOT_ID, MAIN_THREAD_ID, Snapshot, ThreadOwner,
     };
 
     let now_ms = canban_types::now();
     let (_, hosts) = multi_host_workspace(false);
-    let mut chief = Bot::default_chief(now_ms);
-    chief.profile_id.clear();
+    let main_bot = Bot::default_main(now_ms, "agy");
 
     let snap = Snapshot {
-        bots: vec![chief],
+        bots: vec![main_bot],
         chat_threads: vec![ChatThreadSummary {
-            id: CHIEF_THREAD_ID.into(),
+            id: MAIN_THREAD_ID.into(),
             owner: ThreadOwner::Bot {
-                bot_id: CHIEF_BOT_ID.into(),
+                bot_id: MAIN_BOT_ID.into(),
             },
             scope_id: None,
-            bot_id: Some(CHIEF_BOT_ID.into()),
-            title: "Chief".into(),
+            bot_id: Some(MAIN_BOT_ID.into()),
+            title: "Main".into(),
             pinned: true,
             last_message_at: now_ms,
             last_sequence: 0,
@@ -6612,16 +6644,23 @@ pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
         ..Snapshot::default()
     };
 
+    let mut missing_runtimes = canban_ui::chats::state::AcpRuntimesState::fallback_preview();
+    for rt in &mut missing_runtimes.runtimes {
+        rt.installed = false;
+        rt.path = None;
+    }
+
     ui.profiles.set(Vec::new());
     ui.all_profiles.set(Vec::new());
     ui.hosts.set(hosts);
     ui.snapshot.set(snap);
+    ui.chats.acp_runtimes.set(missing_runtimes);
     ui.chats.drawer_open.set(false);
     ui.chats.draft.set(String::new());
-    ui.chats.selected_thread.set(CHIEF_THREAD_ID.into());
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
     ui.chats.threads.update(|map| {
         map.insert(
-            CHIEF_THREAD_ID.into(),
+            MAIN_THREAD_ID.into(),
             canban_ui::chats::state::ThreadMessagesState {
                 messages: Vec::new(),
                 loading: false,
@@ -6633,10 +6672,9 @@ pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
     });
 }
 
-/// Option C Bot Settings & AI Engine Picker fixture: renamed Chief `* Jarvis` with Bot Settings
-/// drawer/sheet open and enabled AI Engines ready to select.
+/// Bot Settings fixture: `Main` with Bot Settings drawer open (`Strict`/`Auto` + Schedules).
 pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
-    use canban_types::{CHIEF_BOT_ID, PermissionPolicy};
+    use canban_types::{MAIN_BOT_ID, PermissionPreset};
 
     option_c_chats(ui, false);
     ui.chats
@@ -6645,15 +6683,26 @@ pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
     ui.chats
         .bot_settings
         .set(canban_ui::chats::state::BotSettingsDraft {
-            bot_id: CHIEF_BOT_ID.into(),
-            name: "Jarvis".into(),
-            profile_id: "planner".into(),
+            bot_id: MAIN_BOT_ID.into(),
+            slug: "main".into(),
+            is_main: true,
+            is_project: false,
+            enabled: true,
+            name: "Main".into(),
+            acp_agent: "agy".into(),
             role_instruction:
-                "Coordinate projects, surface pending actions, and route specialist bots.".into(),
-            permission_policy: PermissionPolicy::default(),
+                "Coordinate projects, surface pending actions, and route bots across hosts.".into(),
+            permission_preset: PermissionPreset::Strict,
             saving: false,
             dirty: false,
             error: String::new(),
+            new_schedule_open: false,
+            new_schedule_name: String::new(),
+            new_schedule_cron: "0 9 * * *".into(),
+            new_schedule_prompt: String::new(),
+            schedule_busy: false,
+            schedule_error: String::new(),
+            confirm_delete: false,
         });
     ui.chats.drawer_open.set(true);
 }

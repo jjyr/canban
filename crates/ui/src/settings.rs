@@ -77,7 +77,7 @@ impl SectionId {
             Self::Hosts => "Hosts & Pairing",
             Self::Updates => "Updates",
             Self::Scheduling => "Scheduling",
-            Self::Agents => "Engines",
+            Self::Agents => "ACP Runtimes",
             Self::Diagnostics => "Diagnostics & Runtime",
             Self::Storage => "Storage & Archives",
             Self::Acknowledgements => "About & Licenses",
@@ -1095,8 +1095,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                                 .into_element()
                                         }
                                         SectionId::Agents => {
-                                            crate::agents_setup::global_settings_section(ui)
-                                                .into_element()
+                                            acp_runtimes_section(ui).into_element()
                                         }
                                         SectionId::Diagnostics => {
                                             crate::diagnostics::section_view(ui).into_element()
@@ -1110,6 +1109,139 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         ),
                 ),
         )
+}
+
+fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
+    effect(move || {
+        let loaded = ui
+            .chats
+            .acp_runtimes
+            .with_untracked(|s| s.loaded || s.loading);
+        if !loaded {
+            crate::chats::state::refresh_acp_runtimes(ui);
+        }
+    });
+
+    let state = computed(move || ui.chats.acp_runtimes.get());
+
+    settings_section("ACP Runtimes", "")
+        .trailing(compact_action("Refresh", Variant::Quiet, move |_| {
+            crate::chats::state::refresh_acp_runtimes(ui);
+        }))
+        .child(dynamic(move || {
+            let st = state.get();
+            let mut col = view().min_w(px(0.)).gap_0();
+            if !st.error.is_empty() {
+                col = col.child(notice(st.error.clone(), Tone::Attention));
+            }
+            if st.loading && st.runtimes.is_empty() {
+                return col
+                    .child(view().py_3().child(muted("Detecting ACP runtimes…")))
+                    .into_element();
+            }
+            let entries = if st.runtimes.is_empty() {
+                crate::chats::state::AcpRuntimesState::fallback_preview().runtimes
+            } else {
+                st.runtimes
+            };
+            for rt in entries {
+                let rid = rt.id.clone();
+                let icon_kind = match rt.id.as_str() {
+                    "agy" => Icon::Agy,
+                    "codex" => Icon::Codex,
+                    "pi" => Icon::Pi,
+                    _ => Icon::Agent,
+                };
+                let subtitle = if let Some(path) = rt.path.as_deref().filter(|p| !p.is_empty()) {
+                    path.to_owned()
+                } else {
+                    rt.binary.clone()
+                };
+                let mut meta_parts = Vec::new();
+                if let Some(caps) = &rt.capabilities {
+                    if !caps.models.is_empty() {
+                        meta_parts.push(format!("{} models", caps.models.len()));
+                    }
+                    if !caps.modes.is_empty() {
+                        meta_parts.push(format!("{} modes", caps.modes.len()));
+                    }
+                    if caps.supports_image {
+                        meta_parts.push("images".to_owned());
+                    }
+                }
+                let mut actions = view().flex_row().items_center().gap_1p5().flex_shrink_0();
+                if rt.installed {
+                    actions = actions.child(status("Installed", Tone::Success));
+                } else {
+                    actions = actions.child(status("Missing", Tone::Neutral));
+                }
+                if rt.is_default {
+                    actions = actions.child(status("Default", Tone::Info));
+                } else {
+                    actions = actions.child(compact_action(
+                        "Set Default",
+                        Variant::Secondary,
+                        move |_| {
+                            crate::chats::state::set_default_acp_runtime(ui, rid.clone());
+                        },
+                    ));
+                }
+
+                col = col.child(
+                    view()
+                        .w_full()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .child(
+                                    icon_tinted(icon_kind, if rt.installed { TEXT } else { MUTED })
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    view()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            label(if rt.name.is_empty() {
+                                                rt.id.clone()
+                                            } else {
+                                                rt.name.clone()
+                                            })
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(px(13.))
+                                            .truncate(),
+                                        )
+                                        .child(
+                                            muted(if meta_parts.is_empty() {
+                                                subtitle
+                                            } else {
+                                                format!("{subtitle} · {}", meta_parts.join(" · "))
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.5))
+                                            .truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(actions),
+                );
+            }
+            col.into_element()
+        }))
 }
 
 fn primary_host_section(ui: Ui) -> impl IntoElement {
@@ -1222,7 +1354,7 @@ fn primary_host_section(ui: Ui) -> impl IntoElement {
         });
     };
 
-    settings_section("Primary Host (* Chief)", "")
+    settings_section("Primary Host (Main)", "")
         .child(when(
             move || !err.get().is_empty(),
             move || notice(move || err.get(), Tone::Attention),
@@ -1232,7 +1364,7 @@ fn primary_host_section(ui: Ui) -> impl IntoElement {
             let mut col = view().min_w(px(0.)).gap_0();
             if m.conflict {
                 col = col.child(notice(
-                    "Multiple active * Chief hosts detected",
+                    "Multiple active Main hosts detected",
                     Tone::Attention,
                 ));
             }
@@ -1242,7 +1374,7 @@ fn primary_host_section(ui: Ui) -> impl IntoElement {
                     actions = actions.child(status("Primary", Tone::Success));
                 } else {
                     if row.is_primary && m.conflict {
-                        actions = actions.child(status("Active * Chief", Tone::Attention));
+                        actions = actions.child(status("Active Main", Tone::Attention));
                     }
                     let from_normal = m.current_primary.clone();
                     let to_normal = row.id.clone();

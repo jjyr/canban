@@ -3190,7 +3190,7 @@ pub fn Gallery() -> impl IntoElement {
                 .gap_2()
                 .bg(SURFACE)
                 .child(label("Canban Gallery"))
-                .child(action("Chats (* Chief)", Variant::Primary, move |_| {
+                .child(action("Chats (Main)", Variant::Primary, move |_| {
                     scene.set("workspace".into());
                     fixtures::option_c_chats(ui, false);
                     canban_ui::files::sidebar::close(ui);

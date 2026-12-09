@@ -255,7 +255,7 @@ pub const CATALOG: &[Command] = &[
         key: "",
         display: "Chats",
         context: "Navigation",
-        keywords: "chief bots messages chat",
+        keywords: "main chief bots messages chat",
     },
     Command {
         id: "go-board",

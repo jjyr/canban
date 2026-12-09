@@ -45,12 +45,12 @@ pub fn apply_scene(ui: Ui, state: MobileState, name: &str) {
         "mobile-chat-thread" => {
             fixtures::option_c_chats(ui, false);
             state.tab.set(MobileTab::Chats);
-            state.push_chat(canban_types::CHIEF_THREAD_ID.into());
+            state.push_chat(canban_types::MAIN_THREAD_ID.into());
         }
         "mobile-chat-streaming" => {
             fixtures::option_c_chats_streaming(ui);
             state.tab.set(MobileTab::Chats);
-            state.push_chat(canban_types::CHIEF_THREAD_ID.into());
+            state.push_chat(canban_types::MAIN_THREAD_ID.into());
         }
         "mobile-chat-onboarding" => {
             fixtures::option_c_chats_onboarding(ui);
@@ -59,7 +59,7 @@ pub fn apply_scene(ui: Ui, state: MobileState, name: &str) {
         "mobile-chat-bot-settings" => {
             fixtures::option_c_chats_bot_settings(ui);
             state.tab.set(MobileTab::Chats);
-            state.push_chat(canban_types::CHIEF_THREAD_ID.into());
+            state.push_chat(canban_types::MAIN_THREAD_ID.into());
         }
         "mobile-board" => {
             let (snap, hosts) = fixtures::multi_host_workspace(false);
@@ -185,7 +185,7 @@ pub fn apply_website_showcase(ui: Ui, state: MobileState, name: &str) {
     match name {
         "website-mobile-chats" | "website-mobile-inbox" => {
             state.tab.set(MobileTab::Chats);
-            state.push_chat(canban_types::CHIEF_THREAD_ID.into());
+            state.push_chat(canban_types::MAIN_THREAD_ID.into());
         }
         "website-mobile-board" => {
             fixtures::website_showcase(ui, "website-board");

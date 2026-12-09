@@ -93,20 +93,20 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
         });
     }
     for bot in s.bots.iter().filter(|b| b.enabled) {
-        let is_chief = crate::chats::state::is_chief_bot(bot);
+        let is_main = crate::chats::state::is_main_bot(bot);
         let thread_id = s
             .chat_threads
             .iter()
             .find(|t| {
                 t.bot_id.as_deref() == Some(bot.id.as_str())
-                    || (is_chief && crate::chats::state::is_chief_thread_id(&t.id))
+                    || (is_main && crate::chats::state::is_main_thread_id(&t.id))
             })
             .map(|t| t.id.clone())
             .unwrap_or_else(|| bot_thread_id(&bot.id));
         let title = crate::chats::state::bot_display_name(bot);
         let handle = format!("@{}", bot.slug);
-        let scope_label = if is_chief {
-            "Chief".to_owned()
+        let scope_label = if is_main {
+            "Main".to_owned()
         } else {
             match bot.scope {
                 BotScope::Global => "Global".to_owned(),
@@ -116,7 +116,7 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
                     .filter(|id| !id.is_empty())
                     .map(&project)
                     .unwrap_or_else(|| "Project".to_owned()),
-                BotScope::Specialist => "Specialist".to_owned(),
+                BotScope::Specialist => "Bot".to_owned(),
             }
         };
         let detail = if bot.slug.is_empty() {
@@ -132,10 +132,12 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
             scope_label,
             "chat".to_owned(),
         ];
-        if !bot.profile_id.is_empty() {
-            fields.push(bot.profile_id.clone());
+        if !bot.acp_agent.is_empty() {
+            fields.push(bot.acp_agent.clone());
         }
-        if is_chief {
+        if is_main {
+            fields.push("main".to_owned());
+            fields.push("@main".to_owned());
             fields.push("chief".to_owned());
             fields.push("@chief".to_owned());
         }

@@ -26,11 +26,20 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let key = format!("card:{card}");
 
     let initial_role = untracked(|| {
+        let current_project = ui.current_card().map(|c| c.project_id).unwrap_or_default();
         ui.current_card()
             .and_then(|c| c.assignee)
             .or_else(|| {
-                ui.profiles
-                    .with(|ps| ps.iter().find(|p| p.enabled).map(|p| p.id.clone()))
+                ui.snapshot.with(|snap| {
+                    snap.bots
+                        .iter()
+                        .find(|b| {
+                            b.enabled
+                                && b.scope == canban_types::BotScope::Project
+                                && b.scope_id.as_deref() == Some(current_project.as_str())
+                        })
+                        .map(|b| b.slug.clone())
+                })
             })
             .unwrap_or_default()
     });
@@ -40,41 +49,48 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let role_options = computed(move || {
         let current_project = ui.current_card().map(|c| c.project_id).unwrap_or_default();
         let mut bots: Vec<BotPickerOption> = ui.snapshot.with(|snap| {
-            snap.bots
+            let mut project_bots: Vec<BotPickerOption> = snap
+                .bots
                 .iter()
                 .filter(|b| {
                     b.enabled
-                        && !crate::chats::state::is_chief_bot(b)
-                        && (b.scope == canban_types::BotScope::Specialist
-                            || (b.scope == canban_types::BotScope::Project
-                                && b.scope_id.as_deref() == Some(current_project.as_str())))
+                        && b.scope == canban_types::BotScope::Project
+                        && b.scope_id.as_deref() == Some(current_project.as_str())
                 })
                 .map(|b| BotPickerOption {
                     bot_id: Some(b.id.clone()),
                     slug: b.slug.clone(),
-                    profile_id: if b.profile_id.trim().is_empty() {
-                        b.slug.clone()
-                    } else {
+                    profile_id: if b.acp_agent.trim().is_empty() {
                         b.profile_id.clone()
+                    } else {
+                        b.acp_agent.clone()
                     },
                 })
-                .collect()
-        });
-        if !bots.is_empty() {
-            bots.sort_by(|a, b| a.slug.cmp(&b.slug));
-            bots.dedup_by(|a, b| a.slug == b.slug);
-            return bots;
-        }
-        ui.profiles.with(|ps| {
-            ps.iter()
-                .filter(|p| p.enabled)
-                .map(|p| BotPickerOption {
-                    bot_id: None,
-                    slug: p.id.clone(),
-                    profile_id: p.id.clone(),
+                .collect();
+            let mut custom_bots: Vec<BotPickerOption> = snap
+                .bots
+                .iter()
+                .filter(|b| {
+                    b.enabled
+                        && !crate::chats::state::is_main_bot(b)
+                        && b.scope == canban_types::BotScope::Specialist
                 })
-                .collect()
-        })
+                .map(|b| BotPickerOption {
+                    bot_id: Some(b.id.clone()),
+                    slug: b.slug.clone(),
+                    profile_id: if b.acp_agent.trim().is_empty() {
+                        b.profile_id.clone()
+                    } else {
+                        b.acp_agent.clone()
+                    },
+                })
+                .collect();
+            custom_bots.sort_by(|a, b| a.slug.cmp(&b.slug));
+            project_bots.extend(custom_bots);
+            project_bots
+        });
+        bots.dedup_by(|a, b| a.slug == b.slug);
+        bots
     });
 
     let streaming = computed({
