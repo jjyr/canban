@@ -1202,7 +1202,7 @@ impl AppServer {
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .is_some_and(|rp| self.resolve_acp_profile(&config, rp).is_ok());
+                            .is_some_and(|rp| canban_profiles::AcpBackendKind::parse(rp).is_some());
                         let project_bot = db.list_bots()?.into_iter().find(|b| {
                             b.scope == canban_bots::BotScope::Project
                                 && b.scope_id.as_deref() == Some(pid)
