@@ -439,6 +439,7 @@ impl AppServer {
         let cfg = self.config();
         let now_ms = self.now_ms();
         let mut invalidate_sessions = false;
+        let mut became_disabled = false;
         let result = self.mutate("bot.update", &p, |db| {
             let mut bot = db
                 .get_bot(&bot_id)?
@@ -519,11 +520,15 @@ impl AppServer {
                 bot.permission_policy = serde_json::from_value(policy.clone())?;
             }
             if let Some(enabled) = p.get("enabled").and_then(Value::as_bool) {
+                if bot.is_main() {
+                    ensure!(enabled, "Cannot disable built-in Main bot");
+                }
                 bot.enabled = enabled;
             }
             bot.updated_at = now_ms;
             db.save_bot(&bot)?;
 
+            became_disabled = orig_enabled && !bot.enabled;
             invalidate_sessions = bot.acp_agent != orig_acp_agent
                 || bot.role_instruction != orig_role_instruction
                 || bot.enabled_toolsets != orig_enabled_toolsets
@@ -545,7 +550,9 @@ impl AppServer {
             }
             Ok(json!({ "bot": bot }))
         })?;
-        if invalidate_sessions {
+        if became_disabled {
+            self.cancel_bot_turns(&bot_id);
+        } else if invalidate_sessions {
             self.invalidate_bot_sessions(&bot_id);
         }
         self.emit("chat", None);
@@ -560,8 +567,7 @@ impl AppServer {
             .context("bot_id is required")?;
         let bot_id = canonical_bot_id(raw_bot_id).to_owned();
         ensure!(bot_id != MAIN_BOT_ID, "Cannot delete built-in Main bot");
-        let thread_id = bot_thread_id(&bot_id);
-        let _ = self.cancel_acp_turn(&thread_id);
+        self.cancel_bot_turns(&bot_id);
         let result = self.mutate("bot.delete", &p, |db| {
             let deleted = db.delete_bot(&bot_id)?;
             Ok(json!({

@@ -60,6 +60,7 @@ struct LiveAcpSession {
     active_mode: Option<String>,
     session: Arc<dyn StructuredSession>,
     active_turn: bool,
+    invalidated: bool,
     active_msg_id: Option<String>,
 }
 
@@ -714,38 +715,74 @@ impl AppServer {
         self.acp_runtime.all_cached_capabilities()
     }
 
+    /// Cancels all active ACP turns for `bot_id` across all threads and invalidates its sessions.
+    pub fn cancel_bot_turns(&self, bot_id: &str) {
+        let canonical = bots::canonical_bot_id(bot_id);
+        let primary_thread = canban_bots::bot_thread_id(canonical);
+        let mut thread_ids: std::collections::BTreeSet<String> = {
+            let live = self.acp_runtime.live_sessions.lock().unwrap();
+            live.iter()
+                .filter(|(tid, sess)| {
+                    sess.bot_id.as_deref() == Some(canonical) || tid.as_str() == primary_thread
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect()
+        };
+        thread_ids.insert(primary_thread);
+        for tid in thread_ids {
+            let _ = self.cancel_acp_turn(&tid);
+        }
+        self.invalidate_bot_sessions(canonical);
+    }
+
     /// Invalidates all warm ACP sessions for `bot_id`, revokes their MCP tokens, and marks
     /// persisted idle sessions closed so the next turn rotates cleanly with updated config/memory.
+    /// Any currently active turn is flagged `invalidated = true` and evicted on completion.
     pub fn invalidate_bot_sessions(&self, bot_id: &str) {
         let canonical = bots::canonical_bot_id(bot_id);
         let primary_thread = canban_bots::bot_thread_id(canonical);
+        let mut invalidated_threads = std::collections::BTreeSet::from([primary_thread.clone()]);
         let removed_sessions: Vec<LiveAcpSession> = {
             let mut live = self.acp_runtime.live_sessions.lock().unwrap();
-            let keys: Vec<String> = live
-                .iter()
-                .filter(|(tid, sess)| {
-                    !sess.active_turn
-                        && (sess.bot_id.as_deref() == Some(canonical)
-                            || tid.as_str() == primary_thread)
-                })
-                .map(|(tid, _)| tid.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| live.remove(&k)).collect()
+            let mut keys_to_remove = Vec::new();
+            for (tid, sess) in live.iter_mut() {
+                if sess.bot_id.as_deref() == Some(canonical) || tid.as_str() == primary_thread {
+                    if sess.active_turn {
+                        sess.invalidated = true;
+                    } else {
+                        invalidated_threads.insert(tid.clone());
+                        keys_to_remove.push(tid.clone());
+                    }
+                }
+            }
+            keys_to_remove
+                .into_iter()
+                .filter_map(|k| live.remove(&k))
+                .collect()
         };
         for old in removed_sessions {
             self.mcp_registry.revoke_session(&old.acp_session_id);
         }
         let now_ms = self.now_ms();
         let _ = self.store.lock().unwrap().write_topic("chat", |db| {
-            if let Some(mut sess) = db.latest_acp_session_for_thread(&primary_thread)?
-                && !sess.state.is_active()
-                && sess.provider_session_id.is_some()
-            {
-                sess.provider_session_id = None;
-                sess.state = AcpSessionState::Closed;
-                sess.generation = sess.generation.saturating_add(1);
-                sess.updated_at = now_ms;
-                db.save_acp_session(&sess)?;
+            if let Ok(all_threads) = db.list_chat_threads(true) {
+                for th in all_threads {
+                    if th.bot_id.as_deref() == Some(canonical) {
+                        invalidated_threads.insert(th.id);
+                    }
+                }
+            }
+            for tid in &invalidated_threads {
+                if let Some(mut sess) = db.latest_acp_session_for_thread(tid)?
+                    && !sess.state.is_active()
+                    && sess.provider_session_id.is_some()
+                {
+                    sess.provider_session_id = None;
+                    sess.state = AcpSessionState::Closed;
+                    sess.generation = sess.generation.saturating_add(1);
+                    sess.updated_at = now_ms;
+                    db.save_acp_session(&sess)?;
+                }
             }
             Ok(())
         });
@@ -951,9 +988,7 @@ impl AppServer {
                         None
                     } else {
                         let cbid = bots::canonical_bot_id(candidate);
-                        db.get_bot(cbid)?
-                            .or(db.get_bot_by_slug(cbid)?)
-                            .filter(|b| b.enabled)
+                        db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?)
                     };
                     let matched = found.is_some();
                     (found, matched)
@@ -1232,35 +1267,51 @@ impl AppServer {
             None
         };
 
+        let mut force_fresh_session = req.force_new_context;
         let warm_reused =
             if let Some((sess, provider_id, existing_id, session_gen, prev_model, prev_mode)) =
                 warm_candidate
             {
                 let mut live_switch_ok = true;
-                if desired_model != prev_model
-                    && let Some(ref model_id) = desired_model
-                    && sess
-                        .session_set_model(AcpSessionSetModelParams {
-                            session_id: provider_id.clone(),
-                            model_id: model_id.clone(),
-                        })
-                        .await
-                        .is_err()
-                {
-                    live_switch_ok = false;
+                if desired_model != prev_model {
+                    match desired_model {
+                        Some(ref model_id) => {
+                            if sess
+                                .session_set_model(AcpSessionSetModelParams {
+                                    session_id: provider_id.clone(),
+                                    model_id: model_id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                live_switch_ok = false;
+                            }
+                        }
+                        None => {
+                            // Clearing model back to provider default requires session rotation.
+                            live_switch_ok = false;
+                        }
+                    }
                 }
-                if live_switch_ok
-                    && desired_mode != prev_mode
-                    && let Some(ref mode_id) = desired_mode
-                    && sess
-                        .session_set_mode(AcpSessionSetModeParams {
-                            session_id: provider_id.clone(),
-                            mode_id: mode_id.clone(),
-                        })
-                        .await
-                        .is_err()
-                {
-                    live_switch_ok = false;
+                if live_switch_ok && desired_mode != prev_mode {
+                    match desired_mode {
+                        Some(ref mode_id) => {
+                            if sess
+                                .session_set_mode(AcpSessionSetModeParams {
+                                    session_id: provider_id.clone(),
+                                    mode_id: mode_id.clone(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                live_switch_ok = false;
+                            }
+                        }
+                        None => {
+                            // Clearing mode back to provider default requires session rotation.
+                            live_switch_ok = false;
+                        }
+                    }
                 }
                 if live_switch_ok {
                     let mut live = self.acp_runtime.live_sessions.lock().unwrap();
@@ -1279,6 +1330,7 @@ impl AppServer {
                     if let Some(old) = removed {
                         self.mcp_registry.revoke_session(&old.acp_session_id);
                     }
+                    force_fresh_session = true;
                     None
                 }
             } else {
@@ -1341,7 +1393,7 @@ impl AppServer {
                 let sess = transport.connect(&launch_cfg).await?;
                 let init = sess.initialize(AcpInitializeParams::default()).await?;
 
-                let prior_provider_id = if req.force_new_context {
+                let prior_provider_id = if force_fresh_session {
                     None
                 } else {
                     prev_session
@@ -1430,7 +1482,7 @@ impl AppServer {
                         .await;
                 }
 
-                let generation = if req.force_new_context {
+                let generation = if force_fresh_session {
                     prev_session
                         .as_ref()
                         .map_or(1, |s| s.generation.saturating_add(1))
@@ -1453,6 +1505,7 @@ impl AppServer {
                         active_mode: desired_mode,
                         session: Arc::clone(&sess),
                         active_turn: true,
+                        invalidated: false,
                         active_msg_id: Some(assistant_msg_id.clone()),
                     },
                 );
@@ -1587,16 +1640,34 @@ impl AppServer {
                     sess_state,
                     None,
                 );
-                if let Some(live) = self
-                    .acp_runtime
-                    .live_sessions
-                    .lock()
-                    .unwrap()
-                    .get_mut(&thread.id)
-                    && live.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
+                let mut evicted_on_invalidation = None;
                 {
-                    live.active_turn = false;
-                    live.active_msg_id = None;
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(&thread.id)
+                        && live.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
+                    {
+                        live.active_turn = false;
+                        live.active_msg_id = None;
+                        if live.invalidated {
+                            evicted_on_invalidation = live_map.remove(&thread.id);
+                        }
+                    }
+                }
+                if let Some(old) = evicted_on_invalidation {
+                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                    let clear_now = self.now_ms();
+                    let _ = self.store.lock().unwrap().write_topic("chat", |db| {
+                        if let Some(mut sess) = db.latest_acp_session_for_thread(&thread.id)?
+                            && !sess.state.is_active()
+                        {
+                            sess.provider_session_id = None;
+                            sess.state = AcpSessionState::Closed;
+                            sess.generation = sess.generation.saturating_add(1);
+                            sess.updated_at = clear_now;
+                            db.save_acp_session(&sess)?;
+                        }
+                        Ok(())
+                    });
                 }
                 if sess_state == AcpSessionState::Interrupted {
                     let removed = {

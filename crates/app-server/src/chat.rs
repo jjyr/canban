@@ -178,7 +178,7 @@ impl AppServer {
         let bot_id = p
             .get("bot_id")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(crate::bots::canonical_bot_id)
             .filter(|s| !s.is_empty());
         let store = self.store.lock().unwrap();
         let mut threads = store.db().list_chat_thread_summaries(limit)?;
@@ -336,6 +336,18 @@ impl AppServer {
                         }
                     }
                 };
+                if trigger_turn {
+                    let target_bid = bot_override
+                        .as_deref()
+                        .or(thread.bot_id.as_deref())
+                        .or(profile_override.as_deref());
+                    if let Some(bid) = target_bid {
+                        let cbid = crate::bots::canonical_bot_id(bid);
+                        if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
+                            anyhow::ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                        }
+                    }
+                }
                 let msg = ChatMessage {
                     id: format!("msg-{}", self.next_id()),
                     thread_id: thread.id.clone(),
@@ -612,7 +624,7 @@ impl AppServer {
         let bot_id = p
             .get("bot_id")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(crate::bots::canonical_bot_id)
             .filter(|s| !s.is_empty());
         let scope_id = p
             .get("scope_id")

@@ -713,6 +713,29 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
     )?;
 
     // 2. Smoothly migrate `chief` -> `main` across all bot/chat/session/action tables.
+    // Guard UNIQUE(bots.slug): if any existing non-`main` bot already occupies `slug = 'main'`,
+    // deterministically allocate it a new unique slug before migrating `chief` -> `main`.
+    let colliding_main_slug: Vec<(String, String)> = {
+        let mut q = tx.prepare("SELECT id, name FROM bots WHERE slug = 'main' AND id != 'main'")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !colliding_main_slug.is_empty() {
+        let mut used_slugs: std::collections::BTreeSet<String> = {
+            let mut q = tx.prepare("SELECT slug FROM bots")?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?
+        };
+        used_slugs.insert("main".to_owned());
+        for (cid, cname) in colliding_main_slug {
+            let new_slug = canban_bots::allocate_project_bot_slug(&cname, &cid, &mut used_slugs);
+            tx.execute(
+                "UPDATE bots SET slug = ?1 WHERE id = ?2",
+                params![new_slug, cid],
+            )?;
+        }
+    }
+
     let has_chief_bot: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM bots WHERE id = 'chief')",
         [],
@@ -767,12 +790,27 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
         |r| r.get(0),
     )?;
     if has_chief_thread {
-        let has_main_thread: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id = 'thread:bot:main')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_main_thread {
+        // Guard both PRIMARY KEY (`id = 'thread:bot:main'`) and `UNIQUE(owner_kind, owner_id)`.
+        let existing_main_tid: Option<String> = {
+            let mut q = tx.prepare(
+                "SELECT id FROM chat_threads \
+                 WHERE id = 'thread:bot:main' OR (owner_kind = 'bot' AND owner_id = 'main') \
+                 ORDER BY CASE WHEN id = 'thread:bot:main' THEN 0 ELSE 1 END \
+                 LIMIT 1",
+            )?;
+            let mut rows = q.query_map([], |r| r.get::<_, String>(0))?;
+            rows.next().transpose()?
+        };
+        let target_tid = if let Some(tid) = existing_main_tid {
+            tx.execute(
+                "UPDATE chat_threads \
+                 SET last_message_at = MAX(last_message_at, COALESCE((SELECT last_message_at FROM chat_threads WHERE id = 'thread:bot:chief'), 0)), \
+                     last_sequence = MAX(last_sequence, COALESCE((SELECT last_sequence FROM chat_threads WHERE id = 'thread:bot:chief'), 0)) \
+                 WHERE id = ?1",
+                [&tid],
+            )?;
+            tid
+        } else {
             tx.execute(
                 "INSERT INTO chat_threads(\
                     id, owner_kind, owner_id, scope_id, bot_id, title, pinned,\
@@ -784,49 +822,91 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
                  FROM chat_threads WHERE id = 'thread:bot:chief'",
                 [],
             )?;
-        } else {
-            tx.execute(
-                "UPDATE chat_threads \
-                 SET last_message_at = MAX(last_message_at, COALESCE((SELECT last_message_at FROM chat_threads WHERE id = 'thread:bot:chief'), 0)), \
-                     last_sequence = MAX(last_sequence, COALESCE((SELECT last_sequence FROM chat_threads WHERE id = 'thread:bot:chief'), 0)) \
-                 WHERE id = 'thread:bot:main'",
-                [],
-            )?;
-        }
-        tx.execute(
-            "UPDATE chat_messages SET thread_id = 'thread:bot:main' \
-             WHERE thread_id = 'thread:bot:chief' \
-               AND NOT EXISTS (\
-                   SELECT 1 FROM chat_messages m2 \
-                   WHERE m2.thread_id = 'thread:bot:main' AND m2.sequence = chat_messages.sequence\
-               )",
-            [],
-        )?;
-        let has_main_read: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_reads WHERE thread_id = 'thread:bot:main')",
-            [],
+            "thread:bot:main".to_owned()
+        };
+
+        // Merge chat_messages without dropping colliding sequences or violating idx_chat_messages_req_key.
+        let base_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM chat_messages WHERE thread_id = ?1",
+            [&target_tid],
             |r| r.get(0),
         )?;
-        if !has_main_read {
+        if base_seq == 0 {
             tx.execute(
-                "UPDATE chat_reads SET thread_id = 'thread:bot:main' WHERE thread_id = 'thread:bot:chief'",
-                [],
+                "UPDATE chat_messages SET thread_id = ?1 WHERE thread_id = 'thread:bot:chief'",
+                [&target_tid],
+            )?;
+        } else {
+            let mut existing_keys: HashSet<String> = {
+                let mut q = tx.prepare(
+                    "SELECT client_request_key FROM chat_messages \
+                     WHERE thread_id = ?1 AND client_request_key IS NOT NULL",
+                )?;
+                let rows = q.query_map([&target_tid], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<HashSet<_>>>()?
+            };
+            let chief_msgs: Vec<(String, Option<String>)> = {
+                let mut q = tx.prepare(
+                    "SELECT id, client_request_key FROM chat_messages \
+                     WHERE thread_id = 'thread:bot:chief' \
+                     ORDER BY sequence ASC, id ASC",
+                )?;
+                let rows = q.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut next_seq = base_seq;
+            for (msg_id, req_key) in chief_msgs {
+                next_seq += 1;
+                let safe_key = match req_key {
+                    Some(k) if !existing_keys.contains(&k) => {
+                        existing_keys.insert(k.clone());
+                        Some(k)
+                    }
+                    _ => None,
+                };
+                tx.execute(
+                    "UPDATE chat_messages \
+                     SET thread_id = ?1, sequence = ?2, client_request_key = ?3 \
+                     WHERE id = ?4",
+                    params![target_tid, next_seq, safe_key, msg_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE chat_threads \
+                 SET last_sequence = MAX(last_sequence, ?2), \
+                     last_message_at = MAX(last_message_at, COALESCE((SELECT MAX(created_at) FROM chat_messages WHERE thread_id = ?1), 0)) \
+                 WHERE id = ?1",
+                params![target_tid, next_seq],
+            )?;
+        }
+
+        let has_target_read: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_reads WHERE thread_id = ?1)",
+            [&target_tid],
+            |r| r.get(0),
+        )?;
+        if !has_target_read {
+            tx.execute(
+                "UPDATE chat_reads SET thread_id = ?1 WHERE thread_id = 'thread:bot:chief'",
+                [&target_tid],
             )?;
         } else {
             tx.execute(
                 "UPDATE chat_reads \
                  SET last_read_sequence = MAX(last_read_sequence, COALESCE((SELECT last_read_sequence FROM chat_reads WHERE thread_id = 'thread:bot:chief'), 0)), \
                      updated_at = MAX(updated_at, COALESCE((SELECT updated_at FROM chat_reads WHERE thread_id = 'thread:bot:chief'), 0)) \
-                 WHERE thread_id = 'thread:bot:main'",
-                [],
+                 WHERE thread_id = ?1",
+                [&target_tid],
             )?;
         }
         tx.execute(
             "UPDATE acp_sessions \
-             SET thread_id = 'thread:bot:main', \
+             SET thread_id = ?1, \
                  owner_id = CASE WHEN owner_kind = 'bot' AND owner_id = 'chief' THEN 'main' ELSE owner_id END \
              WHERE thread_id = 'thread:bot:chief'",
-            [],
+            [&target_tid],
         )?;
         tx.execute("DELETE FROM chat_threads WHERE id = 'thread:bot:chief'", [])?;
     }
@@ -858,7 +938,8 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
         [],
     )?;
 
-    // 3. Clean up unmodified legacy auto-seeded role bots (empty memory & no chat messages).
+    // 3. Clean up unmodified legacy auto-seeded role bots (empty memory, no chat messages,
+    //    no bound resource threads, and no pending actions).
     let legacy_roles = ["developer", "reviewer", "planner", "merger"];
     for role_id in legacy_roles {
         let should_remove: bool = tx.query_row(
@@ -874,6 +955,18 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
                       SELECT 1 FROM chat_messages cm \
                       JOIN chat_threads ct ON ct.id = cm.thread_id \
                       WHERE ct.owner_kind = 'bot' AND ct.owner_id = b.id\
+                  ) \
+                  AND NOT EXISTS (\
+                      SELECT 1 FROM chat_messages cm \
+                      WHERE cm.sender_kind = 'bot' AND cm.sender_id = b.id\
+                  ) \
+                  AND NOT EXISTS (\
+                      SELECT 1 FROM chat_threads ct \
+                      WHERE ct.bot_id = b.id AND NOT (ct.owner_kind = 'bot' AND ct.owner_id = b.id)\
+                  ) \
+                  AND NOT EXISTS (\
+                      SELECT 1 FROM pending_actions pa \
+                      WHERE pa.bot_id = b.id\
                   )\
             )",
             [role_id],

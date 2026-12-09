@@ -1213,10 +1213,25 @@ impl AppServer {
             }
         };
 
-        let policy = claims
+        let bot_opt = claims
             .bot_id
             .as_deref()
-            .and_then(|bid| self.store.lock().unwrap().db().get_bot(bid).ok().flatten())
+            .map(crate::bots::canonical_bot_id)
+            .and_then(|bid| self.store.lock().unwrap().db().get_bot(bid).ok().flatten());
+        if let Some(ref bot) = bot_opt
+            && !bot.enabled
+        {
+            return req_id.map(|id| {
+                JsonRpcResponse::err(
+                    Some(id),
+                    ERR_UNAUTHORIZED,
+                    format!("Bot '{}' is disabled", bot.name),
+                    None,
+                )
+            });
+        }
+        let policy = bot_opt
+            .as_ref()
             .map(|bot| convert_policy(&bot.permission_policy))
             .unwrap_or_else(McpPermissionPolicy::conservative_default);
 
