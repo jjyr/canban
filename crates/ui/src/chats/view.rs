@@ -882,7 +882,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                 let tid = MAIN_THREAD_ID.to_owned();
                 let selected = state::is_main_thread_id(&m.selected_thread);
                 col = col.child(channel_item(
-                    "Main",
+                    "Mentat",
                     selected,
                     m.needs_you,
                     false,
@@ -4043,207 +4043,208 @@ fn new_bot_modal(ui: Ui) -> impl IntoElement {
     let saving = computed(move || ui.chats.new_bot.with(|d| d.saving));
     let err = computed(move || ui.chats.new_bot.with(|d| d.error.clone()));
     let preset = computed(move || ui.chats.new_bot.with(|d| d.permission_preset));
+    let close = move || state::close_new_bot_modal(ui);
 
-    effect(move || {
-        if !ui.chats.new_bot_open.get() {
-            return;
-        }
-        on_key_with(
-            "escape",
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                over_focused: nsh_core::keymap::OverFocused::Always,
-                ..Default::default()
-            },
-            move |_| state::close_new_bot_modal(ui),
-        );
-    });
-
-    view()
-        .absolute()
-        .inset_0()
-        .bg(rgba(0x00000055))
-        .items_center()
-        .justify_center()
-        .p_5()
+    nsh_base::dialog()
+        .animation(canban_ui_kit::motion::modal)
+        .close_on_escape(true)
+        .close_on_backdrop_press(true)
+        .on_cancel(close)
         .child(
             view()
-                .absolute()
-                .inset_0()
-                .on_press_down(move || state::close_new_bot_modal(ui)),
-        )
-        .child(
-            view()
-                .relative()
-                .w(px(460.))
-                .max_w(Percentage(0.92))
-                .max_h(Percentage(0.86))
-                .bg(SURFACE)
-                .border_1()
-                .border_color(BORDER)
-                .rounded(px(10.))
-                .overflow_hidden()
-                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .p_5()
+                .bg(rgba(0x00000055))
+                .items_center()
+                .justify_center()
                 .child(
                     view()
-                        .h(px(42.))
-                        .px_4()
-                        .flex_shrink_0()
-                        .border_b_1()
-                        .border_color(BORDER)
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            label("New Bot")
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(13.5)),
-                        )
-                        .child(chrome_button(Icon::Close, "Close", move |_| {
-                            state::close_new_bot_modal(ui);
-                        })),
+                        .absolute()
+                        .inset_0()
+                        .on_press(close)
+                        .label("Dismiss new bot dialog"),
                 )
                 .child(
-                    scroll().flex_1().min_h(px(0.)).child(
-                        view()
-                            .p_4()
-                            .gap_3()
-                            .min_w(px(0.))
-                            .child(when(
-                                move || !err.get().is_empty(),
-                                move || notice(move || err.get(), Tone::Attention),
-                            ))
-                            .child(
+                    view()
+                        .relative()
+                        .w(px(460.))
+                        .max_w(Percentage(0.92))
+                        .flex_1()
+                        .min_h(px(0.))
+                        .max_h(px(580.))
+                        .bg(SURFACE)
+                        .border_1()
+                        .border_color(BORDER)
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .flex_col()
+                        .child(
+                            view()
+                                .h(px(42.))
+                                .px_4()
+                                .flex_shrink_0()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    label("New Bot")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.5)),
+                                )
+                                .child(chrome_button(Icon::Close, "Close", move |_| {
+                                    state::close_new_bot_modal(ui);
+                                })),
+                        )
+                        .child(
+                            scroll().flex_1().min_h(px(0.)).child(
                                 view()
-                                    .gap_1()
-                                    .child(muted("Name").text_size(px(11.5)))
-                                    .child(bound_field(
-                                        move || ui.chats.new_bot.with(|d| d.name.clone()),
-                                        move |v| {
-                                            ui.chats.new_bot.update(|d| {
-                                                d.name = v.to_owned();
-                                                d.error.clear();
-                                            });
-                                        },
-                                        "Release Bot",
-                                    )),
-                            )
-                            .child(
-                                view()
-                                    .gap_1()
-                                    .child(muted("Slug").text_size(px(11.5)))
-                                    .child(bound_field(
-                                        move || ui.chats.new_bot.with(|d| d.slug.clone()),
-                                        move |v| {
-                                            ui.chats.new_bot.update(|d| {
-                                                d.slug = v.to_owned();
-                                            });
-                                        },
-                                        "release-bot",
-                                    )),
-                            )
-                            .child(acp_agent_selector_list(
-                                ui,
-                                move || ui.chats.new_bot.with(|d| d.acp_agent.clone()),
-                                move |agent| {
-                                    ui.chats.new_bot.update(|d| {
-                                        d.acp_agent = agent;
-                                    });
-                                },
-                            ))
-                            .child(
-                                view()
-                                    .gap_1()
-                                    .child(muted("Role Instruction").text_size(px(11.5)))
+                                    .p_4()
+                                    .gap_3()
+                                    .min_w(px(0.))
+                                    .child(when(
+                                        move || !err.get().is_empty(),
+                                        move || notice(move || err.get(), Tone::Attention),
+                                    ))
                                     .child(
-                                        nsh_base::input()
-                                            .multiline(true)
-                                            .value(move || {
-                                                ui.chats
-                                                    .new_bot
-                                                    .with(|d| d.role_instruction.clone())
-                                            })
-                                            .on_change(move |v: &str| {
-                                                ui.chats.new_bot.update(|d| {
-                                                    d.role_instruction = v.to_owned();
-                                                });
-                                            })
-                                            .min_h(px(84.))
-                                            .px_2p5()
-                                            .py_2()
-                                            .bg(BACKGROUND)
-                                            .border_1()
-                                            .border_color(BORDER)
-                                            .rounded(px(RADIUS))
-                                            .text_size(px(12.5))
-                                            .text_color(TEXT),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .pt_2()
-                                    .border_t_1()
-                                    .border_color(BORDER)
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        muted("Permission Mode")
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD),
+                                        view()
+                                            .gap_1()
+                                            .child(muted("Name").text_size(px(11.5)))
+                                            .child(bound_field(
+                                                move || ui.chats.new_bot.with(|d| d.name.clone()),
+                                                move |v| {
+                                                    ui.chats.new_bot.update(|d| {
+                                                        d.name = v.to_owned();
+                                                        d.error.clear();
+                                                    });
+                                                },
+                                                "Release Bot",
+                                            )),
                                     )
                                     .child(
                                         view()
+                                            .gap_1()
+                                            .child(muted("Slug").text_size(px(11.5)))
+                                            .child(bound_field(
+                                                move || ui.chats.new_bot.with(|d| d.slug.clone()),
+                                                move |v| {
+                                                    ui.chats.new_bot.update(|d| {
+                                                        d.slug = v.to_owned();
+                                                    });
+                                                },
+                                                "release-bot",
+                                            )),
+                                    )
+                                    .child(acp_agent_selector_list(
+                                        ui,
+                                        move || ui.chats.new_bot.with(|d| d.acp_agent.clone()),
+                                        move |agent| {
+                                            ui.chats.new_bot.update(|d| {
+                                                d.acp_agent = agent;
+                                            });
+                                        },
+                                    ))
+                                    .child(
+                                        view()
+                                            .gap_1()
+                                            .child(muted("Role Instruction").text_size(px(11.5)))
+                                            .child(
+                                                nsh_base::input()
+                                                    .multiline(true)
+                                                    .value(move || {
+                                                        ui.chats
+                                                            .new_bot
+                                                            .with(|d| d.role_instruction.clone())
+                                                    })
+                                                    .on_change(move |v: &str| {
+                                                        ui.chats.new_bot.update(|d| {
+                                                            d.role_instruction = v.to_owned();
+                                                        });
+                                                    })
+                                                    .min_h(px(84.))
+                                                    .px_2p5()
+                                                    .py_2()
+                                                    .bg(BACKGROUND)
+                                                    .border_1()
+                                                    .border_color(BORDER)
+                                                    .rounded(px(RADIUS))
+                                                    .text_size(px(12.5))
+                                                    .text_color(TEXT),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .pt_2()
+                                            .border_t_1()
+                                            .border_color(BORDER)
                                             .flex_row()
                                             .items_center()
-                                            .gap_1()
-                                            .child(compact_segment(
-                                                "Strict",
-                                                None,
-                                                move || preset.get() == PermissionPreset::Strict,
-                                                move |_| {
-                                                    ui.chats.new_bot.update(|d| {
-                                                        d.permission_preset =
-                                                            PermissionPreset::Strict;
-                                                    });
-                                                },
-                                            ))
-                                            .child(compact_segment(
-                                                "Auto",
-                                                None,
-                                                move || preset.get() == PermissionPreset::Auto,
-                                                move |_| {
-                                                    ui.chats.new_bot.update(|d| {
-                                                        d.permission_preset =
-                                                            PermissionPreset::Auto;
-                                                    });
-                                                },
-                                            )),
+                                            .justify_between()
+                                            .child(
+                                                muted("Permission Mode")
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(compact_segment(
+                                                        "Strict",
+                                                        None,
+                                                        move || {
+                                                            preset.get() == PermissionPreset::Strict
+                                                        },
+                                                        move |_| {
+                                                            ui.chats.new_bot.update(|d| {
+                                                                d.permission_preset =
+                                                                    PermissionPreset::Strict;
+                                                            });
+                                                        },
+                                                    ))
+                                                    .child(compact_segment(
+                                                        "Auto",
+                                                        None,
+                                                        move || {
+                                                            preset.get() == PermissionPreset::Auto
+                                                        },
+                                                        move |_| {
+                                                            ui.chats.new_bot.update(|d| {
+                                                                d.permission_preset =
+                                                                    PermissionPreset::Auto;
+                                                            });
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             ),
-                    ),
-                )
-                .child(
-                    view()
-                        .px_4()
-                        .py_3()
-                        .flex_shrink_0()
-                        .border_t_1()
-                        .border_color(BORDER)
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .child(compact_action("Cancel", Variant::Quiet, move |_| {
-                            state::close_new_bot_modal(ui);
-                        }))
+                        )
                         .child(
-                            compact_action("Create Bot", Variant::Primary, move |_| {
-                                state::create_new_bot(ui);
-                            })
-                            .disabled(move || {
-                                saving.get() || ui.chats.new_bot.with(|d| d.name.trim().is_empty())
-                            }),
+                            view()
+                                .px_4()
+                                .py_3()
+                                .flex_shrink_0()
+                                .border_t_1()
+                                .border_color(BORDER)
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(compact_action("Cancel", Variant::Quiet, move |_| {
+                                    state::close_new_bot_modal(ui);
+                                }))
+                                .child(
+                                    compact_action("Create Bot", Variant::Primary, move |_| {
+                                        state::create_new_bot(ui);
+                                    })
+                                    .disabled(move || {
+                                        saving.get()
+                                            || ui.chats.new_bot.with(|d| d.name.trim().is_empty())
+                                    }),
+                                ),
                         ),
                 ),
         )

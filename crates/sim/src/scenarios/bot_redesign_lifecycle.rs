@@ -338,7 +338,7 @@ fn verify_sqlite_v27_migration(seed: u64) -> Result<()> {
     let main_bot = db
         .get_bot(MAIN_BOT_ID)?
         .context("migrated 'main' bot missing")?;
-    ensure!(main_bot.slug == MAIN_BOT_SLUG && main_bot.name == "Main");
+    ensure!(main_bot.slug == MAIN_BOT_SLUG && main_bot.name == "Mentat");
     ensure!(
         main_bot.acp_agent == "codex",
         "expected legacy profile_id='codex' to backfill acp_agent='codex', got '{}'",
@@ -368,7 +368,7 @@ fn verify_sqlite_v27_migration(seed: u64) -> Result<()> {
     let main_thread = db
         .get_chat_thread(MAIN_THREAD_ID)?
         .context("migrated main thread missing")?;
-    ensure!(main_thread.title == "Main" && main_thread.last_sequence == 2);
+    ensure!(main_thread.title == "Mentat" && main_thread.last_sequence == 2);
     let msgs = db.list_chat_messages_page(MAIN_THREAD_ID, None, None, 50)?;
     ensure!(
         msgs.len() == 2,

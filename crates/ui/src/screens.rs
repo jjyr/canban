@@ -5,7 +5,6 @@ pub fn screen(ui: Ui, page: &str) -> AnyElement {
     match page {
         "chats" | "inbox" | "terminals" | "terminal" => crate::chats::screen(ui).into_element(),
         "agent-setup" => crate::agents_setup::onboarding_screen(ui).into_element(),
-        "project-agents" => crate::agents_setup::project_agents_screen(ui).into_element(),
         "workflows" => crate::workflows::screen(ui).into_element(),
         "project-location" => crate::projects::project_location(ui).into_element(),
         "new-project" => crate::projects::new_project(ui).into_element(),

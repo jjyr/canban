@@ -172,11 +172,6 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                         crate::schedules::open(ui, Some(ui.project.get_untracked()), None);
                     },
                 ))
-                .child(compact_action(
-                    "Project Agents",
-                    Variant::Quiet,
-                    move |_| ui.navigate("project-agents"),
-                ))
                 .child(
                     compact_action("Edit with agent", Variant::Primary, move |_| edit_agent(ui))
                         .disabled(move || ui.pending.get() || state.loading.get()),

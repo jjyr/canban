@@ -418,14 +418,6 @@ pub const CATALOG: &[Command] = &[
         keywords: "agent-setup setup agent onboard enable disable herdr identities default",
     },
     Command {
-        id: "go-project-agents",
-        title: "Agents · Project Identities & Overrides",
-        key: "",
-        display: "Project",
-        context: "Preferences",
-        keywords: "project-agents setup agent identity override roles model effort",
-    },
-    Command {
         id: "go-settings-agents",
         title: "Agents · Identities & Custom Commands",
         key: "",
@@ -1151,13 +1143,6 @@ pub fn execute(ui: Ui, id: &str) {
         "edit-workflow-agent" => crate::workflows::edit_agent(ui),
         "set-default-workflow" => crate::workflows::set_default_workflow(ui),
         "reset-default-workflow" => crate::workflows::reset_default_workflow(ui),
-        "go-project-agents" => {
-            if ui.current_project().is_some() {
-                ui.navigate("project-agents");
-            } else {
-                ui.navigate("agent-setup");
-            }
-        }
         "go-agent-setup" => ui.navigate("agent-setup"),
         "go-settings-agents" => ui.open_settings_section("agents"),
         "go-drafts" => ui.navigate("drafts"),

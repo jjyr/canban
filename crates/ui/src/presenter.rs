@@ -1855,7 +1855,6 @@ pub fn refresh(ui: Ui) {
                             "card"
                                 | "new-card"
                                 | "project-location"
-                                | "project-agents"
                                 | "github-repository"
                                 | "workflows"
                         ) {

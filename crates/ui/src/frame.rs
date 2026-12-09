@@ -243,15 +243,6 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                         .unwrap_or_else(|| "Work location".into())
                 })
                 .into_element(),
-                "project-agents" => subpage_chrome(ui, Some(("← Board", "board")), move || {
-                    ui.current_project()
-                        .map(|pr| {
-                            let name = ui.snapshot.with(|s| s.project_display_name(&pr.id));
-                            format!("{name} / Project Agents")
-                        })
-                        .unwrap_or_else(|| "Project Agents".into())
-                })
-                .into_element(),
                 "agent-setup" => {
                     subpage_chrome(ui, Some(("← Settings", "settings")), "Agent Setup")
                         .into_element()
@@ -283,7 +274,6 @@ fn is_workspace_page(page: &str) -> bool {
             page,
             "chats"
                 | "agent-setup"
-                | "project-agents"
                 | "workflows"
                 | "project-location"
                 | "new-project"

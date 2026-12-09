@@ -400,7 +400,7 @@ pub fn bot_display_name(bot: &Bot) -> String {
     let name = raw.strip_prefix("* ").map(str::trim).unwrap_or(raw);
     if is_main_bot(bot) {
         if name.is_empty() || name.eq_ignore_ascii_case("chief") {
-            "Main".to_owned()
+            "Mentat".to_owned()
         } else {
             name.to_owned()
         }
@@ -417,7 +417,7 @@ pub fn main_display_name(snapshot: &Snapshot) -> String {
         .iter()
         .find(|b| is_main_bot(b))
         .map(bot_display_name)
-        .unwrap_or_else(|| "Main".to_owned())
+        .unwrap_or_else(|| "Mentat".to_owned())
 }
 
 pub fn chief_display_name(snapshot: &Snapshot) -> String {

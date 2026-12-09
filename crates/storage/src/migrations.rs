@@ -776,7 +776,7 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
                     role_instruction, enabled_toolsets_json, permission_policy_json,\
                     briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at\
                  ) SELECT \
-                    'main', 'main', CASE WHEN name = 'Chief' THEN 'Main' ELSE name END,\
+                    'main', 'main', CASE WHEN name = 'Chief' THEN 'Mentat' ELSE name END,\
                     scope, scope_id, profile_id, acp_agent, model, mode,\
                     role_instruction, enabled_toolsets_json, permission_policy_json,\
                     briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at \
@@ -839,7 +839,7 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
                     last_message_at, last_sequence, archived, created_at\
                  ) SELECT \
                     'thread:bot:main', owner_kind, 'main', scope_id, 'main',\
-                    CASE WHEN title = 'Chief' THEN 'Main' ELSE title END,\
+                    CASE WHEN title = 'Chief' THEN 'Mentat' ELSE title END,\
                     pinned, last_message_at, last_sequence, archived, created_at \
                  FROM chat_threads WHERE id = 'thread:bot:chief'",
                 [],

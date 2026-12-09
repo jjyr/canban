@@ -92,14 +92,6 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 .child(when(
                     move || project.get().is_some() && !ui.narrow.get(),
                     move || {
-                        compact_action("Agents", Variant::Quiet, move |_| {
-                            ui.navigate("project-agents")
-                        })
-                    },
-                ))
-                .child(when(
-                    move || project.get().is_some() && !ui.narrow.get(),
-                    move || {
                         compact_action("Workflows", Variant::Quiet, move |_| {
                             ui.navigate("workflows")
                         })
@@ -154,8 +146,6 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                                 .on_select(move || ui.navigate("drafts")),
                                             MenuItem::new("Archived Cards")
                                                 .on_select(move || ui.navigate("archive")),
-                                            MenuItem::new("Project Agents…")
-                                                .on_select(move || ui.navigate("project-agents")),
                                             MenuItem::new("Work location…")
                                                 .on_select(move || ui.navigate("project-location")),
                                             MenuItem::new("GitHub repository…").on_select(

@@ -1499,7 +1499,7 @@ pub fn Gallery() -> impl IntoElement {
     }
     if matches!(
         std::env::var("CANBAN_GALLERY_SCENE").as_deref(),
-        Ok("agent-setup" | "settings-agents" | "settings-environment" | "project-agents")
+        Ok("agent-setup" | "settings-agents" | "settings-environment")
     ) {
         ui.card.set(String::new());
         match std::env::var("CANBAN_GALLERY_SCENE").as_deref() {
@@ -1512,21 +1512,6 @@ pub fn Gallery() -> impl IntoElement {
                         .collect();
                 });
                 ui.open_settings_section("environment");
-            }
-            Ok("project-agents") => {
-                ui.snapshot.update(|snap| {
-                    snap.global_env = fixtures::env_meta_map()
-                        .into_iter()
-                        .filter(|(_, m)| !m.is_unset())
-                        .collect();
-                    if let Some(pid) = snap.projects.first().map(|p| p.id.clone()) {
-                        snap.scoped_env.insert(
-                            canban_types::Snapshot::project_env_key(&pid),
-                            fixtures::env_meta_map(),
-                        );
-                    }
-                });
-                ui.page.set("project-agents".into());
             }
             _ => {
                 let mut cfg = fixtures::agent_config();
@@ -2569,35 +2554,6 @@ pub fn Gallery() -> impl IntoElement {
     if std::env::var("CANBAN_GALLERY_SCENE").as_deref() == Ok("agent-setup") {
         ui.onboarded.set(false);
         ui.page.set("agent-setup".into());
-        return canban_ui::frame::screen(ui).into_element();
-    }
-    if std::env::var("CANBAN_GALLERY_SCENE").as_deref() == Ok("project-agents") {
-        let mut snapshot = fixtures::workspace();
-        snapshot.projects[0].agent_overrides.insert(
-            "developer".into(),
-            canban_types::ProjectAgentOverride {
-                agent: Some("agy".into()),
-                model: Some("orchestrator".into()),
-                effort: None,
-                orchestrator: Some(canban_types::OrchestratorConfig {
-                    planner_model: Some("gemini-4-neon".into()),
-                    planner_effort: Some("xhigh".into()),
-                    worker_model: Some("gemini-4-hydrogen".into()),
-                    worker_effort: Some("medium".into()),
-                }),
-            },
-        );
-        snapshot.projects[0].agent_overrides.insert(
-            "merger".into(),
-            canban_types::ProjectAgentOverride {
-                agent: None,
-                model: Some("gpt-5.4".into()),
-                effort: Some("low".into()),
-                orchestrator: None,
-            },
-        );
-        ui.snapshot.set(snapshot);
-        ui.page.set("project-agents".into());
         return canban_ui::frame::screen(ui).into_element();
     }
     if matches!(
@@ -3907,36 +3863,6 @@ pub fn Gallery() -> impl IntoElement {
                 .child(action("Agent Setup", Variant::Quiet, move |_| {
                     scene.set("workspace".into());
                     ui.navigate("agent-setup");
-                }))
-                .child(action("Project Agents", Variant::Quiet, move |_| {
-                    scene.set("workspace".into());
-                    let mut snapshot = fixtures::workspace();
-                    snapshot.projects[0].agent_overrides.insert(
-                        "developer".into(),
-                        canban_types::ProjectAgentOverride {
-                            agent: Some("agy".into()),
-                            model: Some("orchestrator".into()),
-                            effort: None,
-                            orchestrator: Some(canban_types::OrchestratorConfig {
-                                planner_model: Some("gemini-4-neon".into()),
-                                planner_effort: Some("xhigh".into()),
-                                worker_model: Some("gemini-4-hydrogen".into()),
-                                worker_effort: Some("medium".into()),
-                            }),
-                        },
-                    );
-                    snapshot.projects[0].agent_overrides.insert(
-                        "merger".into(),
-                        canban_types::ProjectAgentOverride {
-                            agent: None,
-                            model: Some("gpt-5.4".into()),
-                            effort: Some("low".into()),
-                            orchestrator: None,
-                        },
-                    );
-                    ui.snapshot.set(snapshot);
-                    ui.select_project("gallery-project".into());
-                    ui.navigate("project-agents");
                 }))
                 .child(action("Workflows", Variant::Quiet, move |_| {
                     scene.set("workspace".into());

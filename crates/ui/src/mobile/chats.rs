@@ -60,7 +60,7 @@ fn format_bot_title(name: &str, is_main: bool) -> String {
     let trimmed = raw.strip_prefix("* ").map(str::trim).unwrap_or(raw);
     if is_main {
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("chief") {
-            "Main".to_owned()
+            "Mentat".to_owned()
         } else {
             trimmed.to_owned()
         }
@@ -471,7 +471,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             let main_name = thread
                 .map(|t| t.title.clone())
                 .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "Main".to_owned());
+                .unwrap_or_else(|| "Mentat".to_owned());
             main = Some(BotChannelRow {
                 bot_id: MAIN_BOT_ID.to_owned(),
                 thread_id: thread
@@ -1127,7 +1127,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| {
                 if is_main {
-                    "Main".to_owned()
+                    "Mentat".to_owned()
                 } else {
                     "Chat".to_owned()
                 }
@@ -3125,7 +3125,7 @@ fn render_mobile_message(
                     .values()
                     .find(|(_, is_main)| *is_main)
                     .map(|(name, _)| name.as_str())
-                    .unwrap_or("Main");
+                    .unwrap_or("Mentat");
                 (format_bot_title(main_name, true), TEXT)
             } else if let Some(prof) = msg.profile_id.as_deref().filter(|p| !p.is_empty()) {
                 (format!("@{prof}"), TEXT)
