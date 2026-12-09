@@ -1,0 +1,1517 @@
+//! Named DST scenario: `bot_redesign_lifecycle`.
+//!
+//! End-to-end deterministic verification of the Canban Bot Redesign (Phases 1–3):
+//! 1. SQLite v26 -> v27 `chief -> main` migration:
+//!    - Colliding `slug = 'main'` bot deterministically renamed.
+//!    - Messages, memory, read cursors, pending actions, and ACP sessions preserved on `main`.
+//!    - Unmodified legacy role bots (`developer`, `planner`) cleaned up while customized
+//!      role bots (`reviewer`) are preserved.
+//! 2. ACP `model`/`mode` live switching (`session/set_model`, `session/set_mode`), clearing
+//!    `Some(x) -> None` session rotation, and `-32601` (`FP_ACP_SET_MODEL_UNSUPPORTED` /
+//!    `FP_ACP_SET_MODE_UNSUPPORTED`) clean `session/new` fallback.
+//! 3. Automatic warm-session invalidation & MCP token revocation on `bot.update` /
+//!    `bot.memory.update` (including active-turn deferred eviction) and `bot.enabled = false`
+//!    rejection.
+//! 4. `PermissionPreset::Strict` vs `PermissionPreset::Auto` + `SourceTrust::UntrustedExternal`
+//!    hard wall.
+//! 5. `canban_route_to_bot` automatic target wakeup + caller `Subagent` writeback
+//!    (`delegated` -> `completed` / `failed` / `interrupted`) + self-route, cycle, depth-cap,
+//!    and busy target protection.
+//! 6. Deterministic `BotSchedule` cron firing, restart recovery (no missed offline tick replay),
+//!    and MCP schedule ownership isolation (non-Main bot cannot read/mutate other bots' schedules).
+//! 7. Workflow omitted `bot:` / legacy role alias fallback to Project Bot and
+//!    `acp.runtimes.list` / `acp.runtimes.set_default`.
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use canban_bots::{
+    BotSchedule, ChatContentPart, ChatMessage, ChatMessageStatus, MAIN_BOT_ID, MAIN_BOT_SLUG,
+    MAIN_THREAD_ID, PendingAction, bot_thread_id,
+};
+use canban_mcp::{
+    ERR_UNAUTHORIZED, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust,
+    McpTokenClaims,
+};
+use canban_types::FailpointAction;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+use crate::{
+    acp_fake::{
+        FP_ACP_MID_STREAM_EOF, FP_ACP_SET_MODE_UNSUPPORTED, FP_ACP_SET_MODEL_UNSUPPORTED,
+        SimAcpPermissionSpec, SimAcpScriptedTurn,
+    },
+    oracle::InvariantOracle,
+    scenarios::finalize_digest,
+    world::{SimWorld, SimWorldConfig, run_with_world},
+};
+
+const WORKFLOW_FALLBACK_YAML: &str = r#"schema: 14
+id: bot-fallback-flow
+name: Bot Fallback Flow
+workspace:
+  create_worktree: false
+  sync_base: false
+on:
+  start:
+    event: manual
+    start_at: post_omitted
+steps:
+  - id: post_omitted
+    uses: bot.post
+    with:
+      title: Omitted Bot Step
+      message: Posted with omitted bot field to default Project Bot.
+    next: post_legacy_role
+  - id: post_legacy_role
+    uses: bot.post
+    with:
+      bot: reviewer
+      title: Legacy Role Step
+      message: Posted with legacy reviewer alias to default Project Bot.
+    next: done_step
+  - id: done_step
+    uses: complete
+"#;
+
+fn mcp_tool_call(id: i64, name: &str, arguments: Value) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Some(JsonRpcId::Number(id)),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": name,
+            "arguments": arguments,
+        }),
+    }
+}
+
+fn parse_mcp_json(resp: &canban_mcp::JsonRpcResponse) -> Result<Value> {
+    if let Some(err) = &resp.error {
+        anyhow::bail!("JSON-RPC error {}: {}", err.code, err.message);
+    }
+    let result = resp.result.as_ref().context("missing JSON-RPC result")?;
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .context("missing MCP text content")?;
+    if is_error {
+        anyhow::bail!("MCP tool error: {text}");
+    }
+    Ok(serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned())))
+}
+
+fn wait_for_msg_terminal(
+    world: &mut SimWorld,
+    thread_id: &str,
+    msg_id: &str,
+) -> Result<ChatMessage> {
+    let tid = thread_id.to_owned();
+    let mid = msg_id.to_owned();
+    let mut found: Option<ChatMessage> = None;
+    world.wait_until(10_000, |w| {
+        let srv = w.server("local-server").unwrap();
+        let list = srv.call(
+            "chat.messages.list",
+            json!({ "thread_id": tid, "limit": 100 }),
+        )?;
+        let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+        if let Some(m) = msgs.into_iter().find(|m| m.id == mid)
+            && m.status != ChatMessageStatus::Streaming
+        {
+            found = Some(m);
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    found.context("terminal message missing after wait_until")
+}
+
+fn wait_for_open_permission(world: &mut SimWorld, thread_id: &str) -> Result<String> {
+    let tid = thread_id.to_owned();
+    let mut action_id = String::new();
+    world.wait_until(10_000, |w| {
+        let snap = w.server("local-server").unwrap().snapshot()?;
+        if let Some(act) = snap
+            .pending_actions
+            .iter()
+            .find(|a| a.kind == "permission" && a.thread_id == tid && a.status.is_open())
+        {
+            action_id = act.id.clone();
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    Ok(action_id)
+}
+
+fn resolve_permission_allow(world: &mut SimWorld, action_id: &str, key: &str) -> Result<()> {
+    world.server_call(
+        "local-server",
+        "action.resolve",
+        json!({
+            "action_id": action_id,
+            "resolution_request_key": key,
+            "option_id": "allow_once",
+        }),
+    )?;
+    Ok(())
+}
+
+fn issue_bot_tok(world: &SimWorld, bot_id: &str, sess: &str) -> Result<String> {
+    let s = world.server("local-server").unwrap();
+    let t = s.now_ms() as i64;
+    s.mcp_registry().issue_token(
+        sess,
+        McpTokenClaims {
+            actor_kind: McpActorKind::Bot,
+            bot_id: Some(bot_id.to_owned()),
+            scope_id: None,
+            resource_ref: None,
+            source_trust: McpSourceTrust::TrustedOwner,
+            enabled_toolsets: vec!["core".into(), "bot_routing".into(), "schedule".into()],
+            issued_at: t,
+            expires_at: t + 600_000,
+        },
+    )
+}
+
+fn provider_session_for_thread(world: &SimWorld, thread_id: &str) -> Result<String> {
+    let snap = world.server("local-server").unwrap().snapshot()?;
+    snap.acp_sessions
+        .iter()
+        .filter(|s| s.thread_id == thread_id)
+        .max_by_key(|s| (s.updated_at, s.generation))
+        .and_then(|s| s.provider_session_id.clone())
+        .with_context(|| format!("missing provider_session_id for thread {thread_id}"))
+}
+
+/// Part 1: Exercises real SQLite v26 -> v27 migration (`chief -> main`, colliding `slug = 'main'`,
+/// message/memory/cursor/action/session preservation, and unmodified vs customized legacy role cleanup).
+fn verify_sqlite_v27_migration(seed: u64) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("canban.sqlite");
+
+    // Initialize a fresh DB then downgrade cleanly to schema v26 via the real migration engine.
+    drop(canban_storage::Store::open(tmp.path())?);
+    {
+        let mut conn = Connection::open(&db_path)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        canban_storage::migrations::apply(&mut conn, 26)?;
+
+        // Replace seeded `main` (if v26 used `Bot::default_chief` which now emits `main`) with
+        // authentic pre-redesign v26 `chief` rows so v27 migration paths are genuinely exercised.
+        conn.execute_batch(
+            "DELETE FROM acp_sessions;\
+             DELETE FROM pending_actions;\
+             DELETE FROM chat_reads;\
+             DELETE FROM chat_messages;\
+             DELETE FROM chat_threads;\
+             DELETE FROM bot_memories;\
+             DELETE FROM bots;",
+        )?;
+
+        let policy_json = serde_json::to_string(&canban_bots::PermissionPolicy::default())?;
+        let toolsets_json = serde_json::to_string(&vec!["core".to_owned()])?;
+
+        // 1a. Legacy built-in `chief` bot + memory + thread + 2 messages + read cursor + action + session.
+        conn.execute(
+            "INSERT INTO bots(id, slug, name, scope, scope_id, profile_id, role_instruction,\
+             enabled_toolsets_json, permission_policy_json, briefing_schedule_json,\
+             external_bindings_json, enabled, created_at, updated_at)\
+             VALUES('chief', 'chief', 'Chief', 'chief', NULL, 'codex', 'Legacy chief instruction',\
+             ?1, ?2, NULL, '{}', 1, 100, 100)",
+            params![toolsets_json, policy_json],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_memories(bot_id, content, revision, updated_at)\
+             VALUES('chief', ?1, 3, 250)",
+            params![format!("Legacy chief memory seed={seed}")],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_threads(id, owner_kind, owner_id, scope_id, bot_id, title, pinned,\
+             last_message_at, last_sequence, archived, created_at)\
+             VALUES('thread:bot:chief', 'bot', 'chief', NULL, 'chief', 'Chief', 1, 200, 2, 0, 100)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_messages(id, thread_id, sequence, client_request_key, sender_kind,\
+             sender_id, profile_id, parts_json, status, created_at, updated_at)\
+             VALUES('msg-chief-1', 'thread:bot:chief', 1, 'k1', 'user', 'human', NULL,\
+             '[{\"type\":\"text\",\"text\":\"Hello chief\"}]', 'completed', 150, 150)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_messages(id, thread_id, sequence, client_request_key, sender_kind,\
+             sender_id, profile_id, parts_json, status, created_at, updated_at)\
+             VALUES('msg-chief-2', 'thread:bot:chief', 2, NULL, 'bot', 'chief', 'codex',\
+             '[{\"type\":\"text\",\"text\":\"Chief reply\"}]', 'completed', 200, 200)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_reads(thread_id, last_read_sequence, updated_at)\
+             VALUES('thread:bot:chief', 1, 160)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO pending_actions(id, host_id, kind, status, thread_id, message_id, bot_id,\
+             scope_id, resource_kind, resource_id, acp_session_id, source_trust, title, payload_json,\
+             expires_at, created_at, resolved_at, resolved_by, resolution_request_key, resolution_json)\
+             VALUES('act-chief-1', 'local', 'bot_ask', 'open', 'thread:bot:chief', 'msg-chief-2',\
+             'chief', NULL, NULL, NULL, NULL, 'trusted_owner', 'Legacy Ask', '{}', NULL, 200, NULL, NULL, NULL, NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO acp_sessions(id, thread_id, profile_id, backend_kind, provider_session_id,\
+             cwd, state, owner_kind, owner_id, generation, last_error, created_at, updated_at)\
+             VALUES('sess-chief-1', 'thread:bot:chief', 'codex', 'codex', 'prov-chief-1',\
+             '/tmp', 'idle', 'bot', 'chief', 1, NULL, 150, 200)",
+            [],
+        )?;
+
+        // 1b. Colliding custom bot occupying `slug = 'main'`.
+        conn.execute(
+            "INSERT INTO bots(id, slug, name, scope, scope_id, profile_id, role_instruction,\
+             enabled_toolsets_json, permission_policy_json, briefing_schedule_json,\
+             external_bindings_json, enabled, created_at, updated_at)\
+             VALUES('custom-colliding', 'main', 'Main Helper', 'specialist', NULL, 'pi', 'Custom',\
+             ?1, ?2, NULL, '{}', 1, 100, 100)",
+            params![toolsets_json, policy_json],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_memories(bot_id, content, revision, updated_at)\
+             VALUES('custom-colliding', '', 1, 100)",
+            [],
+        )?;
+
+        // 1c. Unmodified legacy role bots (`developer`, `planner`) -> MUST be cleaned up.
+        for role in ["developer", "planner"] {
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, scope, scope_id, profile_id, role_instruction,\
+                 enabled_toolsets_json, permission_policy_json, briefing_schedule_json,\
+                 external_bindings_json, enabled, created_at, updated_at)\
+                 VALUES(?1, ?1, ?1, 'specialist', NULL, 'agy', 'Default role',\
+                 ?2, ?3, NULL, '{}', 1, 100, 100)",
+                params![role, toolsets_json, policy_json],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_memories(bot_id, content, revision, updated_at)\
+                 VALUES(?1, '', 1, 100)",
+                params![role],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_threads(id, owner_kind, owner_id, scope_id, bot_id, title, pinned,\
+                 last_message_at, last_sequence, archived, created_at)\
+                 VALUES(?1, 'bot', ?2, NULL, ?2, ?2, 0, 100, 0, 0, 100)",
+                params![format!("thread:bot:{role}"), role],
+            )?;
+        }
+
+        // 1d. Customized legacy role bot (`reviewer`) with updated_at > created_at & non-empty memory -> MUST be preserved.
+        conn.execute(
+            "INSERT INTO bots(id, slug, name, scope, scope_id, profile_id, role_instruction,\
+             enabled_toolsets_json, permission_policy_json, briefing_schedule_json,\
+             external_bindings_json, enabled, created_at, updated_at)\
+             VALUES('reviewer', 'reviewer', 'Reviewer', 'specialist', NULL, 'codex', 'Custom reviewer',\
+             ?1, ?2, NULL, '{}', 1, 100, 500)",
+            params![toolsets_json, policy_json],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_memories(bot_id, content, revision, updated_at)\
+             VALUES('reviewer', 'Always check SQLite migrations', 2, 500)",
+            [],
+        )?;
+    }
+
+    // Open with real Store::open -> runs migration v27 (`bot_redesign_up`).
+    let store = canban_storage::Store::open(tmp.path())?;
+    let db = store.db();
+
+    // Verify `chief` -> `main` bot migration + acp_agent backfill (`codex`).
+    ensure!(
+        db.get_bot("chief")?.is_none(),
+        "legacy 'chief' bot row must be removed after v27 migration"
+    );
+    let main_bot = db
+        .get_bot(MAIN_BOT_ID)?
+        .context("migrated 'main' bot missing")?;
+    ensure!(main_bot.slug == MAIN_BOT_SLUG && main_bot.name == "Main");
+    ensure!(
+        main_bot.acp_agent == "codex",
+        "expected legacy profile_id='codex' to backfill acp_agent='codex', got '{}'",
+        main_bot.acp_agent
+    );
+
+    // Verify colliding bot was renamed away from `slug = 'main'`.
+    let colliding = db
+        .get_bot("custom-colliding")?
+        .context("colliding custom bot must be preserved")?;
+    ensure!(
+        colliding.slug != MAIN_BOT_SLUG && !colliding.slug.is_empty(),
+        "colliding bot slug must be renamed away from 'main', got '{}'",
+        colliding.slug
+    );
+    ensure!(
+        colliding.acp_agent == "pi",
+        "expected profile_id='pi' to backfill acp_agent='pi', got '{}'",
+        colliding.acp_agent
+    );
+
+    // Verify memory, thread, messages, read cursor, pending action, and ACP session migrated.
+    let main_mem = db
+        .get_bot_memory(MAIN_BOT_ID)?
+        .context("migrated main bot memory missing")?;
+    ensure!(main_mem.content == format!("Legacy chief memory seed={seed}"));
+    let main_thread = db
+        .get_chat_thread(MAIN_THREAD_ID)?
+        .context("migrated main thread missing")?;
+    ensure!(main_thread.title == "Main" && main_thread.last_sequence == 2);
+    let msgs = db.list_chat_messages_page(MAIN_THREAD_ID, None, None, 50)?;
+    ensure!(
+        msgs.len() == 2,
+        "expected 2 migrated messages, got {}",
+        msgs.len()
+    );
+    ensure!(
+        msgs[1].sender_id == MAIN_BOT_ID,
+        "migrated bot message sender_id must be 'main', got '{}'",
+        msgs[1].sender_id
+    );
+    let read_cursor = db
+        .get_chat_read(MAIN_THREAD_ID)?
+        .context("migrated chat_reads cursor missing")?;
+    ensure!(read_cursor.last_read_sequence == 1);
+    let actions = db.list_pending_actions(None, 50)?;
+    ensure!(
+        actions.iter().any(|a| a.id == "act-chief-1"
+            && a.thread_id == MAIN_THREAD_ID
+            && a.bot_id.as_deref() == Some(MAIN_BOT_ID)),
+        "pending_actions must migrate chief -> main: {actions:?}"
+    );
+    let sessions = db.list_acp_sessions(50)?;
+    ensure!(
+        sessions.iter().any(|s| s.id == "sess-chief-1"
+            && s.thread_id == MAIN_THREAD_ID
+            && matches!(&s.owner, canban_bots::ThreadOwner::Bot { bot_id } if bot_id == MAIN_BOT_ID)),
+        "acp_sessions must migrate chief -> main: {sessions:?}"
+    );
+
+    // Verify unmodified legacy role bots removed, customized `reviewer` preserved.
+    ensure!(
+        db.get_bot("developer")?.is_none() && db.get_bot("planner")?.is_none(),
+        "unmodified legacy role bots must be cleaned up by v27 migration"
+    );
+    let reviewer = db
+        .get_bot("reviewer")?
+        .context("customized legacy 'reviewer' bot must be preserved")?;
+    let reviewer_mem = db
+        .get_bot_memory(&reviewer.id)?
+        .context("customized reviewer memory missing")?;
+    ensure!(reviewer_mem.content == "Always check SQLite migrations");
+
+    Ok(())
+}
+
+pub fn run(seed: u64) -> Result<u64> {
+    // Part 1: Standalone real SQLite v26 -> v27 migration check.
+    verify_sqlite_v27_migration(seed)?;
+
+    let mut cfg = SimWorldConfig::desktop_default(seed, "bot_redesign_lifecycle");
+    cfg.remote_hosts = vec![];
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+        world.hit("bot_redesign.sqlite_v27_migration_verified");
+
+        // Ensure concurrency budget accommodates multi-hop delegation chain checks (depth 4).
+        world.server_call(
+            "local-server",
+            "scheduler.configure",
+            json!({ "max_agents": 8 }),
+        )?;
+
+        let acp = world
+            .acp("local-server")
+            .context("local-server SimAcpTransport missing")?;
+
+        // -------------------------------------------------------------------------
+        // Part 2: ACP `model`/`mode` live switching, `Some -> None` rotation, & -32601 fallback
+        // -------------------------------------------------------------------------
+        let model_bot_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Model Switch Bot",
+                "slug": "model-bot",
+                "scope": "specialist",
+                "acp_agent": "agy",
+                "model": "gemini-2.5-pro",
+                "mode": "plan",
+                "role_instruction": "Initial model bot instruction",
+            }),
+        )?;
+        let model_bot_id = model_bot_res["bot"]["id"]
+            .as_str()
+            .context("model_bot_id")?
+            .to_owned();
+        let model_thread_id = model_bot_res["thread"]["id"]
+            .as_str()
+            .context("model_thread_id")?
+            .to_owned();
+
+        // Turn 1: establishes warm session `sid_1`.
+        acp.enqueue_turn(SimAcpScriptedTurn::default());
+        let t1 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": model_thread_id,
+                "client_request_key": format!("ms-t1-{seed}"),
+                "text": "Turn 1 establish warm session",
+            }),
+        )?;
+        let t1_msg = wait_for_msg_terminal(
+            world,
+            &model_thread_id,
+            t1["assistant_message_id"].as_str().context("t1 aid")?,
+        )?;
+        ensure!(t1_msg.status == ChatMessageStatus::Completed);
+        let sid_1 = provider_session_for_thread(world, &model_thread_id)?;
+
+        // Live switch `model` and `mode` on warm session -> must reuse `sid_1` via set_model/set_mode!
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": model_bot_id,
+                "model": "gemini-2.5-flash",
+                "mode": "act",
+            }),
+        )?;
+        acp.enqueue_turn(SimAcpScriptedTurn::default());
+        let t2 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": model_thread_id,
+                "client_request_key": format!("ms-t2-{seed}"),
+                "text": "Turn 2 live model+mode switch",
+            }),
+        )?;
+        let t2_msg = wait_for_msg_terminal(
+            world,
+            &model_thread_id,
+            t2["assistant_message_id"].as_str().context("t2 aid")?,
+        )?;
+        ensure!(t2_msg.status == ChatMessageStatus::Completed);
+        let sid_2 = provider_session_for_thread(world, &model_thread_id)?;
+        ensure!(
+            sid_2 == sid_1,
+            "live model/mode switch should keep warm session {sid_1}, got {sid_2}"
+        );
+        {
+            let rec = acp
+                .session_record(&sid_1)
+                .context("acp session record missing")?;
+            ensure!(
+                rec.current_model.as_deref() == Some("gemini-2.5-flash")
+                    && rec.current_mode.as_deref() == Some("act"),
+                "expected session/set_model + session/set_mode to update warm session, got model={:?} mode={:?}",
+                rec.current_model,
+                rec.current_mode
+            );
+        }
+        world.hit("bot_redesign.acp_live_model_mode_switch");
+
+        // Clearing `Some(x) -> None` must rotate to a fresh session (`sid_3 != sid_1`).
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": model_bot_id,
+                "model": Value::Null,
+            }),
+        )?;
+        acp.enqueue_turn(SimAcpScriptedTurn::default());
+        let t3 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": model_thread_id,
+                "client_request_key": format!("ms-t3-{seed}"),
+                "text": "Turn 3 cleared model forces rotation",
+            }),
+        )?;
+        let t3_msg = wait_for_msg_terminal(
+            world,
+            &model_thread_id,
+            t3["assistant_message_id"].as_str().context("t3 aid")?,
+        )?;
+        ensure!(t3_msg.status == ChatMessageStatus::Completed);
+        let sid_3 = provider_session_for_thread(world, &model_thread_id)?;
+        ensure!(
+            sid_3 != sid_1,
+            "clearing model (Some -> None) must rotate warm session (still {sid_3})"
+        );
+        world.hit("bot_redesign.acp_clear_model_rotates_session");
+
+        // `-32601` fallback for `session/set_model` (`FP_ACP_SET_MODEL_UNSUPPORTED`).
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": model_bot_id, "model": "claude-4" }),
+        )?;
+        world.failpoints("local-server").arm(
+            FP_ACP_SET_MODEL_UNSUPPORTED,
+            FailpointAction::FailOnce("simulate -32601 on session/set_model".into()),
+        );
+        acp.enqueue_turn(SimAcpScriptedTurn::default());
+        let t4 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": model_thread_id,
+                "client_request_key": format!("ms-t4-{seed}"),
+                "text": "Turn 4 set_model -32601 fallback",
+            }),
+        )?;
+        let t4_msg = wait_for_msg_terminal(
+            world,
+            &model_thread_id,
+            t4["assistant_message_id"].as_str().context("t4 aid")?,
+        )?;
+        ensure!(t4_msg.status == ChatMessageStatus::Completed);
+        let sid_4 = provider_session_for_thread(world, &model_thread_id)?;
+        ensure!(
+            sid_4 != sid_3,
+            "set_model -32601 must cleanly rotate to fresh session/new (still {sid_4})"
+        );
+
+        // `-32601` fallback for `session/set_mode` (`FP_ACP_SET_MODE_UNSUPPORTED`).
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": model_bot_id, "mode": "review" }),
+        )?;
+        world.failpoints("local-server").arm(
+            FP_ACP_SET_MODE_UNSUPPORTED,
+            FailpointAction::FailOnce("simulate -32601 on session/set_mode".into()),
+        );
+        acp.enqueue_turn(SimAcpScriptedTurn::default());
+        let t5 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": model_thread_id,
+                "client_request_key": format!("ms-t5-{seed}"),
+                "text": "Turn 5 set_mode -32601 fallback",
+            }),
+        )?;
+        let t5_msg = wait_for_msg_terminal(
+            world,
+            &model_thread_id,
+            t5["assistant_message_id"].as_str().context("t5 aid")?,
+        )?;
+        ensure!(t5_msg.status == ChatMessageStatus::Completed);
+        let sid_5 = provider_session_for_thread(world, &model_thread_id)?;
+        ensure!(
+            sid_5 != sid_4,
+            "set_mode -32601 must cleanly rotate to fresh session/new (still {sid_5})"
+        );
+        world.failpoints("local-server").clear();
+        world.hit("bot_redesign.acp_set_model_mode_unsupported_fallback");
+        oracle.check_step_invariants(world)?;
+
+        // -------------------------------------------------------------------------
+        // Part 3: Warm-session invalidation, MCP token revocation, deferred eviction, & disabled bot
+        // -------------------------------------------------------------------------
+        // Extract the MCP token injected into the warm session `sid_5`.
+        let old_mcp_token = {
+            let rec = acp.session_record(&sid_5).context("sid_5 record missing")?;
+            rec.mcp_servers
+                .iter()
+                .flat_map(|s| s.env.iter())
+                .find(|e| e.name == "CANBAN_MCP_TOKEN")
+                .map(|e| e.value.clone())
+                .context("expected CANBAN_MCP_TOKEN in ACP session mcp_servers")?
+        };
+        // Idle memory update must immediately invalidate warm session and revoke its MCP token.
+        world.server_call(
+            "local-server",
+            "bot.memory.update",
+            json!({
+                "bot_id": model_bot_id,
+                "content": format!("Updated idle memory seed={seed}"),
+            }),
+        )?;
+        let revoked_resp = world
+            .server("local-server")
+            .unwrap()
+            .mcp_call_in_process(
+                &old_mcp_token,
+                mcp_tool_call(1, "canban_read_memory", json!({})),
+            )
+            .context("expected revoked token response")?;
+        ensure!(
+            revoked_resp
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == ERR_UNAUTHORIZED),
+            "bot.memory.update must revoke old warm session MCP token, got: {revoked_resp:?}"
+        );
+
+        // Active-turn deferred eviction: start a turn held open on a permission prompt, update
+        // `role_instruction` & memory mid-turn, verify the in-flight turn completes cleanly, then
+        // verify the subsequent turn rotates to a fresh session carrying the updated config.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        let t6 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": model_thread_id,
+                "client_request_key": format!("ms-t6-deferred-{seed}"),
+                "text": "Turn 6 active turn during config edit",
+            }),
+        )?;
+        let t6_aid = t6["assistant_message_id"]
+            .as_str()
+            .context("t6 aid")?
+            .to_owned();
+        let t6_perm_id = wait_for_open_permission(world, &model_thread_id)?;
+        let sid_6 = provider_session_for_thread(world, &model_thread_id)?;
+        ensure!(
+            sid_6 != sid_5,
+            "idle memory update must have rotated warm session before turn 6"
+        );
+
+        let deferred_role = format!("Deferred role update seed={seed}");
+        let deferred_mem = format!("Deferred memory update seed={seed}");
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": model_bot_id,
+                "role_instruction": deferred_role,
+            }),
+        )?;
+        world.server_call(
+            "local-server",
+            "bot.memory.update",
+            json!({
+                "bot_id": model_bot_id,
+                "content": deferred_mem,
+            }),
+        )?;
+        // Resolve the in-flight permission -> Turn 6 MUST finish cleanly without aborting.
+        resolve_permission_allow(world, &t6_perm_id, &format!("t6-allow-{seed}"))?;
+        let t6_msg = wait_for_msg_terminal(world, &model_thread_id, &t6_aid)?;
+        ensure!(
+            t6_msg.status == ChatMessageStatus::Completed,
+            "in-flight turn must complete cleanly under deferred eviction, got: {:?}",
+            t6_msg.status
+        );
+
+        // Turn 7 MUST rotate to a fresh session carrying the deferred role & memory.
+        acp.enqueue_turn(SimAcpScriptedTurn::default());
+        let t7 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": model_thread_id,
+                "client_request_key": format!("ms-t7-post-deferred-{seed}"),
+                "text": "Turn 7 post-deferred rotation",
+            }),
+        )?;
+        let t7_msg = wait_for_msg_terminal(
+            world,
+            &model_thread_id,
+            t7["assistant_message_id"].as_str().context("t7 aid")?,
+        )?;
+        ensure!(t7_msg.status == ChatMessageStatus::Completed);
+        let sid_7 = provider_session_for_thread(world, &model_thread_id)?;
+        ensure!(
+            sid_7 != sid_6,
+            "deferred eviction must rotate session on next turn (still {sid_7})"
+        );
+        {
+            let acp_state = acp.state().lock().unwrap();
+            let last_launch = acp_state
+                .launched_configs
+                .last()
+                .context("expected launched config for turn 7")?;
+            let sys_prompt = last_launch.system_prompt_append.as_deref().unwrap_or("");
+            ensure!(
+                sys_prompt.contains(&deferred_role) && sys_prompt.contains(&deferred_mem),
+                "expected post-deferred launch to contain updated role and memory, got: {sys_prompt}"
+            );
+        }
+        world.hit("bot_redesign.warm_session_invalidation_and_deferred_eviction");
+
+        // `bot.enabled = false` rejection & Main bot disable protection.
+        let disable_main_err = world
+            .server_call(
+                "local-server",
+                "bot.update",
+                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+            )
+            .expect_err("Main bot must not be disableable");
+        ensure!(
+            disable_main_err.to_string().contains("Main"),
+            "unexpected error disabling Main: {disable_main_err:#}"
+        );
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": model_bot_id, "enabled": false }),
+        )?;
+        let disabled_send_err = world
+            .server_call(
+                "local-server",
+                "chat.send",
+                json!({
+                    "thread_id": model_thread_id,
+                    "client_request_key": format!("ms-disabled-{seed}"),
+                    "text": "Should be rejected while disabled",
+                    "trigger_turn": true,
+                }),
+            )
+            .expect_err("chat.send on disabled bot must fail");
+        ensure!(
+            disabled_send_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("disabled"),
+            "expected disabled bot error, got: {disabled_send_err:#}"
+        );
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": model_bot_id, "enabled": true }),
+        )?;
+        world.hit("bot_redesign.disabled_bot_rejected");
+        oracle.check_step_invariants(world)?;
+
+        // -------------------------------------------------------------------------
+        // Part 4: `PermissionPreset::Strict` vs `Auto` + `UntrustedExternal` hard wall
+        // -------------------------------------------------------------------------
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": model_bot_id,
+                "permission_mode": "strict",
+                "enabled_toolsets": ["core", "bot_routing", "workflow"],
+            }),
+        )?;
+        let srv = world.server("local-server").unwrap();
+        let now_ms = srv.now_ms() as i64;
+        let strict_tok = srv.mcp_registry().issue_token(
+            "sess-preset-trusted",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(model_bot_id.clone()),
+                scope_id: None,
+                resource_ref: None,
+                source_trust: McpSourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into(), "bot_routing".into(), "schedule".into()],
+                issued_at: now_ms,
+                expires_at: now_ms + 600_000,
+            },
+        )?;
+        let strict_route = parse_mcp_json(
+            &srv.mcp_call_in_process(
+                &strict_tok,
+                mcp_tool_call(
+                    10,
+                    "canban_route_to_bot",
+                    json!({ "target": MAIN_BOT_SLUG, "message": "Strict dispatch probe" }),
+                ),
+            )
+            .context("strict route response")?,
+        )?;
+        ensure!(
+            strict_route["status"].as_str() == Some("pending_approval"),
+            "PermissionPreset::Strict must require approval for dispatch, got: {strict_route}"
+        );
+
+        // Switch to `PermissionPreset::Auto`: TrustedOwner auto-executes, UntrustedExternal hits hard wall!
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": model_bot_id,
+                "permission_mode": "auto",
+            }),
+        )?;
+        let auto_trusted_tok = srv.mcp_registry().issue_token(
+            "sess-preset-auto-trusted",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(model_bot_id.clone()),
+                scope_id: None,
+                resource_ref: None,
+                source_trust: McpSourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into(), "bot_routing".into(), "schedule".into()],
+                issued_at: srv.now_ms() as i64,
+                expires_at: srv.now_ms() as i64 + 600_000,
+            },
+        )?;
+        let expected_auto_mem = format!("Auto preset trusted write seed={seed}");
+        let auto_mem_ok = parse_mcp_json(
+            &srv.mcp_call_in_process(
+                &auto_trusted_tok,
+                mcp_tool_call(
+                    11,
+                    "canban_update_memory",
+                    json!({ "content": expected_auto_mem }),
+                ),
+            )
+            .context("auto trusted memory response")?,
+        )?;
+        ensure!(
+            auto_mem_ok["content"].as_str() == Some(expected_auto_mem.as_str()),
+            "PermissionPreset::Auto + TrustedOwner must auto-approve memory write: {auto_mem_ok}"
+        );
+
+        let auto_untrusted_tok = srv.mcp_registry().issue_token(
+            "sess-preset-auto-untrusted",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(model_bot_id.clone()),
+                scope_id: None,
+                resource_ref: None,
+                source_trust: McpSourceTrust::UntrustedExternal,
+                enabled_toolsets: vec!["core".into(), "bot_routing".into(), "schedule".into()],
+                issued_at: srv.now_ms() as i64,
+                expires_at: srv.now_ms() as i64 + 600_000,
+            },
+        )?;
+        let untrusted_mem = parse_mcp_json(
+            &srv.mcp_call_in_process(
+                &auto_untrusted_tok,
+                mcp_tool_call(
+                    12,
+                    "canban_update_memory",
+                    json!({ "content": "Injected untrusted memory" }),
+                ),
+            )
+            .context("auto untrusted memory response")?,
+        )?;
+        ensure!(
+            untrusted_mem["status"].as_str() == Some("pending_approval"),
+            "UntrustedExternal MUST hit hard wall even under PermissionPreset::Auto, got: {untrusted_mem}"
+        );
+        world.hit("bot_redesign.permission_preset_strict_auto_hard_wall");
+        oracle.check_step_invariants(world)?;
+
+        // -------------------------------------------------------------------------
+        // Part 5: `canban_route_to_bot` wakeup, Subagent writeback, cycle/depth/busy guards
+        // -------------------------------------------------------------------------
+        let mut del_ids = Vec::new();
+        let mut del_threads = Vec::new();
+        for slug in ["del-a", "del-b", "del-c", "del-d", "del-e"] {
+            let created = world.server_call(
+                "local-server",
+                "bot.create",
+                json!({
+                    "name": format!("Delegate {slug}"),
+                    "slug": slug,
+                    "scope": "specialist",
+                    "permission_mode": "auto",
+                    "enabled_toolsets": ["core", "bot_routing"],
+                }),
+            )?;
+            del_ids.push(created["bot"]["id"].as_str().context("del id")?.to_owned());
+            del_threads.push(
+                created["thread"]["id"]
+                    .as_str()
+                    .context("del thread")?
+                    .to_owned(),
+            );
+        }
+        let tok_a = issue_bot_tok(world, &del_ids[0], "sess-del-a")?;
+        let tok_b = issue_bot_tok(world, &del_ids[1], "sess-del-b")?;
+        let tok_c = issue_bot_tok(world, &del_ids[2], "sess-del-c")?;
+        let tok_d = issue_bot_tok(world, &del_ids[3], "sess-del-d")?;
+
+        // 5a. Self-route rejection.
+        let self_route_err = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_a,
+                    mcp_tool_call(
+                        20,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-a", "message": "loop" }),
+                    ),
+                )
+                .context("self-route resp")?,
+        )
+        .expect_err("self-route must be rejected");
+        ensure!(
+            self_route_err
+                .to_string()
+                .contains("cannot delegate to itself"),
+            "unexpected self-route error: {self_route_err:#}"
+        );
+
+        // 5b. Start an active streaming turn on `del-a` (held on a permission prompt) so we can
+        // observe `Subagent` writebacks (`delegated` -> `completed` / `failed` / `interrupted`)
+        // AND exercise cycle, busy-target, and depth-cap guards while active turns exist!
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        let del_a_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": del_threads[0],
+                "client_request_key": format!("del-a-parent-{seed}"),
+                "text": "Coordinate delegates",
+            }),
+        )?;
+        let del_a_aid = del_a_send["assistant_message_id"]
+            .as_str()
+            .context("del_a_aid")?
+            .to_owned();
+        let del_a_perm = wait_for_open_permission(world, &del_threads[0])?;
+
+        // 5c. Delegated -> Completed writeback (`del-a` -> `del-b`).
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Telemetry from del-b is green." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let route_ok = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_a,
+                    mcp_tool_call(
+                        21,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-b", "message": "Check telemetry" }),
+                    ),
+                )
+                .context("route a->b resp")?,
+        )?;
+        ensure!(
+            route_ok["assistant_message_id"].as_str().is_some(),
+            "route_to_bot must auto-wake target bot turn, got: {route_ok}"
+        );
+        world.wait_until(10_000, |w| {
+            let list = w.server("local-server").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": del_threads[0], "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs.iter().any(|m| {
+                m.id == del_a_aid
+                    && m.parts.iter().any(|p| {
+                        matches!(
+                            p,
+                            ChatContentPart::Subagent { status, summary, .. }
+                                if status == "completed"
+                                    && summary.as_deref().is_some_and(|s| s.contains("Telemetry from del-b is green"))
+                        )
+                    })
+            }))
+        })?;
+
+        // 5d. Delegated -> Failed writeback (`del-a` -> `del-c` with mid-stream EOF).
+        world.failpoints("local-server").arm(
+            FP_ACP_MID_STREAM_EOF,
+            FailpointAction::FailOnce("fail delegated turn mid-stream".into()),
+        );
+        acp.enqueue_turn(SimAcpScriptedTurn::default());
+        let _route_fail = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_a,
+                    mcp_tool_call(
+                        22,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-c", "message": "Trigger EOF failure" }),
+                    ),
+                )
+                .context("route a->c resp")?,
+        )?;
+        world.wait_until(10_000, |w| {
+            let list = w.server("local-server").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": del_threads[0], "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs.iter().any(|m| {
+                m.id == del_a_aid
+                    && m.parts.iter().any(|p| {
+                        matches!(p, ChatContentPart::Subagent { status, .. } if status == "failed")
+                    })
+            }))
+        })?;
+        world.failpoints("local-server").clear();
+
+        // 5e. Busy target protection + Cycle (`del-a -> del-b -> del-a`) + Depth-cap (`a->b->c->d->e`)
+        //     + Interrupted writeback (`chat.cancel` on `del-b`).
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        let _route_ab = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_a,
+                    mcp_tool_call(
+                        23,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-b", "message": "Hold open for chain" }),
+                    ),
+                )
+                .context("route a->b hold")?,
+        )?;
+        let _del_b_perm = wait_for_open_permission(world, &del_threads[1])?;
+
+        // Busy target protection: routing to `del-b` again while it has an active turn must NOT
+        // clobber its active turn (`assistant_message_id: null` + `wakeup_error`).
+        let busy_res = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_c,
+                    mcp_tool_call(
+                        24,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-b", "message": "Busy target probe" }),
+                    ),
+                )
+                .context("busy route resp")?,
+        )?;
+        ensure!(
+            busy_res["assistant_message_id"].is_null()
+                && busy_res["wakeup_error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("active ACP turn")),
+            "expected busy target protection (null assistant_message_id + wakeup_error), got: {busy_res}"
+        );
+
+        // Cycle detection: `del-b` routing back to `del-a` must fail!
+        let cycle_err = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_b,
+                    mcp_tool_call(
+                        25,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-a", "message": "Cycle back to a" }),
+                    ),
+                )
+                .context("cycle route resp")?,
+        )
+        .expect_err("cycle a -> b -> a must be rejected");
+        ensure!(
+            cycle_err.to_string().contains("cycle detected"),
+            "expected delegation cycle error, got: {cycle_err:#}"
+        );
+
+        // Depth-cap (`MAX_DELEGATION_DEPTH = 4`): chain `a -> b -> c -> d`, then `d -> e` must fail!
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        let _route_bc = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_b,
+                    mcp_tool_call(
+                        26,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-c", "message": "Hop 3" }),
+                    ),
+                )
+                .context("route b->c")?,
+        )?;
+        let del_c_perm = wait_for_open_permission(world, &del_threads[2])?;
+
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        let _route_cd = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_c,
+                    mcp_tool_call(
+                        27,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-d", "message": "Hop 4" }),
+                    ),
+                )
+                .context("route c->d")?,
+        )?;
+        let del_d_perm = wait_for_open_permission(world, &del_threads[3])?;
+
+        let depth_err = parse_mcp_json(
+            &world
+                .server("local-server")
+                .unwrap()
+                .mcp_call_in_process(
+                    &tok_d,
+                    mcp_tool_call(
+                        28,
+                        "canban_route_to_bot",
+                        json!({ "target": "del-e", "message": "Hop 5" }),
+                    ),
+                )
+                .context("route d->e")?,
+        )
+        .expect_err("hop 5 must exceed MAX_DELEGATION_DEPTH");
+        ensure!(
+            depth_err.to_string().contains("depth limit"),
+            "expected depth limit error, got: {depth_err:#}"
+        );
+
+        // Unwind `del-d` and `del-c` cleanly, then cancel `del-b` to verify `interrupted` writeback on `del-a`!
+        resolve_permission_allow(world, &del_d_perm, &format!("del-d-allow-{seed}"))?;
+        resolve_permission_allow(world, &del_c_perm, &format!("del-c-allow-{seed}"))?;
+        world.server_call(
+            "local-server",
+            "chat.cancel",
+            json!({ "thread_id": del_threads[1] }),
+        )?;
+        world.wait_until(10_000, |w| {
+            let list = w.server("local-server").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": del_threads[0], "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs.iter().any(|m| {
+                m.id == del_a_aid
+                    && m.parts.iter().any(|p| {
+                        matches!(p, ChatContentPart::Subagent { status, .. } if status == "interrupted")
+                    })
+            }))
+        })?;
+        // Complete parent `del-a` turn cleanly.
+        resolve_permission_allow(world, &del_a_perm, &format!("del-a-allow-{seed}"))?;
+        let del_a_final = wait_for_msg_terminal(world, &del_threads[0], &del_a_aid)?;
+        ensure!(del_a_final.status == ChatMessageStatus::Completed);
+        world.hit("bot_redesign.delegation_wakeup_writeback_and_guards");
+        oracle.check_step_invariants(world)?;
+
+        // -------------------------------------------------------------------------
+        // Part 6: Deterministic `BotSchedule` cron firing, restart recovery, & MCP ownership isolation
+        // -------------------------------------------------------------------------
+        let sched_created = world.server_call(
+            "local-server",
+            "bot.schedule.create",
+            json!({
+                "bot_id": del_ids[0],
+                "name": "Five Minute Health Check",
+                "cron": "*/5 * * * *",
+                "prompt": format!("Scheduled health check seed={seed}"),
+                "enabled": true,
+            }),
+        )?;
+        let sched_id = sched_created["schedule"]["id"]
+            .as_str()
+            .context("schedule id")?
+            .to_owned();
+        let initial_next_run = sched_created["schedule"]["next_run_at"]
+            .as_u64()
+            .context("initial next_run_at")?;
+
+        // Advance virtual clock just past `initial_next_run` to fire the cron tick deterministically.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Scheduled health check passed." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let now_before = world.server("local-server").unwrap().now_ms();
+        let delta_ms = initial_next_run
+            .saturating_sub(now_before)
+            .saturating_add(1_000);
+        world.advance(Duration::from_millis(delta_ms))?;
+        world.wait_until(10_000, |w| {
+            let list = w
+                .server("local-server")
+                .unwrap()
+                .call("bot.schedule.list", json!({ "bot_id": del_ids[0] }))?;
+            let scheds: Vec<BotSchedule> = serde_json::from_value(list["schedules"].clone())?;
+            Ok(scheds.iter().any(|s| {
+                s.id == sched_id
+                    && s.last_run_at.is_some()
+                    && s.last_status.as_deref() == Some("triggered")
+            }))
+        })?;
+        // Wait for the scheduled ACP turn to complete so no turn is active before crash test.
+        world.wait_until(10_000, |w| {
+            let list = w.server("local-server").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": del_threads[0], "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed
+                    && m.parts.iter().any(|p| match p {
+                        ChatContentPart::Text { text } => {
+                            text.contains("Scheduled health check passed.")
+                        }
+                        _ => false,
+                    })
+            }))
+        })?;
+
+        // Restart recovery: crash server, advance 20 minutes offline (multiple missed ticks), bounce.
+        let last_run_before_crash = {
+            let list = world.server_call(
+                "local-server",
+                "bot.schedule.list",
+                json!({ "bot_id": del_ids[0] }),
+            )?;
+            let scheds: Vec<BotSchedule> = serde_json::from_value(list["schedules"].clone())?;
+            scheds
+                .iter()
+                .find(|s| s.id == sched_id)
+                .and_then(|s| s.last_run_at)
+                .context("last_run_at before crash")?
+        };
+        world.crash_server("local-server")?;
+        world.servers["local-server"].clock.jump_ms(20 * 60 * 1_000);
+        world.advance(Duration::from_millis(200))?;
+        world.bounce_server("local-server")?;
+        let now_after_bounce = world.server("local-server").unwrap().now_ms();
+        let post_bounce_list = world.server_call(
+            "local-server",
+            "bot.schedule.list",
+            json!({ "bot_id": del_ids[0] }),
+        )?;
+        let post_bounce_scheds: Vec<BotSchedule> =
+            serde_json::from_value(post_bounce_list["schedules"].clone())?;
+        let recovered_sched = post_bounce_scheds
+            .iter()
+            .find(|s| s.id == sched_id)
+            .context("schedule missing after restart")?;
+        ensure!(
+            recovered_sched
+                .next_run_at
+                .is_some_and(|n| n > now_after_bounce),
+            "reconcile_startup must advance next_run_at past now_ms without replaying missed ticks: next={:?} now={now_after_bounce}",
+            recovered_sched.next_run_at
+        );
+        ensure!(
+            recovered_sched.last_run_at == Some(last_run_before_crash),
+            "missed offline ticks must not be replayed on restart"
+        );
+
+        // MCP schedule ownership isolation: non-Main bot (`del-b`) CANNOT read/create/update/delete `del-a`'s schedules!
+        let tok_b_after = issue_bot_tok(world, &del_ids[1], "sess-sched-iso-b")?;
+        let tok_main_after = issue_bot_tok(world, MAIN_BOT_ID, "sess-sched-iso-main")?;
+        let srv_post = world.server("local-server").unwrap();
+        for (req_id, tool, args) in [
+            (
+                30,
+                "canban_bot_schedule_list",
+                json!({ "bot_id": del_ids[0] }),
+            ),
+            (
+                31,
+                "canban_bot_schedule_create",
+                json!({ "bot_id": del_ids[0], "name": "Hijack", "cron": "0 * * * *", "prompt": "hijack" }),
+            ),
+            (
+                32,
+                "canban_bot_schedule_update",
+                json!({ "id": sched_id, "enabled": false }),
+            ),
+            (33, "canban_bot_schedule_delete", json!({ "id": sched_id })),
+        ] {
+            let err = parse_mcp_json(
+                &srv_post
+                    .mcp_call_in_process(&tok_b_after, mcp_tool_call(req_id, tool, args))
+                    .with_context(|| format!("expected response for {tool}"))?,
+            )
+            .expect_err("non-Main bot must not access another bot's schedules");
+            ensure!(
+                err.to_string().contains("not permitted"),
+                "expected 'not permitted' for {tool}, got: {err:#}"
+            );
+        }
+        // Main bot CAN list `del-a`'s schedules via MCP.
+        let main_sched_list = parse_mcp_json(
+            &srv_post
+                .mcp_call_in_process(
+                    &tok_main_after,
+                    mcp_tool_call(
+                        34,
+                        "canban_bot_schedule_list",
+                        json!({ "bot_id": del_ids[0] }),
+                    ),
+                )
+                .context("main schedule list resp")?,
+        )?;
+        ensure!(
+            main_sched_list["schedules"]
+                .as_array()
+                .is_some_and(|arr| arr
+                    .iter()
+                    .any(|s| s["id"].as_str() == Some(sched_id.as_str()))),
+            "Main bot must be able to list other bots' schedules via MCP, got: {main_sched_list}"
+        );
+        world.hit("bot_redesign.bot_schedules_and_mcp_isolation");
+        oracle.check_step_invariants(world)?;
+
+        // -------------------------------------------------------------------------
+        // Part 7: `acp.runtimes.list` / `set_default` & Workflow omitted `bot:` / legacy alias fallback
+        // -------------------------------------------------------------------------
+        let runtimes = world.server_call("local-server", "acp.runtimes.list", json!({}))?;
+        let rt_ids: Vec<&str> = runtimes["runtimes"]
+            .as_array()
+            .context("runtimes array")?
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        ensure!(
+            rt_ids.contains(&"agy") && rt_ids.contains(&"codex") && rt_ids.contains(&"pi"),
+            "acp.runtimes.list must expose agy, codex, pi: {rt_ids:?}"
+        );
+        let set_def = world.server_call(
+            "local-server",
+            "acp.runtimes.set_default",
+            json!({ "agent": "codex" }),
+        )?;
+        ensure!(set_def["default_acp_agent"].as_str() == Some("codex"));
+        let created_with_default = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Default Agent Bot",
+                "slug": "default-agent-bot",
+                "scope": "specialist",
+            }),
+        )?;
+        ensure!(
+            created_with_default["bot"]["acp_agent"].as_str() == Some("codex"),
+            "new bot without explicit acp_agent must inherit default_acp_agent='codex', got: {created_with_default}"
+        );
+        world.server_call(
+            "local-server",
+            "acp.runtimes.set_default",
+            json!({ "agent": "agy" }),
+        )?;
+
+        // Workflow omitted `bot:` and legacy `bot: reviewer` both fall back cleanly to Project Bot.
+        let dir = world.project_dir("bot-fallback-proj")?;
+        let proj = world.client_call(
+            "project.create",
+            json!({ "host_id": "local", "name": "Fallback Project", "directory": dir }),
+            None,
+        )?;
+        let pid = proj["id"].as_str().context("pid")?.to_owned();
+        let proj_bots = world.server_call(
+            "local-server",
+            "bot.list",
+            json!({ "scope": "project", "scope_id": pid }),
+        )?;
+        let proj_bot_id = proj_bots["bots"][0]["id"]
+            .as_str()
+            .context("proj_bot_id")?
+            .to_owned();
+        let proj_thread_id = bot_thread_id(&proj_bot_id);
+
+        let wf_sources = world.server_call(
+            "local-server",
+            "workflow.sources",
+            json!({ "project_id": pid }),
+        )?;
+        world.server_call(
+            "local-server",
+            "workflow.apply",
+            json!({
+                "project_id": pid,
+                "revision": wf_sources["revision"],
+                "sources": [{
+                    "filename": "bot-fallback-flow.yaml",
+                    "source": WORKFLOW_FALLBACK_YAML,
+                }],
+            }),
+        )?;
+        let card = world.server_call(
+            "local-server",
+            "card.create",
+            json!({
+                "project_id": pid,
+                "title": "Fallback Workflow Card",
+                "body": "Test omitted bot and legacy role fallback.",
+                "stage": "backlog",
+            }),
+        )?;
+        let card_id = card["id"].as_str().context("card_id")?.to_owned();
+        let run_val = world.server_call(
+            "local-server",
+            "workflow.start",
+            json!({
+                "card_id": card_id,
+                "workflow_id": "bot-fallback-flow",
+                "entry": "start",
+            }),
+        )?;
+        let run_id = run_val["id"].as_str().context("run_id")?.to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let snap = srv.snapshot()?;
+            if !snap
+                .workflow_runs
+                .iter()
+                .any(|r| r.id == run_id && r.state == "completed")
+            {
+                return Ok(false);
+            }
+            let proj_msgs = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": proj_thread_id, "limit": 50 }),
+            )?;
+            let proj_msgs_str = serde_json::to_string(&proj_msgs)?;
+            Ok(
+                proj_msgs_str.contains("Posted with omitted bot field to default Project Bot.")
+                    && proj_msgs_str
+                        .contains("Posted with legacy reviewer alias to default Project Bot."),
+            )
+        })?;
+        world.hit("bot_redesign.workflow_fallback_and_acp_runtimes");
+
+        // Final quiescence & universal invariants.
+        world.heal_and_quiesce(10_000)?;
+        let _: Vec<PendingAction> = world
+            .server("local-server")
+            .unwrap()
+            .snapshot()?
+            .pending_actions;
+        oracle.check_step_invariants(world)?;
+        oracle.check_quiescent_invariants(world)?;
+        Ok(finalize_digest(world))
+    })
+}

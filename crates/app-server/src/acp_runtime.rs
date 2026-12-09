@@ -183,9 +183,10 @@ impl AcpRuntime {
 
     pub(crate) fn release_active_turn(&self, thread_id: &str, assistant_msg_id: &str) {
         let mut active = self.active_turns.lock().unwrap();
-        if active.get(thread_id).is_some_and(|c| {
-            c.assistant_msg_id == assistant_msg_id || c.assistant_msg_id.is_empty()
-        }) {
+        if active
+            .get(thread_id)
+            .is_some_and(|c| c.assistant_msg_id == assistant_msg_id)
+        {
             active.remove(thread_id);
         }
     }
@@ -1186,12 +1187,20 @@ impl AppServer {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or(config.default_agent.as_str());
-                    let found = if candidate.is_empty() {
+                    let mut found = if candidate.is_empty() {
                         None
                     } else {
                         let cbid = bots::canonical_bot_id(candidate);
                         db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?)
                     };
+                    if found.is_none()
+                        && let Some(pid) = thread.scope_id.as_deref()
+                    {
+                        found = db.list_bots()?.into_iter().find(|b| {
+                            b.scope == canban_bots::BotScope::Project
+                                && b.scope_id.as_deref() == Some(pid)
+                        });
+                    }
                     let matched = found.is_some();
                     (found, matched)
                 }

@@ -562,7 +562,12 @@ fn bots_chat_acp_up(tx: &Transaction<'_>) -> Result<()> {
     insert_seeded_bot(tx, &chief, true)?;
 
     // Seed default project Bots for existing non-archived projects ordered by id ASC.
-    let mut used_slugs = std::collections::BTreeSet::from([canban_bots::CHIEF_BOT_SLUG.to_owned()]);
+    let mut used_slugs: std::collections::BTreeSet<String> = {
+        let mut q = tx.prepare("SELECT slug FROM bots")?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?
+    };
+    used_slugs.insert(canban_bots::CHIEF_BOT_SLUG.to_owned());
     let project_rows: Vec<(String, String, String)> = {
         let mut q = tx.prepare("SELECT id, state, data FROM projects ORDER BY id ASC")?;
         let rows = q.query_map([], |r| {
@@ -581,6 +586,14 @@ fn bots_chat_acp_up(tx: &Transaction<'_>) -> Result<()> {
         }
         let parsed: Value = serde_json::from_str(&raw_data).unwrap_or(Value::Null);
         if parsed.get("archived_at").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let has_project_bot: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE scope = 'project' AND scope_id = ?1)",
+            [&project_id],
+            |r| r.get(0),
+        )?;
+        if has_project_bot {
             continue;
         }
         let project_name = parsed
@@ -614,7 +627,7 @@ fn insert_seeded_bot(tx: &Transaction<'_>, bot: &canban_bots::Bot, pinned: bool)
     let policy_json = serde_json::to_string(&bot.permission_policy)?;
     let briefing_json: Option<String> = None;
     let external_json = serde_json::to_string(&bot.external_bindings)?;
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT OR IGNORE INTO bots(\
             id, slug, name, scope, scope_id, profile_id, role_instruction,\
             enabled_toolsets_json, permission_policy_json, briefing_schedule_json,\
@@ -637,6 +650,15 @@ fn insert_seeded_bot(tx: &Transaction<'_>, bot: &canban_bots::Bot, pinned: bool)
             bot.updated_at as i64,
         ],
     )?;
+    let bot_exists: bool = inserted > 0
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE id = ?1)",
+            [&bot.id],
+            |r| r.get(0),
+        )?;
+    if !bot_exists {
+        return Ok(());
+    }
     tx.execute(
         "INSERT OR IGNORE INTO bot_memories(bot_id, content, revision, updated_at) \
          VALUES(?1, '', 1, ?2)",
@@ -757,7 +779,7 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
                     'main', 'main', CASE WHEN name = 'Chief' THEN 'Main' ELSE name END,\
                     scope, scope_id, profile_id, acp_agent, model, mode,\
                     role_instruction, enabled_toolsets_json, permission_policy_json,\
-                    briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at\
+                    briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at \
                  FROM bots WHERE id = 'chief'",
                 [],
             )?;
@@ -818,7 +840,7 @@ fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
                  ) SELECT \
                     'thread:bot:main', owner_kind, 'main', scope_id, 'main',\
                     CASE WHEN title = 'Chief' THEN 'Main' ELSE title END,\
-                    pinned, last_message_at, last_sequence, archived, created_at\
+                    pinned, last_message_at, last_sequence, archived, created_at \
                  FROM chat_threads WHERE id = 'thread:bot:chief'",
                 [],
             )?;

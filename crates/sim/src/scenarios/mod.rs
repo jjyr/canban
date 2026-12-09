@@ -1,5 +1,6 @@
 pub mod acp_lifecycle_recovery;
 pub mod bot_kanban_decoupling;
+pub mod bot_redesign_lifecycle;
 pub mod card_automation;
 pub mod chaos;
 pub mod chat_to_kanban_delivery;
@@ -66,6 +67,7 @@ pub enum Scenario {
     AcpLifecycleRecovery,
     McpPermissionAndSecurity,
     BotKanbanDecoupling,
+    BotRedesignLifecycle,
     ChatToKanbanDelivery,
     MultihostChiefAggregation,
     Chaos,
@@ -95,6 +97,7 @@ impl Scenario {
         Scenario::AcpLifecycleRecovery,
         Scenario::McpPermissionAndSecurity,
         Scenario::BotKanbanDecoupling,
+        Scenario::BotRedesignLifecycle,
         Scenario::ChatToKanbanDelivery,
         Scenario::MultihostChiefAggregation,
     ];
@@ -123,6 +126,7 @@ impl Scenario {
             Scenario::AcpLifecycleRecovery => "acp_lifecycle_recovery",
             Scenario::McpPermissionAndSecurity => "mcp_permission_and_security",
             Scenario::BotKanbanDecoupling => "bot_kanban_decoupling",
+            Scenario::BotRedesignLifecycle => "bot_redesign_lifecycle",
             Scenario::ChatToKanbanDelivery => "chat_to_kanban_delivery",
             Scenario::MultihostChiefAggregation => "multihost_chief_aggregation",
             Scenario::Chaos => "chaos",
@@ -161,6 +165,7 @@ impl Scenario {
                 Ok(Scenario::McpPermissionAndSecurity)
             }
             "bot_kanban_decoupling" | "bot_decoupling" => Ok(Scenario::BotKanbanDecoupling),
+            "bot_redesign_lifecycle" | "bot_redesign" => Ok(Scenario::BotRedesignLifecycle),
             "chat_to_kanban_delivery" | "chat_delivery" => Ok(Scenario::ChatToKanbanDelivery),
             "multihost_chief_aggregation" | "multihost_chief" => {
                 Ok(Scenario::MultihostChiefAggregation)
@@ -197,6 +202,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::AcpLifecycleRecovery => acp_lifecycle_recovery::run(seed),
         Scenario::McpPermissionAndSecurity => mcp_permission_and_security::run(seed),
         Scenario::BotKanbanDecoupling => bot_kanban_decoupling::run(seed),
+        Scenario::BotRedesignLifecycle => bot_redesign_lifecycle::run(seed),
         Scenario::ChatToKanbanDelivery => chat_to_kanban_delivery::run(seed),
         Scenario::MultihostChiefAggregation => multihost_chief_aggregation::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),

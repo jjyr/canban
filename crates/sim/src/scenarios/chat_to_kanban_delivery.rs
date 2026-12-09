@@ -147,8 +147,8 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
 
-        // Verify standard engineering role bots (`developer`, `reviewer`, `planner`, `merger`)
-        // are auto-seeded on startup as first-class Specialist Bots.
+        // Verify zero legacy engineering role bots (`developer`, `reviewer`, `planner`, `merger`)
+        // are auto-seeded on fresh startup under the Bot Redesign.
         let specialist_bots =
             world.server_call("local-server", "bot.list", json!({ "scope": "specialist" }))?;
         let specialist_ids: Vec<&str> = specialist_bots["bots"]
@@ -157,25 +157,17 @@ pub fn run(seed: u64) -> Result<u64> {
             .iter()
             .filter_map(|b| b["id"].as_str())
             .collect();
-        for required_role in ["developer", "reviewer", "planner", "merger"] {
-            ensure!(
-                specialist_ids.contains(&required_role),
-                "expected standard engineering role bot '{required_role}' to be seeded, got: {specialist_ids:?}"
-            );
-        }
+        ensure!(
+            specialist_ids.is_empty(),
+            "expected zero auto-seeded specialist/role bots on fresh startup, got: {specialist_ids:?}"
+        );
 
-        // Customize `@developer` Bot's engine (`agy`) and long-term `BotMemory`, and verify
-        // those customizations are picked up automatically during Card sub-conversations.
-        let dev_mem_note = format!("Developer Bot Memory seed={seed}: preserve invariants");
-        world.server_call(
-            "local-server",
-            "bot.memory.update",
-            json!({ "bot_id": "developer", "content": dev_mem_note }),
-        )?;
+        // Configure the Project Bot's ACP agent (`agy`); Card sub-conversations with omitted
+        // `bot_id` must inherit the Project Bot's ACP agent and long-term `BotMemory`.
         world.server_call(
             "local-server",
             "bot.update",
-            json!({ "bot_id": "developer", "profile_id": "agy" }),
+            json!({ "bot_id": proj_bot_id, "acp_agent": "agy" }),
         )?;
 
         // Apply the review-gate + delivery workflow and the `uses: agent` (`with: { bot: developer }`)
@@ -457,7 +449,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|m| m.id == card_aid && m.status == ChatMessageStatus::Completed))
         })?;
 
-        // Verify (a): `@developer` Bot's updated engine (`agy`) and `BotMemory` were picked up
+        // Verify (a): Project Bot's ACP agent (`agy`) and `BotMemory` were picked up
         // on the Card sub-conversation even though `bot_id` was omitted in `chat.send`.
         {
             let acp_state = acp.state().lock().unwrap();
@@ -466,11 +458,11 @@ pub fn run(seed: u64) -> Result<u64> {
                     && cfg
                         .system_prompt_append
                         .as_deref()
-                        .is_some_and(|s| s.contains(&dev_mem_note))
+                        .is_some_and(|s| s.contains(&mem_note))
             });
             ensure!(
                 matched_launch,
-                "expected Card sub-conversation targeting `developer` to inherit Bot engine `agy` and BotMemory `{dev_mem_note}`, launched: {:?}",
+                "expected Card sub-conversation to inherit Project Bot engine `agy` and BotMemory `{mem_note}`, launched: {:?}",
                 acp_state.launched_configs
             );
         }
@@ -487,9 +479,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|m| m.id == card_aid)
             .context("assistant card message missing")?;
         ensure!(
-            assistant_card_msg.sender_id == "developer"
+            assistant_card_msg.sender_id == proj_bot_id
                 && assistant_card_msg.profile_id.as_deref() == Some("agy"),
-            "expected assistant card message to attribute sender=developer and profile=agy, got: {assistant_card_msg:?}"
+            "expected assistant card message to attribute sender={proj_bot_id} and profile=agy, got: {assistant_card_msg:?}"
         );
         world.hit("chat_delivery.unified_role_bot_card_turn");
 
@@ -580,11 +572,9 @@ pub fn run(seed: u64) -> Result<u64> {
         world.wait_until(15_000, |w| {
             let snap = w.server("local-server").unwrap().snapshot()?;
             if let Some(term) = snap.terminals.iter().find(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == promoted_card_id
-                        && a.profile.id == "developer"
-                        && a.state == "running"
-                })
+                t.agent
+                    .as_ref()
+                    .is_some_and(|a| a.card_id == promoted_card_id && a.state == "running")
             }) {
                 bot_agent_tid = term.id.clone();
                 return Ok(true);

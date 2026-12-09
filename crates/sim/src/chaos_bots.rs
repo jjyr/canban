@@ -54,11 +54,22 @@ pub enum BotChaosOp {
     MarkChatRead {
         thread_pick: usize,
     },
+    UpdateBotConfig {
+        bot_pick: usize,
+        preset_auto: bool,
+        model_pick: u8,
+        mode_pick: u8,
+    },
+    BotScheduleOp {
+        bot_pick: usize,
+        op_pick: u8,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
-    match rng.random_range(0..9) {
+    match rng.random_range(0..11) {
         0 => BotChaosOp::CreateSpecialistBot { tag },
         1 => BotChaosOp::UpdateBotMemory {
             bot_pick: rng.random_range(0..16),
@@ -89,8 +100,19 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             approve: rng.random_bool(0.75),
             tag,
         },
-        _ => BotChaosOp::MarkChatRead {
+        8 => BotChaosOp::MarkChatRead {
             thread_pick: rng.random_range(0..16),
+        },
+        9 => BotChaosOp::UpdateBotConfig {
+            bot_pick: rng.random_range(0..16),
+            preset_auto: rng.random_bool(0.50),
+            model_pick: rng.random_range(0..3),
+            mode_pick: rng.random_range(0..3),
+        },
+        _ => BotChaosOp::BotScheduleOp {
+            bot_pick: rng.random_range(0..16),
+            op_pick: rng.random_range(0..3),
+            tag,
         },
     }
 }
@@ -441,6 +463,95 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 Ok(_) => world.hit("chaos.bots.chat_mark_read"),
                 Err(err) if is_transient_chaos_err(&err) => {}
                 Err(err) => return Err(err),
+            }
+        }
+        BotChaosOp::UpdateBotConfig {
+            bot_pick,
+            preset_auto,
+            model_pick,
+            mode_pick,
+        } => {
+            if snap.bots.is_empty() {
+                return Ok(());
+            }
+            let bot = &snap.bots[*bot_pick % snap.bots.len()];
+            let model = match model_pick % 3 {
+                0 => json!(null),
+                1 => json!("gemini-2.5-pro"),
+                _ => json!("gemini-2.5-flash"),
+            };
+            let mode = match mode_pick % 3 {
+                0 => json!(null),
+                1 => json!("plan"),
+                _ => json!("act"),
+            };
+            match world.server_call(
+                &host,
+                "bot.update",
+                json!({
+                    "bot_id": bot.id,
+                    "permission_mode": if *preset_auto { "auto" } else { "strict" },
+                    "model": model,
+                    "mode": mode,
+                }),
+            ) {
+                Ok(_) => world.hit("chaos.bots.config_updated"),
+                Err(err) if is_transient_chaos_err(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        BotChaosOp::BotScheduleOp {
+            bot_pick,
+            op_pick,
+            tag,
+        } => {
+            if snap.bots.is_empty() {
+                return Ok(());
+            }
+            let bot = &snap.bots[*bot_pick % snap.bots.len()];
+            match op_pick % 3 {
+                0 if snap.bot_schedules.len() < 6 => {
+                    match world.server_call(
+                        &host,
+                        "bot.schedule.create",
+                        json!({
+                            "bot_id": bot.id,
+                            "name": format!("Chaos Sched {tag}"),
+                            "cron": "*/15 * * * *",
+                            "prompt": format!("Chaos periodic check {tag}"),
+                            "enabled": tag % 2 == 0,
+                        }),
+                    ) {
+                        Ok(_) => world.hit("chaos.bots.schedule_ops"),
+                        Err(err) if is_transient_chaos_err(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                1 if !snap.bot_schedules.is_empty() => {
+                    let sched = &snap.bot_schedules[*bot_pick % snap.bot_schedules.len()];
+                    match world.server_call(
+                        &host,
+                        "bot.schedule.update",
+                        json!({
+                            "id": sched.id,
+                            "enabled": !sched.enabled,
+                        }),
+                    ) {
+                        Ok(_) => world.hit("chaos.bots.schedule_ops"),
+                        Err(err) if is_transient_chaos_err(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                _ if !snap.bot_schedules.is_empty() => {
+                    let sched = &snap.bot_schedules[*bot_pick % snap.bot_schedules.len()];
+                    match world.server_call(&host, "bot.schedule.delete", json!({ "id": sched.id }))
+                    {
+                        Ok(_) => world.hit("chaos.bots.schedule_ops"),
+                        Err(err) if is_transient_chaos_err(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                _ => {}
             }
         }
     }

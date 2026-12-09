@@ -47,6 +47,41 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
             );
         }
 
+        // 1b. Main bot identity & BotSchedule invariants.
+        let bot_ids: BTreeSet<&str> = snap.bots.iter().map(|b| b.id.as_str()).collect();
+        for bot in &snap.bots {
+            if bot.is_main() {
+                ensure!(
+                    bot.id == canban_bots::MAIN_BOT_ID && bot.slug == canban_bots::MAIN_BOT_SLUG,
+                    "[{host_name}] MAIN BOT INVARIANT VIOLATION: id='{}' slug='{}'",
+                    bot.id,
+                    bot.slug
+                );
+            }
+        }
+        for sched in &snap.bot_schedules {
+            ensure!(
+                bot_ids.contains(sched.bot_id.as_str()),
+                "[{host_name}] ORPHANED BOT SCHEDULE: '{}' references missing bot '{}'",
+                sched.id,
+                sched.bot_id
+            );
+            if sched.enabled {
+                ensure!(
+                    sched.next_run_at.is_some(),
+                    "[{host_name}] BOT SCHEDULE INVARIANT: enabled schedule '{}' has next_run_at=None",
+                    sched.id
+                );
+            } else {
+                ensure!(
+                    sched.next_run_at.is_none(),
+                    "[{host_name}] BOT SCHEDULE INVARIANT: disabled schedule '{}' has next_run_at={:?}",
+                    sched.id,
+                    sched.next_run_at
+                );
+            }
+        }
+
         // 2. Zero orphaned open `permission` actions for dead/missing ACP sessions.
         let sessions_by_id: BTreeMap<&str, _> = snap
             .acp_sessions

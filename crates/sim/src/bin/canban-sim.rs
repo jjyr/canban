@@ -1013,6 +1013,17 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_chief.force_failover_verified",
     "multihost_chief.reconnect_split_brain_detected",
     "multihost_chief.split_brain_resolved",
+    // Bot Redesign (Phases 1-3): v27 migration, ACP model/mode switch, invalidation, delegation, schedules
+    "bot_redesign.sqlite_v27_migration_verified",
+    "bot_redesign.acp_live_model_mode_switch",
+    "bot_redesign.acp_clear_model_rotates_session",
+    "bot_redesign.acp_set_model_mode_unsupported_fallback",
+    "bot_redesign.warm_session_invalidation_and_deferred_eviction",
+    "bot_redesign.disabled_bot_rejected",
+    "bot_redesign.permission_preset_strict_auto_hard_wall",
+    "bot_redesign.delegation_wakeup_writeback_and_guards",
+    "bot_redesign.bot_schedules_and_mcp_isolation",
+    "bot_redesign.workflow_fallback_and_acp_runtimes",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1134,6 +1145,20 @@ const MULTIHOST_CHIEF_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_chief.split_brain_resolved",
 ];
 
+const BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "bot_redesign.sqlite_v27_migration_verified",
+    "bot_redesign.acp_live_model_mode_switch",
+    "bot_redesign.acp_clear_model_rotates_session",
+    "bot_redesign.acp_set_model_mode_unsupported_fallback",
+    "bot_redesign.warm_session_invalidation_and_deferred_eviction",
+    "bot_redesign.disabled_bot_rejected",
+    "bot_redesign.permission_preset_strict_auto_hard_wall",
+    "bot_redesign.delegation_wakeup_writeback_and_guards",
+    "bot_redesign.bot_schedules_and_mcp_isolation",
+    "bot_redesign.workflow_fallback_and_acp_runtimes",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
@@ -1143,6 +1168,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::AcpLifecycleRecovery => ACP_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::McpPermissionAndSecurity => MCP_SECURITY_REQUIRED_COVERAGE,
         Scenario::BotKanbanDecoupling => BOT_DECOUPLING_REQUIRED_COVERAGE,
+        Scenario::BotRedesignLifecycle => BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::ChatToKanbanDelivery => CHAT_DELIVERY_REQUIRED_COVERAGE,
         Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
         _ => &[],
@@ -2533,8 +2559,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            176,
-            "full suite coverage gate must require 176 properties"
+            211,
+            "full suite coverage gate must require 211 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2586,8 +2612,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            50,
-            "chaos random coverage gate must require 50 properties"
+            53,
+            "chaos random coverage gate must require 53 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -2603,8 +2629,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            56,
-            "chaos 24-seed coverage gate must require 56 properties"
+            59,
+            "chaos 24-seed coverage gate must require 59 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

@@ -639,7 +639,7 @@ impl AppServer {
         {
             consider(at);
         }
-        if snapshot.bot_schedules.len() >= 200
+        if (snapshot.bot_schedules.is_empty() || snapshot.bot_schedules.len() >= 200)
             && let Ok((all_scheds, all_bots)) = {
                 let store = self.store.lock().unwrap();
                 let db = store.db();

@@ -957,10 +957,14 @@ fn card_open_collapses_terminal_by_default_while_terminal_and_pill_entries_expan
         assert!(!ui.card_terminal_open.get_untracked());
         assert!(!ui.card_terminal_focused.get_untracked());
 
-        // Toggling (`[>_ Terminal]` / ⌘J) expands and collapses; reopening the Card resets to collapsed (`false`).
+        // Toggling (`[>_ Terminal]` / ⌘J) delegates to the window-owned right workbench shell;
+        // `card_terminal_open` stays collapsed while `files.sidebar_open` expands and collapses.
         crate::card::terminal::toggle(ui);
-        assert!(ui.card_terminal_open.get_untracked());
-        assert!(ui.card_terminal_focused.get_untracked());
+        assert!(!ui.card_terminal_open.get_untracked());
+        assert!(ui.files.sidebar_open.get_untracked());
+        assert!(ui.files.sidebar_focused.get_untracked());
+        crate::card::terminal::toggle(ui);
+        assert!(!ui.files.sidebar_open.get_untracked());
         ui.close_card();
         assert!(!ui.card_terminal_open.get_untracked());
         ui.open_card("c1".into());
@@ -1051,11 +1055,12 @@ fn card_open_collapses_terminal_by_default_while_terminal_and_pill_entries_expan
         assert!(ui.card_terminal_open.get_untracked());
         assert!(ui.card_terminal_focused.get_untracked());
 
-        // Popping back out returns to `Terminals` with `conv_id` selected, and Card worktree `Open Card` (`None`)
-        // also preserves the currently selected terminal when it belongs to that Card.
+        // Popping out delegates to the window-owned right workbench shell while staying on Card.
         crate::card::terminal::pop_out(ui);
-        assert_eq!(ui.page.get_untracked(), "terminals");
-        assert_eq!(ui.terminal_selection.get_untracked(), conv_id);
+        assert_eq!(ui.page.get_untracked(), "card");
+        assert!(!ui.card_terminal_open.get_untracked());
+        assert!(ui.files.sidebar_open.get_untracked());
+        assert!(ui.files.sidebar_focused.get_untracked());
         ui.terminal_card("c1".into(), None);
         assert_eq!(ui.page.get_untracked(), "card");
         assert_eq!(ui.card.get_untracked(), "c1");

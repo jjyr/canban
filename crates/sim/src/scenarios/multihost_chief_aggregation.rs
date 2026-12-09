@@ -75,12 +75,31 @@ pub fn run(seed: u64) -> Result<u64> {
             "Primary Host snapshot must never re-embed remote host projects"
         );
 
+        // Use remote-a's auto-provisioned Project Bot (remote-a's Main bot is demoted/disabled).
+        let proj_a_bots = world.server_call(
+            "remote-a",
+            "bot.list",
+            json!({ "scope": "project", "scope_id": pid_a_raw }),
+        )?;
+        let proj_a_bot_id = proj_a_bots["bots"][0]["id"]
+            .as_str()
+            .context("remote-a project bot missing")?
+            .to_owned();
+        world.server_call(
+            "remote-a",
+            "bot.update",
+            json!({
+                "bot_id": proj_a_bot_id,
+                "permission_mode": "auto",
+            }),
+        )?;
+
         let srv_a = world.server("remote-a").unwrap();
         let tok_a = srv_a.mcp_registry().issue_token(
             "sess-remote-a",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(CHIEF_BOT_ID.to_owned()),
+                bot_id: Some(proj_a_bot_id),
                 scope_id: Some(pid_a_raw.clone()),
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
@@ -159,27 +178,28 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("multihost_chief.cross_host_dispatch_verified");
 
         // 3. Host disconnect (`host_offline == true`) & reconnect idempotency on `remote-b`.
-        // Enable auto_approve on remote-b's Chief decision domain so `canban_ask_user` posts directly.
-        world.server_call(
+        // Create an enabled Custom Bot on remote-b with `auto` permission preset (remote-b's Main bot is demoted/disabled).
+        let remote_b_bot = world.server_call(
             "remote-b",
-            "bot.update",
+            "bot.create",
             json!({
-                "bot_id": CHIEF_BOT_ID,
-                "permission_policy": {
-                    "read": "auto_approve",
-                    "memory": "auto_approve",
-                    "dispatch": "auto_approve",
-                    "decision": "auto_approve",
-                    "config": "require_approval",
-                }
+                "name": "Remote B Ops",
+                "slug": "remote-b-ops",
+                "scope": "specialist",
+                "permission_mode": "auto",
+                "enabled_toolsets": ["core"],
             }),
         )?;
+        let remote_b_bot_id = remote_b_bot["bot"]["id"]
+            .as_str()
+            .context("remote-b bot id missing")?
+            .to_owned();
         let srv_b = world.server("remote-b").unwrap();
         let tok_b = srv_b.mcp_registry().issue_token(
             "sess-remote-b",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(CHIEF_BOT_ID.to_owned()),
+                bot_id: Some(remote_b_bot_id),
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,

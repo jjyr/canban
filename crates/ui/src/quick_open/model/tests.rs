@@ -405,8 +405,8 @@ fn command_queries_require_gt_prefix_and_match_agent_setup_commands() {
     assert!(notif.iter().any(|c| c.id == "toggle-notifications"));
     assert!(notif.iter().any(|c| c.id == "mark-all-read"));
 
-    let split = crate::quick_open::matching_commands(">card live terminal");
-    assert!(split.iter().any(|c| c.id == "toggle-card-terminal"));
+    let split = crate::quick_open::matching_commands(">auxiliary shell");
+    assert!(split.iter().any(|c| c.id == "toggle-workbench-shell"));
 
     let wt = crate::quick_open::matching_commands(">worktree");
     assert!(wt.iter().any(|c| c.id == "new-worktree"));
