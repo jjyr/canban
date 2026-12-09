@@ -1513,6 +1513,20 @@ fn render_message(
                 start,
                 &msg.parts[start..idx],
             ));
+        } else if matches!(msg.parts[idx], ChatContentPart::Subagent { .. }) {
+            let start = idx;
+            while idx < msg.parts.len()
+                && matches!(msg.parts[idx], ChatContentPart::Subagent { .. })
+            {
+                idx += 1;
+            }
+            body_parts = body_parts.child(render_subagent_group(
+                ui,
+                &msg.id,
+                start,
+                &msg.parts[start..idx],
+                ui.chats.expanded_tools,
+            ));
         } else {
             let part_key = format!("{}:{idx}", msg.id);
             let is_streaming_tail = is_streaming_msg && last_text_idx == Some(idx);
@@ -1885,6 +1899,522 @@ fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> Any
         .into_element()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubagentVisualState {
+    Running,
+    Done,
+    Failed,
+    Delegated,
+    Cancelled,
+}
+
+fn classify_subagent_status(status: &str) -> SubagentVisualState {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "ok" => SubagentVisualState::Done,
+        "failed" | "error" => SubagentVisualState::Failed,
+        "delegated" => SubagentVisualState::Delegated,
+        "cancelled" | "canceled" => SubagentVisualState::Cancelled,
+        _ => SubagentVisualState::Running,
+    }
+}
+
+fn subagent_accent_color(state: SubagentVisualState) -> ThemeColor {
+    match state {
+        SubagentVisualState::Running => ACCENT,
+        SubagentVisualState::Done => SUCCESS,
+        SubagentVisualState::Failed => ATTENTION,
+        SubagentVisualState::Delegated | SubagentVisualState::Cancelled => MUTED,
+    }
+}
+
+fn subagent_status_indicator(state: SubagentVisualState) -> AnyElement {
+    match state {
+        SubagentVisualState::Running => live_dot(ACCENT).into_element(),
+        SubagentVisualState::Done => text("✓")
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(SUCCESS)
+            .flex_shrink_0()
+            .into_element(),
+        SubagentVisualState::Failed => text("!")
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ATTENTION)
+            .flex_shrink_0()
+            .into_element(),
+        SubagentVisualState::Delegated => text("→")
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(MUTED)
+            .flex_shrink_0()
+            .into_element(),
+        SubagentVisualState::Cancelled => text("–")
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(MUTED)
+            .flex_shrink_0()
+            .into_element(),
+    }
+}
+
+fn truncate_inline(raw: &str, max_chars: usize) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        compact
+    } else {
+        let prefix: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn toggle_key_in_set(keys: Signal<BTreeSet<String>>, key: String) {
+    keys.update(|set| {
+        if !set.remove(&key) {
+            set.insert(key);
+        }
+    });
+}
+
+fn format_subagent_group_header(parts: &[ChatContentPart]) -> (String, SubagentVisualState) {
+    let mut running = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut delegated = 0usize;
+    let mut cancelled = 0usize;
+    for part in parts {
+        if let ChatContentPart::Subagent { status, .. } = part {
+            match classify_subagent_status(status) {
+                SubagentVisualState::Running => running += 1,
+                SubagentVisualState::Done => done += 1,
+                SubagentVisualState::Failed => failed += 1,
+                SubagentVisualState::Delegated => delegated += 1,
+                SubagentVisualState::Cancelled => cancelled += 1,
+            }
+        }
+    }
+    let mut segments = Vec::new();
+    if running > 0 {
+        segments.push(format!("{running} running"));
+    }
+    if done > 0 {
+        segments.push(format!("{done} done"));
+    }
+    if failed > 0 {
+        segments.push(format!("{failed} failed"));
+    }
+    if delegated > 0 {
+        segments.push(format!("{delegated} delegated"));
+    }
+    if cancelled > 0 {
+        segments.push(format!("{cancelled} cancelled"));
+    }
+    let summary = if segments.is_empty() {
+        format!("Subagents · {}", parts.len())
+    } else {
+        format!("Subagents · {}", segments.join(", "))
+    };
+    let group_state = if running > 0 {
+        SubagentVisualState::Running
+    } else if failed > 0 {
+        SubagentVisualState::Failed
+    } else if done > 0 {
+        SubagentVisualState::Done
+    } else if delegated > 0 {
+        SubagentVisualState::Delegated
+    } else {
+        SubagentVisualState::Cancelled
+    };
+    (summary, group_state)
+}
+
+pub(crate) fn render_subagent_group(
+    ui: Ui,
+    msg_id: &str,
+    start_idx: usize,
+    parts: &[ChatContentPart],
+    expanded_keys: Signal<BTreeSet<String>>,
+) -> AnyElement {
+    if parts.len() == 1 {
+        let key = format!("{msg_id}:subagent:{start_idx}");
+        return render_single_subagent_row(ui, &key, &parts[0], expanded_keys);
+    }
+
+    let collapse_key = format!("{msg_id}:subagent-group-collapsed:{start_idx}");
+    let toggle_key = collapse_key.clone();
+    let collapsed = computed(move || expanded_keys.with(|s| s.contains(&collapse_key)));
+    let (header_label, group_state) = format_subagent_group_header(parts);
+    let owned_parts: Vec<(usize, ChatContentPart)> = parts
+        .iter()
+        .enumerate()
+        .map(|(offset, part)| (start_idx + offset, part.clone()))
+        .collect();
+    let msg_id_owned = msg_id.to_owned();
+
+    let header_btn = press_target()
+        .self_start()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .py_0p5()
+        .px_1p5()
+        .rounded(px(5.))
+        .hover(|s| s.bg(INSET))
+        .on_press(move || toggle_key_in_set(expanded_keys, toggle_key.clone()))
+        .child(subagent_status_indicator(group_state))
+        .child(
+            label(header_label)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if group_state == SubagentVisualState::Running {
+                    TEXT
+                } else {
+                    MUTED
+                }),
+        )
+        .child(muted(move || if collapsed.get() { "▸" } else { "▾" }).text_size(px(11.)));
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .gap_1p5()
+        .child(header_btn)
+        .child(when(
+            move || !collapsed.get(),
+            move || {
+                let mut list = view().w_full().min_w(px(0.)).gap_1p5().pl_2();
+                for (part_idx, part) in &owned_parts {
+                    let key = format!("{msg_id_owned}:subagent:{part_idx}");
+                    list = list.child(render_single_subagent_row(ui, &key, part, expanded_keys));
+                }
+                list
+            },
+        ))
+        .into_element()
+}
+
+fn render_single_subagent_row(
+    ui: Ui,
+    part_key: &str,
+    part: &ChatContentPart,
+    expanded_keys: Signal<BTreeSet<String>>,
+) -> AnyElement {
+    let ChatContentPart::Subagent {
+        id,
+        role,
+        model,
+        status,
+        task,
+        latest_activity,
+        steps,
+        summary,
+        error,
+        started_at,
+        finished_at,
+        target_thread_id,
+    } = part
+    else {
+        return view().into_element();
+    };
+
+    let row_key = if id.is_empty() {
+        part_key.to_owned()
+    } else {
+        format!("{part_key}:{id}")
+    };
+    let toggle_row_key = row_key.clone();
+    let row_key_check = row_key.clone();
+    let expanded = computed(move || expanded_keys.with(|s| s.contains(&row_key_check)));
+
+    let steps_key = format!("{row_key}:steps");
+    let toggle_steps_key = steps_key.clone();
+    let steps_key_check = steps_key.clone();
+    let steps_expanded = computed(move || expanded_keys.with(|s| s.contains(&steps_key_check)));
+
+    let visual_state = classify_subagent_status(status);
+    let accent = subagent_accent_color(visual_state);
+    let role_text = if role.trim().is_empty() {
+        "Subagent".to_owned()
+    } else {
+        role.trim().to_owned()
+    };
+    let model_text = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let elapsed_el: Option<AnyElement> = match (*started_at, *finished_at) {
+        (Some(start), Some(end)) if start > 0 => Some(
+            muted(state::format_elapsed_streaming(start, end))
+                .text_size(px(11.))
+                .tabular_nums()
+                .flex_shrink_0()
+                .into_element(),
+        ),
+        (Some(start), None) if start > 0 && visual_state == SubagentVisualState::Running => {
+            let elapsed_sig = signal(state::format_elapsed_streaming(start, ui.now_ms()));
+            let timer = set_interval(Duration::from_millis(500), move || {
+                let _ = elapsed_sig.try_set(state::format_elapsed_streaming(start, ui.now_ms()));
+            });
+            cleanup(move || drop(timer));
+            Some(
+                text(move || elapsed_sig.get())
+                    .text_size(px(11.))
+                    .text_color(MUTED)
+                    .tabular_nums()
+                    .flex_shrink_0()
+                    .into_element(),
+            )
+        }
+        (Some(start), None) if start > 0 => Some(
+            muted(state::format_elapsed_streaming(start, ui.now_ms()))
+                .text_size(px(11.))
+                .tabular_nums()
+                .flex_shrink_0()
+                .into_element(),
+        ),
+        _ => None,
+    };
+
+    let (preview_text, preview_is_error) = if visual_state == SubagentVisualState::Failed {
+        if let Some(err) = error.as_deref().filter(|s| !s.trim().is_empty()) {
+            (Some(truncate_inline(err, 96)), true)
+        } else if let Some(act) = latest_activity.as_deref().filter(|s| !s.trim().is_empty()) {
+            (Some(truncate_inline(act, 96)), false)
+        } else {
+            (None, false)
+        }
+    } else if visual_state == SubagentVisualState::Done {
+        if let Some(sum) = summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            (Some(truncate_inline(sum, 96)), false)
+        } else if let Some(act) = latest_activity.as_deref().filter(|s| !s.trim().is_empty()) {
+            (Some(truncate_inline(act, 96)), false)
+        } else if !task.trim().is_empty() {
+            (Some(truncate_inline(task, 96)), false)
+        } else {
+            (None, false)
+        }
+    } else if let Some(act) = latest_activity.as_deref().filter(|s| !s.trim().is_empty()) {
+        (Some(truncate_inline(act, 96)), false)
+    } else if !task.trim().is_empty() {
+        (Some(truncate_inline(task, 96)), false)
+    } else {
+        (None, false)
+    };
+
+    let mut header_press = press_target()
+        .flex_1()
+        .min_w(px(0.))
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .py_0p5()
+        .px_1()
+        .rounded(px(4.))
+        .hover(|s| s.bg(INSET))
+        .on_press(move || toggle_key_in_set(expanded_keys, toggle_row_key.clone()))
+        .child(subagent_status_indicator(visual_state))
+        .child(
+            label(role_text)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT)
+                .flex_shrink_0(),
+        );
+
+    if let Some(m) = model_text {
+        header_press = header_press.child(
+            view()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(INSET)
+                .flex_shrink_0()
+                .child(muted(m).text_size(px(10.5))),
+        );
+    }
+
+    if let Some(elapsed) = elapsed_el {
+        header_press = header_press.child(elapsed);
+    }
+
+    if let Some(preview) = preview_text {
+        let preview_label = label(preview)
+            .text_size(px(11.5))
+            .text_color(if preview_is_error { ATTENTION } else { MUTED })
+            .truncate()
+            .min_w(px(0.))
+            .flex_1();
+        header_press = header_press.child(preview_label);
+    } else {
+        header_press = header_press.child(view().flex_1().min_w(px(0.)));
+    }
+
+    header_press = header_press.child(
+        muted(move || if expanded.get() { "▾" } else { "▸" })
+            .text_size(px(11.))
+            .flex_shrink_0(),
+    );
+
+    let mut header_row = view()
+        .w_full()
+        .min_w(px(0.))
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(header_press);
+
+    if let Some(tid) = target_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let open_tid = tid.to_owned();
+        header_row = header_row.child(compact_action("Open →", Variant::Quiet, move |_| {
+            state::open_thread(ui, open_tid.clone());
+        }));
+    }
+
+    let task_owned = task.trim().to_owned();
+    let steps_owned = steps.clone();
+    let summary_owned = summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let error_owned = error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .pl_2p5()
+        .py_0p5()
+        .border_l(px(2.))
+        .border_color(accent)
+        .gap_0p5()
+        .child(header_row)
+        .child(when(
+            move || expanded.get(),
+            move || {
+                let mut detail = view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .pl_1()
+                    .pt_1()
+                    .pb_0p5()
+                    .gap_1p5();
+                if !task_owned.is_empty() {
+                    detail =
+                        detail.child(muted(task_owned.clone()).text_size(px(12.)).select_text());
+                }
+                if !steps_owned.is_empty() {
+                    let count = steps_owned.len();
+                    let steps_label = if count == 1 {
+                        "Ran 1 tool".to_owned()
+                    } else {
+                        format!("Ran {count} tools")
+                    };
+                    let toggle_steps = toggle_steps_key.clone();
+                    let steps_list_data = steps_owned.clone();
+                    detail = detail
+                        .child(
+                            press_target()
+                                .self_start()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .py_0p5()
+                                .px_1()
+                                .rounded(px(4.))
+                                .hover(|s| s.bg(INSET))
+                                .on_press(move || {
+                                    toggle_key_in_set(expanded_keys, toggle_steps.clone())
+                                })
+                                .child(
+                                    muted(steps_label)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(
+                                    muted(move || if steps_expanded.get() { "▾" } else { "▸" })
+                                        .text_size(px(10.5)),
+                                ),
+                        )
+                        .child(when(
+                            move || steps_expanded.get(),
+                            move || {
+                                let mut col = view().w_full().min_w(px(0.)).pl_2().gap_1();
+                                for step in &steps_list_data {
+                                    let (glyph, color) =
+                                        match step.status.trim().to_ascii_lowercase().as_str() {
+                                            "completed" | "done" | "ok" => ("✓", SUCCESS),
+                                            "failed" | "error" => ("!", ATTENTION),
+                                            "running" | "in_progress" | "pending" | "" => {
+                                                ("●", ACCENT)
+                                            }
+                                            _ => ("○", MUTED),
+                                        };
+                                    let mut step_row = view()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            text(glyph)
+                                                .text_size(px(11.))
+                                                .text_color(color)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            label(step.name.clone())
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .flex_shrink_0(),
+                                        );
+                                    if let Some(step_detail) = step
+                                        .detail
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        step_row = step_row.child(
+                                            muted(truncate_inline(step_detail, 96))
+                                                .text_size(px(11.5))
+                                                .truncate()
+                                                .min_w(px(0.))
+                                                .flex_1(),
+                                        );
+                                    }
+                                    col = col.child(step_row);
+                                }
+                                col
+                            },
+                        ));
+                }
+                if let Some(sum) = summary_owned.as_deref() {
+                    detail = detail.child(canban_ui_kit::markdown::rich_reader(sum, move || {
+                        ui.notify("Copied");
+                    }));
+                }
+                if let Some(err) = error_owned.as_deref() {
+                    detail = detail.child(
+                        label(err.to_owned())
+                            .text_size(px(12.))
+                            .text_color(ATTENTION)
+                            .select_text(),
+                    );
+                }
+                detail
+            },
+        ))
+        .into_element()
+}
+
 pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &str) -> View {
     let uri = format!("data:{mime_type};base64,{data_base64}");
     let caption = if name.trim().is_empty() {
@@ -1996,15 +2526,8 @@ fn render_part(
             col.into_element()
         }
         ChatContentPart::ToolCall { .. } => render_single_tool_row(ui, part_key, part),
-        ChatContentPart::Subagent {
-            role, status, task, ..
-        } => {
-            let summary = if task.is_empty() {
-                format!("{role} ({status})")
-            } else {
-                format!("{role} ({status}): {task}")
-            };
-            muted(summary).text_size(px(12.)).into_element()
+        ChatContentPart::Subagent { .. } => {
+            render_single_subagent_row(ui, part_key, part, ui.chats.expanded_tools)
         }
         ChatContentPart::DiffSummary {
             summary,

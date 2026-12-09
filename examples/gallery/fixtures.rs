@@ -6049,7 +6049,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
         AcpSessionState, ActionCard, ActionCardOption, Bot, BotScope, CHIEF_BOT_ID,
         CHIEF_THREAD_ID, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
         ChatThreadSummary, DiffFileStat, EmbedField, PendingAction, PendingActionStatus,
-        PermissionPolicy, PlanStep, ResourceRef, RichEmbed, SourceTrust, ThreadOwner,
+        PermissionPolicy, PlanStep, ResourceRef, RichEmbed, SourceTrust, SubagentStep, ThreadOwner,
         bot_thread_id, resource_thread_id,
     };
 
@@ -6172,6 +6172,63 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
                     status: "completed".into(),
                     output: Some(json!({ "count": 2 })),
                     error: None,
+                },
+                ChatContentPart::Subagent {
+                    id: "sub-review-audit".into(),
+                    role: "Reviewer".into(),
+                    model: Some("gpt-5.3-codex".into()),
+                    status: "running".into(),
+                    task: "Audit open review PRs for deterministic clock compliance and missing DST coverage.".into(),
+                    latest_activity: Some("Scanning crates/app-server/src/acp_runtime.rs".into()),
+                    steps: vec![
+                        SubagentStep {
+                            id: "step-rev-1".into(),
+                            name: "git_diff_stat".into(),
+                            status: "completed".into(),
+                            detail: Some("4 files changed (+182 / -29)".into()),
+                        },
+                        SubagentStep {
+                            id: "step-rev-2".into(),
+                            name: "grep_clock_calls".into(),
+                            status: "running".into(),
+                            detail: Some("crates/app-server/src/acp_runtime.rs".into()),
+                        },
+                    ],
+                    summary: None,
+                    error: None,
+                    started_at: Some(now_ms.saturating_sub(14_200)),
+                    finished_at: None,
+                    target_thread_id: Some(qa_thread_id.clone()),
+                },
+                ChatContentPart::Subagent {
+                    id: "sub-release-notes".into(),
+                    role: "Release Writer".into(),
+                    model: Some("claude-sonnet-4".into()),
+                    status: "completed".into(),
+                    task: "Summarize merged highlights for v0.12 release notes from recent commits.".into(),
+                    latest_activity: Some("Compiled 3 release highlights".into()),
+                    steps: vec![
+                        SubagentStep {
+                            id: "step-rel-1".into(),
+                            name: "git_log".into(),
+                            status: "completed".into(),
+                            detail: Some("12 commits since v0.11.4".into()),
+                        },
+                        SubagentStep {
+                            id: "step-rel-2".into(),
+                            name: "canban_list_cards".into(),
+                            status: "completed".into(),
+                            detail: Some("2 review cards matched".into()),
+                        },
+                    ],
+                    summary: Some(
+                        "Drafted v0.12 highlights covering **Option C Chats**, parallel **Subagents**, and mobile queue/steer controls."
+                            .into(),
+                    ),
+                    error: None,
+                    started_at: Some(now_ms.saturating_sub(32_000)),
+                    finished_at: Some(now_ms.saturating_sub(23_400)),
+                    target_thread_id: Some(project_thread_id.clone()),
                 },
                 ChatContentPart::DiffSummary {
                     summary: "feat/option-c-chats".into(),

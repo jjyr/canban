@@ -366,7 +366,15 @@ pub fn thread_is_streaming(snapshot: &Snapshot, thread_id: &str, messages: &[Cha
     summary_active || session_active || msg_streaming
 }
 
-/// Derive the live streaming phase (`Thinking…`, `Running <tool>…`, `Writing…`) and start timestamp.
+/// Whether a `ChatContentPart::Subagent` status string represents a terminal or inactive state.
+pub fn is_subagent_terminal(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "done" | "ok" | "failed" | "error" | "cancelled" | "canceled" | "delegated"
+    )
+}
+
+/// Derive the live streaming phase (`Thinking…`, `Running <tool>…`, `Running <role>…`, `Writing…`) and start timestamp.
 pub fn streaming_phase_and_start(
     snapshot: &Snapshot,
     thread_id: &str,
@@ -380,7 +388,28 @@ pub fn streaming_phase_and_start(
         .rev()
         .find(|m| m.status == ChatMessageStatus::Streaming);
     let phase = if let Some(msg) = streaming_msg {
+        let active_subagent = msg.parts.iter().rev().find_map(|part| match part {
+            ChatContentPart::Subagent { role, status, .. } if !is_subagent_terminal(status) => {
+                let name = role.trim();
+                Some(if name.is_empty() {
+                    "Running subagent…".to_owned()
+                } else {
+                    format!("Running {name}…")
+                })
+            }
+            _ => None,
+        });
         match msg.parts.last() {
+            Some(ChatContentPart::Subagent { role, status, .. })
+                if !is_subagent_terminal(status) =>
+            {
+                let name = role.trim();
+                if name.is_empty() {
+                    "Running subagent…".to_owned()
+                } else {
+                    format!("Running {name}…")
+                }
+            }
             Some(ChatContentPart::ToolCall { name, status, .. })
                 if !matches!(
                     status.as_str(),
@@ -394,9 +423,11 @@ pub fn streaming_phase_and_start(
                     format!("Running {tool}…")
                 }
             }
-            Some(ChatContentPart::Thinking { .. }) => "Thinking…".to_owned(),
+            Some(ChatContentPart::Thinking { .. }) => {
+                active_subagent.unwrap_or_else(|| "Thinking…".to_owned())
+            }
             Some(ChatContentPart::Text { text }) if !text.is_empty() => "Writing…".to_owned(),
-            _ => "Thinking…".to_owned(),
+            _ => active_subagent.unwrap_or_else(|| "Thinking…".to_owned()),
         }
     } else {
         "Thinking…".to_owned()
