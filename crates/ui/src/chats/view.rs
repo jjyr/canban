@@ -1781,7 +1781,7 @@ fn render_message(
         let bubble = view()
             .max_w(Percentage(0.78))
             .min_w(px(0.))
-            .bg(INSET)
+            .bg(SELECTED)
             .rounded(px(12.))
             .px_3p5()
             .py_2p5()
