@@ -504,12 +504,17 @@ pub(crate) fn apply_session_update_to_parts_at(
                         Some(d) if !d.is_empty() => d.to_owned(),
                         _ => name.clone(),
                     };
+                    const MAX_SUBAGENT_STEPS: usize = 128;
                     steps.push(SubagentStep {
                         id: call_id,
                         name,
                         status,
                         detail,
                     });
+                    if steps.len() > MAX_SUBAGENT_STEPS {
+                        let excess = steps.len() - MAX_SUBAGENT_STEPS;
+                        steps.drain(0..excess);
+                    }
                     *latest_activity = Some(active_label);
                 }
                 return true;

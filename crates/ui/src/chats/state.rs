@@ -370,7 +370,15 @@ pub fn thread_is_streaming(snapshot: &Snapshot, thread_id: &str, messages: &[Cha
 pub fn is_subagent_terminal(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "completed" | "done" | "ok" | "failed" | "error" | "cancelled" | "canceled" | "delegated"
+        "completed"
+            | "done"
+            | "ok"
+            | "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "interrupted"
+            | "delegated"
     )
 }
 

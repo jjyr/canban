@@ -2850,39 +2850,39 @@ fn render_mobile_message(
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     row = row.child(render_image_preview(&embed.title, mime, data_b64));
-                    continue;
+                } else {
+                    let mut block = view()
+                        .w_full()
+                        .pl_2p5()
+                        .py_1()
+                        .border_l(px(2.))
+                        .border_color(BORDER)
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text(embed.title.clone())
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT),
+                                )
+                                .children(
+                                    embed
+                                        .status
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| status_pill(s.to_owned(), Tone::Neutral)),
+                                ),
+                        );
+                    if let Some(sub) = embed.subtitle.as_deref().filter(|s| !s.is_empty()) {
+                        block = block.child(mobile_footnote(sub.to_owned()));
+                    }
+                    row = row.child(block);
                 }
-                let mut block = view()
-                    .w_full()
-                    .pl_2p5()
-                    .py_1()
-                    .border_l(px(2.))
-                    .border_color(BORDER)
-                    .gap_1()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                text(embed.title.clone())
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(TEXT),
-                            )
-                            .children(
-                                embed
-                                    .status
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| status_pill(s.to_owned(), Tone::Neutral)),
-                            ),
-                    );
-                if let Some(sub) = embed.subtitle.as_deref().filter(|s| !s.is_empty()) {
-                    block = block.child(mobile_footnote(sub.to_owned()));
-                }
-                row = row.child(block);
             }
             ChatContentPart::ActionCard(card) => {
                 let live = action_map.get(&card.action_id);
@@ -2988,7 +2988,7 @@ fn classify_mobile_subagent(status: &str) -> MobileSubagentState {
         "completed" | "done" | "ok" => MobileSubagentState::Done,
         "failed" | "error" => MobileSubagentState::Failed,
         "delegated" => MobileSubagentState::Delegated,
-        "cancelled" | "canceled" => MobileSubagentState::Cancelled,
+        "cancelled" | "canceled" | "interrupted" => MobileSubagentState::Cancelled,
         _ => MobileSubagentState::Running,
     }
 }

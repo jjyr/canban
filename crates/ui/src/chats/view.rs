@@ -1913,7 +1913,7 @@ fn classify_subagent_status(status: &str) -> SubagentVisualState {
         "completed" | "done" | "ok" => SubagentVisualState::Done,
         "failed" | "error" => SubagentVisualState::Failed,
         "delegated" => SubagentVisualState::Delegated,
-        "cancelled" | "canceled" => SubagentVisualState::Cancelled,
+        "cancelled" | "canceled" | "interrupted" => SubagentVisualState::Cancelled,
         _ => SubagentVisualState::Running,
     }
 }
