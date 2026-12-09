@@ -29,9 +29,9 @@ use crate::{
         AcpMcpServerConfig, AcpPermissionOption, AcpPermissionRequest, AcpPermissionRequestParams,
         AcpPermissionResponse, AcpSessionCancelParams, AcpSessionLoadParams, AcpSessionLoadResult,
         AcpSessionNewParams, AcpSessionNewResult, AcpSessionPromptParams, AcpSessionPromptResult,
-        AcpSessionUpdateParams, PermissionResponder, encode_codex_approval_result,
-        encode_jsonrpc_error_response, encode_jsonrpc_notification, encode_jsonrpc_request,
-        encode_jsonrpc_response,
+        AcpSessionSetModeParams, AcpSessionSetModelParams, AcpSessionUpdateParams,
+        PermissionResponder, encode_codex_approval_result, encode_jsonrpc_error_response,
+        encode_jsonrpc_notification, encode_jsonrpc_request, encode_jsonrpc_response,
     },
     transport::{BoxFuture, StructuredSession},
 };
@@ -61,6 +61,8 @@ where
     outbound_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    selected_model: Mutex<Option<String>>,
+    selected_mode: Mutex<Option<String>>,
     event_rx: Mutex<mpsc::Receiver<AcpEvent>>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
@@ -127,6 +129,8 @@ where
             outbound_tx,
             pending,
             active_turn,
+            selected_model: Mutex::new(None),
+            selected_mode: Mutex::new(None),
             event_rx: Mutex::new(event_rx),
             reader_task,
             writer_task,
@@ -249,15 +253,16 @@ where
             });
         }
 
-        let start_res = self
-            .request(
-                "turn/start",
-                json!({
-                    "threadId": thread_id,
-                    "input": input,
-                }),
-            )
-            .await;
+        let mut turn_req = Map::new();
+        turn_req.insert("threadId".to_owned(), Value::String(thread_id.clone()));
+        turn_req.insert("input".to_owned(), Value::Array(input));
+        if let Some(model) = self.selected_model.lock().await.clone() {
+            turn_req.insert("model".to_owned(), Value::String(model));
+        }
+        if let Some(mode) = self.selected_mode.lock().await.clone() {
+            turn_req.insert("approvalPolicy".to_owned(), Value::String(mode));
+        }
+        let start_res = self.request("turn/start", Value::Object(turn_req)).await;
 
         let start_val = match start_res {
             Ok(val) => val,
@@ -329,6 +334,20 @@ where
         Ok(())
     }
 
+    pub async fn session_set_model(&self, params: AcpSessionSetModelParams) -> Result<()> {
+        let trimmed = params.model_id.trim();
+        let mut guard = self.selected_model.lock().await;
+        *guard = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        Ok(())
+    }
+
+    pub async fn session_set_mode(&self, params: AcpSessionSetModeParams) -> Result<()> {
+        let trimmed = params.mode_id.trim();
+        let mut guard = self.selected_mode.lock().await;
+        *guard = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        Ok(())
+    }
+
     pub async fn respond_permission(
         &self,
         request_id: AcpJsonRpcId,
@@ -388,6 +407,14 @@ where
 
     fn session_cancel(&self, params: AcpSessionCancelParams) -> BoxFuture<'_, Result<()>> {
         Box::pin(CodexAppServerSession::session_cancel(self, params))
+    }
+
+    fn session_set_model(&self, params: AcpSessionSetModelParams) -> BoxFuture<'_, Result<()>> {
+        Box::pin(CodexAppServerSession::session_set_model(self, params))
+    }
+
+    fn session_set_mode(&self, params: AcpSessionSetModeParams) -> BoxFuture<'_, Result<()>> {
+        Box::pin(CodexAppServerSession::session_set_mode(self, params))
     }
 
     fn respond_permission(

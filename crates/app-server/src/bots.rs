@@ -2,96 +2,133 @@
 
 use super::*;
 use canban_bots::{
-    Bot, BotBriefingSchedule, BotMemory, BotScope, CHIEF_BOT_ID, CHIEF_BOT_SLUG, CHIEF_THREAD_ID,
-    ChatThread, ChiefExportBundle, DEFAULT_PROJECT_TOOLSETS, PermissionPolicy, ThreadOwner,
-    allocate_project_bot_slug, bot_thread_id, is_valid_bot_slug, sanitize_bot_slug,
+    Bot, BotMemory, BotScope, ChatThread, ChiefExportBundle, DEFAULT_ACP_AGENT,
+    DEFAULT_PROJECT_TOOLSETS, MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID, PermissionPolicy,
+    PermissionPreset, ThreadOwner, allocate_project_bot_slug, bot_thread_id, is_reserved_bot_slug,
+    is_valid_bot_slug, sanitize_bot_slug,
 };
 
-/// Standard built-in engineering role IDs synced into first-class `Specialist` Bots.
-const STANDARD_ROLE_BOT_IDS: &[&str] = &["developer", "reviewer", "planner", "merger"];
-
-fn role_bot_display_name(profile: &Profile) -> String {
-    if let Some(name) = profile
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return name.to_owned();
-    }
-    let mut chars = profile.id.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-        None => "Specialist".to_owned(),
+/// Canonicalizes legacy `"chief"` bot ID / slug references to `"main"`.
+pub(crate) fn canonical_bot_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("chief") {
+        MAIN_BOT_ID
+    } else {
+        trimmed
     }
 }
 
-/// Idempotently seeds first-class `Specialist` Bots for enabled identity profiles
-/// (including standard engineering roles `developer`, `reviewer`, `planner`, `merger`)
-/// when not already present in the `bots` table, preserving any existing user customizations.
-pub(crate) fn sync_role_bots_in_tx(db: Db<'_>, config: &Config, now_ms: u64) -> Result<usize> {
-    let mut used_slugs = db.list_bot_slugs()?;
-    let mut created = 0usize;
-    for profile in &config.profiles {
-        if !profile.enabled {
-            continue;
+/// Canonicalizes legacy `"thread:bot:chief"` thread ID references to `"thread:bot:main"`.
+pub(crate) fn canonical_thread_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed == "thread:bot:chief" {
+        MAIN_THREAD_ID
+    } else {
+        trimmed
+    }
+}
+
+/// Resolves the default ACP agent identifier (`"agy"` | `"codex"` | `"pi"`) from config and
+/// detected local ACP runtimes via the injected `CommandRunner`.
+pub(crate) fn resolve_default_acp_agent(
+    config: &Config,
+    exec_runner: &dyn canban_exec::CommandRunner,
+) -> String {
+    let empty_env = std::collections::BTreeMap::new();
+    let configured = canban_profiles::AcpBackendKind::parse(&config.default_agent).or_else(|| {
+        config
+            .profiles
+            .iter()
+            .find(|p| p.id == config.default_agent)
+            .and_then(canban_profiles::acp_backend_for_profile)
+    });
+    if let Some(kind) = configured {
+        let bin = canban_profiles::acp_binary_for_backend(kind);
+        if canban_profiles::find_local_executable_with_runner(bin, &empty_env, exec_runner)
+            .is_some()
+        {
+            return kind.as_str().to_owned();
         }
-        let is_standard_role = STANDARD_ROLE_BOT_IDS.contains(&profile.id.as_str());
-        if !profile.identity && !is_standard_role {
-            continue;
+    }
+    for kind in [
+        canban_profiles::AcpBackendKind::Agy,
+        canban_profiles::AcpBackendKind::Codex,
+        canban_profiles::AcpBackendKind::Pi,
+    ] {
+        let bin = canban_profiles::acp_binary_for_backend(kind);
+        if canban_profiles::find_local_executable_with_runner(bin, &empty_env, exec_runner)
+            .is_some()
+        {
+            return kind.as_str().to_owned();
         }
-        let slug = sanitize_bot_slug(&profile.id);
-        if slug.is_empty() || slug == CHIEF_BOT_SLUG || !is_valid_bot_slug(&slug) {
-            continue;
+    }
+    configured
+        .map(|k| k.as_str().to_owned())
+        .unwrap_or_else(|| DEFAULT_ACP_AGENT.to_owned())
+}
+
+fn normalize_acp_agent_from_input(raw: &str, config: &Config) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(kind) = canban_profiles::AcpBackendKind::parse(trimmed) {
+        return Some(kind.as_str().to_owned());
+    }
+    if let Some(profile) = config.profiles.iter().find(|p| p.id == trimmed)
+        && let Some(kind) = canban_profiles::acp_backend_for_profile(profile)
+    {
+        return Some(kind.as_str().to_owned());
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Idempotently ensures the built-in global `Main` bot, its memory row, and its pinned primary
+/// chat thread exist at startup using the first detected/default ACP runtime.
+pub(crate) fn ensure_main_bot_in_tx(
+    db: Db<'_>,
+    config: &Config,
+    exec_runner: &dyn canban_exec::CommandRunner,
+    now_ms: u64,
+) -> Result<()> {
+    let default_agent = resolve_default_acp_agent(config, exec_runner);
+    let main_bot = match db.get_bot(MAIN_BOT_ID)? {
+        Some(existing) => existing,
+        None => {
+            let bot = Bot::default_main(now_ms, &default_agent);
+            db.save_bot(&bot)?;
+            bot
         }
-        if db.get_bot(&profile.id)?.is_some() || used_slugs.contains(&slug) {
-            continue;
-        }
-        let bot = Bot {
-            id: profile.id.clone(),
-            slug: slug.clone(),
-            name: role_bot_display_name(profile),
-            scope: BotScope::Specialist,
-            scope_id: None,
-            profile_id: profile.id.clone(),
-            role_instruction: profile.role_instruction.clone(),
-            enabled_toolsets: DEFAULT_PROJECT_TOOLSETS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-            permission_policy: PermissionPolicy::default(),
-            briefing_schedule: None,
-            external_bindings: Default::default(),
-            enabled: true,
-            created_at: now_ms,
-            updated_at: now_ms,
-        };
-        db.save_bot(&bot)?;
+    };
+    if db.get_bot_memory(MAIN_BOT_ID)?.is_none() {
         db.save_bot_memory(&BotMemory {
-            bot_id: bot.id.clone(),
+            bot_id: MAIN_BOT_ID.to_owned(),
             content: String::new(),
             revision: 1,
             updated_at: now_ms,
         })?;
+    }
+    let owner = ThreadOwner::Bot {
+        bot_id: MAIN_BOT_ID.to_owned(),
+    };
+    if db.get_chat_thread_by_owner(&owner)?.is_none()
+        && db.get_chat_thread(MAIN_THREAD_ID)?.is_none()
+    {
         let thread = ChatThread {
-            id: bot_thread_id(&bot.id),
-            owner: ThreadOwner::Bot {
-                bot_id: bot.id.clone(),
-            },
+            id: MAIN_THREAD_ID.to_owned(),
+            owner,
             scope_id: None,
-            bot_id: Some(bot.id.clone()),
-            title: bot.name.clone(),
-            pinned: false,
+            bot_id: Some(MAIN_BOT_ID.to_owned()),
+            title: main_bot.name,
+            pinned: true,
             last_message_at: now_ms,
             last_sequence: 0,
             archived: false,
             created_at: now_ms,
         };
         db.save_chat_thread(&thread)?;
-        used_slugs.insert(slug);
-        created += 1;
     }
-    Ok(created)
+    Ok(())
 }
 
 /// Deterministically provisions a deduplicated Project Bot, its initial `BotMemory`,
@@ -101,13 +138,21 @@ pub(crate) fn sync_role_bots_in_tx(db: Db<'_>, config: &Config, now_ms: u64) -> 
 pub(crate) fn provision_project_bot_in_tx(
     db: Db<'_>,
     project: &Project,
+    acp_agent: &str,
     now_ms: u64,
     id_gen: &dyn canban_types::IdGen,
 ) -> Result<Bot> {
     let mut used_slugs = db.list_bot_slugs()?;
     let slug = allocate_project_bot_slug(&project.name, &project.id, &mut used_slugs);
     let bot_id = format!("bot-{}", id_gen.next_id());
-    let bot = Bot::default_project_bot(&bot_id, &slug, &project.id, &project.name, now_ms);
+    let bot = Bot::default_project_bot(
+        &bot_id,
+        &slug,
+        &project.id,
+        &project.name,
+        acp_agent,
+        now_ms,
+    );
     db.save_bot(&bot)?;
     db.save_bot_memory(&BotMemory {
         bot_id: bot.id.clone(),
@@ -134,6 +179,11 @@ pub(crate) fn provision_project_bot_in_tx(
 }
 
 impl AppServer {
+    pub(crate) fn default_acp_agent(&self) -> String {
+        let cfg = self.config();
+        resolve_default_acp_agent(&cfg, self.exec_runner.as_ref())
+    }
+
     pub(super) fn persist_primary_host_id(&self, next_primary: Option<String>) -> Result<()> {
         let mut active = self.config.write().unwrap();
         let path = self.home.join("config/agents.json");
@@ -196,11 +246,13 @@ impl AppServer {
             .or_else(|| p.get("id"))
             .and_then(Value::as_str)
         {
-            db.get_bot(id)?
-                .or(db.get_bot_by_slug(id)?)
+            let cid = canonical_bot_id(id);
+            db.get_bot(cid)?
+                .or(db.get_bot_by_slug(cid)?)
                 .with_context(|| format!("Bot not found: {id}"))?
         } else if let Some(slug) = p.get("slug").and_then(Value::as_str) {
-            db.get_bot_by_slug(slug)?
+            let cslug = canonical_bot_id(slug);
+            db.get_bot_by_slug(cslug)?
                 .with_context(|| format!("Bot not found: {slug}"))?
         } else {
             bail!("bot_id or slug is required");
@@ -226,7 +278,7 @@ impl AppServer {
             .unwrap_or(BotScope::Specialist);
         ensure!(
             scope != BotScope::Global,
-            "Cannot create additional global Chief bots"
+            "Cannot create additional global Main bots"
         );
         let scope_id = p
             .get("scope_id")
@@ -234,13 +286,37 @@ impl AppServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let cfg = self.config();
+        let default_agent = resolve_default_acp_agent(&cfg, self.exec_runner.as_ref());
+        let acp_agent = p
+            .get("acp_agent")
+            .and_then(Value::as_str)
+            .and_then(|s| normalize_acp_agent_from_input(s, &cfg))
+            .or_else(|| {
+                p.get("profile_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| normalize_acp_agent_from_input(s, &cfg))
+            })
+            .unwrap_or(default_agent);
         let profile_id = p
             .get("profile_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| self.config().default_agent);
+            .unwrap_or_else(|| acp_agent.clone());
+        let model = p
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mode = p
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let role_instruction = p
             .get("role_instruction")
             .and_then(Value::as_str)
@@ -253,14 +329,18 @@ impl AppServer {
                 .map(|s| (*s).to_owned())
                 .collect(),
         };
-        let permission_policy: PermissionPolicy = match p.get("permission_policy") {
-            Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
-            _ => PermissionPolicy::default(),
-        };
-        let briefing_schedule: Option<BotBriefingSchedule> = match p.get("briefing_schedule") {
-            Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone())?),
-            _ => None,
-        };
+        let permission_policy: PermissionPolicy =
+            if let Some(raw_mode) = p.get("permission_mode").and_then(Value::as_str) {
+                let preset = PermissionPreset::parse(raw_mode).with_context(|| {
+                    format!("Invalid permission_mode '{raw_mode}'; expected 'strict' or 'auto'")
+                })?;
+                PermissionPolicy::from_preset(preset)
+            } else {
+                match p.get("permission_policy") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
+                    _ => PermissionPolicy::strict(),
+                }
+            };
         let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let initial_memory = p
             .get("memory")
@@ -283,13 +363,13 @@ impl AppServer {
                     is_valid_bot_slug(s),
                     "Invalid bot slug '{s}': must be 1..=64 chars of [a-z0-9-]"
                 );
-                ensure!(s != CHIEF_BOT_SLUG, "Slug 'chief' is reserved");
+                ensure!(!is_reserved_bot_slug(s), "Slug '{s}' is reserved");
                 ensure!(!used_slugs.contains(s), "Bot slug '{s}' is already in use");
                 s.clone()
             } else {
                 let candidate = sanitize_bot_slug(&name);
                 if !candidate.is_empty()
-                    && candidate != CHIEF_BOT_SLUG
+                    && !is_reserved_bot_slug(&candidate)
                     && !used_slugs.contains(&candidate)
                 {
                     candidate
@@ -305,10 +385,12 @@ impl AppServer {
                 scope,
                 scope_id: scope_id.clone(),
                 profile_id: profile_id.clone(),
+                acp_agent: acp_agent.clone(),
+                model: model.clone(),
+                mode: mode.clone(),
                 role_instruction: role_instruction.clone(),
                 enabled_toolsets: enabled_toolsets.clone(),
                 permission_policy: permission_policy.clone(),
-                briefing_schedule: briefing_schedule.clone(),
                 external_bindings: Default::default(),
                 enabled,
                 created_at: now_ms,
@@ -348,17 +430,25 @@ impl AppServer {
     }
 
     pub(super) fn bot_update_rpc(&self, p: Value) -> Result<Value> {
-        let bot_id = p
+        let raw_bot_id = p
             .get("bot_id")
             .or_else(|| p.get("id"))
             .and_then(Value::as_str)
-            .context("bot_id is required")?
-            .to_owned();
+            .context("bot_id is required")?;
+        let bot_id = canonical_bot_id(raw_bot_id).to_owned();
+        let cfg = self.config();
         let now_ms = self.now_ms();
+        let mut invalidate_sessions = false;
         let result = self.mutate("bot.update", &p, |db| {
             let mut bot = db
                 .get_bot(&bot_id)?
-                .with_context(|| format!("Bot not found: {bot_id}"))?;
+                .with_context(|| format!("Bot not found: {raw_bot_id}"))?;
+            let orig_acp_agent = bot.acp_agent.clone();
+            let orig_role_instruction = bot.role_instruction.clone();
+            let orig_enabled_toolsets = bot.enabled_toolsets.clone();
+            let orig_permission_policy = bot.permission_policy.clone();
+            let orig_enabled = bot.enabled;
+
             if let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim) {
                 ensure!(!name.is_empty(), "Bot name cannot be empty");
                 bot.name = name.to_owned();
@@ -368,11 +458,11 @@ impl AppServer {
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
             {
-                if bot.is_chief() {
-                    ensure!(slug == CHIEF_BOT_SLUG, "Cannot rename Chief bot slug");
+                if bot.is_main() {
+                    ensure!(slug == MAIN_BOT_SLUG, "Cannot rename Main bot slug");
                 } else {
                     ensure!(is_valid_bot_slug(&slug), "Invalid bot slug '{slug}'");
-                    ensure!(slug != CHIEF_BOT_SLUG, "Slug 'chief' is reserved");
+                    ensure!(!is_reserved_bot_slug(&slug), "Slug '{slug}' is reserved");
                     if slug != bot.slug {
                         let used = db.list_bot_slugs()?;
                         ensure!(!used.contains(&slug), "Bot slug '{slug}' is already in use");
@@ -380,13 +470,39 @@ impl AppServer {
                     }
                 }
             }
-            if let Some(profile_id) = p
+            if let Some(acp_agent) = p
+                .get("acp_agent")
+                .and_then(Value::as_str)
+                .and_then(|s| normalize_acp_agent_from_input(s, &cfg))
+            {
+                bot.acp_agent = acp_agent.clone();
+                bot.profile_id = acp_agent;
+            } else if let Some(profile_id) = p
                 .get("profile_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 bot.profile_id = profile_id.to_owned();
+                if let Some(norm) = normalize_acp_agent_from_input(profile_id, &cfg) {
+                    bot.acp_agent = norm;
+                }
+            }
+            if let Some(model_val) = p.get("model") {
+                if model_val.is_null() {
+                    bot.model = None;
+                } else if let Some(s) = model_val.as_str() {
+                    let trimmed = s.trim();
+                    bot.model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+            }
+            if let Some(mode_val) = p.get("mode") {
+                if mode_val.is_null() {
+                    bot.mode = None;
+                } else if let Some(s) = mode_val.as_str() {
+                    let trimmed = s.trim();
+                    bot.mode = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
             }
             if let Some(role) = p.get("role_instruction").and_then(Value::as_str) {
                 bot.role_instruction = role.to_owned();
@@ -394,21 +510,25 @@ impl AppServer {
             if let Some(toolsets) = p.get("enabled_toolsets").filter(|v| !v.is_null()) {
                 bot.enabled_toolsets = serde_json::from_value(toolsets.clone())?;
             }
-            if let Some(policy) = p.get("permission_policy").filter(|v| !v.is_null()) {
+            if let Some(raw_mode) = p.get("permission_mode").and_then(Value::as_str) {
+                let preset = PermissionPreset::parse(raw_mode).with_context(|| {
+                    format!("Invalid permission_mode '{raw_mode}'; expected 'strict' or 'auto'")
+                })?;
+                bot.permission_policy = PermissionPolicy::from_preset(preset);
+            } else if let Some(policy) = p.get("permission_policy").filter(|v| !v.is_null()) {
                 bot.permission_policy = serde_json::from_value(policy.clone())?;
-            }
-            if let Some(briefing) = p.get("briefing_schedule") {
-                if briefing.is_null() {
-                    bot.briefing_schedule = None;
-                } else {
-                    bot.briefing_schedule = Some(serde_json::from_value(briefing.clone())?);
-                }
             }
             if let Some(enabled) = p.get("enabled").and_then(Value::as_bool) {
                 bot.enabled = enabled;
             }
             bot.updated_at = now_ms;
             db.save_bot(&bot)?;
+
+            invalidate_sessions = bot.acp_agent != orig_acp_agent
+                || bot.role_instruction != orig_role_instruction
+                || bot.enabled_toolsets != orig_enabled_toolsets
+                || bot.permission_policy != orig_permission_policy
+                || bot.enabled != orig_enabled;
 
             // Keep the bot's primary thread title aligned with its name.
             let primary_thread = match db.get_chat_thread_by_owner(&ThreadOwner::Bot {
@@ -425,18 +545,21 @@ impl AppServer {
             }
             Ok(json!({ "bot": bot }))
         })?;
+        if invalidate_sessions {
+            self.invalidate_bot_sessions(&bot_id);
+        }
         self.emit("chat", None);
         Ok(result)
     }
 
     pub(super) fn bot_delete_rpc(&self, p: Value) -> Result<Value> {
-        let bot_id = p
+        let raw_bot_id = p
             .get("bot_id")
             .or_else(|| p.get("id"))
             .and_then(Value::as_str)
-            .context("bot_id is required")?
-            .to_owned();
-        ensure!(bot_id != CHIEF_BOT_ID, "Cannot delete built-in Chief bot");
+            .context("bot_id is required")?;
+        let bot_id = canonical_bot_id(raw_bot_id).to_owned();
+        ensure!(bot_id != MAIN_BOT_ID, "Cannot delete built-in Main bot");
         let thread_id = bot_thread_id(&bot_id);
         let _ = self.cancel_acp_turn(&thread_id);
         let result = self.mutate("bot.delete", &p, |db| {
@@ -451,14 +574,15 @@ impl AppServer {
     }
 
     pub(super) fn bot_memory_get_rpc(&self, p: Value) -> Result<Value> {
-        let bot_id = p
+        let raw_bot_id = p
             .get("bot_id")
             .or_else(|| p.get("id"))
             .and_then(Value::as_str)
             .context("bot_id is required")?;
+        let bot_id = canonical_bot_id(raw_bot_id);
         let store = self.store.lock().unwrap();
         let db = store.db();
-        ensure!(db.get_bot(bot_id)?.is_some(), "Bot not found: {bot_id}");
+        ensure!(db.get_bot(bot_id)?.is_some(), "Bot not found: {raw_bot_id}");
         let memory = db.get_bot_memory(bot_id)?.unwrap_or(BotMemory {
             bot_id: bot_id.to_owned(),
             content: String::new(),
@@ -469,12 +593,12 @@ impl AppServer {
     }
 
     pub(super) fn bot_memory_update_rpc(&self, p: Value) -> Result<Value> {
-        let bot_id = p
+        let raw_bot_id = p
             .get("bot_id")
             .or_else(|| p.get("id"))
             .and_then(Value::as_str)
-            .context("bot_id is required")?
-            .to_owned();
+            .context("bot_id is required")?;
+        let bot_id = canonical_bot_id(raw_bot_id).to_owned();
         let content = p
             .get("content")
             .and_then(Value::as_str)
@@ -483,7 +607,10 @@ impl AppServer {
         let expected_revision = p.get("expected_revision").and_then(Value::as_u64);
         let now_ms = self.now_ms();
         let result = self.mutate("bot.memory.update", &p, |db| {
-            ensure!(db.get_bot(&bot_id)?.is_some(), "Bot not found: {bot_id}");
+            ensure!(
+                db.get_bot(&bot_id)?.is_some(),
+                "Bot not found: {raw_bot_id}"
+            );
             if let Some(expected) = expected_revision
                 && let Some(existing) = db.get_bot_memory(&bot_id)?
             {
@@ -496,13 +623,14 @@ impl AppServer {
             let updated = db.upsert_bot_memory(&bot_id, &content, now_ms)?;
             Ok(json!({ "memory": updated }))
         })?;
+        self.invalidate_bot_sessions(&bot_id);
         self.emit("chat", None);
         Ok(result)
     }
 
-    /// Exports `* Chief`'s portable state (`chief.export`), cancelling any live Chief ACP turn first.
+    /// Exports `Main`'s portable state (`chief.export`), cancelling any live Main ACP turn first.
     pub(super) fn chief_export_rpc(&self, _p: Value) -> Result<Value> {
-        let _ = self.cancel_acp_turn(CHIEF_THREAD_ID);
+        let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
         let now_ms = self.now_ms();
         let bundle = self
             .store
@@ -513,7 +641,7 @@ impl AppServer {
         Ok(json!({ "bundle": bundle }))
     }
 
-    /// Imports `* Chief`'s portable state (`chief.import`) and activates `* Chief` on this host
+    /// Imports `Main`'s portable state (`chief.import`) and activates `Main` on this host
     /// (`primary_host_id = None`). Supports `force: true` failover when `bundle` is null/omitted.
     pub(super) fn chief_import_rpc(&self, p: Value) -> Result<Value> {
         let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
@@ -522,7 +650,7 @@ impl AppServer {
             Some(_) => None,
             None => (!force).then(|| p.clone()),
         };
-        let _ = self.cancel_acp_turn(CHIEF_THREAD_ID);
+        let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
         let messages_count = if let Some(bundle_val) = raw_bundle {
             let bundle: ChiefExportBundle =
                 serde_json::from_value(bundle_val).context("Invalid ChiefExportBundle payload")?;
@@ -538,13 +666,14 @@ impl AppServer {
                 "ChiefExportBundle payload is required unless force=true"
             );
             let now_ms = self.now_ms();
+            let default_agent = self.default_acp_agent();
             self.store.lock().unwrap().write_topic("chat", |db| {
-                let mut chief = db
-                    .get_bot(CHIEF_BOT_ID)?
-                    .unwrap_or_else(|| Bot::default_chief(now_ms));
-                chief.enabled = true;
-                chief.updated_at = now_ms;
-                db.save_bot(&chief)?;
+                let mut main_bot = db
+                    .get_bot(MAIN_BOT_ID)?
+                    .unwrap_or_else(|| Bot::default_main(now_ms, &default_agent));
+                main_bot.enabled = true;
+                main_bot.updated_at = now_ms;
+                db.save_bot(&main_bot)?;
                 Ok(())
             })?;
             0
@@ -554,7 +683,7 @@ impl AppServer {
         Ok(json!({
             "imported": true,
             "primary_host_id": Value::Null,
-            "bot_id": CHIEF_BOT_ID,
+            "bot_id": MAIN_BOT_ID,
             "messages_count": messages_count,
             "force": force,
         }))
@@ -576,24 +705,25 @@ impl AppServer {
         let now_ms = self.now_ms();
 
         if is_local {
-            // Optional Chief bundle supplied during live migration from another host.
+            // Optional Main bundle supplied during live migration from another host.
             if let Some(bundle_val) = p.get("bundle").filter(|v| !v.is_null()) {
                 let bundle: ChiefExportBundle = serde_json::from_value(bundle_val.clone())
                     .context("Invalid ChiefExportBundle in host.set_primary")?;
-                let _ = self.cancel_acp_turn(CHIEF_THREAD_ID);
+                let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
                 self.store
                     .lock()
                     .unwrap()
                     .write_topic("chat", |db| db.import_chief_bundle(&bundle))?;
             } else {
-                // Ensure local Chief bot exists and is enabled.
+                // Ensure local Main bot exists and is enabled.
+                let default_agent = self.default_acp_agent();
                 self.store.lock().unwrap().write_topic("chat", |db| {
-                    let mut chief = db
-                        .get_bot(CHIEF_BOT_ID)?
-                        .unwrap_or_else(|| Bot::default_chief(now_ms));
-                    chief.enabled = true;
-                    chief.updated_at = now_ms;
-                    db.save_bot(&chief)?;
+                    let mut main_bot = db
+                        .get_bot(MAIN_BOT_ID)?
+                        .unwrap_or_else(|| Bot::default_main(now_ms, &default_agent));
+                    main_bot.enabled = true;
+                    main_bot.updated_at = now_ms;
+                    db.save_bot(&main_bot)?;
                     Ok(())
                 })?;
             }
@@ -607,8 +737,8 @@ impl AppServer {
             }));
         }
 
-        // Demote this host so `target_host` is the sole Primary Host running `* Chief`.
-        let _ = self.cancel_acp_turn(CHIEF_THREAD_ID);
+        // Demote this host so `target_host` is the sole Primary Host running `Main`.
+        let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
         let exported_bundle = if !force {
             Some(
                 self.store
@@ -621,10 +751,10 @@ impl AppServer {
             None
         };
         self.store.lock().unwrap().write_topic("chat", |db| {
-            if let Some(mut chief) = db.get_bot(CHIEF_BOT_ID)? {
-                chief.enabled = false;
-                chief.updated_at = now_ms;
-                db.save_bot(&chief)?;
+            if let Some(mut main_bot) = db.get_bot(MAIN_BOT_ID)? {
+                main_bot.enabled = false;
+                main_bot.updated_at = now_ms;
+                db.save_bot(&main_bot)?;
             }
             Ok(())
         })?;

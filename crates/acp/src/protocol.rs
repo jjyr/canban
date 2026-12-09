@@ -257,6 +257,218 @@ pub struct AcpSessionCancelParams {
     pub session_id: String,
 }
 
+/// Parameters for ACP `session/set_model`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionSetModelParams {
+    pub session_id: String,
+    pub model_id: String,
+}
+
+/// Parameters for ACP `session/set_mode`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionSetModeParams {
+    pub session_id: String,
+    pub mode_id: String,
+}
+
+/// Model option advertised by an ACP agent in `session/new`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpModelOption {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Session mode option advertised by an ACP agent in `session/new`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpModeOption {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Normalized ACP agent capabilities extracted from `initialize` and `session/new`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentCapabilities {
+    #[serde(default)]
+    pub models: Vec<AcpModelOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub modes: Vec<AcpModeOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_mode_id: Option<String>,
+    #[serde(default)]
+    pub supports_image: bool,
+    #[serde(default)]
+    pub supports_load: bool,
+}
+
+impl AcpAgentCapabilities {
+    /// Extracts normalized capabilities from an ACP `initialize` result and optional `session/new` result.
+    pub fn from_handshake(
+        init: &AcpInitializeResult,
+        session_new: Option<&AcpSessionNewResult>,
+    ) -> Self {
+        let supports_load = init
+            .agent_capabilities
+            .get("loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supports_image = init
+            .agent_capabilities
+            .get("promptCapabilities")
+            .and_then(|p| p.get("image"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let (models, current_model_id) = session_new
+            .and_then(|s| s.models.as_ref())
+            .map(parse_models_value)
+            .unwrap_or_default();
+        let (modes, current_mode_id) = session_new
+            .and_then(|s| s.modes.as_ref())
+            .map(parse_modes_value)
+            .unwrap_or_default();
+
+        Self {
+            models,
+            current_model_id,
+            modes,
+            current_mode_id,
+            supports_image,
+            supports_load,
+        }
+    }
+}
+
+fn parse_models_value(val: &Value) -> (Vec<AcpModelOption>, Option<String>) {
+    let current = val
+        .get("currentModelId")
+        .or_else(|| val.get("current_model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let arr = val
+        .get("availableModels")
+        .or_else(|| val.get("available_models"))
+        .or_else(|| val.get("models"))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let models = arr
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(AcpModelOption {
+                            id: s.to_owned(),
+                            name: s.to_owned(),
+                            description: None,
+                        });
+                    }
+                    let id = item
+                        .get("modelId")
+                        .or_else(|| item.get("model_id"))
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_owned();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&id)
+                        .to_owned();
+                    let description = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    Some(AcpModelOption {
+                        id,
+                        name,
+                        description,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (models, current)
+}
+
+fn parse_modes_value(val: &Value) -> (Vec<AcpModeOption>, Option<String>) {
+    let current = val
+        .get("currentModeId")
+        .or_else(|| val.get("current_mode_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let arr = val
+        .get("availableModes")
+        .or_else(|| val.get("available_modes"))
+        .or_else(|| val.get("modes"))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let modes = arr
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(AcpModeOption {
+                            id: s.to_owned(),
+                            name: s.to_owned(),
+                            description: None,
+                        });
+                    }
+                    let id = item
+                        .get("id")
+                        .or_else(|| item.get("modeId"))
+                        .or_else(|| item.get("mode_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_owned();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&id)
+                        .to_owned();
+                    let description = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    Some(AcpModeOption {
+                        id,
+                        name,
+                        description,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (modes, current)
+}
+
 /// Parameters for incoming ACP `session/update` notification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -1448,9 +1448,11 @@ impl AppServer {
 
             if records.bots.is_empty() {
                 let imported_project: Project = db.get(&pid)?;
+                let default_acp = self.default_acp_agent();
                 crate::bots::provision_project_bot_in_tx(
                     db,
                     &imported_project,
+                    &default_acp,
                     now_ms,
                     self.id_gen.as_ref(),
                 )?;

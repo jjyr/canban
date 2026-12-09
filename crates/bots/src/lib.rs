@@ -10,11 +10,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Default thread identifier for the built-in global Chief bot.
-pub const CHIEF_THREAD_ID: &str = "thread:bot:chief";
+/// Default thread identifier for the built-in global Main bot.
+pub const MAIN_THREAD_ID: &str = "thread:bot:main";
 
-/// Default toolsets enabled for the built-in global Chief bot.
-pub const DEFAULT_CHIEF_TOOLSETS: &[&str] = &[
+/// Legacy alias for [`MAIN_THREAD_ID`].
+pub const CHIEF_THREAD_ID: &str = MAIN_THREAD_ID;
+
+/// Default ACP agent runtime identifier used when none is configured.
+pub const DEFAULT_ACP_AGENT: &str = "agy";
+
+/// Default toolsets enabled for the built-in global Main bot.
+pub const DEFAULT_MAIN_TOOLSETS: &[&str] = &[
     "core",
     "bot_routing",
     "schedule",
@@ -24,6 +30,9 @@ pub const DEFAULT_CHIEF_TOOLSETS: &[&str] = &[
     "cross_host",
     "permission",
 ];
+
+/// Legacy alias for [`DEFAULT_MAIN_TOOLSETS`].
+pub const DEFAULT_CHIEF_TOOLSETS: &[&str] = DEFAULT_MAIN_TOOLSETS;
 
 /// Default toolsets enabled for auto-seeded project bots.
 pub const DEFAULT_PROJECT_TOOLSETS: &[&str] = &[
@@ -58,6 +67,10 @@ fn default_auto_approve() -> PermissionMode {
 
 fn default_local_host() -> String {
     "local".to_owned()
+}
+
+fn default_acp_agent() -> String {
+    DEFAULT_ACP_AGENT.to_owned()
 }
 
 /// Deterministic thread ID helper for a bot-owned conversation.
@@ -232,6 +245,36 @@ pub enum PermissionMode {
     RequireApproval,
 }
 
+/// Simplified user-facing permission preset for a Bot.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionPreset {
+    #[default]
+    Strict,
+    Auto,
+}
+
+impl PermissionPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::parse(raw).unwrap_or(Self::Strict)
+    }
+}
+
 /// Per-Bot permission policy across the 5 capability domains.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PermissionPolicy {
@@ -249,6 +292,13 @@ pub struct PermissionPolicy {
 
 impl Default for PermissionPolicy {
     fn default() -> Self {
+        Self::strict()
+    }
+}
+
+impl PermissionPolicy {
+    /// Strict preset: read & memory auto-approved; dispatch, decision, and config require approval.
+    pub fn strict() -> Self {
         Self {
             read: PermissionMode::AutoApprove,
             memory: PermissionMode::AutoApprove,
@@ -257,9 +307,37 @@ impl Default for PermissionPolicy {
             config: PermissionMode::RequireApproval,
         }
     }
-}
 
-impl PermissionPolicy {
+    /// Auto preset: auto-approve all domains for `TrustedOwner`.
+    /// Note: `SourceTrust::UntrustedExternal` still enforces the hard wall in [`Self::effective_mode`].
+    pub fn auto() -> Self {
+        Self {
+            read: PermissionMode::AutoApprove,
+            memory: PermissionMode::AutoApprove,
+            dispatch: PermissionMode::AutoApprove,
+            decision: PermissionMode::AutoApprove,
+            config: PermissionMode::AutoApprove,
+        }
+    }
+
+    pub fn from_preset(preset: PermissionPreset) -> Self {
+        match preset {
+            PermissionPreset::Strict => Self::strict(),
+            PermissionPreset::Auto => Self::auto(),
+        }
+    }
+
+    pub fn preset(&self) -> PermissionPreset {
+        if self.dispatch == PermissionMode::AutoApprove
+            && self.decision == PermissionMode::AutoApprove
+            && self.config == PermissionMode::AutoApprove
+        {
+            PermissionPreset::Auto
+        } else {
+            PermissionPreset::Strict
+        }
+    }
+
     pub fn mode_for(&self, domain: CapabilityDomain) -> PermissionMode {
         match domain {
             CapabilityDomain::Read => self.read,
@@ -294,20 +372,29 @@ impl PermissionPolicy {
     }
 }
 
-/// Optional scheduled briefing configuration attached to a Bot (e.g., `* Chief`).
+/// First-class recurring schedule owned by a Bot (`1:N` per Bot).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BotBriefingSchedule {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
+pub struct BotSchedule {
+    pub id: String,
+    pub bot_id: String,
+    pub name: String,
     pub cron: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    pub prompt: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
+    pub next_run_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
 }
 
-/// Persistent Bot definition (global `* Chief`, project Bot, or specialist Bot).
+/// Persistent Bot definition (global `Main`, project Bot, or custom Bot).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Bot {
     pub id: String,
@@ -316,15 +403,24 @@ pub struct Bot {
     pub scope: BotScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_id: Option<String>,
+    /// Legacy profile identifier retained for transitional compatibility; mirrors `acp_agent`.
+    #[serde(default)]
     pub profile_id: String,
+    /// ACP agent runtime backing this Bot (`agy` / `codex` / `pi`).
+    #[serde(default = "default_acp_agent")]
+    pub acp_agent: String,
+    /// Optional model identifier selected for this Bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional ACP session mode selected for this Bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(default)]
     pub role_instruction: String,
     #[serde(default)]
     pub enabled_toolsets: Vec<String>,
     #[serde(default)]
     pub permission_policy: PermissionPolicy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub briefing_schedule: Option<BotBriefingSchedule>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub external_bindings: BTreeMap<String, Value>,
     #[serde(default = "default_true")]
@@ -334,22 +430,34 @@ pub struct Bot {
 }
 
 impl Bot {
-    pub fn is_chief(&self) -> bool {
-        self.id == CHIEF_BOT_ID
+    pub fn is_main(&self) -> bool {
+        self.id == MAIN_BOT_ID
     }
 
-    pub fn default_chief(now_ms: u64) -> Self {
+    pub fn is_chief(&self) -> bool {
+        self.is_main()
+    }
+
+    pub fn default_main(now_ms: u64, acp_agent: impl Into<String>) -> Self {
+        let agent = acp_agent.into();
+        let agent = if agent.trim().is_empty() {
+            DEFAULT_ACP_AGENT.to_owned()
+        } else {
+            agent
+        };
         Self {
-            id: CHIEF_BOT_ID.to_owned(),
-            slug: CHIEF_BOT_SLUG.to_owned(),
-            name: "Chief".to_owned(),
+            id: MAIN_BOT_ID.to_owned(),
+            slug: MAIN_BOT_SLUG.to_owned(),
+            name: "Main".to_owned(),
             scope: BotScope::Global,
             scope_id: None,
-            profile_id: "planner".to_owned(),
-            role_instruction: "You are Chief, the user's global engineering chief of staff across all Canban projects and connected hosts. Synthesize status, coordinate bots, surface decisions cleanly, and respect approval gates.".to_owned(),
-            enabled_toolsets: DEFAULT_CHIEF_TOOLSETS.iter().map(|s| (*s).to_owned()).collect(),
-            permission_policy: PermissionPolicy::default(),
-            briefing_schedule: None,
+            profile_id: agent.clone(),
+            acp_agent: agent,
+            model: None,
+            mode: None,
+            role_instruction: "You are Main, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, coordinate bots, surface decisions cleanly, and respect approval gates.".to_owned(),
+            enabled_toolsets: DEFAULT_MAIN_TOOLSETS.iter().map(|s| (*s).to_owned()).collect(),
+            permission_policy: PermissionPolicy::strict(),
             external_bindings: BTreeMap::new(),
             enabled: true,
             created_at: now_ms,
@@ -357,11 +465,16 @@ impl Bot {
         }
     }
 
+    pub fn default_chief(now_ms: u64) -> Self {
+        Self::default_main(now_ms, DEFAULT_ACP_AGENT)
+    }
+
     pub fn default_project_bot(
         bot_id: impl Into<String>,
         slug: impl Into<String>,
         project_id: impl Into<String>,
         project_name: impl Into<String>,
+        acp_agent: impl Into<String>,
         now_ms: u64,
     ) -> Self {
         let project_name = project_name.into();
@@ -370,13 +483,22 @@ impl Bot {
         } else {
             project_name
         };
+        let agent = acp_agent.into();
+        let agent = if agent.trim().is_empty() {
+            DEFAULT_ACP_AGENT.to_owned()
+        } else {
+            agent
+        };
         Self {
             id: bot_id.into(),
             slug: slug.into(),
             name: name.clone(),
             scope: BotScope::Project,
             scope_id: Some(project_id.into()),
-            profile_id: "planner".to_owned(),
+            profile_id: agent.clone(),
+            acp_agent: agent,
+            model: None,
+            mode: None,
             role_instruction: format!(
                 "You are the dedicated project Bot for {name}. Help plan, triage, dispatch, and review work within this project while respecting approval policies."
             ),
@@ -384,8 +506,7 @@ impl Bot {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
-            permission_policy: PermissionPolicy::default(),
-            briefing_schedule: None,
+            permission_policy: PermissionPolicy::strict(),
             external_bindings: BTreeMap::new(),
             enabled: true,
             created_at: now_ms,

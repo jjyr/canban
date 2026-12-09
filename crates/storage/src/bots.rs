@@ -1,9 +1,9 @@
 use crate::Db;
 use anyhow::{Context, Result, ensure};
 use canban_bots::{
-    AcpSessionRecord, AcpSessionState, Bot, BotBriefingSchedule, BotMemory, BotScope, CHIEF_BOT_ID,
-    CHIEF_BOT_SLUG, CHIEF_THREAD_ID, ChatContentPart, ChatMessage, ChatMessageStatus,
-    ChatReadCursor, ChatSenderKind, ChatThread, ChatThreadSummary, ChiefExportBundle,
+    AcpSessionRecord, AcpSessionState, Bot, BotMemory, BotSchedule, BotScope, ChatContentPart,
+    ChatMessage, ChatMessageStatus, ChatReadCursor, ChatSenderKind, ChatThread, ChatThreadSummary,
+    ChiefExportBundle, DEFAULT_ACP_AGENT, MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID,
     PendingAction, PendingActionStatus, PermissionPolicy, ResourceRef, SourceTrust, ThreadOwner,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -25,19 +25,22 @@ pub enum ResolvePendingActionOutcome {
 
 fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
     let scope_str: String = row.get(3)?;
-    let toolsets_raw: String = row.get(7)?;
-    let policy_raw: String = row.get(8)?;
-    let briefing_raw: Option<String> = row.get(9)?;
-    let external_raw: String = row.get(10)?;
-    let enabled_i: i64 = row.get(11)?;
-    let created_at: i64 = row.get(12)?;
-    let updated_at: i64 = row.get(13)?;
+    let profile_id: String = row.get(5)?;
+    let acp_agent_raw: String = row.get(6)?;
+    let acp_agent = if acp_agent_raw.trim().is_empty() {
+        DEFAULT_ACP_AGENT.to_owned()
+    } else {
+        acp_agent_raw
+    };
+    let toolsets_raw: String = row.get(10)?;
+    let policy_raw: String = row.get(11)?;
+    let external_raw: String = row.get(12)?;
+    let enabled_i: i64 = row.get(13)?;
+    let created_at: i64 = row.get(14)?;
+    let updated_at: i64 = row.get(15)?;
 
     let enabled_toolsets: Vec<String> = serde_json::from_str(&toolsets_raw).unwrap_or_default();
     let permission_policy: PermissionPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
-    let briefing_schedule: Option<BotBriefingSchedule> = briefing_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
     let external_bindings: BTreeMap<String, Value> =
         serde_json::from_str(&external_raw).unwrap_or_default();
 
@@ -47,13 +50,37 @@ fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
         name: row.get(2)?,
         scope: BotScope::from_str_lossy(&scope_str),
         scope_id: row.get(4)?,
-        profile_id: row.get(5)?,
-        role_instruction: row.get(6)?,
+        profile_id,
+        acp_agent,
+        model: row.get(7)?,
+        mode: row.get(8)?,
+        role_instruction: row.get(9)?,
         enabled_toolsets,
         permission_policy,
-        briefing_schedule,
         external_bindings,
         enabled: enabled_i != 0,
+        created_at: created_at.max(0) as u64,
+        updated_at: updated_at.max(0) as u64,
+    })
+}
+
+fn bot_schedule_from_row(row: &Row<'_>) -> rusqlite::Result<BotSchedule> {
+    let enabled_i: i64 = row.get(6)?;
+    let next_run_at: Option<i64> = row.get(7)?;
+    let last_run_at: Option<i64> = row.get(8)?;
+    let created_at: i64 = row.get(10)?;
+    let updated_at: i64 = row.get(11)?;
+    Ok(BotSchedule {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        name: row.get(2)?,
+        cron: row.get(3)?,
+        timezone: row.get(4)?,
+        prompt: row.get(5)?,
+        enabled: enabled_i != 0,
+        next_run_at: next_run_at.map(|v| v.max(0) as u64),
+        last_run_at: last_run_at.map(|v| v.max(0) as u64),
+        last_status: row.get(9)?,
         created_at: created_at.max(0) as u64,
         updated_at: updated_at.max(0) as u64,
     })
@@ -198,9 +225,12 @@ fn acp_session_from_row(row: &Row<'_>) -> rusqlite::Result<AcpSessionRecord> {
     })
 }
 
-const BOT_COLS: &str = "id, slug, name, scope, scope_id, profile_id, role_instruction, \
-    enabled_toolsets_json, permission_policy_json, briefing_schedule_json, \
+const BOT_COLS: &str = "id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode, \
+    role_instruction, enabled_toolsets_json, permission_policy_json, \
     external_bindings_json, enabled, created_at, updated_at";
+
+const BOT_SCHEDULE_COLS: &str = "id, bot_id, name, cron, timezone, prompt, enabled, \
+    next_run_at, last_run_at, last_status, created_at, updated_at";
 
 const THREAD_COLS: &str = "id, owner_kind, owner_id, scope_id, bot_id, title, pinned, \
     last_message_at, last_sequence, archived, created_at";
@@ -243,7 +273,7 @@ impl Db<'_> {
     pub fn list_bots(&self) -> Result<Vec<Bot>> {
         let mut q = self.conn.prepare(&format!(
             "SELECT {BOT_COLS} FROM bots \
-             ORDER BY CASE WHEN id = 'chief' THEN 0 ELSE 1 END, scope ASC, name ASC, id ASC"
+             ORDER BY CASE WHEN id = 'main' THEN 0 ELSE 1 END, scope ASC, name ASC, id ASC"
         ))?;
         let rows = q.query_map([], bot_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -280,28 +310,35 @@ impl Db<'_> {
     pub fn save_bot(&self, bot: &Bot) -> Result<()> {
         let toolsets_json = serde_json::to_string(&bot.enabled_toolsets)?;
         let policy_json = serde_json::to_string(&bot.permission_policy)?;
-        let briefing_json = bot
-            .briefing_schedule
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
         let external_json = serde_json::to_string(&bot.external_bindings)?;
+        let acp_agent = if bot.acp_agent.trim().is_empty() {
+            DEFAULT_ACP_AGENT
+        } else {
+            bot.acp_agent.trim()
+        };
+        let profile_id = if bot.profile_id.trim().is_empty() {
+            acp_agent
+        } else {
+            bot.profile_id.trim()
+        };
         self.conn.execute(
             "INSERT INTO bots(\
-                id, slug, name, scope, scope_id, profile_id, role_instruction,\
-                enabled_toolsets_json, permission_policy_json, briefing_schedule_json,\
+                id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode,\
+                role_instruction, enabled_toolsets_json, permission_policy_json,\
                 external_bindings_json, enabled, created_at, updated_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
              ON CONFLICT(id) DO UPDATE SET \
                 slug=excluded.slug,\
                 name=excluded.name,\
                 scope=excluded.scope,\
                 scope_id=excluded.scope_id,\
                 profile_id=excluded.profile_id,\
+                acp_agent=excluded.acp_agent,\
+                model=excluded.model,\
+                mode=excluded.mode,\
                 role_instruction=excluded.role_instruction,\
                 enabled_toolsets_json=excluded.enabled_toolsets_json,\
                 permission_policy_json=excluded.permission_policy_json,\
-                briefing_schedule_json=excluded.briefing_schedule_json,\
                 external_bindings_json=excluded.external_bindings_json,\
                 enabled=excluded.enabled,\
                 updated_at=excluded.updated_at",
@@ -311,11 +348,13 @@ impl Db<'_> {
                 bot.name,
                 bot.scope.as_str(),
                 bot.scope_id,
-                bot.profile_id,
+                profile_id,
+                acp_agent,
+                bot.model,
+                bot.mode,
                 bot.role_instruction,
                 toolsets_json,
                 policy_json,
-                briefing_json,
                 external_json,
                 i64::from(bot.enabled),
                 bot.created_at as i64,
@@ -326,12 +365,94 @@ impl Db<'_> {
     }
 
     pub fn delete_bot(&self, id: &str) -> Result<bool> {
-        ensure!(id != CHIEF_BOT_ID, "Cannot delete built-in Chief bot");
+        ensure!(id != MAIN_BOT_ID, "Cannot delete built-in Main bot");
         self.conn.execute(
             "DELETE FROM chat_threads WHERE owner_kind = 'bot' AND owner_id = ?1",
             [id],
         )?;
         let changed = self.conn.execute("DELETE FROM bots WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    // --- Bot Schedules ---
+
+    pub fn list_bot_schedules(&self, bot_id: Option<&str>) -> Result<Vec<BotSchedule>> {
+        if let Some(bid) = bot_id {
+            let mut q = self.conn.prepare(&format!(
+                "SELECT {BOT_SCHEDULE_COLS} FROM bot_schedules \
+                 WHERE bot_id = ?1 ORDER BY created_at ASC, id ASC"
+            ))?;
+            let rows = q.query_map([bid], bot_schedule_from_row)?;
+            return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        let mut q = self.conn.prepare(&format!(
+            "SELECT {BOT_SCHEDULE_COLS} FROM bot_schedules \
+             ORDER BY created_at ASC, id ASC"
+        ))?;
+        let rows = q.query_map([], bot_schedule_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_due_bot_schedules(&self, now_ms: u64) -> Result<Vec<BotSchedule>> {
+        let mut q = self.conn.prepare(&format!(
+            "SELECT {BOT_SCHEDULE_COLS} FROM bot_schedules \
+             WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1 \
+             ORDER BY next_run_at ASC, id ASC"
+        ))?;
+        let rows = q.query_map([now_ms as i64], bot_schedule_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn get_bot_schedule(&self, id: &str) -> Result<Option<BotSchedule>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {BOT_SCHEDULE_COLS} FROM bot_schedules WHERE id = ?1"),
+                [id],
+                bot_schedule_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn save_bot_schedule(&self, schedule: &BotSchedule) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO bot_schedules(\
+                id, bot_id, name, cron, timezone, prompt, enabled,\
+                next_run_at, last_run_at, last_status, created_at, updated_at\
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT(id) DO UPDATE SET \
+                bot_id=excluded.bot_id,\
+                name=excluded.name,\
+                cron=excluded.cron,\
+                timezone=excluded.timezone,\
+                prompt=excluded.prompt,\
+                enabled=excluded.enabled,\
+                next_run_at=excluded.next_run_at,\
+                last_run_at=excluded.last_run_at,\
+                last_status=excluded.last_status,\
+                updated_at=excluded.updated_at",
+            params![
+                schedule.id,
+                schedule.bot_id,
+                schedule.name,
+                schedule.cron,
+                schedule.timezone,
+                schedule.prompt,
+                i64::from(schedule.enabled),
+                schedule.next_run_at.map(|v| v as i64),
+                schedule.last_run_at.map(|v| v as i64),
+                schedule.last_status,
+                schedule.created_at as i64,
+                schedule.updated_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_bot_schedule(&self, id: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM bot_schedules WHERE id = ?1", [id])?;
         Ok(changed > 0)
     }
 
@@ -1004,15 +1125,15 @@ impl Db<'_> {
         Ok(changed)
     }
 
-    // --- Live `* Chief` Machine Migration ---
+    // --- Live `Main` Machine Migration ---
 
     pub fn export_chief_bundle(&self, now_ms: u64) -> Result<ChiefExportBundle> {
         let bot = self
-            .get_bot(CHIEF_BOT_ID)?
-            .unwrap_or_else(|| Bot::default_chief(now_ms));
-        let memory = self.get_bot_memory(CHIEF_BOT_ID)?;
+            .get_bot(MAIN_BOT_ID)?
+            .unwrap_or_else(|| Bot::default_main(now_ms, DEFAULT_ACP_AGENT));
+        let memory = self.get_bot_memory(MAIN_BOT_ID)?;
         let owner = ThreadOwner::Bot {
-            bot_id: CHIEF_BOT_ID.to_owned(),
+            bot_id: MAIN_BOT_ID.to_owned(),
         };
         let thread = self.get_chat_thread_by_owner(&owner)?;
         let (messages, read_cursor) = if let Some(ref th) = thread {
@@ -1039,29 +1160,36 @@ impl Db<'_> {
     }
 
     pub fn import_chief_bundle(&self, bundle: &ChiefExportBundle) -> Result<()> {
+        let is_global_bundle = (bundle.bot.id == MAIN_BOT_ID && bundle.bot.slug == MAIN_BOT_SLUG)
+            || (bundle.bot.id == "chief" && bundle.bot.slug == "chief");
         ensure!(
-            bundle.bot.id == CHIEF_BOT_ID && bundle.bot.slug == CHIEF_BOT_SLUG,
-            "ChiefExportBundle must target built-in Chief bot"
+            is_global_bundle,
+            "ChiefExportBundle must target built-in Main bot"
         );
         let mut bot = bundle.bot.clone();
+        bot.id = MAIN_BOT_ID.to_owned();
+        bot.slug = MAIN_BOT_SLUG.to_owned();
+        if bot.name == "Chief" {
+            bot.name = "Main".to_owned();
+        }
         bot.enabled = true;
         self.save_bot(&bot)?;
 
         self.conn
-            .execute("DELETE FROM bot_memories WHERE bot_id = ?1", [CHIEF_BOT_ID])?;
+            .execute("DELETE FROM bot_memories WHERE bot_id = ?1", [MAIN_BOT_ID])?;
         if let Some(ref memory) = bundle.memory {
             let mut mem = memory.clone();
-            mem.bot_id = CHIEF_BOT_ID.to_owned();
+            mem.bot_id = MAIN_BOT_ID.to_owned();
             self.save_bot_memory(&mem)?;
         }
 
-        let thread = bundle.thread.clone().unwrap_or_else(|| ChatThread {
-            id: CHIEF_THREAD_ID.to_owned(),
+        let mut thread = bundle.thread.clone().unwrap_or_else(|| ChatThread {
+            id: MAIN_THREAD_ID.to_owned(),
             owner: ThreadOwner::Bot {
-                bot_id: CHIEF_BOT_ID.to_owned(),
+                bot_id: MAIN_BOT_ID.to_owned(),
             },
             scope_id: None,
-            bot_id: Some(CHIEF_BOT_ID.to_owned()),
+            bot_id: Some(MAIN_BOT_ID.to_owned()),
             title: bot.name.clone(),
             pinned: true,
             last_message_at: bundle.exported_at,
@@ -1069,15 +1197,23 @@ impl Db<'_> {
             archived: false,
             created_at: bot.created_at,
         });
+        thread.id = MAIN_THREAD_ID.to_owned();
+        thread.owner = ThreadOwner::Bot {
+            bot_id: MAIN_BOT_ID.to_owned(),
+        };
+        thread.bot_id = Some(MAIN_BOT_ID.to_owned());
+        if thread.title == "Chief" {
+            thread.title = "Main".to_owned();
+        }
 
-        // Remove any existing Chief thread with a different ID to avoid UNIQUE(owner_kind, owner_id) conflict.
+        // Remove any existing Main thread with a different ID to avoid UNIQUE(owner_kind, owner_id) conflict.
         self.conn.execute(
             "DELETE FROM chat_threads WHERE owner_kind = 'bot' AND owner_id = ?1 AND id != ?2",
-            params![CHIEF_BOT_ID, thread.id],
+            params![MAIN_BOT_ID, thread.id],
         )?;
         self.save_chat_thread(&thread)?;
 
-        // Replace messages cleanly for the imported Chief thread.
+        // Replace messages cleanly for the imported Main thread.
         self.conn.execute(
             "DELETE FROM chat_messages WHERE thread_id = ?1",
             [&thread.id],
@@ -1086,6 +1222,11 @@ impl Db<'_> {
         let mut max_at = thread.last_message_at;
         for msg in &bundle.messages {
             let parts_json = serde_json::to_string(&msg.parts)?;
+            let sender_id = if msg.sender_kind == ChatSenderKind::Bot && msg.sender_id == "chief" {
+                MAIN_BOT_ID
+            } else {
+                msg.sender_id.as_str()
+            };
             self.conn.execute(
                 "INSERT INTO chat_messages(\
                     id, thread_id, sequence, client_request_key, sender_kind, sender_id,\
@@ -1097,7 +1238,7 @@ impl Db<'_> {
                     msg.sequence as i64,
                     msg.client_request_key,
                     msg.sender_kind.as_str(),
-                    msg.sender_id,
+                    sender_id,
                     msg.profile_id,
                     parts_json,
                     msg.status.as_str(),

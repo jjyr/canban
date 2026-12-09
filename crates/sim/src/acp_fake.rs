@@ -37,6 +37,10 @@ pub const FP_ACP_MALFORMED_JSON: &str = "acp.malformed_json";
 pub const FP_ACP_MID_STREAM_EOF: &str = "acp.mid_stream_eof";
 /// Failpoint: reject `session/load` with JSON-RPC `-32601` to exercise `session/new` fallback.
 pub const FP_ACP_LOAD_UNSUPPORTED: &str = "acp.load_unsupported";
+/// Failpoint: reject `session/set_model` with JSON-RPC `-32601` to exercise session rotation fallback.
+pub const FP_ACP_SET_MODEL_UNSUPPORTED: &str = "acp.set_model_unsupported";
+/// Failpoint: reject `session/set_mode` with JSON-RPC `-32601` to exercise session rotation fallback.
+pub const FP_ACP_SET_MODE_UNSUPPORTED: &str = "acp.set_mode_unsupported";
 
 const DEFAULT_DUPLEX_CAPACITY: usize = 4096;
 const DEFAULT_PARTIAL_CHUNK_BYTES: usize = 11;
@@ -55,6 +59,8 @@ pub struct SimAcpSessionRecord {
     pub replay_history: Vec<Value>,
     pub load_count: usize,
     pub cancelled: bool,
+    pub current_model: Option<String>,
+    pub current_mode: Option<String>,
     pub created_at_ms: u64,
     pub last_active_ms: u64,
 }
@@ -372,7 +378,10 @@ async fn run_sim_acp_agent(
                         "id": req_id,
                         "result": {
                             "protocolVersion": ACP_PROTOCOL_VERSION,
-                            "agentCapabilities": { "loadSession": true },
+                            "agentCapabilities": {
+                                "loadSession": true,
+                                "promptCapabilities": { "image": true },
+                            },
                             "agentInfo": {
                                 "name": backend_name,
                                 "version": "sim-1.0",
@@ -412,6 +421,8 @@ async fn run_sim_acp_agent(
                             replay_history: Vec::new(),
                             load_count: 0,
                             cancelled: false,
+                            current_model: Some("sim-default".to_owned()),
+                            current_mode: Some("default".to_owned()),
                             created_at_ms: now_ms,
                             last_active_ms: now_ms,
                         },
@@ -420,7 +431,23 @@ async fn run_sim_acp_agent(
                     let resp = json!({
                         "jsonrpc": JSONRPC_VERSION,
                         "id": req_id,
-                        "result": { "sessionId": session_id }
+                        "result": {
+                            "sessionId": session_id,
+                            "models": {
+                                "currentModelId": "sim-default",
+                                "availableModels": [
+                                    { "modelId": "sim-default", "name": "Sim Default" },
+                                    { "modelId": "sim-fast", "name": "Sim Fast" }
+                                ]
+                            },
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [
+                                    { "id": "default", "name": "Default" },
+                                    { "id": "plan", "name": "Plan" }
+                                ]
+                            }
+                        }
                     });
                     if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
                         break;
@@ -513,6 +540,92 @@ async fn run_sim_acp_agent(
                         if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
                             break;
                         }
+                    }
+                }
+            }
+            "session/set_model" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    if failpoints.check(FP_ACP_SET_MODEL_UNSUPPORTED).is_err() {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "session/set_model not supported by simulated backend"
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let sid = params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let model_id = params
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    {
+                        let mut st = state.lock().unwrap();
+                        if let Some(rec) = st.sessions.get_mut(sid) {
+                            rec.current_model = (!model_id.is_empty()).then_some(model_id);
+                            rec.last_active_ms = clock.now_ms();
+                        }
+                    }
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {}
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "session/set_mode" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    if failpoints.check(FP_ACP_SET_MODE_UNSUPPORTED).is_err() {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "session/set_mode not supported by simulated backend"
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let sid = params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let mode_id = params
+                        .get("modeId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    {
+                        let mut st = state.lock().unwrap();
+                        if let Some(rec) = st.sessions.get_mut(sid) {
+                            rec.current_mode = (!mode_id.is_empty()).then_some(mode_id);
+                            rec.last_active_ms = clock.now_ms();
+                        }
+                    }
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {}
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
                     }
                 }
             }
@@ -891,6 +1004,8 @@ async fn run_sim_codex_app_server_agent(
                             replay_history: Vec::new(),
                             load_count: 0,
                             cancelled: false,
+                            current_model: None,
+                            current_mode: None,
                             created_at_ms: now_ms,
                             last_active_ms: now_ms,
                         },

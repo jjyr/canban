@@ -192,7 +192,7 @@ impl AppServer {
     }
 
     pub(super) fn chat_messages_list_rpc(&self, p: Value) -> Result<Value> {
-        let thread_id = strp(&p, "thread_id")?;
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?);
         let before_sequence = p.get("before_sequence").and_then(Value::as_u64);
         let after_sequence = p.get("after_sequence").and_then(Value::as_u64);
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
@@ -232,7 +232,7 @@ impl AppServer {
     }
 
     fn chat_send_or_steer(&self, p: Value, steer: bool) -> Result<Value> {
-        let thread_id = strp(&p, "thread_id")?.to_owned();
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?).to_owned();
         let client_request_key = p
             .get("client_request_key")
             .or_else(|| p.get("request_key"))
@@ -415,7 +415,7 @@ impl AppServer {
     }
 
     pub(super) fn chat_cancel_rpc(&self, p: Value) -> Result<Value> {
-        let thread_id = strp(&p, "thread_id")?;
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?);
         let cancelled = self.cancel_acp_turn(thread_id)?;
         Ok(json!({
             "thread_id": thread_id,
@@ -424,7 +424,7 @@ impl AppServer {
     }
 
     pub(super) fn chat_new_context_rpc(&self, p: Value) -> Result<Value> {
-        let thread_id = strp(&p, "thread_id")?;
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?);
         let generation = self.reset_thread_context(thread_id)?;
         Ok(json!({
             "thread_id": thread_id,
@@ -433,7 +433,7 @@ impl AppServer {
     }
 
     pub(super) fn chat_mark_read_rpc(&self, p: Value) -> Result<Value> {
-        let thread_id = strp(&p, "thread_id")?;
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?);
         let now_ms = self.now_ms();
         let cursor = self.store.lock().unwrap().write_topic("chat", |db| {
             let thread = db
@@ -453,7 +453,7 @@ impl AppServer {
     /// (defaulting to the thread's `scope_id` project when scoped, or an explicit `project_id`)
     /// and appends a live `RichEmbed` (`kind: "card"`, `resource_ref: Card`) into the source thread.
     pub(super) fn chat_promote_to_card_rpc(&self, p: Value) -> Result<Value> {
-        let thread_id = strp(&p, "thread_id")?.to_owned();
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?).to_owned();
         let message_id = strp(&p, "message_id")?.to_owned();
         let explicit_project_id = p
             .get("project_id")

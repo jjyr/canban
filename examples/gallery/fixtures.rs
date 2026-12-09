@@ -6065,6 +6065,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
         "canban",
         "remote-linux-core",
         "Canban Core",
+        "agy",
         now_ms.saturating_sub(43_200_000),
     );
     project_bot.profile_id = "developer".into();
@@ -6075,10 +6076,12 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
         scope: BotScope::Specialist,
         scope_id: None,
         profile_id: "reviewer".into(),
+        acp_agent: "agy".into(),
+        model: None,
+        mode: None,
         role_instruction: "Verify regressions and summarize failing simulation seeds.".into(),
         enabled_toolsets: vec!["core".into(), "kanban".into(), "git".into()],
         permission_policy: PermissionPolicy::default(),
-        briefing_schedule: None,
         external_bindings: std::collections::BTreeMap::new(),
         enabled: true,
         created_at: now_ms.saturating_sub(21_600_000),

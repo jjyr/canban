@@ -8,6 +8,7 @@ use crate::{
         AcpEvent, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpPermissionResponse,
         AcpSessionCancelParams, AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams,
         AcpSessionNewResult, AcpSessionPromptParams, AcpSessionPromptResult,
+        AcpSessionSetModeParams, AcpSessionSetModelParams,
     },
 };
 
@@ -38,6 +39,10 @@ pub trait StructuredSession: Send + Sync {
     ) -> BoxFuture<'_, Result<AcpSessionPromptResult>>;
 
     fn session_cancel(&self, params: AcpSessionCancelParams) -> BoxFuture<'_, Result<()>>;
+
+    fn session_set_model(&self, params: AcpSessionSetModelParams) -> BoxFuture<'_, Result<()>>;
+
+    fn session_set_mode(&self, params: AcpSessionSetModeParams) -> BoxFuture<'_, Result<()>>;
 
     fn respond_permission(
         &self,

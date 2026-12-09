@@ -864,7 +864,7 @@ impl AppServer {
             }
             authoring::initialize_global(&home, db, &config, startup_now_ms)?;
             schedules::reconcile_startup(db, startup_now_ms)?;
-            bots::sync_role_bots_in_tx(db, &config, startup_now_ms)?;
+            bots::ensure_main_bot_in_tx(db, &config, exec_runner.as_ref(), startup_now_ms)?;
             acp_runtime::reconcile_startup_db(db, startup_now_ms)?;
             Ok(())
         })?;

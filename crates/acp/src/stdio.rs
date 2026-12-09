@@ -21,8 +21,9 @@ use crate::{
         AcpPermissionRequest, AcpPermissionRequestParams, AcpPermissionResponse,
         AcpSessionCancelParams, AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams,
         AcpSessionNewResult, AcpSessionPromptParams, AcpSessionPromptResult,
-        AcpSessionUpdateParams, PermissionResponder, encode_jsonrpc_error_response,
-        encode_jsonrpc_notification, encode_jsonrpc_request, encode_jsonrpc_response,
+        AcpSessionSetModeParams, AcpSessionSetModelParams, AcpSessionUpdateParams,
+        PermissionResponder, encode_jsonrpc_error_response, encode_jsonrpc_notification,
+        encode_jsonrpc_request, encode_jsonrpc_response,
     },
     transport::{BoxFuture, StructuredSession},
 };
@@ -202,6 +203,20 @@ where
             .await
     }
 
+    pub async fn session_set_model(&self, params: AcpSessionSetModelParams) -> Result<()> {
+        let _ = self
+            .request("session/set_model", serde_json::to_value(params)?)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn session_set_mode(&self, params: AcpSessionSetModeParams) -> Result<()> {
+        let _ = self
+            .request("session/set_mode", serde_json::to_value(params)?)
+            .await?;
+        Ok(())
+    }
+
     /// Replies to an incoming `session/request_permission` server-to-client request by ID.
     pub async fn respond_permission(
         &self,
@@ -264,6 +279,14 @@ where
 
     fn session_cancel(&self, params: AcpSessionCancelParams) -> BoxFuture<'_, Result<()>> {
         Box::pin(AcpStdioClient::session_cancel(self, params))
+    }
+
+    fn session_set_model(&self, params: AcpSessionSetModelParams) -> BoxFuture<'_, Result<()>> {
+        Box::pin(AcpStdioClient::session_set_model(self, params))
+    }
+
+    fn session_set_mode(&self, params: AcpSessionSetModeParams) -> BoxFuture<'_, Result<()>> {
+        Box::pin(AcpStdioClient::session_set_mode(self, params))
     }
 
     fn respond_permission(

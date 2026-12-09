@@ -763,9 +763,14 @@ impl AppServer {
                         explicit_workspace.as_ref(),
                         self.now_ms(),
                     )?;
+                    let default_acp = crate::bots::resolve_default_acp_agent(
+                        &config,
+                        self.exec_runner.as_ref(),
+                    );
                     crate::bots::provision_project_bot_in_tx(
                         db,
                         &project,
+                        &default_acp,
                         self.now_ms(),
                         self.id_gen.as_ref(),
                     )?;

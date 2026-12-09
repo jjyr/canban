@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 26;
+pub const CURRENT: u32 = 27;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -103,6 +103,11 @@ const STEPS: &[Migration] = &[
         version: 26,
         up: bots_chat_acp_up,
         down: bots_chat_acp_down,
+    },
+    Migration {
+        version: 27,
+        up: bot_redesign_up,
+        down: bot_redesign_down,
     },
 ];
 
@@ -595,6 +600,7 @@ fn bots_chat_acp_up(tx: &Transaction<'_>) -> Result<()> {
             slug,
             project_id,
             project_name,
+            canban_bots::DEFAULT_ACP_AGENT,
             created_at,
         );
         insert_seeded_bot(tx, &bot, false)?;
@@ -606,11 +612,7 @@ fn bots_chat_acp_up(tx: &Transaction<'_>) -> Result<()> {
 fn insert_seeded_bot(tx: &Transaction<'_>, bot: &canban_bots::Bot, pinned: bool) -> Result<()> {
     let toolsets_json = serde_json::to_string(&bot.enabled_toolsets)?;
     let policy_json = serde_json::to_string(&bot.permission_policy)?;
-    let briefing_json = bot
-        .briefing_schedule
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let briefing_json: Option<String> = None;
     let external_json = serde_json::to_string(&bot.external_bindings)?;
     tx.execute(
         "INSERT OR IGNORE INTO bots(\
@@ -671,6 +673,258 @@ fn bots_chat_acp_down(tx: &Transaction<'_>) -> Result<()> {
          DROP TABLE IF EXISTS bots;",
     )?;
     inbox_entries_up(tx)?;
+    Ok(())
+}
+
+fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    let mut q = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = q.query_map([], |r| r.get::<_, String>(1))?;
+    for c in cols {
+        if c? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn bot_redesign_up(tx: &Transaction<'_>) -> Result<()> {
+    // 1. Add acp_agent, model, mode columns to bots and backfill sensibly.
+    if !has_column(tx, "bots", "acp_agent")? {
+        tx.execute(
+            "ALTER TABLE bots ADD COLUMN acp_agent TEXT NOT NULL DEFAULT 'agy'",
+            [],
+        )?;
+    }
+    if !has_column(tx, "bots", "model")? {
+        tx.execute("ALTER TABLE bots ADD COLUMN model TEXT", [])?;
+    }
+    if !has_column(tx, "bots", "mode")? {
+        tx.execute("ALTER TABLE bots ADD COLUMN mode TEXT", [])?;
+    }
+    tx.execute(
+        "UPDATE bots SET acp_agent = CASE \
+            WHEN LOWER(TRIM(profile_id)) IN ('agy', 'codex', 'pi') THEN LOWER(TRIM(profile_id)) \
+            WHEN LOWER(TRIM(profile_id)) LIKE 'codex%' THEN 'codex' \
+            WHEN LOWER(TRIM(profile_id)) LIKE 'pi%' THEN 'pi' \
+            ELSE 'agy' \
+         END \
+         WHERE acp_agent = '' OR acp_agent = 'agy'",
+        [],
+    )?;
+
+    // 2. Smoothly migrate `chief` -> `main` across all bot/chat/session/action tables.
+    let has_chief_bot: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE id = 'chief')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_chief_bot {
+        let has_main_bot: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE id = 'main')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_main_bot {
+            tx.execute(
+                "INSERT INTO bots(\
+                    id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode,\
+                    role_instruction, enabled_toolsets_json, permission_policy_json,\
+                    briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at\
+                 ) SELECT \
+                    'main', 'main', CASE WHEN name = 'Chief' THEN 'Main' ELSE name END,\
+                    scope, scope_id, profile_id, acp_agent, model, mode,\
+                    role_instruction, enabled_toolsets_json, permission_policy_json,\
+                    briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at\
+                 FROM bots WHERE id = 'chief'",
+                [],
+            )?;
+        }
+        let has_main_mem: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_memories WHERE bot_id = 'main')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_main_mem {
+            tx.execute(
+                "UPDATE bot_memories SET bot_id = 'main' WHERE bot_id = 'chief'",
+                [],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE bot_memories \
+                 SET content = COALESCE((SELECT content FROM bot_memories WHERE bot_id = 'chief'), content), \
+                     updated_at = MAX(updated_at, COALESCE((SELECT updated_at FROM bot_memories WHERE bot_id = 'chief'), updated_at)) \
+                 WHERE bot_id = 'main' AND TRIM(content) = ''",
+                [],
+            )?;
+        }
+        tx.execute("DELETE FROM bots WHERE id = 'chief'", [])?;
+    }
+
+    let has_chief_thread: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id = 'thread:bot:chief')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_chief_thread {
+        let has_main_thread: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id = 'thread:bot:main')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_main_thread {
+            tx.execute(
+                "INSERT INTO chat_threads(\
+                    id, owner_kind, owner_id, scope_id, bot_id, title, pinned,\
+                    last_message_at, last_sequence, archived, created_at\
+                 ) SELECT \
+                    'thread:bot:main', owner_kind, 'main', scope_id, 'main',\
+                    CASE WHEN title = 'Chief' THEN 'Main' ELSE title END,\
+                    pinned, last_message_at, last_sequence, archived, created_at\
+                 FROM chat_threads WHERE id = 'thread:bot:chief'",
+                [],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE chat_threads \
+                 SET last_message_at = MAX(last_message_at, COALESCE((SELECT last_message_at FROM chat_threads WHERE id = 'thread:bot:chief'), 0)), \
+                     last_sequence = MAX(last_sequence, COALESCE((SELECT last_sequence FROM chat_threads WHERE id = 'thread:bot:chief'), 0)) \
+                 WHERE id = 'thread:bot:main'",
+                [],
+            )?;
+        }
+        tx.execute(
+            "UPDATE chat_messages SET thread_id = 'thread:bot:main' \
+             WHERE thread_id = 'thread:bot:chief' \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM chat_messages m2 \
+                   WHERE m2.thread_id = 'thread:bot:main' AND m2.sequence = chat_messages.sequence\
+               )",
+            [],
+        )?;
+        let has_main_read: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_reads WHERE thread_id = 'thread:bot:main')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_main_read {
+            tx.execute(
+                "UPDATE chat_reads SET thread_id = 'thread:bot:main' WHERE thread_id = 'thread:bot:chief'",
+                [],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE chat_reads \
+                 SET last_read_sequence = MAX(last_read_sequence, COALESCE((SELECT last_read_sequence FROM chat_reads WHERE thread_id = 'thread:bot:chief'), 0)), \
+                     updated_at = MAX(updated_at, COALESCE((SELECT updated_at FROM chat_reads WHERE thread_id = 'thread:bot:chief'), 0)) \
+                 WHERE thread_id = 'thread:bot:main'",
+                [],
+            )?;
+        }
+        tx.execute(
+            "UPDATE acp_sessions \
+             SET thread_id = 'thread:bot:main', \
+                 owner_id = CASE WHEN owner_kind = 'bot' AND owner_id = 'chief' THEN 'main' ELSE owner_id END \
+             WHERE thread_id = 'thread:bot:chief'",
+            [],
+        )?;
+        tx.execute("DELETE FROM chat_threads WHERE id = 'thread:bot:chief'", [])?;
+    }
+
+    tx.execute(
+        "UPDATE chat_messages SET sender_id = 'main' WHERE sender_kind = 'bot' AND sender_id = 'chief'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE chat_threads SET bot_id = 'main' WHERE bot_id = 'chief'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE chat_threads SET owner_id = 'main' \
+         WHERE owner_kind = 'bot' AND owner_id = 'chief' \
+           AND NOT EXISTS (SELECT 1 FROM chat_threads WHERE owner_kind = 'bot' AND owner_id = 'main')",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE acp_sessions SET owner_id = 'main' WHERE owner_kind = 'bot' AND owner_id = 'chief'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE pending_actions SET thread_id = 'thread:bot:main' WHERE thread_id = 'thread:bot:chief'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE pending_actions SET bot_id = 'main' WHERE bot_id = 'chief'",
+        [],
+    )?;
+
+    // 3. Clean up unmodified legacy auto-seeded role bots (empty memory & no chat messages).
+    let legacy_roles = ["developer", "reviewer", "planner", "merger"];
+    for role_id in legacy_roles {
+        let should_remove: bool = tx.query_row(
+            "SELECT EXISTS(\
+                SELECT 1 FROM bots b \
+                WHERE b.id = ?1 \
+                  AND b.created_at = b.updated_at \
+                  AND NOT EXISTS (\
+                      SELECT 1 FROM bot_memories m \
+                      WHERE m.bot_id = b.id AND TRIM(m.content) != ''\
+                  ) \
+                  AND NOT EXISTS (\
+                      SELECT 1 FROM chat_messages cm \
+                      JOIN chat_threads ct ON ct.id = cm.thread_id \
+                      WHERE ct.owner_kind = 'bot' AND ct.owner_id = b.id\
+                  )\
+            )",
+            [role_id],
+            |r| r.get(0),
+        )?;
+        if should_remove {
+            tx.execute(
+                "DELETE FROM chat_threads WHERE owner_kind = 'bot' AND owner_id = ?1",
+                [role_id],
+            )?;
+            tx.execute("DELETE FROM bots WHERE id = ?1", [role_id])?;
+        }
+    }
+
+    // 4. Create first-class `bot_schedules` table.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bot_schedules (\
+            id TEXT PRIMARY KEY,\
+            bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,\
+            name TEXT NOT NULL,\
+            cron TEXT NOT NULL,\
+            timezone TEXT,\
+            prompt TEXT NOT NULL,\
+            enabled INTEGER NOT NULL DEFAULT 1,\
+            next_run_at INTEGER,\
+            last_run_at INTEGER,\
+            last_status TEXT,\
+            created_at INTEGER NOT NULL,\
+            updated_at INTEGER NOT NULL\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_bot_schedules_bot \
+            ON bot_schedules(bot_id, created_at ASC);\
+        CREATE INDEX IF NOT EXISTS idx_bot_schedules_due \
+            ON bot_schedules(enabled, next_run_at) \
+            WHERE enabled = 1 AND next_run_at IS NOT NULL;",
+    )?;
+
+    Ok(())
+}
+
+fn bot_redesign_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("DROP TABLE IF EXISTS bot_schedules;")?;
+    if has_column(tx, "bots", "mode")? {
+        tx.execute("ALTER TABLE bots DROP COLUMN mode", [])?;
+    }
+    if has_column(tx, "bots", "model")? {
+        tx.execute("ALTER TABLE bots DROP COLUMN model", [])?;
+    }
+    if has_column(tx, "bots", "acp_agent")? {
+        tx.execute("ALTER TABLE bots DROP COLUMN acp_agent", [])?;
+    }
     Ok(())
 }
 

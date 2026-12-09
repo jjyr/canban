@@ -17,12 +17,13 @@ pub use launch::{
     SpawnedAcpSession,
 };
 pub use protocol::{
-    ACP_PROTOCOL_VERSION, AcpClientCapabilities, AcpContentBlock, AcpEvent, AcpImplementationInfo,
-    AcpInitializeParams, AcpInitializeResult, AcpJsonRpcError, AcpJsonRpcId, AcpMcpServerConfig,
-    AcpMcpServerEnv, AcpPermissionOption, AcpPermissionOutcome, AcpPermissionRequest,
-    AcpPermissionRequestParams, AcpPermissionResponse, AcpPromptBlock, AcpSessionCancelParams,
-    AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams, AcpSessionNewResult,
-    AcpSessionPromptParams, AcpSessionPromptResult, AcpSessionUpdateParams, AcpStopReason,
+    ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpClientCapabilities, AcpContentBlock, AcpEvent,
+    AcpImplementationInfo, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcError, AcpJsonRpcId,
+    AcpMcpServerConfig, AcpMcpServerEnv, AcpModeOption, AcpModelOption, AcpPermissionOption,
+    AcpPermissionOutcome, AcpPermissionRequest, AcpPermissionRequestParams, AcpPermissionResponse,
+    AcpPromptBlock, AcpSessionCancelParams, AcpSessionLoadParams, AcpSessionLoadResult,
+    AcpSessionNewParams, AcpSessionNewResult, AcpSessionPromptParams, AcpSessionPromptResult,
+    AcpSessionSetModeParams, AcpSessionSetModelParams, AcpSessionUpdateParams, AcpStopReason,
     JSONRPC_VERSION, PermissionResponder,
 };
 pub use stdio::AcpStdioClient;

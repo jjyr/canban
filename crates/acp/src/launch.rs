@@ -22,7 +22,7 @@ use crate::{
         AcpEvent, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpMcpServerConfig,
         AcpMcpServerEnv, AcpPermissionResponse, AcpSessionCancelParams, AcpSessionLoadParams,
         AcpSessionLoadResult, AcpSessionNewParams, AcpSessionNewResult, AcpSessionPromptParams,
-        AcpSessionPromptResult,
+        AcpSessionPromptResult, AcpSessionSetModeParams, AcpSessionSetModelParams,
     },
     stdio::AcpStdioClient,
     transport::{AgentTransport, BoxFuture, StructuredSession},
@@ -168,6 +168,10 @@ pub struct AcpLaunchConfig {
     pub extra_mcp_servers: Vec<AcpMcpServerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_append: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 impl AcpLaunchConfig {
@@ -181,6 +185,8 @@ impl AcpLaunchConfig {
             mcp_bridge: None,
             extra_mcp_servers: Vec::new(),
             system_prompt_append: None,
+            model: None,
+            mode: None,
         }
     }
 
@@ -377,6 +383,20 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_cancel(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_cancel(params)),
+        }
+    }
+
+    fn session_set_model(&self, params: AcpSessionSetModelParams) -> BoxFuture<'_, Result<()>> {
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.session_set_model(params)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.session_set_model(params)),
+        }
+    }
+
+    fn session_set_mode(&self, params: AcpSessionSetModeParams) -> BoxFuture<'_, Result<()>> {
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.session_set_mode(params)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.session_set_mode(params)),
         }
     }
 
