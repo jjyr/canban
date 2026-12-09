@@ -458,9 +458,13 @@ impl AppServer {
             let orig_permission_policy = bot.permission_policy.clone();
             let orig_enabled = bot.enabled;
 
+            let mut name_changed = false;
             if let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim) {
                 ensure!(!name.is_empty(), "Bot name cannot be empty");
-                bot.name = name.to_owned();
+                if bot.name != name {
+                    bot.name = name.to_owned();
+                    name_changed = true;
+                }
             }
             if let Some(slug) = p
                 .get("slug")
@@ -478,6 +482,18 @@ impl AppServer {
                         bot.slug = slug;
                     }
                 }
+            } else if name_changed && !bot.is_main() {
+                let mut used = db.list_bot_slugs()?;
+                used.remove(&bot.slug);
+                let candidate = sanitize_bot_slug(&bot.name);
+                bot.slug = if !candidate.is_empty()
+                    && !is_reserved_bot_slug(&candidate)
+                    && !used.contains(&candidate)
+                {
+                    candidate
+                } else {
+                    allocate_project_bot_slug(&bot.name, &bot.id, &mut used)
+                };
             }
             if let Some(acp_agent) = p
                 .get("acp_agent")

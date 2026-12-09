@@ -69,6 +69,7 @@ struct ConflictModel {
 #[derive(Clone, PartialEq)]
 struct FeedModel {
     thread_id: String,
+    bot_id: Option<String>,
     is_main: bool,
     bot_display_name: String,
     bot_scope: Option<BotScope>,
@@ -1324,8 +1325,10 @@ fn message_feed(ui: Ui) -> impl IntoElement {
             let streaming_phase =
                 state::streaming_phase_and_start(snap, &thread_id, &thread_state.messages);
             let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
+            let bot_id = bot.as_ref().map(|b| b.id.clone());
             FeedModel {
                 thread_id,
+                bot_id,
                 is_main,
                 bot_display_name,
                 bot_scope: bot.map(|b| b.scope),
@@ -1428,6 +1431,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                     container = container.child(render_message(
                                         ui,
                                         msg.clone(),
+                                        f.bot_id.as_deref(),
                                         &f.bot_names,
                                         &f.main_name,
                                         &f.pending_actions,
@@ -1622,6 +1626,7 @@ fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {
 fn render_message(
     ui: Ui,
     msg: ChatMessage,
+    thread_bot_id: Option<&str>,
     bot_names: &BTreeMap<String, String>,
     main_name: &str,
     pending_actions: &[PendingAction],
@@ -1756,24 +1761,11 @@ fn render_message(
         );
     }
 
-    let body = if is_user {
-        view()
-            .w_full()
-            .min_w(px(0.))
-            .bg(INSET)
-            .rounded(px(10.))
-            .px_3p5()
-            .py_2p5()
-            .child(body_parts)
-    } else {
-        body_parts
-    };
-
     let mut row = view()
         .relative()
         .w_full()
         .min_w(px(0.))
-        .gap_2()
+        .gap_1p5()
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false));
 
@@ -1785,50 +1777,102 @@ fn render_message(
         row.pt_3()
     };
 
-    if grouped {
-        row.child(body).child(
-            view()
-                .absolute()
-                .top(px(6.))
-                .right(px(6.))
-                .child(right_actions),
-        )
-    } else {
-        let mut left_meta = view().flex_row().items_center().gap_2().child(
-            label(sender_label)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(12.5))
-                .text_color(if is_user { ACCENT } else { TEXT }),
-        );
+    if is_user {
+        let bubble = view()
+            .max_w(Percentage(0.78))
+            .min_w(px(0.))
+            .bg(INSET)
+            .rounded(px(12.))
+            .px_3p5()
+            .py_2p5()
+            .child(body_parts);
+
+        let mut hover_meta = view()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap_1p5()
+            .opacity(move || {
+                if hovered.get() || always_show_retry {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                }
+            });
         if !timestamp.is_empty() {
-            left_meta = left_meta.child(muted(timestamp).text_size(px(11.)));
+            hover_meta = hover_meta.child(muted(timestamp).text_size(px(11.)));
         }
-        match msg.status {
+        hover_meta = hover_meta.child(right_actions);
+
+        row.child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .justify_end()
+                .child(bubble),
+        )
+        .child(hover_meta)
+    } else {
+        let source_tag: Option<String> = match msg.sender_kind {
+            ChatSenderKind::System => Some("System".to_owned()),
+            ChatSenderKind::Bot => {
+                let msg_bare = state::strip_host_prefix(&msg.sender_id);
+                let thread_bare = thread_bot_id.map(state::strip_host_prefix);
+                if thread_bare.is_some_and(|tb| tb != msg_bare) {
+                    Some(format!("From {sender_label}"))
+                } else if thread_bare.is_none() && !grouped {
+                    Some(sender_label)
+                } else {
+                    None
+                }
+            }
+            ChatSenderKind::Agent if thread_bot_id.is_none() && !grouped => Some(sender_label),
+            _ => None,
+        };
+
+        let status_el: Option<AnyElement> = match msg.status {
             ChatMessageStatus::Streaming => {
                 let (phase, started_at) = streaming_phase
                     .cloned()
                     .unwrap_or_else(|| ("Thinking…".to_owned(), msg.created_at));
-                left_meta = left_meta.child(streaming_indicator_pill(ui, phase, started_at));
+                Some(streaming_indicator_pill(ui, phase, started_at).into_element())
             }
             ChatMessageStatus::Interrupted => {
-                left_meta = left_meta.child(status("Interrupted", Tone::Attention));
+                Some(status("Interrupted", Tone::Attention).into_element())
             }
-            ChatMessageStatus::Failed => {
-                left_meta = left_meta.child(status("Failed", Tone::Attention));
+            ChatMessageStatus::Failed => Some(status("Failed", Tone::Attention).into_element()),
+            ChatMessageStatus::Completed => None,
+        };
+
+        if source_tag.is_some() || status_el.is_some() {
+            let mut left_meta = view().flex_row().items_center().gap_2();
+            if let Some(tag) = source_tag {
+                left_meta = left_meta.child(
+                    muted(tag)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(11.5)),
+                );
             }
-            ChatMessageStatus::Completed => {}
+            if let Some(el) = status_el {
+                left_meta = left_meta.child(el);
+            }
+            row = row.child(left_meta);
         }
 
-        let header = view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(left_meta)
-            .child(right_actions);
+        let mut hover_meta = view().flex_row().items_center().gap_1p5().opacity(move || {
+            if hovered.get() || always_show_retry {
+                1.0_f32
+            } else {
+                0.0_f32
+            }
+        });
+        hover_meta = hover_meta.child(right_actions);
+        if !timestamp.is_empty() {
+            hover_meta = hover_meta.child(muted(timestamp).text_size(px(11.)));
+        }
 
-        row.child(header).child(body)
+        row.child(body_parts).child(hover_meta)
     }
 }
 
@@ -3639,35 +3683,6 @@ fn bot_settings_panel(ui: Ui) -> impl IntoElement {
                     "Bot name",
                 )),
         )
-        .child(
-            view()
-                .gap_1()
-                .child(muted("@slug").text_size(px(11.5)))
-                .child(dynamic(move || {
-                    if is_main.get() {
-                        let slug = ui.chats.bot_settings.with(|s| s.slug.clone());
-                        view()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(px(RADIUS))
-                            .bg(INSET)
-                            .child(muted(format!("@{slug}")).text_size(px(12.5)))
-                            .into_element()
-                    } else {
-                        bound_field(
-                            move || ui.chats.bot_settings.with(|s| s.slug.clone()),
-                            move |v| {
-                                ui.chats.bot_settings.update(|s| {
-                                    s.slug = v.to_owned();
-                                    s.dirty = true;
-                                });
-                            },
-                            "bot-slug",
-                        )
-                        .into_element()
-                    }
-                })),
-        )
         .child(when(
             move || workspace_name.with(|w| w.as_ref().is_some_and(|n| !n.is_empty())),
             move || {
@@ -4121,20 +4136,6 @@ fn new_bot_modal(ui: Ui) -> impl IntoElement {
                                                     });
                                                 },
                                                 "Release Bot",
-                                            )),
-                                    )
-                                    .child(
-                                        view()
-                                            .gap_1()
-                                            .child(muted("Slug").text_size(px(11.5)))
-                                            .child(bound_field(
-                                                move || ui.chats.new_bot.with(|d| d.slug.clone()),
-                                                move |v| {
-                                                    ui.chats.new_bot.update(|d| {
-                                                        d.slug = v.to_owned();
-                                                    });
-                                                },
-                                                "release-bot",
                                             )),
                                     )
                                     .child(acp_agent_selector_list(

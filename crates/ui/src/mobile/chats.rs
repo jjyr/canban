@@ -750,7 +750,6 @@ fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
         }
     });
     let name_sig = signal(String::new());
-    let slug_sig = signal(String::new());
     let agent_sig = signal(default_agent);
     let role_sig = signal(String::new());
     let preset_sig = signal(PermissionPreset::Strict);
@@ -762,7 +761,6 @@ fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
         if name.is_empty() || saving.get_untracked() {
             return;
         }
-        let slug = slug_sig.get_untracked().trim().to_ascii_lowercase();
         let acp_agent = agent_sig.get_untracked().trim().to_owned();
         let role = role_sig.get_untracked().trim().to_owned();
         let preset = preset_sig.get_untracked();
@@ -771,16 +769,13 @@ fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
 
         if !crate::backend::is_connected() {
             let now_ms = ui.now_ms();
-            let safe_slug = if slug.is_empty() {
-                name.to_ascii_lowercase()
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                    .collect::<String>()
-                    .trim_matches('-')
-                    .to_owned()
-            } else {
-                slug
-            };
+            let safe_slug = name
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_owned();
             let slug_final = if safe_slug.is_empty() {
                 "bot".to_owned()
             } else {
@@ -837,9 +832,6 @@ fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
             "role_instruction": role,
             "permission_mode": preset.as_str(),
         });
-        if !slug.is_empty() {
-            params["slug"] = json!(slug);
-        }
         if !acp_agent.is_empty() {
             params["acp_agent"] = json!(acp_agent);
         }
@@ -869,13 +861,6 @@ fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
                 .gap_1p5()
                 .child(section_header("DISPLAY NAME", None))
                 .child(mobile_field(name_sig, "Release Bot")),
-        )
-        .child(
-            view()
-                .w_full()
-                .gap_1p5()
-                .child(section_header("SLUG", None))
-                .child(mobile_field(slug_sig, "release-bot")),
         )
         .child(
             view()
@@ -1249,7 +1234,6 @@ fn bot_settings_sheet_body(
 ) -> impl IntoElement {
     let tab_sig = signal(0u8); // 0 = Settings, 1 = Memory
     let name_sig = signal(m.bot_name.clone());
-    let slug_sig = signal(m.bot_slug.clone());
     let agent_sig = signal(m.bot_acp_agent.clone());
     let model_sig = signal(m.bot_model.clone().unwrap_or_default());
     let mode_sig = signal(m.bot_mode.clone().unwrap_or_default());
@@ -1290,7 +1274,6 @@ fn bot_settings_sheet_body(
             if new_name.is_empty() || saving.get_untracked() {
                 return;
             }
-            let new_slug = slug_sig.get_untracked().trim().to_ascii_lowercase();
             let new_agent = agent_sig.get_untracked().trim().to_owned();
             let new_model = model_sig.get_untracked().trim().to_owned();
             let new_mode = mode_sig.get_untracked().trim().to_owned();
@@ -1304,8 +1287,12 @@ fn bot_settings_sheet_body(
                 ui.snapshot.update(|s| {
                     if let Some(b) = s.bots.iter_mut().find(|b| b.id == bid_local) {
                         b.name = new_name.clone();
-                        if !is_main && !new_slug.is_empty() {
-                            b.slug = new_slug.clone();
+                        if !is_main {
+                            let derived = canban_types::sanitize_bot_slug(&new_name);
+                            if !derived.is_empty() && !canban_types::is_reserved_bot_slug(&derived)
+                            {
+                                b.slug = derived;
+                            }
                         }
                         if !new_agent.is_empty() {
                             b.acp_agent = new_agent.clone();
@@ -1337,9 +1324,6 @@ fn bot_settings_sheet_body(
                 "model": if new_model.is_empty() { Value::Null } else { json!(new_model) },
                 "mode": if new_mode.is_empty() { Value::Null } else { json!(new_mode) },
             });
-            if !is_main && !new_slug.is_empty() {
-                params["slug"] = json!(new_slug);
-            }
             if !new_agent.is_empty() {
                 params["acp_agent"] = json!(new_agent);
             }
@@ -1509,23 +1493,6 @@ fn bot_settings_sheet_body(
                         .gap_1p5()
                         .child(section_header("DISPLAY NAME", None))
                         .child(mobile_field(name_sig, "Bot name")),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .gap_1p5()
-                        .child(section_header("SLUG", None))
-                        .child(if is_main {
-                            view()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(RADIUS))
-                                .bg(INSET)
-                                .child(mobile_footnote(format!("@{}", slug_sig.get_untracked())))
-                                .into_element()
-                        } else {
-                            mobile_field(slug_sig, "bot-slug").into_element()
-                        }),
                 )
                 .children(
                     workspace_name
@@ -3157,33 +3124,52 @@ fn render_mobile_message(
 
     let mut row = view().w_full().min_w(px(0.)).gap_2();
     if !is_first {
-        row = row.pt_3().border_t_1().border_color(BORDER);
-    }
-    if is_user {
-        row = row.pl_2p5().border_l(px(2.)).border_color(ACCENT);
+        row = row.pt_3();
     }
 
-    row = row.child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
+    if !is_user {
+        let source_tag: Option<String> = match msg.sender_kind {
+            ChatSenderKind::System => Some("System".to_owned()),
+            ChatSenderKind::Bot => {
+                let msg_bare = strip_host_prefix(&msg.sender_id);
+                let thread_bare = m.bot_id.as_deref().map(strip_host_prefix);
+                if thread_bare.is_some_and(|tb| tb != msg_bare) {
+                    Some(format!("From {sender_name}"))
+                } else if thread_bare.is_none() {
+                    Some(sender_name)
+                } else {
+                    None
+                }
+            }
+            ChatSenderKind::Agent if m.bot_id.is_none() => Some(sender_name),
+            _ => None,
+        };
+        if source_tag.is_some() || status_pill_opt.is_some() {
+            row = row.child(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap_1p5()
+                    .justify_between()
+                    .gap_2()
                     .child(
-                        text(sender_name)
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(sender_color),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .children(source_tag.map(|tag| {
+                                text(tag)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(MUTED)
+                            }))
+                            .children(status_pill_opt.map(|(s, t)| status_pill(s, t))),
                     )
-                    .children(status_pill_opt.map(|(s, t)| status_pill(s, t))),
-            )
-            .child(mobile_footnote(compact_age(now_ms, msg.created_at))),
-    );
+                    .child(mobile_footnote(compact_age(now_ms, msg.created_at))),
+            );
+        }
+    }
+
+    let _ = sender_color;
 
     let mut idx = 0usize;
     while idx < msg.parts.len() {
@@ -3474,6 +3460,24 @@ fn render_mobile_message(
                     }),
             ),
         );
+    }
+
+    if is_user {
+        let bubble = view()
+            .max_w(Percentage(0.82))
+            .min_w(px(0.))
+            .bg(INSET)
+            .rounded(px(12.))
+            .px_3p5()
+            .py_2p5()
+            .gap_2()
+            .child(row);
+        return view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_row()
+            .justify_end()
+            .child(bubble);
     }
 
     row

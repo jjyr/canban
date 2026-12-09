@@ -1838,10 +1838,6 @@ pub fn create_new_bot(ui: Ui) {
         "role_instruction": draft.role_instruction,
         "permission_mode": draft.permission_preset.as_str(),
     });
-    let slug = draft.slug.trim();
-    if !slug.is_empty() {
-        params["slug"] = json!(slug);
-    }
     let acp_agent = draft.acp_agent.trim();
     if !acp_agent.is_empty() {
         params["acp_agent"] = json!(acp_agent);
@@ -1987,18 +1983,12 @@ pub fn save_bot_settings(ui: Ui) {
         s.saving = true;
         s.error.clear();
     });
-    let mut params = json!({
+    let params = json!({
         "bot_id": draft.bot_id,
         "name": draft.name.trim(),
         "role_instruction": draft.role_instruction,
         "permission_mode": draft.permission_preset.as_str(),
     });
-    if !draft.is_main {
-        let slug = draft.slug.trim();
-        if !slug.is_empty() {
-            params["slug"] = json!(slug);
-        }
-    }
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
