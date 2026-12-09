@@ -3385,6 +3385,130 @@ fn render_mobile_message(
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     row = row.child(render_image_preview(&embed.title, mime, data_b64));
+                } else if embed.kind == "worktree" {
+                    let branch = embed.payload["branch"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(embed.title.as_str())
+                        .to_owned();
+                    let project = embed.payload["project_name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or(embed.subtitle.as_deref())
+                        .unwrap_or("")
+                        .to_owned();
+                    let files_changed = embed.payload["files_changed"].as_u64().unwrap_or(0);
+                    let insertions = embed.payload["insertions"].as_u64().unwrap_or(0);
+                    let deletions = embed.payload["deletions"].as_u64().unwrap_or(0);
+                    let files_label = format!(
+                        "{files_changed} file{}",
+                        if files_changed == 1 { "" } else { "s" }
+                    );
+                    let mut stats_row = view().flex_row().flex_wrap().items_center().gap_1p5();
+                    if !project.is_empty() {
+                        stats_row = stats_row
+                            .child(mobile_footnote(project))
+                            .child(mobile_footnote("·"));
+                    }
+                    stats_row = stats_row
+                        .child(
+                            text(format!("+{insertions}"))
+                                .text_size(px(12.5))
+                                .text_color(SUCCESS)
+                                .tabular_nums(),
+                        )
+                        .child(
+                            text(format!("-{deletions}"))
+                                .text_size(px(12.5))
+                                .text_color(DANGER)
+                                .tabular_nums(),
+                        )
+                        .child(mobile_footnote("·"))
+                        .child(mobile_footnote(files_label));
+                    row = row.child(
+                        view()
+                            .w_full()
+                            .pl_2p5()
+                            .py_1p5()
+                            .bg(INSET)
+                            .border_l(px(2.))
+                            .border_color(ACCENT)
+                            .gap_1()
+                            .child(
+                                text(format!("⎇ {branch}"))
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(TEXT),
+                            )
+                            .child(stats_row),
+                    );
+                } else if embed.kind == "pr" {
+                    let number = embed.payload["number"].as_u64().unwrap_or(0);
+                    let title = embed.payload["title"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(embed.title.as_str())
+                        .to_owned();
+                    let pr_status = embed.payload["status"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or(embed.status.as_deref())
+                        .unwrap_or("open")
+                        .to_owned();
+                    let url = embed.payload["url"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let heading = if number > 0 {
+                        format!("PR #{number} · {title}")
+                    } else {
+                        title
+                    };
+                    let tone = match pr_status.as_str() {
+                        "merged" => Tone::Success,
+                        "closed" => Tone::Danger,
+                        _ => Tone::Info,
+                    };
+                    let mut block = view()
+                        .w_full()
+                        .pl_2p5()
+                        .py_1p5()
+                        .bg(INSET)
+                        .border_l(px(2.))
+                        .border_color(ACCENT)
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text(heading)
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT)
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                )
+                                .child(status_pill(pr_status, tone)),
+                        );
+                    if let Some(pr_url) = url {
+                        block = block.child(
+                            press_target()
+                                .py_0p5()
+                                .active(|s| s.opacity(0.6))
+                                .on_press(move || crate::github::open_url(ui, pr_url.clone()))
+                                .child(
+                                    text("Open PR")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ACCENT),
+                                ),
+                        );
+                    }
+                    row = row.child(block);
                 } else {
                     let mut block = view()
                         .w_full()

@@ -6,7 +6,7 @@ pub(crate) mod projection;
 pub(super) mod worker;
 use canban_kanban::github::{self as integration, Change};
 impl AppServer {
-    fn github_client(&self) -> Result<canban_github::Client> {
+    pub(crate) fn github_client(&self) -> Result<canban_github::Client> {
         if let Some(transport) = &self.github_transport {
             return Ok(canban_github::Client::new("sim-token".into())
                 .with_cache(self.github.cache.clone(), "github.com:sim:bot".into())

@@ -1026,6 +1026,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.delegation_wakeup_writeback_and_guards",
     "bot_redesign.bot_schedules_and_mcp_isolation",
     "bot_redesign.workflow_fallback_and_acp_runtimes",
+    "bot_redesign.worktree_mcp_and_rich_embed",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1159,6 +1160,7 @@ const BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.delegation_wakeup_writeback_and_guards",
     "bot_redesign.bot_schedules_and_mcp_isolation",
     "bot_redesign.workflow_fallback_and_acp_runtimes",
+    "bot_redesign.worktree_mcp_and_rich_embed",
 ];
 
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
@@ -2561,8 +2563,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            213,
-            "full suite coverage gate must require 213 properties"
+            214,
+            "full suite coverage gate must require 214 properties"
         );
         assert_eq!(
             unique.len(),

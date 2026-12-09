@@ -4,7 +4,7 @@
 use super::*;
 use canban_bots::{
     ActionCard, ActionCardOption, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
-    PendingAction, PendingActionStatus, PermissionMode, PermissionPolicy, ResourceRef,
+    PendingAction, PendingActionStatus, PermissionMode, PermissionPolicy, ResourceRef, RichEmbed,
     RoutingRules, SourceTrust, ThreadOwner, bot_thread_id,
 };
 use canban_mcp::{
@@ -510,6 +510,104 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             }),
             high_risk_write: false,
         },
+        McpToolSpec {
+            name: "canban_worktree_list".into(),
+            toolset: "git".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "List managed and Git worktrees and branches for a Project.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" }
+                }
+            }),
+            high_risk_write: false,
+        },
+        McpToolSpec {
+            name: "canban_worktree_create".into(),
+            toolset: "git".into(),
+            domain: McpCapabilityDomain::Dispatch,
+            description: "Create a standalone managed Git worktree and branch for a Project.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "base_branch": { "type": "string" },
+                    "sync_base": { "type": "boolean" }
+                },
+                "required": ["branch"]
+            }),
+            high_risk_write: true,
+        },
+        McpToolSpec {
+            name: "canban_worktree_status".into(),
+            toolset: "git".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "Inspect live Git status, diff shortstat, and open PR info for a Project worktree or branch.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "worktree_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "branch": { "type": "string" }
+                }
+            }),
+            high_risk_write: false,
+        },
+        McpToolSpec {
+            name: "canban_worktree_remove".into(),
+            toolset: "git".into(),
+            domain: McpCapabilityDomain::Dispatch,
+            description: "Safely remove a managed Git worktree (never the main repository directory).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "worktree_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "force": { "type": "boolean" }
+                }
+            }),
+            high_risk_write: true,
+        },
+        McpToolSpec {
+            name: "canban_pr_create".into(),
+            toolset: "git".into(),
+            domain: McpCapabilityDomain::Dispatch,
+            description: "Push a Project worktree branch and create a GitHub Pull Request.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "worktree_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "base_branch": { "type": "string" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" }
+                },
+                "required": ["title"]
+            }),
+            high_risk_write: true,
+        },
+        McpToolSpec {
+            name: "canban_report_workspace".into(),
+            toolset: "git".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "Report the active git worktree or branch you are working on so Canban displays live Diff/Files/Shell/PR controls for the user. Call this whenever you create, check out, or finish editing a branch or worktree.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "branch": { "type": "string" }
+                }
+            }),
+            high_risk_write: false,
+        },
         // --- permission ---
         McpToolSpec {
             name: "canban_resolve_permission".into(),
@@ -592,6 +690,464 @@ impl AppMcpExecutor<'_> {
             return canban_bots::resource_thread_id(&r.kind, &r.id);
         }
         canban_bots::CHIEF_THREAD_ID.to_owned()
+    }
+
+    fn resolve_project_for_mcp(
+        &self,
+        arguments: &Value,
+        claims: &McpTokenClaims,
+    ) -> Result<Project> {
+        let raw = arguments
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(claims
+                .scope_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()))
+            .context("project_id is required")?;
+        let store = self.server.store.lock().unwrap();
+        let db = store.db();
+        let pid = super::resolve_project_id(db, raw)?;
+        db.get::<Project>(&pid)
+    }
+
+    fn list_project_managed_worktrees(&self, project_id: &str) -> Result<Vec<ManagedWorktree>> {
+        let store = self.server.store.lock().unwrap();
+        let all = store.db().list::<ManagedWorktree>()?;
+        Ok(all
+            .into_iter()
+            .filter(|w| w.project_id == project_id)
+            .collect())
+    }
+
+    fn execute_worktree_list(
+        &self,
+        arguments: &Value,
+        claims: &McpTokenClaims,
+    ) -> Result<McpToolCallResult> {
+        let project = self.resolve_project_for_mcp(arguments, claims)?;
+        let managed = self.list_project_managed_worktrees(&project.id)?;
+        let ops = self.server.ops();
+        let _permit = self.server.check();
+        let git_worktrees = ops.list_git_worktrees(Path::new(&project.directory));
+        let refs = ops.git_refs(&project).ok();
+        let branches = refs
+            .as_ref()
+            .and_then(|v| v.get("branches").cloned())
+            .unwrap_or_else(|| json!([]));
+        let git_wt_json: Vec<Value> = git_worktrees
+            .into_iter()
+            .map(|gw| {
+                let is_main = paths_match(&ops, &gw.path, &project.directory);
+                let managed_id = managed
+                    .iter()
+                    .find(|m| paths_match(&ops, &m.path, &gw.path))
+                    .map(|m| m.id.clone());
+                json!({
+                    "path": gw.path,
+                    "branch": gw.branch,
+                    "is_main": is_main,
+                    "worktree_id": managed_id,
+                })
+            })
+            .collect();
+        Ok(McpToolCallResult::json(json!({
+            "project_id": project.id,
+            "project_name": project.name,
+            "main_directory": project.directory,
+            "managed_worktrees": managed,
+            "git_worktrees": git_wt_json,
+            "branches": branches,
+        })))
+    }
+
+    fn execute_worktree_create(
+        &self,
+        arguments: &Value,
+        claims: &McpTokenClaims,
+    ) -> Result<McpToolCallResult> {
+        let project = self.resolve_project_for_mcp(arguments, claims)?;
+        let branch = arguments
+            .get("branch")
+            .and_then(Value::as_str)
+            .context("branch is required")?;
+        let branch = validate_git_branch_name(branch)?;
+        let ops = self.server.ops();
+        let base_branch = match arguments
+            .get("base_branch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(b) => Some(validate_git_branch_name(b)?.to_owned()),
+            None => project
+                .target_branch
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| self.server.cached_github_default_branch(&project))
+                .or_else(|| ops.current_branch(&project.directory)),
+        };
+        let sync_base = arguments
+            .get("sync_base")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut create_params = json!({
+            "project_id": project.id,
+            "branch": branch,
+            "sync_base": sync_base,
+            "launch": "none",
+        });
+        if let Some(base) = base_branch.as_deref() {
+            create_params["base_branch"] = json!(base);
+        }
+        let created = self
+            .server
+            .worktree_call("worktree.create", create_params)?;
+        let wt: ManagedWorktree = serde_json::from_value(created["worktree"].clone())
+            .context("worktree.create response missing worktree")?;
+
+        let wt_path = Path::new(&wt.path);
+        let (state, dirty, live_branch) = ops
+            .worktree_status(wt_path)
+            .unwrap_or_else(|_| ("available".into(), false, Some(wt.branch.clone())));
+        let resolved_branch = live_branch.unwrap_or_else(|| wt.branch.clone());
+        let base_ref = (!wt.base_branch.is_empty()).then_some(wt.base_branch.as_str());
+        let (files_changed, insertions, deletions) =
+            collect_worktree_diff_stats(self.server, wt_path, base_ref);
+        let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
+
+        let embed = build_worktree_rich_embed(
+            &project,
+            Some(&wt.id),
+            &wt.path,
+            &resolved_branch,
+            base_ref,
+            &state,
+            dirty,
+            files_changed,
+            insertions,
+            deletions,
+            open_pr.as_ref(),
+        );
+        self.server
+            .attach_rich_embed_to_caller_message(claims, embed);
+
+        Ok(McpToolCallResult::json(json!({
+            "project_id": project.id,
+            "project_name": project.name,
+            "worktree": wt,
+            "path": wt.path,
+            "branch": resolved_branch,
+            "base_branch": wt.base_branch,
+            "state": state,
+            "dirty": dirty,
+            "files_changed": files_changed,
+            "insertions": insertions,
+            "deletions": deletions,
+            "open_pr": open_pr,
+        })))
+    }
+
+    fn execute_worktree_status(
+        &self,
+        arguments: &Value,
+        claims: &McpTokenClaims,
+    ) -> Result<McpToolCallResult> {
+        let project = self.resolve_project_for_mcp(arguments, claims)?;
+        let managed = self.list_project_managed_worktrees(&project.id)?;
+        let ops = self.server.ops();
+        let target =
+            resolve_worktree_target(self.server, &ops, &project, &managed, arguments, false)?;
+        let wt_path = Path::new(&target.path);
+        let _permit = self.server.check();
+        let (state, dirty, live_branch) = ops.worktree_status(wt_path)?;
+        let resolved_branch = live_branch
+            .or(target.branch)
+            .unwrap_or_else(|| "HEAD".to_owned());
+        let base_ref = target
+            .base_branch
+            .as_deref()
+            .or(project.target_branch.as_deref());
+        let (files_changed, insertions, deletions) =
+            collect_worktree_diff_stats(self.server, wt_path, base_ref);
+        let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
+
+        let embed = build_worktree_rich_embed(
+            &project,
+            target.worktree_id.as_deref(),
+            &target.path,
+            &resolved_branch,
+            base_ref,
+            &state,
+            dirty,
+            files_changed,
+            insertions,
+            deletions,
+            open_pr.as_ref(),
+        );
+        self.server
+            .attach_rich_embed_to_caller_message(claims, embed);
+
+        Ok(McpToolCallResult::json(json!({
+            "project_id": project.id,
+            "project_name": project.name,
+            "worktree_id": target.worktree_id,
+            "path": target.path,
+            "branch": resolved_branch,
+            "base_branch": base_ref,
+            "state": state,
+            "dirty": dirty,
+            "files_changed": files_changed,
+            "insertions": insertions,
+            "deletions": deletions,
+            "open_pr": open_pr,
+        })))
+    }
+
+    fn execute_worktree_remove(
+        &self,
+        arguments: &Value,
+        claims: &McpTokenClaims,
+    ) -> Result<McpToolCallResult> {
+        let force = arguments
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let project = if let Some(wt_id) = arguments
+            .get("worktree_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && arguments
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && claims.scope_id.is_none()
+        {
+            let store = self.server.store.lock().unwrap();
+            let wt: ManagedWorktree = store.db().get(wt_id)?;
+            store.db().get::<Project>(&wt.project_id)?
+        } else {
+            self.resolve_project_for_mcp(arguments, claims)?
+        };
+        let managed = self.list_project_managed_worktrees(&project.id)?;
+        let ops = self.server.ops();
+        let target =
+            resolve_worktree_target(self.server, &ops, &project, &managed, arguments, true)?;
+        let worktree_id = target
+            .worktree_id
+            .context("Only registered managed worktrees may be removed")?;
+        ensure!(
+            !paths_match(&ops, &target.path, &project.directory),
+            "Refusing to remove the main repository directory"
+        );
+        let worktrees_root = self.server.home.join("worktrees");
+        ensure!(
+            Path::new(&target.path).starts_with(&worktrees_root),
+            "Refusing to remove path outside managed worktrees: {}",
+            target.path
+        );
+        let res = self.server.worktree_call(
+            "worktree.remove",
+            json!({
+                "worktree_id": worktree_id,
+                "force": force,
+            }),
+        )?;
+        Ok(McpToolCallResult::json(res))
+    }
+
+    fn execute_pr_create(
+        &self,
+        arguments: &Value,
+        claims: &McpTokenClaims,
+    ) -> Result<McpToolCallResult> {
+        let project = self.resolve_project_for_mcp(arguments, claims)?;
+        let title = arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("title is required")?;
+        let body = arguments.get("body").and_then(Value::as_str).unwrap_or("");
+        let managed = self.list_project_managed_worktrees(&project.id)?;
+        let ops = self.server.ops();
+        let target =
+            resolve_worktree_target(self.server, &ops, &project, &managed, arguments, false)?;
+        let wt_path = Path::new(&target.path);
+        let _permit = self.server.check();
+        let (_, _, live_branch) = ops.worktree_status(wt_path)?;
+        let branch = live_branch
+            .or(target.branch)
+            .context("Could not determine current branch for Pull Request")?;
+        let branch = validate_git_branch_name(&branch)?.to_owned();
+
+        let base_branch = if let Some(raw_base) = arguments
+            .get("base_branch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_git_branch_name(raw_base)?.to_owned()
+        } else if let Some(wt_base) = target.base_branch.as_deref().filter(|s| !s.is_empty()) {
+            ops.strip_remote_branch_prefix(Path::new(&project.directory), wt_base)
+        } else if let Some(proj_target) = project.target_branch.as_deref().filter(|s| !s.is_empty())
+        {
+            proj_target.to_owned()
+        } else if let Some(gh_default) = self.server.cached_github_default_branch(&project) {
+            gh_default
+        } else {
+            "main".to_owned()
+        };
+        ensure!(
+            branch != base_branch,
+            "Cannot create a Pull Request from base branch '{base_branch}' onto itself"
+        );
+
+        let gh_source = project
+            .github
+            .as_ref()
+            .context("Connect this Project to GitHub before creating a Pull Request")?;
+        let repository = gh_source.repository.clone();
+        let client = self.server.github_client()?.refreshing();
+        let remote_name = self.server.resolve_sync_remote(&ops, &project);
+
+        // Push the branch using `exec_runner` (never `Command::new`).
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        let push_out = run_git_with_runner(
+            self.server,
+            wt_path,
+            &["push", "-u", &remote_name, &refspec],
+        )?;
+        ensure!(
+            push_out.success(),
+            "git push failed: {}",
+            String::from_utf8_lossy(&push_out.stderr).trim()
+        );
+
+        // Resolve head owner prefix if push remote points to a GitHub repo.
+        let remote_url_out =
+            run_git_with_runner(self.server, wt_path, &["remote", "get-url", &remote_name]).ok();
+        let push_owner = remote_url_out
+            .filter(|o| o.success())
+            .and_then(|o| {
+                let url = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                canban_github::remote_repository(&url).ok()
+            })
+            .and_then(|repo| repo.split('/').next().map(str::to_owned));
+        let head_spec = match push_owner {
+            Some(owner) if !owner.is_empty() => format!("{owner}:{branch}"),
+            _ => branch.clone(),
+        };
+
+        let existing: Vec<Value> = client.get(&format!(
+            "/repos/{repository}/pulls?state=open&head={}&base={}",
+            canban_github::segment(&head_spec),
+            canban_github::segment(&base_branch)
+        ))?;
+        let pr_val = if let Some(found) = existing.first() {
+            found.clone()
+        } else {
+            client.create_pr(&repository, &head_spec, &base_branch, title, body)?
+        };
+        let number = pr_val["number"].as_u64().unwrap_or(0);
+        let pr_title = pr_val["title"].as_str().unwrap_or(title).to_owned();
+        let pr_status = if pr_val["merged"].as_bool().unwrap_or(false) {
+            "merged".to_owned()
+        } else {
+            pr_val["state"].as_str().unwrap_or("open").to_owned()
+        };
+        let pr_url = pr_val["html_url"].as_str().unwrap_or("").to_owned();
+
+        let embed = build_pr_rich_embed(
+            &project,
+            &repository,
+            number,
+            &pr_title,
+            &pr_status,
+            &pr_url,
+            &target.path,
+            &branch,
+            &base_branch,
+        );
+        self.server
+            .attach_rich_embed_to_caller_message(claims, embed);
+
+        Ok(McpToolCallResult::json(json!({
+            "project_id": project.id,
+            "project_name": project.name,
+            "repository": repository,
+            "number": number,
+            "title": pr_title,
+            "status": pr_status,
+            "url": pr_url,
+            "worktree_path": target.path,
+            "branch": branch,
+            "base_branch": base_branch,
+        })))
+    }
+
+    fn execute_report_workspace(
+        &self,
+        arguments: &Value,
+        claims: &McpTokenClaims,
+    ) -> Result<McpToolCallResult> {
+        let project = self.resolve_project_for_mcp(arguments, claims)?;
+        let managed = self.list_project_managed_worktrees(&project.id)?;
+        let ops = self.server.ops();
+        let target =
+            resolve_worktree_target(self.server, &ops, &project, &managed, arguments, false)?;
+        let wt_path = Path::new(&target.path);
+        let _permit = self.server.check();
+        let (state, dirty, live_branch) = ops.worktree_status(wt_path)?;
+        let resolved_branch = live_branch
+            .or(target.branch)
+            .unwrap_or_else(|| "HEAD".to_owned());
+        let base_ref = target
+            .base_branch
+            .as_deref()
+            .or(project.target_branch.as_deref());
+        let (files_changed, insertions, deletions) =
+            collect_worktree_diff_stats(self.server, wt_path, base_ref);
+        let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
+
+        let embed = build_worktree_rich_embed(
+            &project,
+            target.worktree_id.as_deref(),
+            &target.path,
+            &resolved_branch,
+            base_ref,
+            &state,
+            dirty,
+            files_changed,
+            insertions,
+            deletions,
+            open_pr.as_ref(),
+        );
+        self.server
+            .attach_rich_embed_to_caller_message(claims, embed);
+
+        Ok(McpToolCallResult::json(json!({
+            "reported": true,
+            "project_id": project.id,
+            "project_name": project.name,
+            "worktree_id": target.worktree_id,
+            "path": target.path,
+            "branch": resolved_branch,
+            "base_branch": base_ref,
+            "state": state,
+            "dirty": dirty,
+            "files_changed": files_changed,
+            "insertions": insertions,
+            "deletions": deletions,
+            "open_pr": open_pr,
+        })))
     }
 
     pub(crate) fn execute_tool_inner(
@@ -1195,6 +1751,12 @@ impl AppMcpExecutor<'_> {
                 let res = self.server.call("git.diff", arguments)?;
                 Ok(McpToolCallResult::json(res))
             }
+            "canban_worktree_list" => self.execute_worktree_list(&arguments, claims),
+            "canban_worktree_create" => self.execute_worktree_create(&arguments, claims),
+            "canban_worktree_status" => self.execute_worktree_status(&arguments, claims),
+            "canban_worktree_remove" => self.execute_worktree_remove(&arguments, claims),
+            "canban_pr_create" => self.execute_pr_create(&arguments, claims),
+            "canban_report_workspace" => self.execute_report_workspace(&arguments, claims),
             "canban_resolve_permission" => {
                 let res = self.server.resolve_action_rpc(arguments)?;
                 Ok(McpToolCallResult::json(res))
@@ -1771,6 +2333,466 @@ impl AppServer {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         serve_mcp_stream(self, stream, stop_rx).await
+    }
+
+    /// Attaches or updates a [`RichEmbed`] part on the calling Bot's active streaming message
+    /// (resolved via [`AcpRuntime::active_message_for_bot`]) and emits a live chat delta.
+    pub(crate) fn attach_rich_embed_to_caller_message(
+        &self,
+        claims: &McpTokenClaims,
+        embed: RichEmbed,
+    ) -> Option<(String, String)> {
+        let caller_bot_id = claims.bot_id.as_deref()?;
+        let canonical_bot = crate::bots::canonical_bot_id(caller_bot_id);
+        let (caller_thread_id, caller_msg_id) =
+            self.acp_runtime.active_message_for_bot(canonical_bot)?;
+        let now_ms = self.now_ms();
+
+        let updated_msg = self
+            .store
+            .lock()
+            .unwrap()
+            .write_topic("chat", |db| {
+                let Some(mut msg) = db.get_chat_message(&caller_msg_id)? else {
+                    return Ok(None);
+                };
+                let mut replaced = false;
+                for part in &mut msg.parts {
+                    if let ChatContentPart::RichEmbed(existing) = part
+                        && rich_embeds_same_key(existing, &embed)
+                    {
+                        *existing = embed.clone();
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    msg.parts.push(ChatContentPart::RichEmbed(embed));
+                }
+                msg.updated_at = now_ms;
+                db.update_chat_message(&msg)?;
+                Ok(Some(msg))
+            })
+            .ok()??;
+
+        self.emit_chat_delta(&caller_thread_id, &updated_msg);
+        self.emit("chat", None);
+        Some((caller_thread_id, caller_msg_id))
+    }
+}
+
+struct ResolvedWorktreeTarget {
+    worktree_id: Option<String>,
+    path: String,
+    branch: Option<String>,
+    base_branch: Option<String>,
+}
+
+fn validate_git_branch_name(raw: &str) -> Result<&str> {
+    let name = raw.trim();
+    ensure!(!name.is_empty(), "Branch name cannot be empty");
+    ensure!(
+        !name.starts_with('-'),
+        "Invalid branch name '{name}': cannot start with '-'"
+    );
+    ensure!(
+        name != "@",
+        "Invalid branch name '{name}': '@' is not a valid branch name"
+    );
+    ensure!(
+        !name.starts_with('/')
+            && !name.ends_with('/')
+            && !name.starts_with('.')
+            && !name.ends_with('.')
+            && !name.ends_with(".lock")
+            && !name.contains("..")
+            && !name.contains("//")
+            && !name.contains("@{")
+            && !name.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '\\' | '~' | '^' | ':' | '?' | '*' | '[')
+            }),
+        "Invalid Git branch name '{name}'"
+    );
+    Ok(name)
+}
+
+fn paths_match(ops: &canban_workspaces::Ops, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let Ok(ca) = ops.host.canonical(Path::new(a)) else {
+        return false;
+    };
+    let Ok(cb) = ops.host.canonical(Path::new(b)) else {
+        return false;
+    };
+    ca == cb
+}
+
+fn run_git_with_runner(
+    server: &AppServer,
+    dir: &Path,
+    args: &[&str],
+) -> Result<canban_exec::ExecOutput> {
+    let spec = canban_exec::CommandSpec::new("git")
+        .args(args.iter().copied())
+        .cwd(dir);
+    server.exec_runner.run(&spec)
+}
+
+fn resolve_worktree_target(
+    server: &AppServer,
+    ops: &canban_workspaces::Ops,
+    project: &Project,
+    managed: &[ManagedWorktree],
+    arguments: &Value,
+    require_managed: bool,
+) -> Result<ResolvedWorktreeTarget> {
+    let req_wt_id = arguments
+        .get("worktree_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_path = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_branch = arguments
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(wt_id) = req_wt_id {
+        let wt = managed.iter().find(|w| w.id == wt_id).with_context(|| {
+            format!(
+                "Managed worktree '{wt_id}' not found in Project '{}'",
+                project.name
+            )
+        })?;
+        return Ok(ResolvedWorktreeTarget {
+            worktree_id: Some(wt.id.clone()),
+            path: wt.path.clone(),
+            branch: Some(wt.branch.clone()),
+            base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
+        });
+    }
+
+    if let Some(raw_path) = req_path {
+        ensure!(
+            !Path::new(raw_path)
+                .components()
+                .any(|comp| matches!(comp, std::path::Component::ParentDir)),
+            "Worktree path cannot contain '..'"
+        );
+        if require_managed {
+            ensure!(
+                !paths_match(ops, raw_path, &project.directory),
+                "Refusing to remove the main repository directory"
+            );
+            let wt = managed
+                .iter()
+                .find(|w| paths_match(ops, &w.path, raw_path))
+                .with_context(|| {
+                    format!(
+                        "Path '{raw_path}' is not a managed worktree of Project '{}'",
+                        project.name
+                    )
+                })?;
+            return Ok(ResolvedWorktreeTarget {
+                worktree_id: Some(wt.id.clone()),
+                path: wt.path.clone(),
+                branch: Some(wt.branch.clone()),
+                base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
+            });
+        }
+        if let Some(wt) = managed.iter().find(|w| paths_match(ops, &w.path, raw_path)) {
+            return Ok(ResolvedWorktreeTarget {
+                worktree_id: Some(wt.id.clone()),
+                path: wt.path.clone(),
+                branch: Some(wt.branch.clone()),
+                base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
+            });
+        }
+        let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
+        if let Some(gw) = git_wts.iter().find(|w| paths_match(ops, &w.path, raw_path)) {
+            return Ok(ResolvedWorktreeTarget {
+                worktree_id: None,
+                path: gw.path.clone(),
+                branch: gw.branch.clone(),
+                base_branch: project.target_branch.clone(),
+            });
+        }
+        if paths_match(ops, raw_path, &project.directory) {
+            return Ok(ResolvedWorktreeTarget {
+                worktree_id: None,
+                path: project.directory.clone(),
+                branch: req_branch.map(str::to_owned),
+                base_branch: project.target_branch.clone(),
+            });
+        }
+        bail!(
+            "Path '{raw_path}' does not belong to any Git worktree of Project '{}'",
+            project.name
+        );
+    }
+
+    if let Some(raw_branch) = req_branch {
+        let branch = validate_git_branch_name(raw_branch)?;
+        if let Some(wt) = managed.iter().find(|w| w.branch == branch) {
+            return Ok(ResolvedWorktreeTarget {
+                worktree_id: Some(wt.id.clone()),
+                path: wt.path.clone(),
+                branch: Some(wt.branch.clone()),
+                base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
+            });
+        }
+        if require_managed {
+            bail!(
+                "No managed worktree for branch '{branch}' in Project '{}'",
+                project.name
+            );
+        }
+        let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
+        if let Some(gw) = git_wts.iter().find(|w| w.branch.as_deref() == Some(branch)) {
+            return Ok(ResolvedWorktreeTarget {
+                worktree_id: None,
+                path: gw.path.clone(),
+                branch: gw.branch.clone(),
+                base_branch: project.target_branch.clone(),
+            });
+        }
+        let branch_ref = format!("refs/heads/{branch}");
+        let verify = run_git_with_runner(
+            server,
+            Path::new(&project.directory),
+            &["rev-parse", "--verify", &branch_ref],
+        )?;
+        ensure!(
+            verify.success(),
+            "Branch '{branch}' does not exist in Project '{}'",
+            project.name
+        );
+        return Ok(ResolvedWorktreeTarget {
+            worktree_id: None,
+            path: project.directory.clone(),
+            branch: Some(branch.to_owned()),
+            base_branch: project.target_branch.clone(),
+        });
+    }
+
+    if require_managed {
+        bail!("worktree_id, path, or branch is required to remove a managed worktree");
+    }
+
+    Ok(ResolvedWorktreeTarget {
+        worktree_id: None,
+        path: project.directory.clone(),
+        branch: None,
+        base_branch: project.target_branch.clone(),
+    })
+}
+
+fn parse_git_shortstat(raw: &str) -> (u32, u32, u32) {
+    let mut files = 0u32;
+    let mut insertions = 0u32;
+    let mut deletions = 0u32;
+    for part in raw.trim().split(',') {
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        if tokens.len() >= 2
+            && let Ok(n) = tokens[0].parse::<u32>()
+        {
+            if tokens[1].starts_with("file") {
+                files = n;
+            } else if tokens[1].starts_with("insertion") {
+                insertions = n;
+            } else if tokens[1].starts_with("deletion") {
+                deletions = n;
+            }
+        }
+    }
+    (files, insertions, deletions)
+}
+
+fn collect_worktree_diff_stats(
+    server: &AppServer,
+    wt_path: &Path,
+    base_branch: Option<&str>,
+) -> (u32, u32, u32) {
+    let diff_target = base_branch
+        .and_then(|b| validate_git_branch_name(b).ok())
+        .and_then(|b| {
+            let out = run_git_with_runner(server, wt_path, &["merge-base", b, "HEAD"]).ok()?;
+            out.success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        })
+        .filter(|s| !s.is_empty());
+
+    let diff_out = match diff_target.as_deref() {
+        Some(base_sha) => run_git_with_runner(server, wt_path, &["diff", "--shortstat", base_sha]),
+        None => run_git_with_runner(server, wt_path, &["diff", "--shortstat", "HEAD"]),
+    };
+    let (mut files, insertions, deletions) = diff_out
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| parse_git_shortstat(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or((0, 0, 0));
+
+    if let Ok(status_out) = run_git_with_runner(
+        server,
+        wt_path,
+        &["status", "--porcelain", "--untracked-files=all"],
+    ) && status_out.success()
+    {
+        let untracked = String::from_utf8_lossy(&status_out.stdout)
+            .lines()
+            .filter(|line| line.starts_with("?? "))
+            .count() as u32;
+        files = files.saturating_add(untracked);
+    }
+
+    (files, insertions, deletions)
+}
+
+fn find_open_pr_for_branch(server: &AppServer, project: &Project, branch: &str) -> Option<Value> {
+    let store = server.store.lock().unwrap();
+    let cards = store.db().list::<Card>().ok()?;
+    for card in cards {
+        if card.project_id != project.id || card.removed_at.is_some() {
+            continue;
+        }
+        if let Some(pr) = card.pull_request.as_ref()
+            && pr.state == "open"
+            && (pr.head_branch == branch
+                || pr.head_branch.ends_with(&format!(":{branch}"))
+                || card.branch.as_deref() == Some(branch))
+        {
+            return Some(json!({
+                "number": pr.number,
+                "title": card.title,
+                "status": pr.state,
+                "url": pr.url,
+                "repository": pr.repository,
+                "head_branch": pr.head_branch,
+                "base_branch": pr.base_branch,
+            }));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_worktree_rich_embed(
+    project: &Project,
+    worktree_id: Option<&str>,
+    worktree_path: &str,
+    branch: &str,
+    base_branch: Option<&str>,
+    state: &str,
+    dirty: bool,
+    files_changed: u32,
+    insertions: u32,
+    deletions: u32,
+    open_pr: Option<&Value>,
+) -> RichEmbed {
+    let status = if state != "available" {
+        state.to_owned()
+    } else if dirty {
+        "dirty".to_owned()
+    } else {
+        "clean".to_owned()
+    };
+    RichEmbed {
+        kind: "worktree".to_owned(),
+        title: branch.to_owned(),
+        subtitle: Some(project.name.clone()),
+        status: Some(status),
+        resource_ref: Some(ResourceRef {
+            kind: "project".to_owned(),
+            id: project.id.clone(),
+            scope_id: Some(project.id.clone()),
+        }),
+        fields: Vec::new(),
+        payload: json!({
+            "project_id": project.id,
+            "project_name": project.name,
+            "worktree_id": worktree_id,
+            "worktree_path": worktree_path,
+            "branch": branch,
+            "base_branch": base_branch,
+            "state": state,
+            "dirty": dirty,
+            "files_changed": files_changed,
+            "insertions": insertions,
+            "deletions": deletions,
+            "open_pr": open_pr,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pr_rich_embed(
+    project: &Project,
+    repository: &str,
+    number: u64,
+    title: &str,
+    status: &str,
+    url: &str,
+    worktree_path: &str,
+    branch: &str,
+    base_branch: &str,
+) -> RichEmbed {
+    RichEmbed {
+        kind: "pr".to_owned(),
+        title: title.to_owned(),
+        subtitle: Some(format!("{branch} → {base_branch}")),
+        status: Some(status.to_owned()),
+        resource_ref: Some(ResourceRef {
+            kind: "project".to_owned(),
+            id: project.id.clone(),
+            scope_id: Some(project.id.clone()),
+        }),
+        fields: Vec::new(),
+        payload: json!({
+            "project_id": project.id,
+            "project_name": project.name,
+            "repository": repository,
+            "number": number,
+            "title": title,
+            "status": status,
+            "url": url,
+            "worktree_path": worktree_path,
+            "branch": branch,
+            "base_branch": base_branch,
+        }),
+    }
+}
+
+fn rich_embeds_same_key(existing: &RichEmbed, next: &RichEmbed) -> bool {
+    if existing.kind != next.kind {
+        return false;
+    }
+    match existing.kind.as_str() {
+        "worktree" => {
+            let p1 = existing.payload["worktree_path"].as_str();
+            let p2 = next.payload["worktree_path"].as_str();
+            if let (Some(a), Some(b)) = (p1, p2)
+                && !a.is_empty()
+                && a == b
+            {
+                return true;
+            }
+            existing.payload["project_id"].as_str() == next.payload["project_id"].as_str()
+                && existing.payload["branch"].as_str() == next.payload["branch"].as_str()
+        }
+        "pr" => {
+            existing.payload["repository"].as_str() == next.payload["repository"].as_str()
+                && existing.payload["number"].as_u64() == next.payload["number"].as_u64()
+        }
+        _ => false,
     }
 }
 

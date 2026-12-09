@@ -51,6 +51,45 @@ pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
     });
 }
 
+pub fn open_worktree_tab(ui: Ui, target: WorkbenchWorktreeTarget, tab: WorkbenchTab) {
+    let target_project = target.project_id.clone();
+    let target_path = target.worktree_path.clone();
+    batch(move || {
+        ui.chats.drawer_open.set(false);
+        ui.focused_pane().chats.drawer_open.set(false);
+        if !target_project.is_empty() {
+            ui.files.workbench_project.set(Some(target_project));
+        }
+        ui.files.workbench_worktree.set(Some(target));
+        ui.files.workbench_tab.set(tab);
+        ui.files.sidebar_open.set(true);
+        ui.files.sidebar_focused.set(true);
+        if tab == WorkbenchTab::Shell {
+            ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+        }
+    });
+    if tab == WorkbenchTab::Shell && !target_path.is_empty() {
+        let existing = ui.terminal_entries.with_untracked(|entries| {
+            entries.iter().find_map(|e| {
+                if !e.listed() || e.saved.agent.is_some() {
+                    return None;
+                }
+                let cwd = e
+                    .location
+                    .as_ref()
+                    .and_then(|loc| loc.cwd.as_deref())
+                    .unwrap_or("");
+                (cwd == target_path).then(|| e.saved.id.clone())
+            })
+        });
+        if let Some(id) = existing {
+            let _ = ui.files.shell_terminal_id.try_set(id);
+        } else {
+            create_auxiliary_shell(ui);
+        }
+    }
+}
+
 pub fn close(ui: Ui) {
     batch(move || {
         ui.files.sidebar_open.set(false);
@@ -608,6 +647,23 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
         }))
 }
 
+fn active_worktree_for_project(ui: Ui, project_id: &str) -> Option<WorkbenchWorktreeTarget> {
+    ui.files
+        .workbench_worktree
+        .get()
+        .filter(|wt| wt.project_id == project_id && !wt.worktree_path.is_empty())
+}
+
+fn active_worktree_for_project_untracked(
+    ui: Ui,
+    project_id: &str,
+) -> Option<WorkbenchWorktreeTarget> {
+    ui.files
+        .workbench_worktree
+        .get_untracked()
+        .filter(|wt| wt.project_id == project_id && !wt.worktree_path.is_empty())
+}
+
 fn workbench_diff(ui: Ui) -> impl IntoElement {
     let ctx = computed(move || resolve_workbench_project(ui));
     let diff_project = signal(String::new());
@@ -622,21 +678,40 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
     effect(move || {
         let pane = ui.focused_pane();
         let page = pane.page.get();
-        let next_card = if page == "card" {
-            pane.card.get()
-        } else {
-            String::new()
-        };
         let next_pid = match ctx.get() {
             WorkbenchProjectContext::Locked { project_id, .. }
             | WorkbenchProjectContext::Selected { project_id, .. } => project_id,
             WorkbenchProjectContext::Unselected => String::new(),
         };
-        if diff_project.get_untracked() != next_pid || diff_card.get_untracked() != next_card {
+        let active_wt = active_worktree_for_project(ui, &next_pid);
+        let next_cwd = active_wt
+            .as_ref()
+            .map(|w| w.worktree_path.clone())
+            .unwrap_or_default();
+        let next_card = if active_wt.is_some() {
+            String::new()
+        } else if page == "card" {
+            pane.card.get()
+        } else {
+            String::new()
+        };
+        let cwd_changed = diff_ui.review_state.checkout_cwd.get_untracked() != next_cwd;
+        let proj_changed =
+            diff_project.get_untracked() != next_pid || diff_card.get_untracked() != next_card;
+        if proj_changed || cwd_changed {
             batch(move || {
                 let _ = diff_project.try_set(next_pid);
                 let _ = diff_card.try_set(next_card);
+                let _ = diff_ui.review_state.checkout_cwd.try_set(next_cwd);
+                if cwd_changed {
+                    let _ = diff_ui.review_state.review_card_id.try_set(String::new());
+                    let _ = diff_ui.review_state.mode.try_set("git".to_owned());
+                    let _ = diff_ui.review_state.base_ref.try_set(String::new());
+                }
             });
+            if cwd_changed && diff_ui.has_rpc_dispatcher() {
+                crate::review::load_refs_and_compare(diff_ui, true);
+            }
         }
     });
 
@@ -661,6 +736,11 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                     } => (project_id, project_name),
                     WorkbenchProjectContext::Unselected => unreachable!(),
                 };
+                let active_wt = active_worktree_for_project(ui, &pid);
+                let header_label = match &active_wt {
+                    Some(wt) => format!("📁 {project_name} · ⎇ {}", wt.branch),
+                    None => project_name,
+                };
                 let pid_open = pid.clone();
                 view()
                     .flex_1()
@@ -678,7 +758,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                             .justify_between()
                             .gap_2()
                             .child(
-                                label(project_name)
+                                label(header_label)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(12.5))
                                     .truncate()
@@ -690,9 +770,17 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                                     .items_center()
                                     .gap_1()
                                     .flex_shrink_0()
+                                    .children(active_wt.is_some().then(|| {
+                                        compact_action("Main Repo", Variant::Quiet, move |_| {
+                                            let _ = ui.files.workbench_worktree.try_set(None);
+                                        })
+                                    }))
                                     .children(is_override.then(|| {
                                         compact_action("Change", Variant::Quiet, move |_| {
-                                            let _ = ui.files.workbench_project.try_set(None);
+                                            batch(move || {
+                                                let _ = ui.files.workbench_worktree.try_set(None);
+                                                let _ = ui.files.workbench_project.try_set(None);
+                                            });
                                         })
                                     }))
                                     .child(compact_action("Open Git", Variant::Quiet, move |_| {
@@ -732,11 +820,19 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
                     } => (project_id, project_name),
                     WorkbenchProjectContext::Unselected => unreachable!(),
                 };
+                let active_wt = active_worktree_for_project(ui, &pid);
+                let header_label = match &active_wt {
+                    Some(wt) => format!("📁 {project_name} · ⎇ {}", wt.branch),
+                    None => project_name,
+                };
                 let project_filter = ui.snapshot.with_untracked(|s| {
-                    s.projects
-                        .iter()
-                        .find(|p| p.id == pid)
-                        .map(|p| (s.project_host(&p.id).to_owned(), p.directory.clone()))
+                    s.projects.iter().find(|p| p.id == pid).map(|p| {
+                        let dir = active_wt
+                            .as_ref()
+                            .map(|w| w.worktree_path.clone())
+                            .unwrap_or_else(|| p.directory.clone());
+                        (s.project_host(&p.id).to_owned(), dir)
+                    })
                 });
                 view()
                     .flex_1()
@@ -754,17 +850,32 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
                             .justify_between()
                             .gap_2()
                             .child(
-                                label(project_name)
+                                label(header_label)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(12.5))
                                     .truncate()
                                     .min_w(px(0.)),
                             )
-                            .children(is_override.then(|| {
-                                compact_action("Change", Variant::Quiet, move |_| {
-                                    let _ = ui.files.workbench_project.try_set(None);
-                                })
-                            })),
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .children(active_wt.is_some().then(|| {
+                                        compact_action("Main Repo", Variant::Quiet, move |_| {
+                                            let _ = ui.files.workbench_worktree.try_set(None);
+                                        })
+                                    }))
+                                    .children(is_override.then(|| {
+                                        compact_action("Change", Variant::Quiet, move |_| {
+                                            batch(move || {
+                                                let _ = ui.files.workbench_worktree.try_set(None);
+                                                let _ = ui.files.workbench_project.try_set(None);
+                                            });
+                                        })
+                                    })),
+                            ),
                     )
                     .child(
                         view()
@@ -791,12 +902,15 @@ struct ShellTabRow {
 fn create_auxiliary_shell(ui: Ui) {
     let pane = ui.focused_pane();
     let project_id = resolved_project_id_untracked(ui).unwrap_or_default();
-    let card_id = if pane.page.get_untracked() == "card" {
+    let active_wt = active_worktree_for_project_untracked(ui, &project_id);
+    let card_id = if active_wt.is_none() && pane.page.get_untracked() == "card" {
         pane.card.get_untracked()
     } else {
         String::new()
     };
-    let cwd = if !card_id.is_empty() {
+    let cwd = if let Some(wt) = &active_wt {
+        wt.worktree_path.clone()
+    } else if !card_id.is_empty() {
         pane.current_card()
             .and_then(|c| c.workspace.map(|w| w.path))
             .unwrap_or_default()
@@ -820,6 +934,11 @@ fn create_auxiliary_shell(ui: Ui) {
     }
     if !cwd.is_empty() {
         params["cwd"] = json!(cwd);
+    }
+    if let Some(wt) = &active_wt
+        && !wt.branch.is_empty()
+    {
+        params["name"] = json!(wt.branch);
     }
     dispatch_complete(ui, "terminal.create", params, move |res| {
         if let Ok(val) = res
@@ -978,11 +1097,48 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
         .hidden(move || !has_live_target.get())
     };
 
+    let shell_ctx = computed(move || resolve_workbench_project(ui));
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
         .flex_col()
+        .child(dynamic(move || {
+            let (pid, project_name) = match shell_ctx.get() {
+                WorkbenchProjectContext::Locked {
+                    project_id,
+                    project_name,
+                }
+                | WorkbenchProjectContext::Selected {
+                    project_id,
+                    project_name,
+                } => (project_id, project_name),
+                WorkbenchProjectContext::Unselected => return view().into_element(),
+            };
+            let Some(wt) = active_worktree_for_project(ui, &pid) else {
+                return view().into_element();
+            };
+            view()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    label(format!("📁 {project_name} · ⎇ {}", wt.branch))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(12.5))
+                        .truncate()
+                        .min_w(px(0.)),
+                )
+                .child(compact_action("Main Repo", Variant::Quiet, move |_| {
+                    let _ = ui.files.workbench_worktree.try_set(None);
+                }))
+                .into_element()
+        }))
         .child(
             view()
                 .h(px(36.))

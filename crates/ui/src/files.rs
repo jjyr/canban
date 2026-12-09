@@ -107,12 +107,20 @@ pub(crate) struct SaveAsDialogState {
     pub(crate) close_after: Option<Vec<Key>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkbenchWorktreeTarget {
+    pub project_id: String,
+    pub worktree_path: String,
+    pub branch: String,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct State {
     pub sidebar_open: Signal<bool>,
     pub sidebar_focused: Signal<bool>,
     pub workbench_tab: Signal<sidebar::WorkbenchTab>,
     pub workbench_project: Signal<Option<String>>,
+    pub workbench_worktree: Signal<Option<WorkbenchWorktreeTarget>>,
     pub shell_terminal_id: Signal<String>,
     docs: Signal<BTreeMap<Key, Document>>,
     tabs: Signal<Vec<Key>>,
@@ -136,6 +144,7 @@ impl State {
             sidebar_focused: signal(false),
             workbench_tab: signal(sidebar::WorkbenchTab::Files),
             workbench_project: signal(None),
+            workbench_worktree: signal(None),
             shell_terminal_id: signal(String::new()),
             docs: signal(BTreeMap::new()),
             tabs: signal(Vec::new()),

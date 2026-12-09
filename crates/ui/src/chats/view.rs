@@ -56,6 +56,7 @@ struct HeaderModel {
     acp_pill_label: String,
     acp_agent_id: String,
     drawer_open: bool,
+    latest_worktree: Option<crate::files::WorkbenchWorktreeTarget>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -177,6 +178,21 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             ),
             None => (String::new(), String::new()),
         });
+        let latest_worktree = ui.chats.threads.with(|threads| {
+            threads.get(&thread_id).and_then(|st| {
+                st.messages.iter().rev().find_map(|msg| {
+                    msg.parts.iter().rev().find_map(|part| {
+                        let ChatContentPart::RichEmbed(embed) = part else {
+                            return None;
+                        };
+                        if embed.kind != "worktree" {
+                            return None;
+                        }
+                        worktree_target_from_embed(embed)
+                    })
+                })
+            })
+        });
         HeaderModel {
             title,
             is_main,
@@ -184,6 +200,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             acp_pill_label,
             acp_agent_id,
             drawer_open,
+            latest_worktree,
         }
     })
 }
@@ -668,6 +685,16 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                             h.acp_pill_label,
                             h.acp_agent_id,
                         ));
+                    }
+                    if let Some(wt) = h.latest_worktree {
+                        let chip_label = format!("⎇ {}", wt.branch);
+                        left = left.child(compact_action(chip_label, Variant::Quiet, move |_| {
+                            crate::files::sidebar::open_worktree_tab(
+                                ui,
+                                wt.clone(),
+                                WorkbenchTab::Diff,
+                            );
+                        }));
                     }
                     left.into_element()
                 }))
@@ -2924,7 +2951,207 @@ fn render_part(
     }
 }
 
+fn worktree_target_from_embed(embed: &RichEmbed) -> Option<crate::files::WorkbenchWorktreeTarget> {
+    let project_id = embed.payload["project_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            embed
+                .resource_ref
+                .as_ref()
+                .and_then(|r| r.scope_id.as_deref().or(Some(r.id.as_str())))
+                .filter(|s| !s.is_empty())
+        })?
+        .to_owned();
+    let worktree_path = embed.payload["worktree_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let branch = embed.payload["branch"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(embed.title.as_str())
+        .to_owned();
+    Some(crate::files::WorkbenchWorktreeTarget {
+        project_id,
+        worktree_path,
+        branch,
+    })
+}
+
+fn render_worktree_embed(ui: Ui, embed: &RichEmbed) -> View {
+    let branch = embed.payload["branch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(embed.title.as_str())
+        .to_owned();
+    let project = embed.payload["project_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(embed.subtitle.as_deref())
+        .unwrap_or("")
+        .to_owned();
+    let files_changed = embed.payload["files_changed"].as_u64().unwrap_or(0);
+    let insertions = embed.payload["insertions"].as_u64().unwrap_or(0);
+    let deletions = embed.payload["deletions"].as_u64().unwrap_or(0);
+    let files_label = format!(
+        "{files_changed} file{}",
+        if files_changed == 1 { "" } else { "s" }
+    );
+    let target = worktree_target_from_embed(embed);
+
+    let mut summary = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5()
+        .min_w(px(0.))
+        .flex_1()
+        .child(
+            label(format!("⎇ {branch}"))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.5))
+                .truncate(),
+        );
+    if !project.is_empty() {
+        summary = summary
+            .child(muted("·").text_size(px(12.)))
+            .child(muted(project).text_size(px(12.)).truncate());
+    }
+    summary = summary
+        .child(muted("·").text_size(px(12.)))
+        .child(
+            text(format!("+{insertions}"))
+                .text_size(px(12.))
+                .text_color(SUCCESS)
+                .tabular_nums(),
+        )
+        .child(
+            text(format!("-{deletions}"))
+                .text_size(px(12.))
+                .text_color(DANGER)
+                .tabular_nums(),
+        )
+        .child(muted("·").text_size(px(12.)))
+        .child(muted(files_label).text_size(px(12.)).tabular_nums());
+
+    let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+    if let Some(wt) = target {
+        let wt_diff = wt.clone();
+        let wt_files = wt.clone();
+        let wt_shell = wt;
+        actions = actions
+            .child(compact_action("Diff", Variant::Quiet, move |_| {
+                crate::files::sidebar::open_worktree_tab(ui, wt_diff.clone(), WorkbenchTab::Diff);
+            }))
+            .child(compact_action("Files", Variant::Quiet, move |_| {
+                crate::files::sidebar::open_worktree_tab(ui, wt_files.clone(), WorkbenchTab::Files);
+            }))
+            .child(compact_action(">_", Variant::Quiet, move |_| {
+                crate::files::sidebar::open_worktree_tab(ui, wt_shell.clone(), WorkbenchTab::Shell);
+            }));
+    }
+
+    view()
+        .w_full()
+        .pl_3()
+        .pr_2()
+        .py_2()
+        .bg(INSET)
+        .border_l(px(2.))
+        .border_color(ACCENT)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(summary)
+        .child(actions)
+}
+
+fn render_pr_embed(ui: Ui, embed: &RichEmbed) -> View {
+    let number = embed.payload["number"].as_u64().unwrap_or(0);
+    let title = embed.payload["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(embed.title.as_str())
+        .to_owned();
+    let pr_status = embed.payload["status"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(embed.status.as_deref())
+        .unwrap_or("open")
+        .to_owned();
+    let url = embed.payload["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let target = worktree_target_from_embed(embed);
+
+    let heading = if number > 0 {
+        format!("PR #{number} · {title}")
+    } else {
+        title
+    };
+    let status_tone = match pr_status.as_str() {
+        "merged" => Tone::Success,
+        "closed" => Tone::Danger,
+        _ => Tone::Info,
+    };
+
+    let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+    if let Some(wt) = target {
+        actions = actions.child(compact_action("Diff", Variant::Quiet, move |_| {
+            crate::files::sidebar::open_worktree_tab(ui, wt.clone(), WorkbenchTab::Diff);
+        }));
+    }
+    if let Some(pr_url) = url {
+        actions = actions.child(compact_action("Open PR", Variant::Quiet, move |_| {
+            crate::github::open_url(ui, pr_url.clone());
+        }));
+    }
+
+    view()
+        .w_full()
+        .pl_3()
+        .pr_2()
+        .py_2()
+        .bg(INSET)
+        .border_l(px(2.))
+        .border_color(ACCENT)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .flex_1()
+                .child(
+                    label(heading)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(12.5))
+                        .truncate()
+                        .min_w(px(0.)),
+                )
+                .child(status(pr_status, status_tone)),
+        )
+        .child(actions)
+}
+
 fn render_rich_embed(ui: Ui, embed: &RichEmbed) -> impl IntoElement {
+    if embed.kind == "worktree" {
+        return render_worktree_embed(ui, embed);
+    }
+    if embed.kind == "pr" {
+        return render_pr_embed(ui, embed);
+    }
     let mut header = view()
         .flex_row()
         .items_center()

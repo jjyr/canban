@@ -1425,6 +1425,10 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Workflow omitted `bot:` and legacy `bot: reviewer` both fall back cleanly to Project Bot.
         let dir = world.project_dir("bot-fallback-proj")?;
+        world
+            .exec_runner("local-server")
+            .unwrap()
+            .register_git_repo(&dir, crate::exec::SimGitRepo::default());
         let proj = world.client_call(
             "project.create",
             json!({ "host_id": "local", "name": "Fallback Project", "directory": dir }),
@@ -1502,6 +1506,318 @@ pub fn run(seed: u64) -> Result<u64> {
             )
         })?;
         world.hit("bot_redesign.workflow_fallback_and_acp_runtimes");
+
+        // -------------------------------------------------------------------------
+        // Part 8: Bot Worktree MCP tools, `canban_report_workspace`, security walls,
+        //         and `RichEmbed(kind: "worktree")` attachment to active streaming message
+        // -------------------------------------------------------------------------
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": proj_bot_id,
+                "permission_mode": "auto",
+            }),
+        )?;
+
+        // Start a streaming ACP turn paused on a permission gate so `proj_bot_id` has an active
+        // streaming message in `acp_runtime.active_message_for_bot`.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        let wt_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": proj_thread_id,
+                "client_request_key": "wt-mcp-turn-1",
+                "text": "Create a worktree and report status",
+            }),
+        )?;
+        let wt_assistant_id = wt_send["assistant_message_id"]
+            .as_str()
+            .context("wt_assistant_id")?
+            .to_owned();
+        let wt_perm_action_id = wait_for_open_permission(world, &proj_thread_id)?;
+
+        // Issue a TrustedOwner token scoped to `pid` with `git` toolset enabled.
+        let wt_trusted_tok = {
+            let s = world.server("local-server").unwrap();
+            let t = s.now_ms() as i64;
+            s.mcp_registry().issue_token(
+                "sess-wt-trusted",
+                McpTokenClaims {
+                    actor_kind: McpActorKind::Bot,
+                    bot_id: Some(proj_bot_id.clone()),
+                    scope_id: Some(pid.clone()),
+                    resource_ref: None,
+                    source_trust: McpSourceTrust::TrustedOwner,
+                    enabled_toolsets: vec!["core".into(), "git".into()],
+                    issued_at: t,
+                    expires_at: t + 600_000,
+                },
+            )?
+        };
+
+        // 8a. Reject flag-injection / traversal branch names.
+        for bad_branch in ["--orphan", "bad..branch", "-f"] {
+            let srv = world.server("local-server").unwrap();
+            let err = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(
+                        40,
+                        "canban_worktree_create",
+                        json!({ "branch": bad_branch }),
+                    ),
+                )
+                .context("bad branch resp")?,
+            )
+            .expect_err("invalid branch name must be rejected");
+            ensure!(
+                err.to_string().contains("Invalid"),
+                "expected invalid branch error for '{bad_branch}', got: {err:#}"
+            );
+        }
+
+        // 8b. `canban_worktree_create` (omitting `project_id` to verify `claims.scope_id` default).
+        let created_wt = {
+            let srv = world.server("local-server").unwrap();
+            parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(
+                        41,
+                        "canban_worktree_create",
+                        json!({ "branch": "feat/mcp-wt-demo" }),
+                    ),
+                )
+                .context("canban_worktree_create resp")?,
+            )?
+        };
+        let wt_id = created_wt["worktree"]["id"]
+            .as_str()
+            .context("created worktree id")?
+            .to_owned();
+        let wt_path = created_wt["path"]
+            .as_str()
+            .context("created worktree path")?
+            .to_owned();
+        ensure!(
+            created_wt["branch"].as_str() == Some("feat/mcp-wt-demo")
+                && std::path::Path::new(&wt_path).is_dir(),
+            "created worktree must exist on disk: {created_wt}"
+        );
+
+        // 8c. `canban_worktree_list` includes the created worktree.
+        let listed_wt = {
+            let srv = world.server("local-server").unwrap();
+            parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(42, "canban_worktree_list", json!({})),
+                )
+                .context("canban_worktree_list resp")?,
+            )?
+        };
+        ensure!(
+            listed_wt["managed_worktrees"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|w| w["id"].as_str() == Some(wt_id.as_str()))),
+            "canban_worktree_list must return created managed worktree: {listed_wt}"
+        );
+
+        // Modify a file inside the worktree and inspect via `canban_worktree_status`.
+        world
+            .exec_runner("local-server")
+            .unwrap()
+            .write_worktree_file(&wt_path, "mcp_probe.txt", "hello worktree\n")?;
+        let wt_status = {
+            let srv = world.server("local-server").unwrap();
+            parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(
+                        43,
+                        "canban_worktree_status",
+                        json!({ "worktree_id": wt_id }),
+                    ),
+                )
+                .context("canban_worktree_status resp")?,
+            )?
+        };
+        ensure!(
+            wt_status["dirty"].as_bool() == Some(true)
+                && wt_status["files_changed"].as_u64().unwrap_or(0) >= 1,
+            "canban_worktree_status must report dirty + files_changed >= 1: {wt_status}"
+        );
+
+        // 8d. `canban_report_workspace` rejects outside-repo paths and accepts valid worktree paths.
+        let outside_dir = tempfile::tempdir()?;
+        {
+            let srv = world.server("local-server").unwrap();
+            let err = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(
+                        44,
+                        "canban_report_workspace",
+                        json!({ "path": outside_dir.path().to_string_lossy() }),
+                    ),
+                )
+                .context("outside path report resp")?,
+            )
+            .expect_err("canban_report_workspace must reject paths outside project git worktrees");
+            ensure!(
+                err.to_string().contains("does not belong"),
+                "expected outside-repo rejection, got: {err:#}"
+            );
+        }
+        let reported_wt = {
+            let srv = world.server("local-server").unwrap();
+            parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(45, "canban_report_workspace", json!({ "path": wt_path })),
+                )
+                .context("valid report workspace resp")?,
+            )?
+        };
+        ensure!(
+            reported_wt["reported"].as_bool() == Some(true)
+                && reported_wt["branch"].as_str() == Some("feat/mcp-wt-demo")
+                && reported_wt["files_changed"].as_u64().unwrap_or(0) >= 1,
+            "canban_report_workspace must succeed on valid worktree path: {reported_wt}"
+        );
+
+        // 8e. `UntrustedExternal` hard wall blocks write tools (`canban_worktree_create`,
+        //     `canban_worktree_remove`) while permitting read-only `canban_report_workspace`.
+        let wt_untrusted_tok = {
+            let s = world.server("local-server").unwrap();
+            let t = s.now_ms() as i64;
+            s.mcp_registry().issue_token(
+                "sess-wt-untrusted",
+                McpTokenClaims {
+                    actor_kind: McpActorKind::Bot,
+                    bot_id: Some(proj_bot_id.clone()),
+                    scope_id: Some(pid.clone()),
+                    resource_ref: None,
+                    source_trust: McpSourceTrust::UntrustedExternal,
+                    enabled_toolsets: vec!["core".into(), "git".into()],
+                    issued_at: t,
+                    expires_at: t + 600_000,
+                },
+            )?
+        };
+        {
+            let srv = world.server("local-server").unwrap();
+            let blocked_create = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_untrusted_tok,
+                    mcp_tool_call(
+                        46,
+                        "canban_worktree_create",
+                        json!({ "branch": "feat/untrusted-blocked" }),
+                    ),
+                )
+                .context("untrusted create resp")?,
+            )?;
+            ensure!(
+                blocked_create["status"].as_str() == Some("pending_approval"),
+                "UntrustedExternal must not auto-approve canban_worktree_create: {blocked_create}"
+            );
+            let blocked_remove = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_untrusted_tok,
+                    mcp_tool_call(
+                        47,
+                        "canban_worktree_remove",
+                        json!({ "worktree_id": wt_id, "force": true }),
+                    ),
+                )
+                .context("untrusted remove resp")?,
+            )?;
+            ensure!(
+                blocked_remove["status"].as_str() == Some("pending_approval"),
+                "UntrustedExternal must not auto-approve canban_worktree_remove: {blocked_remove}"
+            );
+            let allowed_report = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_untrusted_tok,
+                    mcp_tool_call(48, "canban_report_workspace", json!({ "path": wt_path })),
+                )
+                .context("untrusted report resp")?,
+            )?;
+            ensure!(
+                allowed_report["reported"].as_bool() == Some(true),
+                "UntrustedExternal must still permit read-only canban_report_workspace: {allowed_report}"
+            );
+        }
+
+        // 8f. `canban_worktree_remove` rejects main repo directory and removes managed worktree.
+        {
+            let srv = world.server("local-server").unwrap();
+            let main_err = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(
+                        49,
+                        "canban_worktree_remove",
+                        json!({ "path": dir, "force": true }),
+                    ),
+                )
+                .context("remove main repo resp")?,
+            )
+            .expect_err("canban_worktree_remove must refuse to remove main repo directory");
+            ensure!(
+                main_err.to_string().contains("main repository"),
+                "expected main repository refusal, got: {main_err:#}"
+            );
+
+            let removed_wt = parse_mcp_json(
+                &srv.mcp_call_in_process(
+                    &wt_trusted_tok,
+                    mcp_tool_call(
+                        50,
+                        "canban_worktree_remove",
+                        json!({ "worktree_id": wt_id, "force": true }),
+                    ),
+                )
+                .context("remove managed wt resp")?,
+            )?;
+            ensure!(
+                removed_wt["removed"].as_bool() == Some(true),
+                "canban_worktree_remove must remove managed worktree: {removed_wt}"
+            );
+        }
+
+        // Complete the paused turn and verify `RichEmbed(kind: "worktree")` is attached (upserted,
+        // not duplicated) on the caller Bot's chat message!
+        resolve_permission_allow(world, &wt_perm_action_id, "wt-mcp-perm-allow")?;
+        let completed_wt_msg = wait_for_msg_terminal(world, &proj_thread_id, &wt_assistant_id)?;
+        let wt_embeds: Vec<&canban_bots::RichEmbed> = completed_wt_msg
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::RichEmbed(e) if e.kind == "worktree" => Some(e),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            wt_embeds.len() == 1,
+            "expected exactly 1 upserted worktree RichEmbed on caller message, got {}: {:?}",
+            wt_embeds.len(),
+            completed_wt_msg.parts
+        );
+        ensure!(
+            wt_embeds[0].payload["branch"].as_str() == Some("feat/mcp-wt-demo")
+                && wt_embeds[0].payload["worktree_path"].as_str() == Some(wt_path.as_str())
+                && wt_embeds[0].payload["files_changed"].as_u64().unwrap_or(0) >= 1,
+            "worktree RichEmbed payload mismatch: {:?}",
+            wt_embeds[0]
+        );
+        world.hit("bot_redesign.worktree_mcp_and_rich_embed");
 
         // Final quiescence & universal invariants.
         world.heal_and_quiesce(10_000)?;
