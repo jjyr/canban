@@ -115,6 +115,7 @@ impl AppServer {
             }
             Ok(json!({"ok":true}))
         })?;
+        self.cancel_card_workflow_turns(card_id);
         if let Err(error) = self.close_archived_agents(card_id) {
             self.store.lock().unwrap().write(|db| {
                 let mut card: Card = db.get(card_id)?;
@@ -722,6 +723,9 @@ impl AppServer {
             )?;
             Ok(serde_json::to_value(c)?)
         })?;
+        if let Some(cid) = res["id"].as_str() {
+            self.cancel_card_workflow_turns(cid);
+        }
         if p["card_id"].is_null()
             && let Some(id) = emit_card
         {
@@ -762,6 +766,9 @@ impl AppServer {
             )?;
             Ok(serde_json::to_value(c)?)
         })?;
+        if let Some(cid) = res["id"].as_str() {
+            self.cancel_card_workflow_turns(cid);
+        }
         if p["card_id"].is_null()
             && let Some(id) = emit_card
         {

@@ -3,6 +3,7 @@
 //! idempotent `request_key`, approval `rework` + `approve`, mid-workflow partition & server
 //! crash/bounce, `workflow.stop`, orthogonal Herdr `done` vs explicit `execution.report`.
 use crate::{
+    acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
     exec::SimGitRepo,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
@@ -213,6 +214,16 @@ pub fn run(seed: u64) -> Result<u64> {
             .map(|(_, r)| r.to_owned())
             .unwrap_or_else(|| cid1.clone());
 
+        // First Bot ACP turn fails via mid-stream EOF so we verify attention/failed state +
+        // optional mid-flight bounce + `card.continue` recovery -> `waiting_approval`.
+        world
+            .acp("remote-a")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                inject_mid_stream_eof: true,
+                ..SimAcpScriptedTurn::default()
+            });
+
         let run1 = world.client_call(
             "workflow.start",
             json!({
@@ -240,49 +251,14 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid1 && a.terminal.is_some() && a.state == "running"
-                })
-            }))
+            Ok(snap
+                .workflow_runs
+                .iter()
+                .any(|r| r.card_id.as_deref() == Some(raw_cid1.as_str()) && r.state == "failed"))
         })?;
         oracle.check_step_invariants(world)?;
 
-        let (plan_tid, plan_herdr_addr) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid1))
-                .unwrap();
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
-
-        // Orthogonal check: Herdr `done` MUST NOT mark execution completed or advance workflow.
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .set_status(&plan_herdr_addr, "done", Some(2));
-        world.advance(Duration::from_secs(2))?;
-        {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let wf = snap
-                .workflow_runs
-                .iter()
-                .find(|r| r.card_id.as_deref() == Some(raw_cid1.as_str()))
-                .unwrap();
-            ensure!(
-                wf.state == "waiting_agent" && wf.step.as_deref() == Some("plan"),
-                "Herdr `done` alone must NEVER advance workflow! Got state={} step={:?}",
-                wf.state,
-                wf.step
-            );
-        }
-
-        // Optional seed-varied mid-workflow partition & server crash/bounce before blocked/rework.
+        // Optional seed-varied mid-workflow partition & server crash/bounce before rework.
         if bounce_before_rework {
             world.partition("ui-client", "remote-a");
             world.advance(Duration::from_millis(jitter_ms))?;
@@ -293,54 +269,20 @@ pub fn run(seed: u64) -> Result<u64> {
             world.hit("workflow.mid_flight_bounce");
         }
 
-        // Blocked execution report pauses workflow and raises Card attention.
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": plan_tid,
-                "state": "blocked",
-                "message": "Need clarification",
-                "request_key": format!("rep-blocked-{seed}"),
-            }),
-        )?;
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
             let card = snap.cards.iter().find(|c| c.id == raw_cid1).unwrap();
             ensure!(
                 card.attention.is_some(),
-                "Blocked report must set attention"
+                "Failed Bot ACP turn must set attention"
             );
-            let wf = snap
-                .workflow_runs
-                .iter()
-                .find(|r| r.card_id.as_deref() == Some(raw_cid1.as_str()))
-                .unwrap();
-            ensure!(wf.state == "blocked");
+            ensure!(
+                snap.terminals.iter().all(|t| t.agent.is_none()),
+                "Expected zero PTY-Agent terminals"
+            );
         }
 
-        // Finish blocked terminal, then resume via `card.continue`.
-        let cur_plan_addr = world
-            .server("remote-a")
-            .unwrap()
-            .snapshot()?
-            .terminals
-            .iter()
-            .find(|t| t.id == plan_tid)
-            .and_then(|t| t.agent.as_ref()?.terminal.clone());
-        if let Some(addr) = cur_plan_addr {
-            world
-                .herdr("remote-a")
-                .unwrap()
-                .finish_terminal(&addr, 0, "exited");
-            world.wait_until(5_000, |w| {
-                let snap = w.server("remote-a").unwrap().snapshot()?;
-                Ok(snap
-                    .terminals
-                    .iter()
-                    .any(|t| t.id == plan_tid && t.agent.as_ref().is_some_and(|a| a.finished())))
-            })?;
-        }
+        // Resume via `card.continue` -> default Bot ACP turn completes -> `waiting_approval`.
         let blocked_rev = world
             .server("remote-a")
             .unwrap()
@@ -361,25 +303,12 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.id == plan_tid
-                    && t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.state == "running" && a.terminal.is_some())
+            Ok(snap.workflow_runs.iter().any(|r| {
+                r.card_id.as_deref() == Some(raw_cid1.as_str())
+                    && r.state == "waiting_approval"
+                    && r.step.as_deref() == Some("approve")
             }))
         })?;
-
-        // Explicit `execution.report(completed)` + duplicate idempotent replay -> `waiting_approval`.
-        let rep_params = json!({
-            "terminal_id": plan_tid,
-            "state": "completed",
-            "message": "Plan ready v1",
-            "body": "Initial plan",
-            "request_key": format!("rep-plan-done-v1-{seed}"),
-        });
-        world.server_call("remote-a", "execution.report", rep_params.clone())?;
-        world.server_call("remote-a", "execution.report", rep_params)?;
-        world.advance(Duration::from_millis(300))?;
 
         let (wf_id, wf_visit_1, card_rev_1) = {
             let snap = world.server("remote-a").unwrap().snapshot()?;
@@ -412,19 +341,18 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&pid),
         )?;
+        // Rework re-enters `plan` -> Bot ACP completes -> back to `waiting_approval` -> approve!
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            let wf = snap.workflow_runs.iter().find(|r| r.id == wf_id);
-            Ok(wf.is_some_and(|r| {
-                r.state == "waiting_agent"
-                    && r.step.as_deref() == Some("plan")
-                    && r.visit > wf_visit_1
-            }))
+            Ok(snap
+                .workflow_runs
+                .iter()
+                .any(|r| r.id == wf_id && r.state == "waiting_approval" && r.visit > wf_visit_1))
         })?;
         world.hit("workflow.rework");
         oracle.check_step_invariants(world)?;
 
-        // Seed-varied mid-workflow fault during rework if not bounced earlier.
+        // Seed-varied mid-workflow fault during approval if not bounced earlier.
         if !bounce_before_rework {
             world.partition("ui-client", "remote-a");
             world.advance(Duration::from_millis(jitter_ms))?;
@@ -434,40 +362,6 @@ pub fn run(seed: u64) -> Result<u64> {
             world.heal_and_quiesce(15_000)?;
             world.hit("workflow.mid_flight_bounce");
         }
-
-        // Complete reworked plan -> back to `waiting_approval` -> approve!
-        world.wait_until(10_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid1 && a.profile.id == "codex" && !a.finished()
-                })
-            }))
-        })?;
-        let rework_tid = world
-            .server("remote-a")
-            .unwrap()
-            .snapshot()?
-            .terminals
-            .into_iter()
-            .find(|t| {
-                t.agent
-                    .as_ref()
-                    .is_some_and(|a| a.card_id == raw_cid1 && a.profile.id == "codex")
-            })
-            .unwrap()
-            .id;
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": rework_tid,
-                "state": "completed",
-                "message": "Plan v2 with failure recovery",
-                "request_key": format!("rep-plan-done-v2-{seed}"),
-            }),
-        )?;
-        world.advance(Duration::from_millis(300))?;
 
         let (wf_visit_2, card_rev_2) = {
             let snap = world.server("remote-a").unwrap().snapshot()?;
@@ -496,53 +390,15 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid1
-                        && a.profile.id == "developer"
-                        && a.terminal.is_some()
-                        && a.state == "running"
-                })
-            }))
-        })?;
-
-        let build_tid = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let card = snap.cards.iter().find(|c| c.id == raw_cid1).unwrap();
-            ensure!(card.stage == "develop", "Expected card in develop");
-            let active_runs: Vec<_> = snap
+            Ok(snap
                 .workflow_runs
                 .iter()
-                .filter(|r| r.card_id.as_deref() == Some(raw_cid1.as_str()) && r.active())
-                .collect();
-            ensure!(active_runs.len() == 1);
-            snap.terminals
-                .iter()
-                .find(|t| {
-                    t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.card_id == raw_cid1 && a.profile.id == "developer")
-                })
-                .unwrap()
-                .id
-                .clone()
-        };
-
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": build_tid,
-                "state": "completed",
-                "message": "Build complete",
-                "request_key": format!("rep-build-done-{seed}"),
-            }),
-        )?;
-        world.advance(Duration::from_millis(300))?;
+                .any(|r| r.id == wf_id && r.state == "completed"))
+        })?;
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
             let card = snap.cards.iter().find(|c| c.id == raw_cid1).unwrap();
-            ensure!(card.stage == "review");
+            ensure!(card.stage == "review", "Expected card in review");
             let wf = snap.workflow_runs.iter().find(|r| r.id == wf_id).unwrap();
             ensure!(wf.state == "completed");
         }
@@ -550,6 +406,13 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Card 2: Direct `card.move` into `develop` triggers `card.column_entered` ONCE,
         // then exercise `workflow.stop` mid-execution!
+        world
+            .acp("remote-a")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
         let c2 = world.client_call(
             "card.create",
             json!({ "project_id": pid, "title": "Direct Develop Trigger + Stop" }),
@@ -569,11 +432,11 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid2 && a.profile.id == "developer" && a.terminal.is_some()
-                })
-            }))
+            Ok(snap.workflow_runs.iter().any(|r| {
+                r.card_id.as_deref() == Some(raw_cid2.as_str())
+                    && r.state == "waiting_agent"
+                    && r.inputs.get("bot_dispatch").is_some()
+            }) && !snap.pending_actions.is_empty())
         })?;
 
         let c2_run_id = world
@@ -726,76 +589,13 @@ steps:
                 "Expected Create & Start receipt with assignee=codex & stage=develop, got {ca}"
             );
             let raw_ca = canban_types::unqualified_entity_id(ca["id"].as_str().unwrap()).to_owned();
+            // `develop` -> `review` -> `completed` via Bot ACP (zero PTY-Agent terminals).
             world.wait_until(10_000, |w| {
                 let snap = w.server("remote-a").unwrap().snapshot()?;
-                Ok(snap.terminals.iter().any(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_ca && a.profile.id == "codex" && a.state == "running"
-                    })
+                Ok(snap.workflow_runs.iter().any(|r| {
+                    r.card_id.as_deref() == Some(raw_ca.as_str()) && r.state == "completed"
                 }))
             })?;
-            let herdr_a = world.herdr("remote-a").unwrap();
-            let initial_ca_sends = herdr_a.sent_inputs().len();
-            world.advance(Duration::from_millis(200))?;
-            ensure!(
-                herdr_a.sent_inputs().len() == initial_ca_sends,
-                "Create & Start should not enqueue a second Backlog wake after starting develop"
-            );
-            let ca_dev_tid = world
-                .server("remote-a")
-                .unwrap()
-                .snapshot()?
-                .terminals
-                .into_iter()
-                .find(|t| {
-                    t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.card_id == raw_ca && a.profile.id == "codex")
-                })
-                .unwrap()
-                .id;
-            world.server_call(
-                "remote-a",
-                "execution.report",
-                json!({
-                    "terminal_id": ca_dev_tid,
-                    "state": "completed",
-                    "message": "Built as assigned @codex",
-                    "request_key": format!("rep-ca-dev-{seed}"),
-                }),
-            )?;
-            // Entering `review` (`override: reviewer`) MUST spawn `@reviewer`, ignoring `card.assignee = codex`!
-            world.wait_until(10_000, |w| {
-                let snap = w.server("remote-a").unwrap().snapshot()?;
-                Ok(snap.terminals.iter().any(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_ca && a.profile.id == "reviewer" && a.state == "running"
-                    })
-                }))
-            })?;
-            let ca_rev_tid = world
-                .server("remote-a")
-                .unwrap()
-                .snapshot()?
-                .terminals
-                .into_iter()
-                .find(|t| {
-                    t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.card_id == raw_ca && a.profile.id == "reviewer")
-                })
-                .unwrap()
-                .id;
-            world.server_call(
-                "remote-a",
-                "execution.report",
-                json!({
-                    "terminal_id": ca_rev_tid,
-                    "state": "completed",
-                    "message": "Reviewed as override @reviewer",
-                    "request_key": format!("rep-ca-rev-{seed}"),
-                }),
-            )?;
             world.hit("assignee.workflow_default_agent");
             world.hit("assignee.workflow_override_preserved");
 
@@ -813,92 +613,9 @@ steps:
             let raw_cb = canban_types::unqualified_entity_id(cb["id"].as_str().unwrap()).to_owned();
             world.wait_until(10_000, |w| {
                 let snap = w.server("remote-a").unwrap().snapshot()?;
-                Ok(snap.terminals.iter().any(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_cb && a.profile.id == "developer" && a.state == "running"
-                    })
+                Ok(snap.workflow_runs.iter().any(|r| {
+                    r.card_id.as_deref() == Some(raw_cb.as_str()) && r.state == "completed"
                 }))
-            })?;
-            let cb_dev_tid = world
-                .server("remote-a")
-                .unwrap()
-                .snapshot()?
-                .terminals
-                .into_iter()
-                .find(|t| {
-                    t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.card_id == raw_cb && a.profile.id == "developer")
-                })
-                .unwrap()
-                .id;
-            world.server_call(
-                "remote-a",
-                "execution.report",
-                json!({
-                    "terminal_id": cb_dev_tid,
-                    "state": "completed",
-                    "message": "Built with default developer fallback",
-                    "request_key": format!("rep-cb-dev-{seed}"),
-                }),
-            )?;
-            world.wait_until(10_000, |w| {
-                let snap = w.server("remote-a").unwrap().snapshot()?;
-                Ok(snap.terminals.iter().any(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_cb && a.profile.id == "reviewer" && a.state == "running"
-                    })
-                }))
-            })?;
-            let cb_rev_tid = world
-                .server("remote-a")
-                .unwrap()
-                .snapshot()?
-                .terminals
-                .into_iter()
-                .find(|t| {
-                    t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.card_id == raw_cb && a.profile.id == "reviewer")
-                })
-                .unwrap()
-                .id;
-            world.server_call(
-                "remote-a",
-                "execution.report",
-                json!({
-                    "terminal_id": cb_rev_tid,
-                    "state": "completed",
-                    "message": "Reviewed unassigned card",
-                    "request_key": format!("rep-cb-rev-{seed}"),
-                }),
-            )?;
-            // Finish the 4 completed Assignee-section PTYs so they release `max_agents` slots
-            // for subsequent BoardRanking & ResolveArchive phases.
-            let assignee_addrs: Vec<String> = world
-                .server("remote-a")
-                .unwrap()
-                .snapshot()?
-                .terminals
-                .into_iter()
-                .filter_map(|t| {
-                    let a = t.agent?;
-                    (a.card_id == raw_ca || a.card_id == raw_cb)
-                        .then_some(a.terminal)
-                        .flatten()
-                })
-                .collect();
-            for addr in &assignee_addrs {
-                herdr_a.finish_terminal(addr, 0, "exited");
-            }
-            world.wait_until(5_000, |w| {
-                let snap = w.server("remote-a").unwrap().snapshot()?;
-                Ok(snap
-                    .terminals
-                    .iter()
-                    .filter_map(|t| t.agent.as_ref())
-                    .filter(|a| a.card_id == raw_ca || a.card_id == raw_cb)
-                    .all(|a| a.finished()))
             })?;
             world.heal_and_quiesce(15_000)?;
             oracle.check_quiescent_invariants(world)?;
@@ -987,8 +704,15 @@ steps:
             strip(cc["id"].as_str().unwrap()),
         );
 
-        // Give C a real human_gate (blocked execution on plan) and verify same-column reorder
+        // Give C a real human_gate (failed Bot ACP turn on plan) and verify same-column reorder
         // preserves human_gate, is idempotent, emits one `card.order_changed`, and survives bounce!
+        world
+            .acp("remote-a")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                inject_mid_stream_eof: true,
+                ..SimAcpScriptedTurn::default()
+            });
         let _ = world.client_call(
             "workflow.start",
             json!({ "workflow_id": "board-rank-flow", "card_id": cid_c, "entry": "start" }),
@@ -996,38 +720,11 @@ steps:
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_c && a.state == "running" && a.terminal.is_some()
-                })
-            }))
-        })?;
-        let (c_tid, c_addr) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let t = snap
-                .terminals
+            Ok(snap
+                .workflow_runs
                 .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_c))
-                .unwrap();
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": c_tid,
-                "state": "blocked",
-                "message": "Review first",
-                "request_key": format!("rank-c-blocked-{seed}"),
-            }),
-        )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&c_addr, 0, "exited");
+                .any(|r| r.card_id.as_deref() == Some(raw_c.as_str()) && r.state == "failed"))
+        })?;
         world.advance(Duration::from_millis(250))?;
         let (c_rev_before, c_gate_before, terms_before) = {
             let snap = world.server("remote-a").unwrap().snapshot()?;
@@ -1102,6 +799,17 @@ steps:
 
         // Cross-column drop with `before_card_id` + idempotent replay dispatches exactly once;
         // stale revision and missing anchor reject cleanly without mutating snapshot.
+        // Hold B & A in `develop` (via failing Bot ACP turns) so B stays in `develop` as the drop
+        // anchor when A is dropped before B.
+        for _ in 0..2 {
+            world
+                .acp("remote-a")
+                .unwrap()
+                .enqueue_turn(SimAcpScriptedTurn {
+                    inject_mid_stream_eof: true,
+                    ..SimAcpScriptedTurn::default()
+                });
+        }
         let b_rev = cb["revision"].as_u64().unwrap();
         let _ = world.client_call(
             "card.move",
@@ -1125,10 +833,9 @@ steps:
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
             let a_runs = snap
-                .terminals
+                .workflow_runs
                 .iter()
-                .filter_map(|t| t.agent.as_ref())
-                .filter(|r| r.card_id == raw_a)
+                .filter(|r| r.card_id.as_deref() == Some(raw_a.as_str()))
                 .count();
             ensure!(
                 a_runs == 1,
@@ -1495,6 +1202,7 @@ steps:
         world.servers["remote-a"]
             .clock
             .jump_ms(36 * 60 * 60 * 1_000);
+        world.server("remote-a").unwrap().wake_runtime();
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap
@@ -1509,7 +1217,14 @@ steps:
             ensure!(!r1_live.resolved() && r1_live.archived_at.is_none());
         }
 
-        // 4. Move R1 to `develop` -> automatic workflow + active agent -> `card.resolve.preview` -> agent resolves!
+        // 4. Move R1 to `develop` -> automatic workflow + active Bot ACP turn -> `card.resolve.preview` -> agent resolves!
+        world
+            .acp("remote-a")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
         let _ = world.client_call(
             "card.move",
             json!({ "card_id": cid_r1, "revision": r1_reopen_rev, "stage": "develop" }),
@@ -1517,35 +1232,29 @@ steps:
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_r1 && a.state == "running" && a.terminal.is_some()
-                })
-            }))
+            Ok(snap.workflow_runs.iter().any(|r| {
+                r.card_id.as_deref() == Some(raw_r1.as_str())
+                    && r.state == "waiting_agent"
+                    && r.inputs.get("bot_dispatch").is_some()
+            }) && !snap.pending_actions.is_empty())
         })?;
-        let (r1_num, r1_tid, r1_addr) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let c = snap.cards.iter().find(|c| c.id == raw_r1).unwrap();
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_r1))
-                .unwrap();
-            (
-                c.number,
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
+        let r1_num = world
+            .server("remote-a")
+            .unwrap()
+            .snapshot()?
+            .cards
+            .iter()
+            .find(|c| c.id == raw_r1)
+            .unwrap()
+            .number;
         let resolve_preview = world.client_call(
             "card.resolve.preview",
             json!({ "card_id": cid_r1 }),
             Some(&pid_res),
         )?;
         ensure!(
-            resolve_preview["has_active_agent"] == true
-                && !resolve_preview["warnings"].as_array().unwrap().is_empty(),
-            "card.resolve.preview must warn about active agent: {resolve_preview}"
+            !resolve_preview["warnings"].as_array().unwrap().is_empty(),
+            "card.resolve.preview must warn about active workflow: {resolve_preview}"
         );
         let _ = world.server_call(
             "remote-a",
@@ -1573,14 +1282,8 @@ steps:
                     .filter(|r| r.card_id.as_deref() == Some(raw_r1.as_str()))
                     .all(|r| !r.active())
             );
-            let t = snap.terminals.iter().find(|t| t.id == r1_tid).unwrap();
-            ensure!(t.agent.as_ref().unwrap().state == "completed");
         }
-        // Finish runtime PTY, verify still unarchived today, then jump +36h -> auto-archives!
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&r1_addr, 0, "exited");
+        // Verify still unarchived today, then jump +36h -> auto-archives!
         world.advance(Duration::from_millis(500))?;
         ensure!(
             world
@@ -1597,6 +1300,7 @@ steps:
         world.servers["remote-a"]
             .clock
             .jump_ms(36 * 60 * 60 * 1_000);
+        world.server("remote-a").unwrap().wake_runtime();
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap
@@ -1607,51 +1311,35 @@ steps:
         })?;
 
         // 5. Genuinely merged Card cannot be reopened (`merged code`).
+        let wt_rm = world.client_call(
+            "worktree.create",
+            json!({ "project_id": pid_res, "branch": format!("merged-reopen-{seed}"), "launch": "none" }),
+            Some(&pid_res),
+        )?;
+        let wt_rm_id = wt_rm["worktree"]["id"].as_str().unwrap().to_owned();
         let rm = world.client_call(
-            "card.create",
-            json!({ "project_id": pid_res, "title": "Merged Reopen Reject" }),
+            "worktree.promote",
+            json!({ "worktree_id": wt_rm_id, "title": "Merged Reopen Reject" }),
             Some(&pid_res),
         )?;
-        let (cid_rm, raw_rm) = (
-            rm["id"].as_str().unwrap().to_owned(),
-            strip(rm["id"].as_str().unwrap()),
-        );
-        let _ = world.client_call(
-            "review.run_agent",
-            json!({ "card_id": cid_rm, "profile_id": "developer", "focus": "Prepare merge commit" }),
-            Some(&pid_res),
-        )?;
-        world.wait_until(10_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap
-                .cards
-                .iter()
-                .find(|c| c.id == raw_rm)
-                .is_some_and(|c| c.worktree.is_some())
-                && snap.terminals.iter().any(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_rm && a.state == "running" && a.terminal.is_some()
-                    })
-                }))
-        })?;
-        let (rm_wt, rm_addr) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let c = snap.cards.iter().find(|c| c.id == raw_rm).unwrap();
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_rm))
-                .unwrap();
-            (
-                c.worktree.clone().unwrap(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
-        let _ = exec_remote.commit_in_worktree(&rm_wt, "feat: merged card cannot reopen")?;
-        world
-            .herdr("remote-a")
+        let rm_id_str = rm["card"]["id"]
+            .as_str()
+            .or_else(|| rm["card_id"].as_str())
+            .or_else(|| rm["id"].as_str())
+            .context("worktree.promote missing card id")?;
+        let (cid_rm, raw_rm) = (rm_id_str.to_owned(), strip(rm_id_str));
+        let rm_wt = world
+            .server("remote-a")
             .unwrap()
-            .finish_terminal(&rm_addr, 0, "exited");
+            .snapshot()?
+            .cards
+            .iter()
+            .find(|c| c.id == raw_rm)
+            .unwrap()
+            .worktree
+            .clone()
+            .unwrap();
+        let _ = exec_remote.commit_in_worktree(&rm_wt, "feat: merged card cannot reopen")?;
         world.advance(Duration::from_millis(300))?;
         let rm_preview = world.client_call(
             "review.preview",

@@ -48,6 +48,10 @@ pub struct AcpTurnRequest {
     pub source_trust: SourceTrust,
     pub force_new_context: bool,
     pub extra_system_prompt: Option<String>,
+    pub workflow_run_id: Option<String>,
+    pub workflow_step_key: Option<String>,
+    pub workflow_visit: Option<u32>,
+    pub card_id: Option<String>,
 }
 
 struct LiveAcpSession {
@@ -83,15 +87,31 @@ pub(crate) struct DelegationWriteback {
     pub subagent_id: String,
 }
 
+/// Callback metadata for advancing or failing a `WorkflowRun` `Agent` step when its
+/// Bot ACP turn finishes.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkflowTurnHook {
+    pub workflow_run_id: String,
+    pub workflow_step_key: String,
+    pub visit: Option<u32>,
+    pub card_id: Option<String>,
+    pub bot_id: Option<String>,
+    pub thread_id: String,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveTurnContext {
     assistant_msg_id: String,
     bot_id: Option<String>,
     delegation_chain: Vec<String>,
+    workflow_run_id: Option<String>,
+    workflow_step_key: Option<String>,
+    card_id: Option<String>,
 }
 
 /// Drop guard that releases an active per-thread turn reservation and ensures any unconsumed
-/// [`DelegationWriteback`] is marked `"failed"` if the spawned task panics or is aborted.
+/// [`DelegationWriteback`] or [`WorkflowTurnHook`] is marked failed if the spawned task panics
+/// or is aborted.
 struct ActiveTurnGuard {
     server: Arc<AppServer>,
     thread_id: String,
@@ -115,6 +135,18 @@ impl Drop for ActiveTurnGuard {
                 Some("Delegated turn terminated unexpectedly".to_owned()),
             );
         }
+        if let Some(wf_hook) = self
+            .server
+            .acp_runtime
+            .take_workflow_hook(&self.assistant_msg_id)
+        {
+            self.server.apply_workflow_turn_outcome(
+                &wf_hook,
+                ChatMessageStatus::Failed,
+                None,
+                Some("Workflow bot turn terminated unexpectedly".to_owned()),
+            );
+        }
     }
 }
 
@@ -131,6 +163,7 @@ pub struct AcpRuntime {
     runtime_cache_loaded: std::sync::atomic::AtomicBool,
     capabilities_cache_loaded: std::sync::atomic::AtomicBool,
     delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
+    workflow_hooks: Mutex<BTreeMap<String, WorkflowTurnHook>>,
     active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
 }
 
@@ -148,15 +181,80 @@ impl AcpRuntime {
             runtime_cache_loaded: std::sync::atomic::AtomicBool::new(false),
             capabilities_cache_loaded: std::sync::atomic::AtomicBool::new(false),
             delegation_writebacks: Mutex::new(BTreeMap::new()),
+            workflow_hooks: Mutex::new(BTreeMap::new()),
             active_turns: Mutex::new(BTreeMap::new()),
         }
     }
 
+    pub(crate) fn has_active_turn(&self, thread_id: &str) -> bool {
+        let canonical = bots::canonical_thread_id(thread_id);
+        let in_active = self.active_turns.lock().unwrap().contains_key(canonical);
+        let in_live = self
+            .live_sessions
+            .lock()
+            .unwrap()
+            .get(canonical)
+            .is_some_and(|s| s.active_turn);
+        in_active || in_live
+    }
+
+    pub(crate) fn has_active_workflow_turn(&self, workflow_run_id: &str, step_key: &str) -> bool {
+        self.active_turns.lock().unwrap().values().any(|ctx| {
+            ctx.workflow_run_id.as_deref() == Some(workflow_run_id)
+                && ctx.workflow_step_key.as_deref() == Some(step_key)
+        }) || self
+            .workflow_hooks
+            .lock()
+            .unwrap()
+            .values()
+            .any(|h| h.workflow_run_id == workflow_run_id && h.workflow_step_key == step_key)
+    }
+
+    pub(crate) fn active_threads_for_workflow_run(&self, workflow_run_id: &str) -> Vec<String> {
+        let mut threads: Vec<String> = self
+            .active_turns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, ctx)| ctx.workflow_run_id.as_deref() == Some(workflow_run_id))
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for hook in self.workflow_hooks.lock().unwrap().values() {
+            if hook.workflow_run_id == workflow_run_id && !threads.contains(&hook.thread_id) {
+                threads.push(hook.thread_id.clone());
+            }
+        }
+        threads
+    }
+
+    pub(crate) fn active_threads_for_card_workflows(&self, card_id: &str) -> Vec<String> {
+        let mut threads: Vec<String> = self
+            .active_turns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, ctx)| {
+                ctx.workflow_run_id.is_some() && ctx.card_id.as_deref() == Some(card_id)
+            })
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for hook in self.workflow_hooks.lock().unwrap().values() {
+            if hook.card_id.as_deref() == Some(card_id) && !threads.contains(&hook.thread_id) {
+                threads.push(hook.thread_id.clone());
+            }
+        }
+        threads
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_acquire_active_turn(
         &self,
         thread_id: &str,
         bot_id: Option<String>,
         delegation_chain: Vec<String>,
+        workflow_run_id: Option<String>,
+        workflow_step_key: Option<String>,
+        card_id: Option<String>,
     ) -> Result<()> {
         let mut active = self.active_turns.lock().unwrap();
         let live_busy = self
@@ -174,6 +272,9 @@ impl AcpRuntime {
                 assistant_msg_id: String::new(),
                 bot_id,
                 delegation_chain,
+                workflow_run_id,
+                workflow_step_key,
+                card_id,
             },
         );
         Ok(())
@@ -232,6 +333,17 @@ impl AcpRuntime {
             .lock()
             .unwrap()
             .remove(target_assistant_msg_id)
+    }
+
+    pub(crate) fn register_workflow_hook(&self, assistant_msg_id: String, hook: WorkflowTurnHook) {
+        self.workflow_hooks
+            .lock()
+            .unwrap()
+            .insert(assistant_msg_id, hook);
+    }
+
+    pub(crate) fn take_workflow_hook(&self, assistant_msg_id: &str) -> Option<WorkflowTurnHook> {
+        self.workflow_hooks.lock().unwrap().remove(assistant_msg_id)
     }
 
     pub fn cached_capabilities(&self, backend: &str) -> Option<AcpAgentCapabilities> {
@@ -294,6 +406,7 @@ impl AcpRuntime {
         self.bot_commands.lock().unwrap().clear();
         self.runtime_commands.lock().unwrap().clear();
         self.delegation_writebacks.lock().unwrap().clear();
+        self.workflow_hooks.lock().unwrap().clear();
         self.active_turns.lock().unwrap().clear();
     }
 
@@ -322,6 +435,47 @@ pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileR
     let _ = db.mark_inflight_delegations_interrupted(now_ms)?;
     let interrupted_sessions = db.mark_active_acp_sessions_interrupted(now_ms)?;
     let superseded_permissions = db.supersede_orphaned_permission_actions(now_ms)?;
+    // Reconcile any in-flight Bot-dispatched `waiting_agent` workflow runs so they never
+    // remain permanently wedged after an abrupt crash/restart.
+    for mut run in db.list::<WorkflowRun>()? {
+        if !run.active() || run.state != "waiting_agent" || run.inputs.get("bot_dispatch").is_none()
+        {
+            continue;
+        }
+        if let Some(obj) = run.inputs.as_object_mut() {
+            obj.remove("bot_dispatch");
+        }
+        let reason = "Interrupted by server restart";
+        if let Some(card_id) = run.card_id.clone() {
+            run.state = "failed".into();
+            run.error = Some(reason.to_owned());
+            run.history.push(json!({
+                "step": run.step,
+                "visit": run.visit,
+                "event": "interrupted",
+                "error": reason,
+                "at": now_ms,
+            }));
+            run.updated_at = now_ms;
+            db.save(&run)?;
+            if let Ok(mut card) = db.get::<Card>(&card_id) {
+                attention(db, &mut card, reason, now_ms)?;
+                card.revision += 1;
+                db.save(&card)?;
+            }
+        } else {
+            let _ = canban_workflow_engine::runtime::complete_cardless_agent_at(
+                db,
+                &mut run,
+                json!({
+                    "error": reason,
+                    "message": reason,
+                }),
+                "failed",
+                now_ms,
+            );
+        }
+    }
     Ok(ReconcileReport {
         interrupted_messages,
         interrupted_sessions,
@@ -1508,6 +1662,9 @@ impl AppServer {
                 .as_deref()
                 .map(|b| bots::canonical_bot_id(b).to_owned()),
             delegation_chain,
+            req.workflow_run_id.clone(),
+            req.workflow_step_key.clone(),
+            req.card_id.clone(),
         )?;
         let prepared = self.prepare_acp_turn(&req);
         let (
@@ -1535,6 +1692,24 @@ impl AppServer {
         if let Some(hook) = delegation {
             self.acp_runtime
                 .register_delegation_writeback(assistant_msg_id.clone(), hook);
+        }
+        if let (Some(wf_run_id), Some(wf_step_key)) =
+            (req.workflow_run_id.clone(), req.workflow_step_key.clone())
+        {
+            self.acp_runtime.register_workflow_hook(
+                assistant_msg_id.clone(),
+                WorkflowTurnHook {
+                    workflow_run_id: wf_run_id,
+                    workflow_step_key: wf_step_key,
+                    visit: req.workflow_visit,
+                    card_id: req.card_id.clone(),
+                    bot_id: bot_opt
+                        .as_ref()
+                        .map(|b| b.id.clone())
+                        .or_else(|| req.bot_id.clone()),
+                    thread_id: thread.id.clone(),
+                },
+            );
         }
         let server = Arc::clone(self);
         let msg_id_for_task = assistant_msg_id.clone();
@@ -1576,6 +1751,9 @@ impl AppServer {
                 .as_deref()
                 .map(|b| bots::canonical_bot_id(b).to_owned()),
             Vec::new(),
+            req.workflow_run_id.clone(),
+            req.workflow_step_key.clone(),
+            req.card_id.clone(),
         )?;
         let prepared = self.prepare_acp_turn(&req);
         let (
@@ -1600,6 +1778,24 @@ impl AppServer {
             &assistant_msg_id,
             bot_opt.as_ref().map(|b| b.id.clone()),
         );
+        if let (Some(wf_run_id), Some(wf_step_key)) =
+            (req.workflow_run_id.clone(), req.workflow_step_key.clone())
+        {
+            self.acp_runtime.register_workflow_hook(
+                assistant_msg_id.clone(),
+                WorkflowTurnHook {
+                    workflow_run_id: wf_run_id,
+                    workflow_step_key: wf_step_key,
+                    visit: req.workflow_visit,
+                    card_id: req.card_id.clone(),
+                    bot_id: bot_opt
+                        .as_ref()
+                        .map(|b| b.id.clone())
+                        .or_else(|| req.bot_id.clone()),
+                    thread_id: thread.id.clone(),
+                },
+            );
+        }
         let _turn_guard = ActiveTurnGuard {
             server: Arc::clone(self),
             thread_id: canonical_tid,
@@ -2794,9 +2990,43 @@ impl AppServer {
                     Some("Delegated turn cancelled".to_owned()),
                 );
             }
+            if let Some(wf_hook) = self.acp_runtime.take_workflow_hook(&msg.id) {
+                self.apply_workflow_turn_outcome(
+                    &wf_hook,
+                    ChatMessageStatus::Interrupted,
+                    msg.preview_text(400),
+                    Some("Workflow bot turn cancelled".to_owned()),
+                );
+            }
         }
         self.emit("chat", None);
         Ok(cancelled)
+    }
+
+    /// Cancels any active ACP turn associated with `workflow_run_id`.
+    pub fn cancel_workflow_turns(&self, workflow_run_id: &str) -> bool {
+        let threads = self
+            .acp_runtime
+            .active_threads_for_workflow_run(workflow_run_id);
+        let mut any = false;
+        for tid in threads {
+            if self.cancel_acp_turn(&tid).unwrap_or(false) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Cancels any active workflow-bound ACP turn associated with `card_id`.
+    pub fn cancel_card_workflow_turns(&self, card_id: &str) -> bool {
+        let threads = self.acp_runtime.active_threads_for_card_workflows(card_id);
+        let mut any = false;
+        for tid in threads {
+            if self.cancel_acp_turn(&tid).unwrap_or(false) {
+                any = true;
+            }
+        }
+        any
     }
 
     /// Drops the warm session for `thread_id` and marks `provider_session_id` cleared so the
@@ -2910,10 +3140,20 @@ impl AppServer {
                 _ => (
                     "failed",
                     None,
-                    last_error_for_hook.or_else(|| Some("Delegated turn failed".to_owned())),
+                    last_error_for_hook
+                        .clone()
+                        .or_else(|| Some("Delegated turn failed".to_owned())),
                 ),
             };
             self.apply_delegation_writeback(&hook, status, summary, error);
+        }
+        if let Some(wf_hook) = self.acp_runtime.take_workflow_hook(msg_id) {
+            self.apply_workflow_turn_outcome(
+                &wf_hook,
+                msg_status,
+                final_msg.as_ref().and_then(|m| m.preview_text(2000)),
+                last_error_for_hook,
+            );
         }
         self.emit("chat", None);
     }
@@ -2958,7 +3198,216 @@ impl AppServer {
         if let Some(hook) = self.acp_runtime.take_delegation_writeback(msg_id) {
             self.apply_delegation_writeback(&hook, "failed", None, Some(err_text.to_owned()));
         }
+        if let Some(wf_hook) = self.acp_runtime.take_workflow_hook(msg_id) {
+            self.apply_workflow_turn_outcome(
+                &wf_hook,
+                ChatMessageStatus::Failed,
+                None,
+                Some(err_text.to_owned()),
+            );
+        }
         self.emit("chat", None);
+    }
+
+    /// Advances or fails a `WorkflowRun` `Agent` step when its bound Bot ACP turn finishes.
+    pub(crate) fn apply_workflow_turn_outcome(
+        &self,
+        hook: &WorkflowTurnHook,
+        msg_status: ChatMessageStatus,
+        summary: Option<String>,
+        error: Option<String>,
+    ) {
+        let now_ms = self.now_ms();
+        let config = self.config();
+        let outcome = self.store.lock().unwrap().write(|db| {
+            let Ok(mut run) = db.get::<WorkflowRun>(&hook.workflow_run_id) else {
+                return Ok(None);
+            };
+            if !run.active()
+                || run.state != "waiting_agent"
+                || run.step.as_deref() != Some(hook.workflow_step_key.as_str())
+                || hook.visit.is_some_and(|v| run.visit != v)
+            {
+                return Ok(None);
+            }
+            if let Some(card_id) = run.card_id.clone() {
+                let Ok(mut card) = db.get::<Card>(&card_id) else {
+                    return Ok(None);
+                };
+                let actor = format!("agent:{}", hook.bot_id.as_deref().unwrap_or("bot"));
+                if msg_status == ChatMessageStatus::Completed {
+                    let summary_text = summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Bot completed workflow step")
+                        .to_owned();
+                    let report = Report {
+                        id: self.next_id(),
+                        terminal_id: None,
+                        workflow_run_id: Some(run.id.clone()),
+                        actor: actor.clone(),
+                        project_id: card.project_id.clone(),
+                        card_id: card.id.clone(),
+                        state: "completed".into(),
+                        message: summary_text.clone(),
+                        path: None,
+                        request_key: format!(
+                            "acp:{}:{}:{}",
+                            run.id, hook.workflow_step_key, now_ms
+                        ),
+                        fingerprint: String::new(),
+                        created_at: now_ms,
+                    };
+                    db.save(&report)?;
+                    log(
+                        db,
+                        &card,
+                        "execution.reported",
+                        &actor,
+                        &summary_text,
+                        None,
+                        json!({
+                            "report_id": report.id,
+                            "state": "completed",
+                            "workflow_run_id": run.id,
+                            "step": hook.workflow_step_key,
+                            "bot_id": hook.bot_id,
+                            "thread_id": hook.thread_id,
+                        }),
+                        now_ms,
+                    )?;
+                    crate::workflow::reported(db, &config, &mut card, None, &report, now_ms)?;
+                    db.save(&card)?;
+                } else {
+                    let event_name = if msg_status == ChatMessageStatus::Interrupted {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    };
+                    let reason = error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if msg_status == ChatMessageStatus::Interrupted {
+                                "Workflow bot turn interrupted".to_owned()
+                            } else {
+                                "Workflow bot turn failed".to_owned()
+                            }
+                        });
+                    let report = Report {
+                        id: self.next_id(),
+                        terminal_id: None,
+                        workflow_run_id: Some(run.id.clone()),
+                        actor: actor.clone(),
+                        project_id: card.project_id.clone(),
+                        card_id: card.id.clone(),
+                        state: "failed".into(),
+                        message: reason.clone(),
+                        path: None,
+                        request_key: format!(
+                            "acp:{}:{}:failed:{}",
+                            run.id, hook.workflow_step_key, now_ms
+                        ),
+                        fingerprint: String::new(),
+                        created_at: now_ms,
+                    };
+                    db.save(&report)?;
+                    log(
+                        db,
+                        &card,
+                        "execution.reported",
+                        &actor,
+                        &reason,
+                        None,
+                        json!({
+                            "report_id": report.id,
+                            "state": "failed",
+                            "workflow_run_id": run.id,
+                            "step": hook.workflow_step_key,
+                            "bot_id": hook.bot_id,
+                            "thread_id": hook.thread_id,
+                        }),
+                        now_ms,
+                    )?;
+                    if let Some(obj) = run.inputs.as_object_mut() {
+                        obj.remove("bot_dispatch");
+                    }
+                    run.state = "failed".into();
+                    run.error = Some(reason.clone());
+                    run.history.push(json!({
+                        "step": hook.workflow_step_key,
+                        "visit": run.visit,
+                        "event": event_name,
+                        "error": reason,
+                        "bot_id": hook.bot_id,
+                        "thread_id": hook.thread_id,
+                        "at": now_ms,
+                    }));
+                    run.updated_at = now_ms;
+                    db.save(&run)?;
+                    attention(db, &mut card, &reason, now_ms)?;
+                    card.revision += 1;
+                    db.save(&card)?;
+                }
+                return Ok(Some(Some(card_id)));
+            }
+
+            // Cardless WorkflowRun (`card_id: None`)
+            if msg_status == ChatMessageStatus::Completed {
+                let summary_text = summary.unwrap_or_default();
+                canban_workflow_engine::runtime::complete_cardless_agent_at(
+                    db,
+                    &mut run,
+                    json!({
+                        "message": summary_text,
+                        "bot_id": hook.bot_id,
+                        "thread_id": hook.thread_id,
+                    }),
+                    "completed",
+                    now_ms,
+                )?;
+            } else {
+                let reason = error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if msg_status == ChatMessageStatus::Interrupted {
+                            "Workflow bot turn interrupted".to_owned()
+                        } else {
+                            "Workflow bot turn failed".to_owned()
+                        }
+                    });
+                if let Some(obj) = run.inputs.as_object_mut() {
+                    obj.remove("bot_dispatch");
+                }
+                canban_workflow_engine::runtime::complete_cardless_agent_at(
+                    db,
+                    &mut run,
+                    json!({
+                        "error": reason,
+                        "message": reason,
+                        "bot_id": hook.bot_id,
+                        "thread_id": hook.thread_id,
+                    }),
+                    "failed",
+                    now_ms,
+                )?;
+            }
+            Ok(Some(None))
+        });
+
+        if let Ok(Some(card_id_opt)) = outcome {
+            self.emit("application", card_id_opt);
+            let _ = self.pump_workflow_bot_outputs();
+            self.request_deliveries();
+            self.request_scripts();
+            self.wake_runtime();
+        }
     }
 
     /// Updates a caller Bot message's matching `ChatContentPart::Subagent` card when a delegated

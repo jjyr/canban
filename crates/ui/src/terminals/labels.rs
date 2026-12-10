@@ -28,40 +28,6 @@ pub fn managed_badge() -> View {
         .child(icon_tinted(Icon::Agent, HIGHLIGHT).w(px(10.)).h(px(10.)))
 }
 
-/// Calm static pre-reclaim / active auto-reclaim indicator pill for Terminal tabs.
-pub(crate) fn reclaim_badge_spec(e: &Entry) -> Option<(&'static str, ThemeColor, ThemeColor)> {
-    if e.is_auto_reclaiming() {
-        Some(("Auto-reclaiming…", INSET, MUTED))
-    } else if e.is_reclaiming_soon() {
-        Some(("Reclaiming soon", INSET, MUTED))
-    } else {
-        None
-    }
-}
-
-pub fn tab_reclaim_badge(e: &Entry) -> Option<View> {
-    let (label_text, bg, fg) = reclaim_badge_spec(e)?;
-    Some(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .px_1p5()
-            .py(px(1.))
-            .rounded(px(4.))
-            .bg(bg)
-            .flex_shrink_0()
-            .pointer_events(PointerEvents::None)
-            .child(icon_tinted(Icon::Clock, fg).w(px(10.)).h(px(10.)))
-            .child(
-                text(label_text)
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg),
-            ),
-    )
-}
-
 /// Single-line title for compact 30px Terminal sidebar rows:
 /// - Card Role Agent inside its own `CardWorktree(#N)`: `@role` (or custom name), avoiding duplicating `#N` from the parent worktree header;
 /// - Card Role Agent `cd`'d into another worktree or directory: `#N @role` (or custom name);
@@ -255,7 +221,6 @@ pub fn sidebar_hint(e: &Entry, machine: &str, idle_minutes: u64) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatusMarkKind {
-    Clock,
     LiveWorking,
     CommandRunning,
     MutedDot,
@@ -268,9 +233,6 @@ pub(crate) enum StatusMarkKind {
 
 pub(crate) fn status_mark_kind(e: &Entry) -> Option<StatusMarkKind> {
     use canban_types::HerdrStatus;
-    if e.is_auto_reclaiming() || e.is_reclaiming_soon() {
-        return Some(StatusMarkKind::Clock);
-    }
     match e.herdr_status() {
         HerdrStatus::Ended => None,
         HerdrStatus::PlainShell => match e.saved.shell_command() {
@@ -311,11 +273,6 @@ pub(crate) fn status_mark_kind(e: &Entry) -> Option<StatusMarkKind> {
 
 pub(crate) fn render_status_mark(kind: StatusMarkKind) -> AnyElement {
     match kind {
-        StatusMarkKind::Clock => icon_tinted(Icon::Clock, MUTED)
-            .w(px(12.))
-            .h(px(12.))
-            .flex_shrink_0()
-            .into_element(),
         StatusMarkKind::LiveWorking => live_dot(ACCENT).into_element(),
         StatusMarkKind::CommandRunning => status_dot(ACCENT).into_element(),
         StatusMarkKind::MutedDot => view()
@@ -361,51 +318,45 @@ pub fn status_mark(e: &Entry) -> Option<AnyElement> {
 
 pub(crate) fn sidebar_status_spec(e: &Entry) -> Option<(Cow<'static, str>, ThemeColor)> {
     use canban_types::HerdrStatus;
-    let (word, color): (Cow<'static, str>, ThemeColor) = if e.is_auto_reclaiming() {
-        (Cow::Borrowed("Auto-reclaiming…"), MUTED)
-    } else if e.is_reclaiming_soon() {
-        (Cow::Borrowed("Reclaiming soon"), MUTED)
-    } else {
-        let st = e.herdr_status();
-        match st {
-            HerdrStatus::Ended => return None,
-            HerdrStatus::PlainShell => {
-                let cmd = e.saved.shell_command()?;
-                match cmd.exit_code {
-                    None => {
-                        let text = if cmd.label.is_empty() {
-                            Cow::Borrowed("Running")
-                        } else {
-                            Cow::Owned(cmd.label.clone())
-                        };
-                        (text, MUTED)
-                    }
-                    Some(0) => (Cow::Borrowed(""), SUCCESS),
-                    Some(code) => (Cow::Owned(format!("exit {code}")), DANGER),
+    let st = e.herdr_status();
+    let (word, color): (Cow<'static, str>, ThemeColor) = match st {
+        HerdrStatus::Ended => return None,
+        HerdrStatus::PlainShell => {
+            let cmd = e.saved.shell_command()?;
+            match cmd.exit_code {
+                None => {
+                    let text = if cmd.label.is_empty() {
+                        Cow::Borrowed("Running")
+                    } else {
+                        Cow::Owned(cmd.label.clone())
+                    };
+                    (text, MUTED)
                 }
+                Some(0) => (Cow::Borrowed(""), SUCCESS),
+                Some(code) => (Cow::Owned(format!("exit {code}")), DANGER),
             }
-            HerdrStatus::Working => (Cow::Borrowed("Working"), ACCENT),
-            HerdrStatus::Starting => (Cow::Borrowed("Starting"), MUTED),
-            HerdrStatus::Queued => (Cow::Borrowed("Queued"), MUTED),
-            HerdrStatus::Closing => (Cow::Borrowed("Closing"), MUTED),
-            HerdrStatus::Blocked => (Cow::Borrowed("Blocked"), ATTENTION),
-            HerdrStatus::Done => {
-                if e.needs_attention() {
-                    (Cow::Borrowed("Needs you"), ATTENTION)
-                } else {
-                    (Cow::Borrowed("Done"), SUCCESS)
-                }
-            }
-            HerdrStatus::Idle => {
-                if e.needs_attention() {
-                    (Cow::Borrowed("Needs you"), ATTENTION)
-                } else {
-                    (Cow::Borrowed("Idle"), MUTED)
-                }
-            }
-            HerdrStatus::Error => (Cow::Borrowed("Error"), DANGER),
-            HerdrStatus::Disconnected => (Cow::Borrowed("Offline"), DANGER),
         }
+        HerdrStatus::Working => (Cow::Borrowed("Working"), ACCENT),
+        HerdrStatus::Starting => (Cow::Borrowed("Starting"), MUTED),
+        HerdrStatus::Queued => (Cow::Borrowed("Queued"), MUTED),
+        HerdrStatus::Closing => (Cow::Borrowed("Closing"), MUTED),
+        HerdrStatus::Blocked => (Cow::Borrowed("Blocked"), ATTENTION),
+        HerdrStatus::Done => {
+            if e.needs_attention() {
+                (Cow::Borrowed("Needs you"), ATTENTION)
+            } else {
+                (Cow::Borrowed("Done"), SUCCESS)
+            }
+        }
+        HerdrStatus::Idle => {
+            if e.needs_attention() {
+                (Cow::Borrowed("Needs you"), ATTENTION)
+            } else {
+                (Cow::Borrowed("Idle"), MUTED)
+            }
+        }
+        HerdrStatus::Error => (Cow::Borrowed("Error"), DANGER),
+        HerdrStatus::Disconnected => (Cow::Borrowed("Offline"), DANGER),
     };
     Some((word, color))
 }
@@ -471,18 +422,10 @@ pub fn has_status_mark(e: &Entry) -> bool {
 
 pub fn tab_width(e: &Entry, show_card_number: bool) -> f32 {
     let label_w = text_width(&tab_label_text(e, show_card_number));
-    let reclaim_badge = e.is_reclaiming_soon() || e.is_auto_reclaiming();
-    let status_extra = if reclaim_badge {
-        108.
-    } else if has_status_mark(e) {
-        18.
-    } else {
-        0.
-    };
+    let status_extra = if has_status_mark(e) { 18. } else { 0. };
     let managed_extra = if e.is_managed() { 20. } else { 0. };
     let icon_extra = if e.provider().is_some() { 20. } else { 0. };
-    let max_w = if reclaim_badge { 296. } else { 226. };
-    (label_w + 68. + status_extra + managed_extra + icon_extra).clamp(112., max_w)
+    (label_w + 68. + status_extra + managed_extra + icon_extra).clamp(112., 226.)
 }
 
 pub fn tab(e: &Entry, selected: bool, show_card_number: bool) -> View {
@@ -513,9 +456,6 @@ pub fn tab(e: &Entry, selected: bool, show_card_number: bool) -> View {
     );
     if e.is_managed() {
         row = row.child(managed_badge());
-    }
-    if let Some(badge) = tab_reclaim_badge(e) {
-        row = row.child(badge);
     }
     row.child(view().flex_1().min_w(px(0.)))
 }

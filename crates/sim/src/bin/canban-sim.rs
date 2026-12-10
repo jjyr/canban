@@ -841,8 +841,6 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "github.collaborator_trust_gating",
     "github.pagination_multi_page",
     "env_sync.lww_converged",
-    "reclaim.stuck_exit_kill_fallback",
-    "schedules_budget.herdr_offline_queued_no_livelock",
     "workflow_faults.condition_external_pr_gated",
     "multi_client.two_client_three_way_auto_merge",
     "multi_client.device_local_preferences_isolated",
@@ -886,11 +884,6 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "bundle.project_archive_restore",
     "bundle.fault_recovery",
     "storage.full_sync_verified",
-    "sessions.agent_lifecycle",
-    "sessions.mention_question_delivered",
-    "sessions.mention_crash_recovery",
-    "sessions.card_adopted",
-    "sessions.execution_retried",
     "storage.fault_busy_rollback",
     "storage.fault_ioerror_rollback",
     "storage.corrupt_outbox_recovery",
@@ -906,10 +899,6 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "events.journal_listed",
     "events.subscription_delivery_and_ack",
     "events.subscription_crash_retry",
-    "sched_contention.four_way_cap",
-    "sched_contention.single_card_collision",
-    "sched_contention.mixed_pty_reclaim",
-    "sched_contention.all_five_failpoints",
     "sched_contention.natural_quiesce",
     "transport.local_framed_rpc",
     "oracle.read_your_writes_checked",
@@ -917,14 +906,10 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.auth_failed_zero_dials_checked",
     "oracle.committed_merge_batch_checked",
     // Phase 1A: backend DST migrations
-    "sched_contention.failpoint_subsites_complete",
     "card_automation.rank_move_compaction",
     "card_automation.resolve_reopen_auto_archive",
     "env_sync.secret_masking_and_warm_pty",
     "workflow_faults.external_secret_stripping",
-    "sessions.two_phase_adopt_and_cwd_rename",
-    "herdr.foreground_push_and_reminders",
-    "herdr.remote_observation_freshness",
     "herdr.standalone_git_workbench",
     "delivery.manual_deliver_gc_and_target_advanced",
     "transport_auth.polling_fallback_and_discovery",
@@ -947,9 +932,6 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "review_events.git_client_rpcs",
     "bundle.project_crud_and_onboarding",
     "schedules_budget.crud_and_artifact_read",
-    "schedules_budget.backlog_and_workflow_edges",
-    "schedules_budget.core_restart_recovery_and_reschedule",
-    "sessions.configuration_sessions",
     // Phase 2B: GitHub browse/CI/intake & insights/overview/activity migrations
     "github.browse_and_references",
     "github.ci_fast_fail_and_cardless_issue",
@@ -959,16 +941,9 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.cross_host_entity_scoping",
     "client_pages.remote_agent_terminal_host_routing",
     "client_pages.assignee_picker_projection",
-    "herdr.overview_saved_output_and_activity_rules",
     // Card #180: card agent assignee & workflow default_agent/override
-    "assignee.create_wake",
-    "assignee.update_bind_only",
-    "assignee.comment_auto_sync",
-    "assignee.explicit_mention_excludes_assignee",
     "assignee.workflow_default_agent",
     "assignee.workflow_override_preserved",
-    "assignee.adopt_backfill",
-    "assignee.offline_sync_converged",
     // GitHub Issue #3: API polling efficiency, identity caching, tiered focus & rate-limit backoff
     "oracle.github_polling_checked",
     "github.cli.cached_identity",
@@ -1050,19 +1025,18 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.incremental_chat_delta_verified",
     "web_flaky.reconnect_coalesced_verified",
     "web_flaky.outbox_queue_fifo_idempotent_verified",
+    "workflow_bot_acp.completed_verified",
+    "workflow_bot_acp.retry_verified",
+    "workflow_bot_acp.cancel_verified",
+    "workflow_bot_acp.agent_open_routed_verified",
+    "workflow_bot_acp.zero_pty_agents_verified",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
-    "sched_contention.four_way_cap",
-    "sched_contention.single_card_collision",
-    "sched_contention.mixed_pty_reclaim",
-    "sched_contention.all_five_failpoints",
-    "sched_contention.failpoint_subsites_complete",
     "sched_contention.natural_quiesce",
     "transport.local_framed_rpc",
     "oracle.read_your_writes_checked",
     "oracle.at_most_once_checked",
-    "oracle.committed_merge_batch_checked",
     "world.quiesce_natural",
 ];
 
@@ -1211,6 +1185,14 @@ const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.outbox_queue_fifo_idempotent_verified",
 ];
 
+const WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE: &[&str] = &[
+    "workflow_bot_acp.completed_verified",
+    "workflow_bot_acp.retry_verified",
+    "workflow_bot_acp.cancel_verified",
+    "workflow_bot_acp.agent_open_routed_verified",
+    "workflow_bot_acp.zero_pty_agents_verified",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
@@ -1226,6 +1208,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::MultiHostWebPayload => MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE,
         Scenario::WebFlakyReconnectAndStream => WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE,
         Scenario::WebGatewayLifecycle => WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE,
+        Scenario::WorkflowBotAcpExecution => WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE,
         _ => &[],
     }
 }
@@ -1238,7 +1221,6 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.terminal_followed",
     "chaos.comment_draft_survives_sync",
     "oracle.committed_durability_checked",
-    "oracle.committed_merge_batch_checked",
     "oracle.read_your_writes_checked",
     "oracle.at_most_once_checked",
     "oracle.auth_failed_zero_dials_checked",

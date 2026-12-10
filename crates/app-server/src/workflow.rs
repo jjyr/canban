@@ -198,6 +198,31 @@ fn resolve_default_project_or_main_bot(
     Ok(main_bot)
 }
 
+/// Computes the effective [`SourceTrust`] by combining any explicit source-trust string
+/// (e.g. `"external_pr"`, `"external"`, `"untrusted_external"`) with the Card's trust level.
+/// Any untrusted signal propagates as [`SourceTrust::UntrustedExternal`].
+pub(crate) fn resolve_effective_source_trust(
+    explicit: Option<&str>,
+    card: Option<&Card>,
+) -> SourceTrust {
+    let is_trusted_tag = |raw: &str| {
+        raw.eq_ignore_ascii_case("trusted_owner") || crate::env::is_trusted_source(Some(raw))
+    };
+    let explicit_untrusted = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|raw| {
+            SourceTrust::from_str_lossy(raw) == SourceTrust::UntrustedExternal
+                || !is_trusted_tag(raw)
+        });
+    let card_untrusted = card.is_some_and(|c| !is_trusted_tag(c.trust_level()));
+    if explicit_untrusted || card_untrusted {
+        SourceTrust::UntrustedExternal
+    } else {
+        SourceTrust::TrustedOwner
+    }
+}
+
 /// Resolves a workflow `bot:` reference to a Bot and its primary `ChatThread`.
 ///
 /// - Canonicalizes legacy `"chief"` references to `"main"`.
@@ -488,11 +513,14 @@ pub(super) fn materialize_workflow_run_bot_outputs(
         let expires_at = ask.get("expires_at").and_then(Value::as_u64);
         let on_timeout = ask.get("on_timeout").cloned().unwrap_or(Value::Null);
         let default_choice = ask.get("default_choice").cloned().unwrap_or(Value::Null);
-        let source_trust = run.inputs["source_trust"]
+        let card_opt = run
+            .card_id
+            .as_deref()
+            .and_then(|cid| db.get::<Card>(cid).ok());
+        let raw_trust = run.inputs["source_trust"]
             .as_str()
-            .or_else(|| run.inputs["event"]["data"]["source_trust"].as_str())
-            .map(SourceTrust::from_str_lossy)
-            .unwrap_or_default();
+            .or_else(|| run.inputs["event"]["data"]["source_trust"].as_str());
+        let source_trust = resolve_effective_source_trust(raw_trust, card_opt.as_ref());
         let action_id = format!("bot_ask:{}:{}:{}", run.id, step, visit);
         let payload = json!({
             "workflow_run_id": run.id,
@@ -632,7 +660,397 @@ impl AppServer {
         for msg in push_messages {
             self.dispatch_web_push(msg);
         }
-        Ok(changed)
+        let dispatched_agents = self.pump_workflow_agent_steps()?;
+        Ok(changed || dispatched_agents)
+    }
+
+    /// Dispatches active `WorkflowRun`s paused at `WorkflowStep::Agent` (`waiting_agent`)
+    /// onto their resolved Bot's `ChatThread` via ACP instead of launching PTY-Agent terminals.
+    ///
+    /// Idempotent per `(run.id, step_key, run.visit)` via `run.inputs["bot_dispatch"]` and
+    /// `AcpRuntime::has_active_workflow_turn`.
+    pub(crate) fn pump_workflow_agent_steps(&self) -> Result<bool> {
+        let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(false);
+        };
+        if self.runtime_handle.lock().unwrap().is_none() {
+            return Ok(false);
+        }
+        let now_ms = self.now_ms();
+
+        struct PendingBotDispatch {
+            run_id: String,
+            project_id: String,
+            step_key: String,
+            visit: u32,
+            card_id: Option<String>,
+            bot_id: String,
+            thread_id: String,
+            saved_msg: ChatMessage,
+            prompt_text: String,
+            cwd: Option<String>,
+            source_trust: SourceTrust,
+            workspace_config: WorkspaceSettings,
+        }
+
+        let dispatches: Vec<PendingBotDispatch> = self.store.lock().unwrap().write(|db| {
+            let mut out = Vec::new();
+            let mut reserved_threads = std::collections::BTreeSet::new();
+            for mut run in db.list::<WorkflowRun>()? {
+                if !run.active() || run.state != "waiting_agent" {
+                    continue;
+                }
+                let Some(step_key) = run.step.clone() else {
+                    continue;
+                };
+                let Some(WorkflowStep::Agent {
+                    default_agent,
+                    override_agent,
+                    instruction: step_instruction,
+                    ..
+                }) = run.definition.steps.get(&step_key).cloned()
+                else {
+                    continue;
+                };
+                // Idempotency: never dispatch duplicate turns for the same (run, step, visit).
+                if let Some(prev) = run.inputs.get("bot_dispatch").and_then(Value::as_object)
+                    && prev.get("step").and_then(Value::as_str) == Some(step_key.as_str())
+                    && prev.get("visit").and_then(Value::as_u64) == Some(u64::from(run.visit))
+                {
+                    continue;
+                }
+                if self
+                    .acp_runtime
+                    .has_active_workflow_turn(&run.id, &step_key)
+                {
+                    continue;
+                }
+
+                let card = run
+                    .card_id
+                    .as_deref()
+                    .and_then(|cid| db.get::<Card>(cid).ok());
+                let pending_agent = run.inputs.get("pending_agent");
+                let bot_ref_owned = pending_agent
+                    .and_then(|v| v.get("bot_ref"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or(override_agent)
+                    .or_else(|| card.as_ref().and_then(|c| c.assignee.clone()))
+                    .or(default_agent)
+                    .or_else(|| {
+                        pending_agent
+                            .and_then(|v| v.get("profile"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                let (bot, thread) = resolve_bot_and_thread(
+                    db,
+                    bot_ref_owned.as_deref(),
+                    Some(run.project_id.as_str()),
+                    now_ms,
+                )?;
+                if self.acp_runtime.has_active_turn(&thread.id)
+                    || reserved_threads.contains(&thread.id)
+                {
+                    continue;
+                }
+
+                let raw_instruction = pending_agent
+                    .and_then(|v| v.get("instruction"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| step_instruction.trim());
+                let prompt_text = if let Some(ref c) = card {
+                    let mut header = format!("Card #{}: {}", c.number, c.title.trim());
+                    if !c.body.trim().is_empty() {
+                        header.push_str("\n\n");
+                        header.push_str(c.body.trim());
+                    }
+                    if raw_instruction.is_empty() {
+                        header
+                    } else {
+                        format!("{header}\n\n{raw_instruction}")
+                    }
+                } else {
+                    raw_instruction.to_owned()
+                };
+
+                let cwd = card
+                    .as_ref()
+                    .and_then(|c| {
+                        c.worktree
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                c.workspace
+                                    .as_ref()
+                                    .map(|w| w.path.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        (!is_global_project_id(&run.project_id))
+                            .then(|| db.get::<Project>(&run.project_id).ok())
+                            .flatten()
+                            .map(|p| p.directory)
+                            .filter(|d| !d.trim().is_empty())
+                    });
+
+                let scope_id =
+                    (!is_global_project_id(&run.project_id)).then(|| run.project_id.clone());
+                let resource_ref = Some(ResourceRef::new("workflow_run", run.id.clone(), scope_id));
+                let title = format!("Workflow step: {step_key}");
+                let saved_msg = post_bot_message_db(
+                    db,
+                    self.id_gen.as_ref(),
+                    Some(bot.id.as_str()),
+                    Some(run.project_id.as_str()),
+                    Some(&title),
+                    &prompt_text,
+                    None,
+                    resource_ref,
+                    Some(format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)),
+                    now_ms,
+                )?;
+
+                let raw_trust = run.inputs["source_trust"]
+                    .as_str()
+                    .or_else(|| run.inputs["event"]["data"]["source_trust"].as_str());
+                let source_trust = resolve_effective_source_trust(raw_trust, card.as_ref());
+
+                run.inputs["bot_dispatch"] = json!({
+                    "step": step_key,
+                    "visit": run.visit,
+                    "bot_id": bot.id,
+                    "thread_id": thread.id,
+                    "message_id": saved_msg.id,
+                    "dispatched_at": now_ms,
+                });
+                run.history.push(json!({
+                    "step": step_key,
+                    "visit": run.visit,
+                    "event": "bot_dispatched",
+                    "bot_id": bot.id,
+                    "thread_id": thread.id,
+                    "at": now_ms,
+                }));
+                run.updated_at = now_ms;
+                db.save(&run)?;
+
+                let workspace_config = run.definition.workspace.clone();
+                let project_id = run.project_id.clone();
+                reserved_threads.insert(thread.id.clone());
+                out.push(PendingBotDispatch {
+                    run_id: run.id,
+                    project_id,
+                    step_key,
+                    visit: run.visit,
+                    card_id: run.card_id,
+                    bot_id: bot.id,
+                    thread_id: thread.id,
+                    saved_msg,
+                    prompt_text,
+                    cwd,
+                    source_trust,
+                    workspace_config,
+                });
+            }
+            Ok(out)
+        })?;
+
+        if dispatches.is_empty() {
+            return Ok(false);
+        }
+
+        for mut item in dispatches {
+            self.emit_chat_delta(&item.thread_id, &item.saved_msg);
+            let mut prep_err: Option<anyhow::Error> = None;
+            if let Some(ref card_id) = item.card_id
+                && item.workspace_config.create_worktree
+            {
+                match self.prepare_card_workspace_for_workflow(
+                    card_id,
+                    &item.project_id,
+                    &item.workspace_config,
+                ) {
+                    Ok(ws_path) => {
+                        item.cwd = Some(ws_path.to_string_lossy().into_owned());
+                    }
+                    Err(err) => {
+                        prep_err = Some(err);
+                    }
+                }
+            }
+            let spawn_res = if let Some(err) = prep_err {
+                Err(err)
+            } else {
+                server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+                    thread_id: item.thread_id.clone(),
+                    prompt_text: item.prompt_text,
+                    prompt_blocks: Vec::new(),
+                    bot_id: Some(item.bot_id.clone()),
+                    profile_id: None,
+                    cwd: item.cwd,
+                    source_trust: item.source_trust,
+                    force_new_context: false,
+                    extra_system_prompt: None,
+                    workflow_run_id: Some(item.run_id.clone()),
+                    workflow_step_key: Some(item.step_key.clone()),
+                    workflow_visit: Some(item.visit),
+                    card_id: item.card_id.clone(),
+                })
+            };
+            if let Err(err) = spawn_res {
+                let err_msg = err.to_string();
+                let is_busy = err_msg.contains("already has an active ACP turn");
+                let fail_now = self.now_ms();
+                let _ = self.store.lock().unwrap().write(|db| {
+                    let Ok(mut run) = db.get::<WorkflowRun>(&item.run_id) else {
+                        return Ok(());
+                    };
+                    if !run.active()
+                        || run.state != "waiting_agent"
+                        || run.step.as_deref() != Some(item.step_key.as_str())
+                        || run.visit != item.visit
+                    {
+                        return Ok(());
+                    }
+                    if let Some(obj) = run.inputs.as_object_mut() {
+                        obj.remove("bot_dispatch");
+                    }
+                    if is_busy {
+                        run.updated_at = fail_now;
+                        db.save(&run)?;
+                        return Ok(());
+                    }
+                    if let Some(cid) = run.card_id.clone() {
+                        run.state = "failed".into();
+                        run.error = Some(err_msg.clone());
+                        run.history.push(json!({
+                            "step": item.step_key,
+                            "visit": run.visit,
+                            "event": "failed",
+                            "error": err_msg,
+                            "bot_id": item.bot_id,
+                            "thread_id": item.thread_id,
+                            "at": fail_now,
+                        }));
+                        run.updated_at = fail_now;
+                        db.save(&run)?;
+                        if let Ok(mut card) = db.get::<Card>(&cid) {
+                            let _ = attention(db, &mut card, &err_msg, fail_now);
+                            card.revision += 1;
+                            let _ = db.save(&card);
+                        }
+                    } else {
+                        let _ = canban_workflow_engine::runtime::complete_cardless_agent_at(
+                            db,
+                            &mut run,
+                            json!({
+                                "error": err_msg,
+                                "message": err_msg,
+                                "bot_id": item.bot_id,
+                                "thread_id": item.thread_id,
+                            }),
+                            "failed",
+                            fail_now,
+                        );
+                    }
+                    Ok(())
+                });
+            }
+        }
+        self.emit("chat", None);
+        self.emit("application", None);
+        Ok(true)
+    }
+
+    fn prepare_card_workspace_for_workflow(
+        &self,
+        card_id: &str,
+        project_id: &str,
+        workspace_config: &WorkspaceSettings,
+    ) -> Result<PathBuf> {
+        let (project, card) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let project: Project = db.get(project_id)?;
+            let card: Card = db.get(card_id)?;
+            (project, card)
+        };
+        let directory = card
+            .workspace
+            .as_ref()
+            .map(|w| w.directory.clone())
+            .unwrap_or_else(|| project.directory.clone());
+        let ops = self.ops();
+        let mut bound = project;
+        bound.workflow.workspace = workspace_config.clone();
+        bound.directory = directory.clone();
+
+        let mut prepared = card.clone();
+        if let Some(existing) = &card.workspace
+            && existing.directory == directory
+        {
+            let path = if bound.workflow.workspace.create_worktree || card.worktree.is_some() {
+                ops.resume(&self.home, &bound, &prepared)?
+            } else {
+                PathBuf::from(&existing.path)
+            };
+            return Ok(path);
+        }
+
+        let pr_tracking = self.prepare_pr_card_source(&prepared, &mut bound, &ops)?;
+        let path = ops.prepare(&self.home, &bound, &prepared)?;
+        let path_str = path.to_string_lossy().into_owned();
+        if card.worktree.as_deref() != Some(path_str.as_str()) {
+            self.git_changed();
+        }
+        prepared.worktree = Some(path_str.clone());
+        let (branch, base_commit) = ops.workspace_head_meta(&path, &prepared);
+        if let Some(target) = &pr_tracking
+            && path != Path::new(&directory)
+            && let Some(branch) = branch.as_deref().filter(|b| !b.is_empty())
+        {
+            ops.configure_pr_tracking(&path, branch, target)?;
+        }
+        let binding = WorkspaceBinding {
+            directory,
+            path: path_str,
+            branch,
+            base_commit,
+            target_branch: bound.target_branch.clone(),
+        };
+        self.store.lock().unwrap().write(|db| {
+            let mut current: Card = db.get(&card.id)?;
+            if current.workspace.as_ref() != Some(&binding) {
+                if let Some(old) = current.workspace.replace(binding.clone())
+                    && old.directory != binding.directory
+                {
+                    current.workspace_history.push(old);
+                    current.delivery = None;
+                }
+                current.worktree = Some(binding.path.clone());
+                current.branch = binding.branch.clone();
+                current.base_commit = binding.base_commit.clone();
+                log(
+                    db,
+                    &current,
+                    "workspace.prepared",
+                    "system",
+                    "Card workspace prepared",
+                    None,
+                    json!({"workspace": binding}),
+                    self.now_ms(),
+                )?;
+                db.save(&current)?;
+            }
+            Ok(())
+        })?;
+        Ok(path)
     }
     pub(super) fn workflow_call(&self, method: &str, p: Value) -> Result<Value> {
         match method {
@@ -765,62 +1183,80 @@ impl AppServer {
                     .db()
                     .get::<WorkflowRun>(strp(&p, "run_id")?)?
             )),
-            "workflow.start" => self.mutate(method, &p, |db| {
-                let mut card: Card = db.get(strp(&p, "card_id")?)?;
-                let w = latest(db, strp(&p, "workflow_id")?)?;
-                ensure!(card.project_id == w.project_id, "Wrong Project");
-                if let Some(source) = db
-                    .list::<WorkflowSource>()?
-                    .iter()
-                    .find(|s| s.workflow_id == w.workflow_id)
-                {
-                    ensure!(
-                        source.enabled
-                            && source
-                                .rules
-                                .get(strp(&p, "entry")?)
-                                .is_some_and(|r| r.enabled && r.event == "manual"),
-                        "This Workflow entry is disabled or is not a manual trigger"
-                    );
-                }
-                Ok(json!(start(
-                    db,
-                    &self.config(),
-                    &mut card,
-                    w.definition,
-                    w.revision,
-                    strp(&p, "entry")?,
-                    None,
-                    false,
-                    self.now_ms(),
-                )?))
-            }),
-            "workflow.stop" => self.mutate(method, &p, |db| {
-                let run: WorkflowRun = db.get(strp(&p, "run_id")?)?;
-                ensure!(
-                    p["execution"].is_null(),
-                    "Stopping a workflow requires a user invocation"
-                );
-                ensure!(run.active(), "Workflow already ended");
-                if let Some(card_id) = run.card_id.as_deref() {
-                    stop_card(
+            "workflow.start" => {
+                let res = self.mutate(method, &p, |db| {
+                    let mut card: Card = db.get(strp(&p, "card_id")?)?;
+                    let w = latest(db, strp(&p, "workflow_id")?)?;
+                    ensure!(card.project_id == w.project_id, "Wrong Project");
+                    if let Some(source) = db
+                        .list::<WorkflowSource>()?
+                        .iter()
+                        .find(|s| s.workflow_id == w.workflow_id)
+                    {
+                        ensure!(
+                            source.enabled
+                                && source
+                                    .rules
+                                    .get(strp(&p, "entry")?)
+                                    .is_some_and(|r| r.enabled && r.event == "manual"),
+                            "This Workflow entry is disabled or is not a manual trigger"
+                        );
+                    }
+                    Ok(json!(start(
                         db,
-                        &self.herdr_client(),
-                        card_id,
-                        "cancelled",
+                        &self.config(),
+                        &mut card,
+                        w.definition,
+                        w.revision,
+                        strp(&p, "entry")?,
+                        None,
+                        false,
                         self.now_ms(),
-                    )?;
-                    let mut card: Card = db.get(card_id)?;
-                    card.human_gate = None;
-                    card.attention = None;
-                    card.revision += 1;
-                    db.save(&card)?;
-                } else {
-                    crate::scripts::kill_run_scripts_db(db, &self.herdr_client(), &run.id);
-                    engine::stop_run_at(db, &run.id, "cancelled", self.now_ms())?;
+                    )?))
+                })?;
+                let _ = self.pump_workflow_bot_outputs();
+                Ok(res)
+            }
+            "workflow.stop" => {
+                let run_id = strp(&p, "run_id")?.to_owned();
+                let mut stopped_card_id: Option<String> = None;
+                let res = self.mutate(method, &p, |db| {
+                    let run: WorkflowRun = db.get(&run_id)?;
+                    ensure!(
+                        p["execution"].is_null(),
+                        "Stopping a workflow requires a user invocation"
+                    );
+                    ensure!(run.active(), "Workflow already ended");
+                    if let Some(card_id) = run.card_id.as_deref() {
+                        stopped_card_id = Some(card_id.to_owned());
+                        stop_card(
+                            db,
+                            &self.herdr_client(),
+                            card_id,
+                            "cancelled",
+                            self.now_ms(),
+                        )?;
+                        let mut card: Card = db.get(card_id)?;
+                        card.human_gate = None;
+                        card.attention = None;
+                        card.revision += 1;
+                        db.save(&card)?;
+                    } else {
+                        crate::scripts::kill_run_scripts_db(db, &self.herdr_client(), &run.id);
+                        engine::stop_run_at(db, &run.id, "cancelled", self.now_ms())?;
+                    }
+                    Ok(json!({"stopped":true,"live_agents_terminated":false}))
+                })?;
+                let cancelled_acp = self.cancel_workflow_turns(&run_id);
+                if let Some(cid) = stopped_card_id {
+                    self.cancel_card_workflow_turns(&cid);
                 }
-                Ok(json!({"stopped":true,"live_agents_terminated":false}))
-            }),
+                if cancelled_acp {
+                    Ok(json!({"stopped":true,"live_agents_terminated":true}))
+                } else {
+                    Ok(res)
+                }
+            }
             "workflow.decide" => {
                 ensure!(
                     p["execution"].is_null(),
@@ -851,6 +1287,7 @@ impl AppServer {
                     )?;
                     Ok(json!(run))
                 })?;
+                let _ = self.pump_workflow_bot_outputs();
                 if matches!(
                     res["state"].as_str(),
                     Some("waiting_delivery" | "waiting_script")
@@ -1058,6 +1495,23 @@ impl AppServer {
                         card.human_gate = None;
                         card.attention = None;
                     }
+                } else if run.state == "failed"
+                    && run.step.as_ref().is_some_and(|k| {
+                        matches!(
+                            run.definition.steps.get(k),
+                            Some(WorkflowStep::Agent { .. })
+                        )
+                    })
+                {
+                    if let Some(obj) = run.inputs.as_object_mut() {
+                        obj.remove("bot_dispatch");
+                    }
+                    run.state = "waiting_agent".into();
+                    run.error = None;
+                    run.updated_at = now_ms;
+                    db.save(&run)?;
+                    card.human_gate = None;
+                    card.attention = None;
                 } else {
                     stop_card(
                         db,
@@ -1138,6 +1592,10 @@ impl AppServer {
             db.save(&card)?;
             Ok(json!(card))
         })?;
+        if let Some(id) = res["id"].as_str() {
+            self.cancel_card_workflow_turns(id);
+        }
+        let _ = self.pump_workflow_bot_outputs();
         self.request_deliveries();
         self.request_scripts();
         if let Some(id) = res["id"].as_str() {

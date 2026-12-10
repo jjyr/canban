@@ -24,6 +24,7 @@ pub(super) fn conversation(
     Ok(item)
 }
 
+#[allow(dead_code)]
 pub(super) fn enqueue_interactive(
     db: Db<'_>,
     config: &Config,
@@ -367,75 +368,161 @@ impl AppServer {
         })
     }
     pub(super) fn open_agent(&self, p: Value) -> Result<Value> {
-        let config = self.config();
-        if let Some(sz) = Self::parse_terminal_size(&p["size"]) {
-            self.record_terminal_size(sz, true);
+        struct OpenAgentTurnDispatch {
+            bot_id: String,
+            thread_id: String,
+            saved_msg: ChatMessage,
+            prompt_text: String,
+            cwd: Option<String>,
+            card_id: Option<String>,
+            source_trust: SourceTrust,
         }
-        self.mutate("agent.open", &p, |db| {
-            let mut card = super::resolve_card(db, &p)?;
-            ensure!(
-                card.archived_at.is_none(),
-                "Restore this Card before opening its Agent"
-            );
-            let project: Project = db.get(&card.project_id)?;
-            let requested = p["profile_id"]
-                .as_str()
+        let now_ms = self.now_ms();
+        let mut turn_dispatch: Option<OpenAgentTurnDispatch> = None;
+        let force_new_context = p["fresh"] == true;
+
+        let mut res = self.mutate("agent.open", &p, |db| {
+            let has_card_ref = p
+                .get("card_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                || p.get("card_number").and_then(Value::as_u64).is_some();
+            let card = if has_card_ref {
+                let c = super::resolve_card(db, &p)?;
+                ensure!(
+                    c.archived_at.is_none(),
+                    "Restore this Card before opening its Agent"
+                );
+                Some(c)
+            } else {
+                None
+            };
+            let project_id = card.as_ref().map(|c| c.project_id.clone()).or_else(|| {
+                p.get("project_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            let bot_ref = p
+                .get("bot_id")
+                .and_then(Value::as_str)
+                .or_else(|| p.get("profile_id").and_then(Value::as_str))
                 .map(str::trim)
                 .map(|s| s.trim_start_matches('@'))
-                .filter(|s| !s.is_empty());
-            let target_profile = requested
-                .or(card.assignee.as_deref())
-                .context("profile_id is required when Card has no assignee")?;
-            let profile =
-                canban_scheduler::select_in_project(&config, Some(&project), Some(target_profile))?;
-            let mut context = conversation(db, &card, &profile, self.now_ms())?;
-            if let Some(expected) = p["expected_terminal_id"].as_str() {
-                let entry: TerminalEntry = db
-                    .get(&context.id)
-                    .context("Conversation no longer exists")?;
-                let run = entry.agent.context("Conversation has no invocation")?;
-                ensure!(
-                    entry.id == expected && run.finished(),
-                    "Overview invocation changed; select it again"
-                );
-                ensure!(
-                    context.provider_session_id.is_some()
-                        && context.provider_session_id == run.provider_session_id,
-                    "Exact provider session is unavailable"
-                );
-                ensure!(
-                    !profile.resume_command().is_empty(),
-                    "Profile has no resume command"
-                );
-            }
-            if let Ok(existing) = db.get::<TerminalEntry>(&context.id)
-                && let Some(att) = &existing.agent
-            {
-                let live = att.terminal.is_some()
-                    && att
-                        .observed
+                .filter(|s| !s.is_empty())
+                .or_else(|| card.as_ref().and_then(|c| c.assignee.as_deref()));
+            let (bot, thread) = crate::workflow::resolve_bot_and_thread(
+                db,
+                bot_ref,
+                project_id.as_deref(),
+                now_ms,
+            )?;
+
+            let prompt_text = p
+                .get("prompt")
+                .or_else(|| p.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(prompt) = prompt_text {
+                let client_request_key = p
+                    .get("request_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|k| format!("agent_open:{k}"));
+                let msg = ChatMessage {
+                    id: format!("msg-{}", self.next_id()),
+                    thread_id: thread.id.clone(),
+                    sequence: 0,
+                    client_request_key,
+                    sender_kind: ChatSenderKind::User,
+                    sender_id: "user".to_owned(),
+                    profile_id: None,
+                    parts: vec![ChatContentPart::Text {
+                        text: prompt.clone(),
+                    }],
+                    status: ChatMessageStatus::Completed,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                };
+                let (saved_msg, created) = db.append_chat_message(&msg)?;
+                if created {
+                    let _ = db.mark_chat_read(&thread.id, saved_msg.sequence, now_ms);
+                    let cwd = card
                         .as_ref()
-                        .is_none_or(|v| v["state"] != "finished");
-                if (matches!(att.state.as_str(), "queued" | "starting" | "unknown")
-                    && !(card.human_gate.is_some()
-                        && att.state == "queued"
-                        && canban_scheduler::automatic(att)))
-                    || live
-                {
-                    return Ok(
-                        json!({"terminal_id":existing.id,"reused":true,"terminal":existing}),
+                        .and_then(|c| {
+                            c.worktree
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    c.workspace
+                                        .as_ref()
+                                        .map(|w| w.path.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                })
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            project_id
+                                .as_deref()
+                                .filter(|pid| !is_global_project_id(pid))
+                                .and_then(|pid| db.get::<Project>(pid).ok())
+                                .map(|proj| proj.directory)
+                                .filter(|d| !d.trim().is_empty())
+                        });
+                    let source_trust = crate::workflow::resolve_effective_source_trust(
+                        p.get("source_trust").and_then(Value::as_str),
+                        card.as_ref(),
                     );
+                    turn_dispatch = Some(OpenAgentTurnDispatch {
+                        bot_id: bot.id.clone(),
+                        thread_id: thread.id.clone(),
+                        saved_msg,
+                        prompt_text: prompt,
+                        cwd,
+                        card_id: card.as_ref().map(|c| c.id.clone()),
+                        source_trust,
+                    });
                 }
             }
-            if p["fresh"] == true || context.provider != profile.command_name() {
-                context.provider_session_id = None;
-                context.provider = profile.command_name();
-                db.save(&context)?;
+
+            Ok(json!({
+                "ok": true,
+                "bot_id": bot.id,
+                "thread_id": thread.id,
+                "routed_to_bot": true,
+            }))
+        })?;
+
+        if let Some(dispatch) = turn_dispatch {
+            self.emit_chat_delta(&dispatch.thread_id, &dispatch.saved_msg);
+            self.emit("chat", None);
+            if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
+                && let Ok(Some(assistant_msg_id)) =
+                    server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+                        thread_id: dispatch.thread_id,
+                        prompt_text: dispatch.prompt_text,
+                        prompt_blocks: Vec::new(),
+                        bot_id: Some(dispatch.bot_id),
+                        profile_id: None,
+                        cwd: dispatch.cwd,
+                        source_trust: dispatch.source_trust,
+                        force_new_context,
+                        extra_system_prompt: None,
+                        workflow_run_id: None,
+                        workflow_step_key: None,
+                        workflow_visit: None,
+                        card_id: dispatch.card_id,
+                    })
+                && let Some(obj) = res.as_object_mut()
+            {
+                obj.insert("assistant_message_id".into(), json!(assistant_msg_id));
             }
-            let entry =
-                enqueue_interactive(db, &config, &mut card, &project, &profile.id, self.now_ms())?;
-            Ok(json!({"terminal_id":entry.id,"reused":false,"terminal":entry}))
-        })
+        }
+        Ok(res)
     }
     pub fn continue_assignment(&self, entry: &TerminalEntry, snapshot: &Snapshot) -> Result<()> {
         let old = entry

@@ -1374,8 +1374,9 @@ pub fn run(seed: u64) -> Result<u64> {
             }
         }
 
-        // Real `agent.open` on `cid_wt` -> real `client_merged_runtime()` -> `apply_runtime_state_to_snapshot`
-        // + real `SimHerdr` permission wait -> `reminders` / `sound_items_with_reminders` / `describe_row`!
+        // Real `agent.open` on `cid_wt` routes to Bot (`routed_to_bot == true`), plus real
+        // `client_merged_runtime()` -> `apply_runtime_state_to_snapshot_at` + synthetic agent
+        // permission-wait projection -> `reminders` / `sound_items_with_reminders` / `describe_row`!
         let base_snap_rt = world.client_merged_snapshot()?;
         let base_idx_rt = SnapshotIndex::reuse_or_build(None, &base_snap_rt);
         let agent_open = world.client_call(
@@ -1383,16 +1384,32 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({ "card_id": cid_wt, "profile_id": "codex" }),
             Some(&pid_local),
         )?;
+        ensure!(
+            agent_open["ok"] == true && agent_open["routed_to_bot"] == true,
+            "agent.open must route to Bot, got: {agent_open}"
+        );
         oracle.record_ui_write_receipt(PRIMARY_CLIENT, "agent.open", "local", &agent_open);
-        world.wait_until(10_000, |w| {
-            let s = w.client_merged_snapshot()?;
-            Ok(s.terminals.iter().any(|t| {
-                t.agent
-                    .as_ref()
-                    .is_some_and(|a| a.card_id == cid_wt && a.terminal.is_some())
-            }))
-        })?;
-        let live_rt_state = world.client_merged_runtime()?;
+        let mut live_rt_state = world.client_merged_runtime()?;
+        let mut synth_agent_term: canban_types::TerminalEntry = serde_json::from_value(json!({
+            "id": "sim-ui-proj-agent",
+            "number": 1,
+            "project_id": pid_local,
+            "origin_card_id": cid_wt,
+            "created_at": world.now_ms(),
+            "agent": {
+                "card_id": cid_wt,
+                "project_id": pid_local,
+                "profile": { "id": "codex", "name": "Codex", "command": "codex" },
+                "state": "running",
+                "connection_state": "connected",
+                "terminal": "sim-herdr-ui-proj",
+                "started_at": world.now_ms(),
+                "observed": { "state": "running", "status": { "state": "working" } },
+                "lifecycle": { "observed_at": world.now_ms() }
+            }
+        }))?;
+        live_rt_state.terminals.push(synth_agent_term.clone());
+        live_rt_state.host_active_agents.insert("local".into(), 1);
         let mut rt_writes = CommittedWrites::default();
         let applied_rt = apply_runtime_state_to_snapshot_at(
             &base_snap_rt,
@@ -1437,45 +1454,22 @@ pub fn run(seed: u64) -> Result<u64> {
             "observed_at + additions churn must keep build_card_status equal"
         );
 
-        // Real Herdr permission block -> `apply_runtime_state_to_snapshot_at` reconciles reminders +
+        // Permission block -> `apply_runtime_state_to_snapshot_at` reconciles reminders +
         // `sound_items_with_reminders` + `overview::describe_row_at` -> `Icon::ShieldAlert` / `"Permission required"`.
-        let wt_agent_addr = world
-            .server("local-server")
-            .unwrap()
-            .snapshot()?
-            .terminals
-            .iter()
-            .find_map(|t| {
-                t.agent
-                    .as_ref()
-                    .filter(|a| a.card_id == cid_wt)
-                    .and_then(|a| a.terminal.clone())
-            })
-            .expect("agent herdr addr");
-        world.herdr("local-server").unwrap().set_status_detailed(
-            &wt_agent_addr,
-            json!({
-                "state": "blocked",
-                "kind": "permission",
-                "title": "Allow command?",
-                "msg": "cargo test --workspace"
-            }),
-            Some(1),
-        );
-        world.wait_until(10_000, |w| {
-            let s = w.client_merged_snapshot()?;
-            Ok(s.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == cid_wt
-                        && a.lifecycle
-                            .waiting
-                            .as_ref()
-                            .is_some_and(|wt| wt.kind == "permission")
-                })
-            }))
-        })?;
-        let blocked_rt = world.client_merged_runtime()?;
         let blocked_now = world.now_ms();
+        let mut blocked_rt = world.client_merged_runtime()?;
+        if let Some(a) = &mut synth_agent_term.agent {
+            a.set_observed_status("running", "blocked");
+            a.lifecycle.observed_at = Some(blocked_now);
+            a.lifecycle.waiting = Some(canban_types::RuntimeWait {
+                id: "perm-1".into(),
+                kind: "permission".into(),
+                title: "Allow command?".into(),
+                message: "cargo test --workspace".into(),
+                since: blocked_now,
+            });
+        }
+        blocked_rt.terminals.push(synth_agent_term);
         let applied_blocked = apply_runtime_state_to_snapshot_at(
             &applied_churn,
             blocked_rt,
@@ -1772,12 +1766,7 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
 
-        // End the card agent so scheduler active_count returns to 0, then verify 3 real standalone
-        // shells: plain shell, working `claude` shell, and permission-blocked `agy` shell!
-        world
-            .herdr("local-server")
-            .unwrap()
-            .finish_terminal(&wt_agent_addr, 0, "done");
+        // Verify 3 real standalone shells: plain shell, working `claude` shell, and permission-blocked `agy` shell!
         world.wait_until(10_000, |w| {
             let srv = w.server("local-server").unwrap();
             Ok(canban_scheduler::active_count_at(&srv.snapshot()?, srv.now_ms()) == 0)
@@ -2392,25 +2381,10 @@ steps:
             )?;
             world.wait_until(10_000, |w| {
                 let snap = w.server("local-server").unwrap().snapshot()?;
-                Ok(snap.terminals.iter().any(|t| {
-                    t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.card_id == cid_views && a.terminal.is_some())
+                Ok(snap.workflow_runs.iter().any(|r| {
+                    r.card_id.as_deref() == Some(cid_views.as_str()) && r.state == "completed"
                 }))
             })?;
-            let (open_tid, open_addr) = {
-                let snap = world.server("local-server").unwrap().snapshot()?;
-                let t = snap
-                    .terminals
-                    .iter()
-                    .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == cid_views))
-                    .unwrap();
-                (
-                    t.id.clone(),
-                    t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-                )
-            };
-            local_herdr.set_status(&open_addr, "working", Some(1));
             world.advance(Duration::from_secs(12))?;
 
             let now_ts = world.server("local-server").unwrap().now_ms();
@@ -2610,7 +2584,7 @@ steps:
                 }
             };
 
-            // Unscoped parity check: open workflow agent + closed manual codex + clipped dwell!
+            // Unscoped parity check: closed manual codex + clipped dwell!
             let act_unscoped = world.client_call(
                 "insights.activity",
                 json!({ "from_ms": day_start, "to_ms": day_end }),
@@ -2618,15 +2592,6 @@ steps:
             )?;
             let segs_unscoped: Vec<ActivitySegment> =
                 serde_json::from_value(act_unscoped["segments"].clone())?;
-            let open_agent = segs_unscoped
-                .iter()
-                .find(|s| s.open && s.terminal_id.as_deref() == Some(open_tid.as_str()))
-                .context("Expected open working workflow agent in insights.activity")?;
-            let open_info = open_agent.agent_data().unwrap();
-            ensure!(
-                open_info.profile_id == "developer" && !open_info.manual,
-                "Open agent metadata mismatch: {open_info:?}"
-            );
             let closed_manual = segs_unscoped
                 .iter()
                 .find(|s| {
@@ -2665,7 +2630,7 @@ steps:
                 buckets_unscoped[0].dwell.card == 90_000
                     && buckets_unscoped[0].dwell.terminal == 180_000
                     && buckets_unscoped[0].dwell.other == 45_000
-                    && buckets_unscoped[0].agent_ms >= 18_000,
+                    && buckets_unscoped[0].agent_ms >= 9_000,
                 "Unscoped bucket totals mismatch: {:?}",
                 buckets_unscoped[0]
             );
@@ -2685,8 +2650,7 @@ steps:
                 split_buckets.len() == 2
                     && split_buckets[0].dwell.card == 30_000
                     && split_buckets[0].dwell.terminal == 0
-                    && split_buckets[1].dwell.card == 60_000
-                    && split_buckets[1].agent_ms >= 8_000,
+                    && split_buckets[1].dwell.card == 60_000,
                 "Split bucket math mismatch: {split_buckets:?}"
             );
 
@@ -2717,29 +2681,8 @@ steps:
                 buckets_scoped[0]
             );
 
-            // Report completion on `cid_views` (produces `execution.reported` with `path` & prose for 10c),
-            // finish terminals, then gracefully stop & bounce `local-server` to verify activity persistence!
-            let views_card_num = world
-                .server("local-server")
-                .unwrap()
-                .snapshot()?
-                .cards
-                .iter()
-                .find(|c| c.id == cid_views)
-                .unwrap()
-                .number;
-            let _ = world.client_call(
-                "execution.report",
-                json!({
-                    "project_id": pid_local,
-                    "card": views_card_num,
-                    "state": "completed",
-                    "message": "Long secret report prose",
-                    "body": "Long secret report prose body",
-                    "request_key": format!("ins-rep-{seed}"),
-                }),
-                Some(&pid_local),
-            )?;
+            // Gracefully stop & bounce `local-server` to verify activity persistence!
+            // (`cid_views` already emitted `execution.reported` on Bot ACP completion.)
             let expected_persisted_agent_ms = buckets_unscoped[0].agent_ms;
             world.stop_server_graceful("local-server")?;
             world.bounce_server("local-server")?;
@@ -2883,10 +2826,7 @@ steps:
                 .find(|e| e.card_id == cid_views && e.kind == "execution.reported")
                 .context("execution.reported missing from insights.events")?;
             ensure!(
-                rep_ev.data["state"] == json!("completed")
-                    && rep_ev.data.get("terminal_id").is_some()
-                    && rep_ev.data.get("run_number").is_some()
-                    && rep_ev.data.get("path").is_none(),
+                rep_ev.data["state"] == json!("completed") && rep_ev.data.get("path").is_none(),
                 "insights.events execution.reported data filtering mismatch: {:?}",
                 rep_ev.data
             );
@@ -3014,11 +2954,6 @@ steps:
                 json!({ "terminal_id": id_codex }),
                 Some(&pid_local2),
             )?;
-            world
-                .herdr("local-server")
-                .unwrap()
-                .finish_terminal(&open_addr, 0, "done");
-
             world.hit("client_pages.insights_and_activity");
         }
 

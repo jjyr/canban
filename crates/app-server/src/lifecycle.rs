@@ -559,6 +559,7 @@ impl AppServer {
         earliest
     }
 
+    #[allow(dead_code)]
     pub(super) fn close_idle(&self, client: &canban_pty::Client) -> Result<()> {
         let snapshot = self.snapshot()?;
         let idle_minutes = self.config().scheduler.idle_minutes;

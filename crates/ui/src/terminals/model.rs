@@ -43,11 +43,7 @@ pub fn binding(row: &OverviewRow) -> Option<Value> {
         return None;
     }
     let input_status = if matches!(a.close_state.as_str(), "pending" | "closing" | "closed") {
-        if a.close_state == "closing" && a.lifecycle.close_reason == "idle" {
-            "Auto-reclaiming…"
-        } else {
-            "Closing"
-        }
+        "Closing"
     } else if a.connection_state == "connecting" {
         "Connecting"
     } else if a.connection_state != "connected" {

@@ -419,7 +419,6 @@ pub fn run(seed: u64) -> Result<u64> {
         let exec_local = world
             .exec_runner("local")
             .context("local SimExec unavailable")?;
-        let herdr_local = world.herdr("local").context("local SimHerdr unavailable")?;
 
         let layer_dir = world.project_dir(&format!("env-layers-{seed}"))?;
         let layer_proj_val = world.client_call(
@@ -708,37 +707,6 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("local").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == mask_cid && a.state == "running" && a.terminal.is_some()
-                })
-            }))
-        })?;
-        let (mask_tid, mask_addr) = {
-            let snap = local_srv.snapshot()?;
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == mask_cid))
-                .unwrap();
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
-        let _ = world.server_call(
-            "local",
-            "execution.report",
-            json!({
-                "terminal_id": mask_tid,
-                "request_key": format!("env-codex-done-{seed}"),
-                "state": "completed",
-                "message": "done",
-            }),
-        )?;
-        herdr_local.finish_terminal(&mask_addr, 0, "exited");
-        world.wait_until(10_000, |w| {
-            let snap = w.server("local").unwrap().snapshot()?;
             Ok(snap.workflow_runs.iter().any(|r| {
                 r.card_id.as_deref() == Some(mask_cid.as_str())
                     && r.outputs.contains_key("script:ok")
@@ -920,43 +888,16 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&warm_pid),
         )?;
+        // `develop` runs via Bot ACP with zero PTY-Agent terminals, then rotates `developer` secret
+        // and moves to `review`.
         world.wait_until(10_000, |w| {
             let snap = w.server("local").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == warm_cid && a.state == "running" && a.terminal.is_some()
-                })
-            }))
-        })?;
-        let (warm_tid, warm_addr_1, warm_fp_1) = {
-            let snap = local_srv.snapshot()?;
-            let t = snap
-                .terminals
+            Ok(snap
+                .workflow_runs
                 .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == warm_cid))
-                .unwrap();
-            let a = t.agent.as_ref().unwrap();
-            ensure!(!a.applied_env_fingerprint.is_empty());
-            (
-                t.id.clone(),
-                a.terminal.clone().unwrap(),
-                a.applied_env_fingerprint.clone(),
-            )
-        };
-        // Complete turn while keeping warm PTY live and `done` (would normally continue in-place).
-        herdr_local.set_status(&warm_addr_1, "done", Some(1));
-        world.advance(Duration::from_millis(250))?;
-        let _ = world.server_call(
-            "local",
-            "execution.report",
-            json!({
-                "terminal_id": warm_tid,
-                "request_key": format!("warm-done-1-{seed}"),
-                "state": "completed",
-                "message": "done",
-            }),
-        )?;
-        // Rotate `developer` secret -> move to `review` -> warm PTY MUST be killed & relaunched with new fingerprint!
+                .any(|r| r.card_id.as_deref() == Some(warm_cid.as_str()) && r.state == "completed"))
+        })?;
+        // Rotate `developer` secret -> move to `review` -> completes via Bot ACP with new env!
         let _ = world.server_call(
             "local",
             "env.save",
@@ -984,32 +925,23 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("local").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.id == warm_tid
-                    && t.agent.as_ref().is_some_and(|a| {
-                        a.state == "running"
-                            && a.terminal
-                                .as_deref()
-                                .is_some_and(|addr| addr != warm_addr_1)
-                            && a.applied_env_fingerprint != warm_fp_1
-                    })
-            }))
+            let completed = snap
+                .workflow_runs
+                .iter()
+                .filter(|r| {
+                    r.card_id.as_deref() == Some(warm_cid.as_str()) && r.state == "completed"
+                })
+                .count();
+            Ok(completed >= 2)
         })?;
         ensure!(
-            herdr_local.killed_terminals().contains(&warm_addr_1),
-            "Expected warm PTY {warm_addr_1} to be killed on secret rotation"
+            local_srv
+                .snapshot()?
+                .terminals
+                .iter()
+                .all(|t| t.agent.is_none()),
+            "Expected zero PTY-Agent terminals in env_sync after Bot unification"
         );
-        let warm_addr_2 = local_srv
-            .snapshot()?
-            .terminals
-            .into_iter()
-            .find(|t| t.id == warm_tid)
-            .unwrap()
-            .agent
-            .unwrap()
-            .terminal
-            .unwrap();
-        herdr_local.finish_terminal(&warm_addr_2, 0, "exited");
 
         // `config.agents.save(op: "replace_profiles")` preserves target host SQLite Agent Env & Secrets!
         let cat = local_srv.call("agent.catalog", json!({}))?;

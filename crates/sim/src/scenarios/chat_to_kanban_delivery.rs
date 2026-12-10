@@ -568,31 +568,6 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("bot-agent-flow run_id missing")?
             .to_owned();
-        let mut bot_agent_tid = String::new();
-        world.wait_until(15_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
-            if let Some(term) = snap.terminals.iter().find(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == promoted_card_id
-                        && !a.profile.id.is_empty()
-                        && a.state == "running"
-                })
-            }) {
-                bot_agent_tid = term.id.clone();
-                return Ok(true);
-            }
-            Ok(false)
-        })?;
-        world.server_call(
-            "local-server",
-            "execution.report",
-            json!({
-                "terminal_id": bot_agent_tid,
-                "request_key": format!("bot-alias-report-{seed}"),
-                "state": "completed",
-                "summary": "Implemented promoted card via unified developer bot.",
-            }),
-        )?;
         world.wait_until(15_000, |w| {
             let snap = w.server("local-server").unwrap().snapshot()?;
             Ok(snap
@@ -600,6 +575,13 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .any(|r| r.id == bot_run_id && r.state == "completed"))
         })?;
+        {
+            let snap = world.server("local-server").unwrap().snapshot()?;
+            ensure!(
+                snap.terminals.iter().all(|t| t.agent.is_none()),
+                "bot-agent-flow must execute via Bot ACP with zero PTY-Agent terminals"
+            );
+        }
         world.hit("chat_delivery.workflow_agent_bot_alias");
 
         // 7. Review gate -> merge via workflow.start -> workflow.decide(approve) -> deliver!

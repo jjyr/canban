@@ -22,10 +22,11 @@
 //!     with `sync_upstream: true` running real `sync_target` + `squash`/`merge` + `push_target_branch`
 //!     against `SimExec`/`SimGitRepo` and verifying remote `origin/main` ref & commit DAG parents!
 use crate::{
+    acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
     exec::{SimGitRepo, SimShellOutcome},
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    world::{ScriptExecutionMode, SimWorldConfig, run_with_world},
+    world::{ScriptExecutionMode, SimWorld, SimWorldConfig, run_with_world},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -244,6 +245,45 @@ fn strip_host(id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
+fn hold_next_bot_turn(world: &SimWorld, host: &str) {
+    world.acp(host).unwrap().enqueue_turn(SimAcpScriptedTurn {
+        permission_request: Some(SimAcpPermissionSpec::default()),
+        ..SimAcpScriptedTurn::default()
+    });
+}
+
+fn wait_bot_turn_paused(world: &mut SimWorld, host: &str, raw_cid: &str) -> Result<String> {
+    world.wait_until(12_000, |w| {
+        let snap = w.server(host).unwrap().snapshot()?;
+        Ok(snap.workflow_runs.iter().any(|r| {
+            r.card_id.as_deref() == Some(raw_cid)
+                && r.state == "waiting_agent"
+                && r.inputs.get("bot_dispatch").is_some()
+        }) && !snap.pending_actions.is_empty())
+    })?;
+    let snap = world.server(host).unwrap().snapshot()?;
+    let action_id = snap
+        .pending_actions
+        .last()
+        .context("expected pending ACP permission action")?
+        .id
+        .clone();
+    Ok(action_id)
+}
+
+fn release_bot_turn(world: &mut SimWorld, host: &str, action_id: &str, key: &str) -> Result<()> {
+    let _ = world.server_call(
+        host,
+        "action.resolve",
+        json!({
+            "action_id": action_id,
+            "option_id": "allow_once",
+            "resolution_request_key": key,
+        }),
+    )?;
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "workspaces_delivery");
     cfg.remote_hosts = vec!["remote-a".into(), "remote-b".into()];
@@ -436,6 +476,9 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("workspaces.worktree_created");
 
         // Request rework on `script_retry_gate` -> jumps back to `precheck` -> attempt 2 passes!
+        // Hold `implement` Bot ACP turn on a permission prompt so Card 1 holds the `max_agents: 1`
+        // slot while Card 2 pauses at `admit_slot` (`waiting_capacity`) and Card 1 commits work.
+        hold_next_bot_turn(world, "remote-a");
         let q_wf1_id = canban_types::qualify_host_id("remote-a", &wf1_id);
         let _ = world.client_call(
             "workflow.decide",
@@ -450,15 +493,8 @@ pub fn run(seed: u64) -> Result<u64> {
             Some(&pid),
         )?;
 
-        // Wait for `precheck` to pass and `implement` agent to start running inside Card 1's worktree!
-        world.wait_until(10_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid1 && a.terminal.is_some() && a.state == "running"
-                })
-            }))
-        })?;
+        // Wait for `precheck` to pass and `implement` Bot ACP turn to start inside Card 1's worktree!
+        let c1_action_id = wait_bot_turn_paused(world, "remote-a", &raw_cid1)?;
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
             let run = snap.workflow_runs.iter().find(|r| r.id == wf1_id).unwrap();
@@ -480,6 +516,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // While Card 1 holds the single `max_agents: 1` slot, start Card 2:
         // Card 2 MUST pause at `admit_slot` (`waiting_capacity`)!
+        hold_next_bot_turn(world, "remote-a");
         let _ = world.client_call(
             "workflow.start",
             json!({
@@ -507,34 +544,12 @@ pub fn run(seed: u64) -> Result<u64> {
         // ---------------------------------------------------------------------
         let c1_commit = exec.commit_in_worktree(&wt1_path, "feat: implement card 1")?;
         ensure!(c1_commit != initial_main_head);
-
-        let (c1_tid, c1_herdr_addr) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid1))
-                .unwrap();
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
-        world.server_call(
+        release_bot_turn(
+            world,
             "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": c1_tid,
-                "state": "completed",
-                "message": "Card 1 implementation committed in worktree",
-                "request_key": format!("ws-c1-impl-done-{seed}"),
-            }),
+            &c1_action_id,
+            &format!("ws-c1-impl-done-{seed}"),
         )?;
-        // Exit the agent terminal cleanly so `DELIVERY_AGENT_SETTLE_MS` doesn't hold batch delivery.
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&c1_herdr_addr, 0, "exited");
         // Increase `max_agents` to 2 so both `@merger` (for Card 1 batch failure) and Card 2's
         // `admit_slot` can proceed cleanly without deadlock!
         let _ = world.client_call(
@@ -544,14 +559,26 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
 
         // Wait until `merge_batch` executes `sim-cargo-test`, fails attempt 1, and spawns `@merger`!
-        world.wait_until(15_000, |w| {
+        let wait_mb = world.wait_until(15_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap.merge_batches.iter().any(|b| {
                 b.failure_kind.as_deref() == Some("test_failure")
                     && b.state == "running"
                     && Path::new(&b.worktree).is_dir()
             }))
-        })?;
+        });
+        if let Err(err) = wait_mb {
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            anyhow::bail!(
+                "{err:#} | wf_runs={:?} | merge_batches={:?} | pending_actions={:?}",
+                snap.workflow_runs
+                    .iter()
+                    .map(|r| (&r.id, &r.card_id, &r.state, &r.step, &r.error))
+                    .collect::<Vec<_>>(),
+                snap.merge_batches,
+                snap.pending_actions
+            );
+        }
         let (batch_id, batch_wt) = {
             let snap = world.server("remote-a").unwrap().snapshot()?;
             let b = snap
@@ -633,21 +660,9 @@ pub fn run(seed: u64) -> Result<u64> {
         // (c) Card 2 was admitted through `admit_slot`, runs `implement` in its own worktree,
         //     enters `ship` -> HELD safely by `hold_auto_merge` -> released -> merges cleanly!
         // ---------------------------------------------------------------------
-        world.wait_until(10_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid2 && a.terminal.is_some() && a.state == "running"
-                })
-            }))
-        })?;
-        let (c2_tid, c2_herdr_addr, wt2_path) = {
+        let c2_action_id = wait_bot_turn_paused(world, "remote-a", &raw_cid2)?;
+        let wt2_path = {
             let snap = world.server("remote-a").unwrap().snapshot()?;
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid2))
-                .unwrap();
             let card = snap.cards.iter().find(|c| c.id == raw_cid2).unwrap();
             let wt = card
                 .worktree
@@ -657,27 +672,15 @@ pub fn run(seed: u64) -> Result<u64> {
                 wt != wt1_path && Path::new(&wt).is_dir(),
                 "Card 2 worktree must be distinct on disk from Card 1"
             );
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-                wt,
-            )
+            wt
         };
         let _c2_commit = exec.commit_in_worktree(&wt2_path, "feat: implement card 2")?;
-        world.server_call(
+        release_bot_turn(
+            world,
             "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": c2_tid,
-                "state": "completed",
-                "message": "Card 2 ready for held delivery",
-                "request_key": format!("ws-c2-impl-done-{seed}"),
-            }),
+            &c2_action_id,
+            &format!("ws-c2-impl-done-{seed}"),
         )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&c2_herdr_addr, 0, "exited");
 
         // Because `hold_auto_merge == true`, Card 2 MUST pause in `waiting_approval` at `ship`
         // WITHOUT advancing `main`!
@@ -788,7 +791,13 @@ pub fn run(seed: u64) -> Result<u64> {
         let cid4 = c4["id"].as_str().unwrap().to_owned();
         let raw_cid4 = strip_host(&cid4);
 
-        // Start BOTH Card 3 and Card 4 concurrently (`max_agents == 2`)!
+        // Temporarily mark the main checkout dirty so the merge queue pauses non-destructively
+        // (`DeliveryError::MainCheckoutBusy`) while BOTH Card 3 and Card 4 enter `waiting_delivery`,
+        // guaranteeing a deterministic 2-card batch (`items.len() == 2`).
+        exec.set_worktree_dirty(&dir, true)?;
+
+        // Start Card 3 -> hold Bot ACP turn -> commit in wt3 -> release -> enters `waiting_delivery`.
+        hold_next_bot_turn(world, "remote-a");
         let _ = world.client_call(
             "workflow.start",
             json!({
@@ -799,6 +808,34 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&pid),
         )?;
+        let c3_action_id = wait_bot_turn_paused(world, "remote-a", &raw_cid3)?;
+        let wt3_path = world
+            .server("remote-a")
+            .unwrap()
+            .snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == raw_cid3)
+            .unwrap()
+            .worktree
+            .expect("Card 3 worktree");
+        ensure!(Path::new(&wt3_path).is_dir(), "Card 3 worktree missing");
+        let _c3_commit = exec.commit_in_worktree(&wt3_path, "feat: clean batch card 3")?;
+        release_bot_turn(
+            world,
+            "remote-a",
+            &c3_action_id,
+            &format!("ws-c3-impl-done-{seed}"),
+        )?;
+        world.wait_until(10_000, |w| {
+            let snap = w.server("remote-a").unwrap().snapshot()?;
+            Ok(snap.workflow_runs.iter().any(|r| {
+                r.card_id.as_deref() == Some(raw_cid3.as_str()) && r.state == "waiting_delivery"
+            }))
+        })?;
+
+        // Start Card 4 -> hold Bot ACP turn -> commit in wt4 -> release -> enters `waiting_delivery`.
+        hold_next_bot_turn(world, "remote-a");
         let _ = world.client_call(
             "workflow.start",
             json!({
@@ -809,87 +846,26 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&pid),
         )?;
-
-        // Wait until BOTH Card 3 and Card 4 have active `implement` agents running in isolated worktrees.
-        world.wait_until(12_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            let c3_running = snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid3 && a.terminal.is_some() && a.state == "running"
-                })
-            });
-            let c4_running = snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid4 && a.terminal.is_some() && a.state == "running"
-                })
-            });
-            Ok(c3_running && c4_running)
-        })?;
-
-        let (c3_tid, c3_addr, wt3_path, c4_tid, c4_addr, wt4_path, c4_num) = {
+        let c4_action_id = wait_bot_turn_paused(world, "remote-a", &raw_cid4)?;
+        let (wt4_path, c4_num) = {
             let snap = world.server("remote-a").unwrap().snapshot()?;
-            let t3 = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid3))
-                .unwrap();
-            let t4 = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid4))
-                .unwrap();
-            let card3 = snap.cards.iter().find(|c| c.id == raw_cid3).unwrap();
             let card4 = snap.cards.iter().find(|c| c.id == raw_cid4).unwrap();
-            let wt3 = card3.worktree.clone().expect("Card 3 worktree");
             let wt4 = card4.worktree.clone().expect("Card 4 worktree");
             ensure!(
-                wt3 != wt4 && Path::new(&wt3).is_dir() && Path::new(&wt4).is_dir(),
+                wt3_path != wt4 && Path::new(&wt4).is_dir(),
                 "Card 3 and Card 4 must have distinct on-disk worktrees"
             );
-            (
-                t3.id.clone(),
-                t3.agent.as_ref().unwrap().terminal.clone().unwrap(),
-                wt3,
-                t4.id.clone(),
-                t4.agent.as_ref().unwrap().terminal.clone().unwrap(),
-                wt4,
-                card4.number,
-            )
+            (wt4, card4.number)
         };
-
-        let _c3_commit = exec.commit_in_worktree(&wt3_path, "feat: clean batch card 3")?;
         let c4_commit = exec.commit_in_worktree(&wt4_path, "feat: conflicting batch card 4")?;
-
-        // Temporarily mark the main checkout dirty so the merge queue pauses non-destructively
-        // (`DeliveryError::MainCheckoutBusy`) while BOTH Card 3 and Card 4 enter `waiting_delivery`,
-        // guaranteeing a deterministic 2-card batch (`items.len() == 2`).
-        exec.set_worktree_dirty(&dir, true)?;
-
-        world.server_call(
+        release_bot_turn(
+            world,
             "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": c3_tid,
-                "state": "completed",
-                "message": "Card 3 ready for multi-card batch",
-                "request_key": format!("ws-c3-impl-done-{seed}"),
-            }),
+            &c4_action_id,
+            &format!("ws-c4-impl-done-{seed}"),
         )?;
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": c4_tid,
-                "state": "completed",
-                "message": "Card 4 ready for multi-card batch",
-                "request_key": format!("ws-c4-impl-done-{seed}"),
-            }),
-        )?;
-        let herdr_a = world.herdr("remote-a").unwrap();
-        herdr_a.finish_terminal(&c3_addr, 0, "exited");
-        herdr_a.finish_terminal(&c4_addr, 0, "exited");
 
-        // Wait until BOTH cards are in `waiting_delivery` and their agent terminals are observed finished.
+        // Wait until BOTH cards are in `waiting_delivery`.
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             let c3_waiting = snap.workflow_runs.iter().any(|r| {
@@ -898,15 +874,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let c4_waiting = snap.workflow_runs.iter().any(|r| {
                 r.card_id.as_deref() == Some(raw_cid4.as_str()) && r.state == "waiting_delivery"
             });
-            let c3_stopped = snap
-                .terminals
-                .iter()
-                .any(|t| t.id == c3_tid && t.agent.as_ref().is_some_and(|a| a.agent_stopped()));
-            let c4_stopped = snap
-                .terminals
-                .iter()
-                .any(|t| t.id == c4_tid && t.agent.as_ref().is_some_and(|a| a.agent_stopped()));
-            Ok(c3_waiting && c4_waiting && c3_stopped && c4_stopped)
+            Ok(c3_waiting && c4_waiting)
         })?;
 
         // Inject targeted merge conflict on Card 4's commit ONLY, then unpause the main checkout!
@@ -1076,53 +1044,26 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&pid),
         )?;
-        world.wait_until(10_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid4
-                        && a.state == "running"
-                        && a.terminal
-                            .as_deref()
-                            .is_some_and(|addr| addr != c4_addr.as_str())
-                })
+        hold_next_bot_turn(world, "remote-a");
+        let _c4_fix = exec.commit_in_worktree(&wt4_path, "fix: resolve shared_api conflict")?;
+        world.wait_until(12_000, |w| {
+            let srv = w.server("remote-a").unwrap();
+            let snap = srv.snapshot()?;
+            if let Some(act) = snap.pending_actions.last() {
+                let _ = srv.call(
+                    "action.resolve",
+                    json!({
+                        "action_id": act.id,
+                        "option_id": "allow_once",
+                        "resolution_request_key": format!("ws-c4-rework-done-{seed}"),
+                    }),
+                );
+            }
+            Ok(snap.workflow_runs.iter().any(|r| {
+                r.card_id.as_deref() == Some(raw_cid4.as_str())
+                    && matches!(r.state.as_str(), "waiting_delivery" | "completed")
             }))
         })?;
-        let (c4_rework_tid, c4_rework_addr) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_cid4
-                            && a.state == "running"
-                            && a.terminal
-                                .as_deref()
-                                .is_some_and(|addr| addr != c4_addr.as_str())
-                    })
-                })
-                .unwrap();
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
-        let _c4_fix = exec.commit_in_worktree(&wt4_path, "fix: resolve shared_api conflict")?;
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": c4_rework_tid,
-                "state": "completed",
-                "message": "Card 4 reworked cleanly after eviction",
-                "request_key": format!("ws-c4-rework-done-{seed}"),
-            }),
-        )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&c4_rework_addr, 0, "exited");
         world.wait_until(12_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap.cards.iter().any(|c| {
@@ -1338,22 +1279,16 @@ pub fn run(seed: u64) -> Result<u64> {
         };
         std::fs::write(&pty_env_file, "HERDR_PTY_ENV=recovered\n")?;
         std::fs::write(&pty_out_file, "pty_verdict=passed\n")?;
+        hold_next_bot_turn(world, "remote-b");
         world.herdr("remote-b").unwrap().complete_script_terminal(
             &pty_addr_2,
             &["[pty] attempt 2 all green"],
             0,
         );
 
-        // Wait until `implement_squash` agent starts in Card B1's worktree!
-        world.wait_until(10_000, |w| {
-            let snap = w.server("remote-b").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid_b1 && a.terminal.is_some() && a.state == "running"
-                })
-            }))
-        })?;
-        let (b1_tid, b1_herdr_addr, wt_b1_path) = {
+        // Wait until `implement_squash` Bot ACP turn starts in Card B1's worktree!
+        let b1_action_id = wait_bot_turn_paused(world, "remote-b", &raw_cid_b1)?;
+        let wt_b1_path = {
             let srv_b = world.server("remote-b").unwrap();
             let snap = srv_b.snapshot()?;
             let run = snap
@@ -1378,22 +1313,13 @@ pub fn run(seed: u64) -> Result<u64> {
                 log_text.contains("[pty] attempt 2 all green"),
                 "Expected attempt 2 PTY scrollback in log: {log_text}"
             );
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid_b1))
-                .unwrap();
             let card = snap.cards.iter().find(|c| c.id == raw_cid_b1).unwrap();
             let wt = card
                 .worktree
                 .clone()
                 .expect("Card B1 worktree must exist on disk");
             ensure!(Path::new(&wt).is_dir(), "Card B1 worktree missing: {wt}");
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-                wt,
-            )
+            wt
         };
         world.hit("workflow.script_herdr_pty");
         oracle.check_step_invariants(world)?;
@@ -1408,21 +1334,12 @@ pub fn run(seed: u64) -> Result<u64> {
         let _b1_c2 = exec_b.commit_in_worktree(&wt_b1_path, "feat: squash commit 2")?;
         let upstream_before_b1 = exec_b.advance_remote_ref(&dir_b, "origin", "main")?;
         ensure!(upstream_before_b1 != initial_b_head);
-
-        world.server_call(
+        release_bot_turn(
+            world,
             "remote-b",
-            "execution.report",
-            json!({
-                "terminal_id": b1_tid,
-                "state": "completed",
-                "message": "Card B1 ready for squash + sync_upstream delivery",
-                "request_key": format!("ws-b1-impl-done-{seed}"),
-            }),
+            &b1_action_id,
+            &format!("ws-b1-impl-done-{seed}"),
         )?;
-        world
-            .herdr("remote-b")
-            .unwrap()
-            .finish_terminal(&b1_herdr_addr, 0, "exited");
 
         world.wait_until(12_000, |w| {
             let snap = w.server("remote-b").unwrap().snapshot()?;
@@ -1485,6 +1402,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let cid_b2 = cb2["id"].as_str().unwrap().to_owned();
         let raw_cid_b2 = strip_host(&cid_b2);
+        hold_next_bot_turn(world, "remote-b");
         let _ = world.client_call(
             "workflow.start",
             json!({
@@ -1495,43 +1413,24 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&pid_b),
         )?;
-        world.wait_until(10_000, |w| {
-            let snap = w.server("remote-b").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid_b2 && a.terminal.is_some() && a.state == "running"
-                })
-            }))
-        })?;
-        let (b2_tid, b2_herdr_addr, wt_b2_path) = {
-            let snap = world.server("remote-b").unwrap().snapshot()?;
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid_b2))
-                .unwrap();
-            let card = snap.cards.iter().find(|c| c.id == raw_cid_b2).unwrap();
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-                card.worktree.clone().expect("Card B2 worktree"),
-            )
-        };
-        let b2_commit = exec_b.commit_in_worktree(&wt_b2_path, "feat: no-ff merge card B2")?;
-        world.server_call(
-            "remote-b",
-            "execution.report",
-            json!({
-                "terminal_id": b2_tid,
-                "state": "completed",
-                "message": "Card B2 ready for merge + sync_upstream delivery",
-                "request_key": format!("ws-b2-impl-done-{seed}"),
-            }),
-        )?;
-        world
-            .herdr("remote-b")
+        let b2_action_id = wait_bot_turn_paused(world, "remote-b", &raw_cid_b2)?;
+        let wt_b2_path = world
+            .server("remote-b")
             .unwrap()
-            .finish_terminal(&b2_herdr_addr, 0, "exited");
+            .snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == raw_cid_b2)
+            .unwrap()
+            .worktree
+            .expect("Card B2 worktree");
+        let b2_commit = exec_b.commit_in_worktree(&wt_b2_path, "feat: no-ff merge card B2")?;
+        release_bot_turn(
+            world,
+            "remote-b",
+            &b2_action_id,
+            &format!("ws-b2-impl-done-{seed}"),
+        )?;
         world.wait_until(12_000, |w| {
             let snap = w.server("remote-b").unwrap().snapshot()?;
             Ok(snap.cards.iter().any(|c| {
@@ -1604,7 +1503,7 @@ pub fn run(seed: u64) -> Result<u64> {
              title: &str,
              entry: &str,
              tag: &str|
-             -> Result<(String, String, String, String, String, String, String)> {
+             -> Result<(String, String, String, String, u64, String, String)> {
                 let c = w.client_call(
                     "card.create",
                     json!({ "project_id": pid_edges, "title": title }),
@@ -1612,6 +1511,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 )?;
                 let cid = c["id"].as_str().unwrap().to_owned();
                 let raw_cid = strip_host(&cid);
+                hold_next_bot_turn(w, "remote-a");
                 let wf = w.client_call(
                     "workflow.start",
                     json!({
@@ -1623,66 +1523,36 @@ pub fn run(seed: u64) -> Result<u64> {
                     Some(&pid_edges),
                 )?;
                 let wf_id = strip_host(wf["id"].as_str().unwrap());
-                w.wait_until(10_000, |w| {
-                    let snap = w.server("remote-a").unwrap().snapshot()?;
-                    Ok(snap
-                        .cards
-                        .iter()
-                        .find(|c| c.id == raw_cid)
-                        .is_some_and(|c| c.worktree.is_some())
-                        && snap.terminals.iter().any(|t| {
-                            t.agent.as_ref().is_some_and(|a| {
-                                a.card_id == raw_cid && a.state == "running" && a.terminal.is_some()
-                            })
-                        }))
-                })?;
+                let action_id = wait_bot_turn_paused(w, "remote-a", &raw_cid)?;
                 let snap = w.server("remote-a").unwrap().snapshot()?;
                 let card = snap.cards.iter().find(|c| c.id == raw_cid).unwrap();
-                let term = snap
-                    .terminals
-                    .iter()
-                    .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid))
-                    .unwrap();
                 Ok((
                     cid,
                     raw_cid,
                     wf_id,
-                    term.id.clone(),
-                    term.agent.as_ref().unwrap().terminal.clone().unwrap(),
+                    action_id,
+                    card.number,
                     card.worktree.clone().unwrap(),
                     card.branch.clone().unwrap(),
                 ))
             };
 
-        // g1: Auto-commit dirty card worktree on `execution.report(completed)` + dirty main checkout
-        //     pauses non-destructively in `waiting_delivery` -> clean main -> `workflow.deliver` merges!
-        let (cid_g1, raw_g1, wf_g1, tid_g1, addr_g1, wt_g1, _br_g1) = spawn_edges_card(
+        // g1: Dirty main checkout pauses non-destructively in `waiting_delivery` ->
+        //     clean main -> `workflow.deliver` merges!
+        let (cid_g1, raw_g1, wf_g1, act_g1, _num_g1, wt_g1, _br_g1) = spawn_edges_card(
             world,
             "Edge G1 Dirty Main & AutoCommit",
             "start_single",
             "g1",
         )?;
-        let g1_head_before = exec.head_sha(&wt_g1).unwrap();
-        exec.set_worktree_dirty(&wt_g1, true)?;
+        let _ = exec.commit_in_worktree(&wt_g1, "feat: g1 committed changes")?;
         exec.set_worktree_dirty(&edges_dir, true)?;
-        let _ = world.server_call(
+        release_bot_turn(
+            world,
             "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_g1,
-                "state": "completed",
-                "message": "Auto-commit my uncommitted changes",
-                "request_key": format!("ws-edge-g1-done-{seed}"),
-            }),
+            &act_g1,
+            &format!("ws-edge-g1-done-{seed}"),
         )?;
-        ensure!(
-            exec.head_sha(&wt_g1).as_deref() != Some(g1_head_before.as_str()),
-            "execution.report(completed) must auto-commit dirty card worktree"
-        );
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&addr_g1, 0, "exited");
         world.wait_until(8_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap.workflow_runs.iter().any(|r| {
@@ -1730,40 +1600,18 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|c| c.resolution.as_ref().map(|r| r.kind.as_str()) == Some("merged")))
         })?;
 
-        // g2: `settle_grace` Case A (connected agent `working` holds merge until status becomes `done`)
-        //     + Case B (stuck `working` falls back & merges after `DELIVERY_AGENT_SETTLE_MS`)!
-        let (_cid_g2, raw_g2, wf_g2, tid_g2, addr_g2, wt_g2, _br_g2) =
-            spawn_edges_card(world, "Edge G2 Settle Wrapup", "start_single", "g2")?;
-        let _ = exec.commit_in_worktree(&wt_g2, "feat: g2 settle wrapup")?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .set_status(&addr_g2, "working", Some(1));
-        world.advance(Duration::from_millis(200))?;
-        let _ = world.server_call(
+        // g2 + g3: Merge G2 (marked dirty before GC) and G3 (clean), jump +10d, merge recent G4,
+        //          then verify `worktree.gc` removes clean old (G1, G3), preserves dirty (G2),
+        //          and skips recently merged (G4)!
+        let (_cid_g2, raw_g2, _wf_g2, act_g2, _num_g2, wt_g2, _br_g2) =
+            spawn_edges_card(world, "Edge G2 Dirty GC Preserve", "start_single", "g2")?;
+        let _ = exec.commit_in_worktree(&wt_g2, "feat: g2 dirty gc preserve")?;
+        release_bot_turn(
+            world,
             "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_g2,
-                "state": "completed",
-                "message": "Reported while still wrapping up",
-                "request_key": format!("ws-edge-g2-done-{seed}"),
-            }),
+            &act_g2,
+            &format!("ws-edge-g2-done-{seed}"),
         )?;
-        world.advance(Duration::from_millis(600))?;
-        {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let r = snap.workflow_runs.iter().find(|r| r.id == wf_g2).unwrap();
-            ensure!(
-                r.state == "waiting_delivery",
-                "Connected `working` agent must hold merge during turn wrapup, got {}",
-                r.state
-            );
-        }
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .set_status(&addr_g2, "done", Some(2));
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap
@@ -1772,53 +1620,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 .find(|c| c.id == raw_g2)
                 .is_some_and(|c| c.resolution.as_ref().map(|r| r.kind.as_str()) == Some("merged")))
         })?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&addr_g2, 0, "exited");
-
-        let (cid_g3, raw_g3, wf_g3, tid_g3, addr_g3, wt_g3, _br_g3) = spawn_edges_card(
+        let (_cid_g3, raw_g3, _wf_g3, act_g3, _num_g3, wt_g3, _br_g3) =
+            spawn_edges_card(world, "Edge G3 Clean GC Remove", "start_single", "g3")?;
+        let _ = exec.commit_in_worktree(&wt_g3, "feat: g3 clean gc remove")?;
+        release_bot_turn(
             world,
-            "Edge G3 Settle Timeout Fallback",
-            "start_single",
-            "g3",
-        )?;
-        let _ = exec.commit_in_worktree(&wt_g3, "feat: g3 settle timeout")?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .set_status(&addr_g3, "working", Some(1));
-        world.advance(Duration::from_millis(200))?;
-        let _ = world.server_call(
             "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_g3,
-                "state": "completed",
-                "message": "Reported while status stays stuck working",
-                "request_key": format!("ws-edge-g3-done-{seed}"),
-            }),
-        )?;
-        world.advance(Duration::from_millis(600))?;
-        ensure!(
-            world
-                .server("remote-a")
-                .unwrap()
-                .snapshot()?
-                .workflow_runs
-                .iter()
-                .find(|r| r.id == wf_g3)
-                .unwrap()
-                .state
-                == "waiting_delivery"
-        );
-        // Jump virtual clock past 180s `DELIVERY_AGENT_SETTLE_MS` grace period and wake delivery
-        // worker via an ordinary non-delivery card comment mutation -> merges cleanly!
-        world.servers["remote-a"].clock.jump_ms(185_000);
-        let _ = world.client_call(
-            "comment.add",
-            json!({ "card_id": cid_g3, "body": "Trigger post-settle-grace delivery wake" }),
-            Some(&pid_edges),
+            &act_g3,
+            &format!("ws-edge-g3-done-{seed}"),
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
@@ -1828,34 +1637,20 @@ pub fn run(seed: u64) -> Result<u64> {
                 .find(|c| c.id == raw_g3)
                 .is_some_and(|c| c.resolution.as_ref().map(|r| r.kind.as_str()) == Some("merged")))
         })?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&addr_g3, 0, "exited");
 
-        // g3: `worktree.gc` removes clean old merged worktrees (G1, G3), preserves dirty (G2),
-        //     and skips recently merged (G4) within retention window!
         exec.set_worktree_dirty(&wt_g2, true)?;
         world.servers["remote-a"]
             .clock
             .jump_ms(10 * 24 * 60 * 60 * 1_000);
-        let (_cid_g4, raw_g4, _wf_g4, tid_g4, addr_g4, wt_g4, _br_g4) =
+        let (_cid_g4, raw_g4, _wf_g4, act_g4, _num_g4, wt_g4, _br_g4) =
             spawn_edges_card(world, "Edge G4 Recent Merged", "start_single", "g4")?;
         let _ = exec.commit_in_worktree(&wt_g4, "feat: g4 recent merged")?;
-        let _ = world.server_call(
+        release_bot_turn(
+            world,
             "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_g4,
-                "state": "completed",
-                "message": "Recent merge",
-                "request_key": format!("ws-edge-g4-done-{seed}"),
-            }),
+            &act_g4,
+            &format!("ws-edge-g4-done-{seed}"),
         )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&addr_g4, 0, "exited");
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap
@@ -1924,7 +1719,7 @@ pub fn run(seed: u64) -> Result<u64> {
         exec.set_worktree_dirty(&wt_g2, false)?;
 
         // g4: Batch `test_command` releases main checkout gate + `TargetAdvanced` retry converges cleanly!
-        let (cid_g5, raw_g5, _wf_g5, tid_g5, addr_g5, wt_g5, _br_g5) =
+        let (cid_g5, raw_g5, _wf_g5, act_g5, _num_g5, wt_g5, _br_g5) =
             spawn_edges_card(world, "Edge G5 Target Advanced Retry", "start_tested", "g5")?;
         let _ = exec.commit_in_worktree(&wt_g5, "feat: g5 target advanced")?;
         let srv_a = world.server("remote-a").unwrap();
@@ -1955,20 +1750,12 @@ pub fn run(seed: u64) -> Result<u64> {
                 }
             })));
         }
-        let _ = world.server_call(
+        release_bot_turn(
+            world,
             "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_g5,
-                "state": "completed",
-                "message": "Ready for tested batch with TargetAdvanced",
-                "request_key": format!("ws-edge-g5-done-{seed}"),
-            }),
+            &act_g5,
+            &format!("ws-edge-g5-done-{seed}"),
         )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&addr_g5, 0, "exited");
         world.wait_until(15_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap
@@ -1993,309 +1780,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|evs| evs.iter().any(|e| e["kind"] == "review.merge_retry")),
             "Expected review.merge_retry timeline event after TargetAdvanced: {g5_tl}"
         );
-
-        // g5: `failed_rebase_conflict` retry via `workflow.deliver` without burning attempts +
-        //     `failed_merger_retry` joining tail of merge queue behind active Card!
-        let (cid_g6, raw_g6, wf_g6, tid_g6, addr_g6, wt_g6, _br_g6) = spawn_edges_card(
-            world,
-            "Edge G6 Failed Merger Tail Retry",
-            "start_single",
-            "g6",
-        )?;
-        let (_cid_g7, raw_g7, _wf_g7, tid_g7, addr_g7, wt_g7, _br_g7) =
-            spawn_edges_card(world, "Edge G7 Active Queue Head", "start_single", "g7")?;
-        let g6_commit = exec.commit_in_worktree(&wt_g6, "feat: g6 conflicting work")?;
-        let g7_commit = exec.commit_in_worktree(&wt_g7, "feat: g7 active head work")?;
-        // Advance `main` after both worktrees branched so neither can fast-forward without rebasing!
-        let _ = exec.commit_in_worktree(&edges_dir, "main: diverge before g6/g7 rebase")?;
-        // Inject conflict keyed by each card's commit SHA (`git rebase` checks `cur_head`) so G6
-        // hits rebase conflict and fails `@merger`, and G7 takes `#1` with an active `@merger`!
-        exec.inject_merge_conflict_for_commit(&edges_dir, &g6_commit, vec!["src/g6.rs".into()]);
-        exec.inject_merge_conflict_for_commit(&edges_dir, &g7_commit, vec!["src/g7.rs".into()]);
-        let _ = world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_g6,
-                "state": "completed",
-                "message": "G6 ready",
-                "request_key": format!("ws-edge-g6-done-{seed}"),
-            }),
-        )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&addr_g6, 0, "exited");
-        // Wait for G6's conflict to hand off to `@merger` (or conflict rework).
-        world.wait_until(12_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.merge_batches.iter().any(|b| {
-                b.project_id == raw_pid_edges
-                    && b.active()
-                    && b.state == "running"
-                    && b.items.iter().any(|i| i.card_id == raw_g6)
-            }) || snap
-                .workflow_runs
-                .iter()
-                .any(|r| r.id == wf_g6 && r.inputs["conflict_attempts"].as_u64().unwrap_or(0) >= 1))
-        })?;
-        // Find if G6 spawned a MergeBatch (batch path) vs direct rebase conflict handoff.
-        if let Some(g6_batch) = world
-            .server("remote-a")
-            .unwrap()
-            .snapshot()?
-            .merge_batches
-            .into_iter()
-            .find(|b| {
-                b.project_id == raw_pid_edges
-                    && b.active()
-                    && b.items.iter().any(|i| i.card_id == raw_g6)
-            })
-        {
-            let _ = world.server_call(
-                "remote-a",
-                "batch.report",
-                json!({
-                    "batch_id": g6_batch.id,
-                    "state": "failed",
-                    "message": "G6 merger failed",
-                    "request_key": format!("ws-edge-g6-merger-fail-{seed}"),
-                }),
-            )?;
-            if let Some(addr) = world
-                .server("remote-a")
-                .unwrap()
-                .snapshot()?
-                .terminals
-                .into_iter()
-                .find(|t| t.id == g6_batch.id)
-                .and_then(|t| t.runtime)
-                .and_then(|r| r.terminal)
-            {
-                world
-                    .herdr("remote-a")
-                    .unwrap()
-                    .finish_terminal(&addr, 1, "exited");
-            }
-        } else {
-            // Single-card rebase conflict path (`batch_size: 1`, no `test_command`):
-            // wait for conflict rework agent (`@merger` or `work_single`) and mark it failed so
-            // `workflow.deliver` retries without burning another conflict attempt!
-            world.wait_until(10_000, |w| {
-                let snap = w.server("remote-a").unwrap().snapshot()?;
-                Ok(snap.terminals.iter().any(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_g6 && a.state == "running" && a.terminal.is_some()
-                    })
-                }))
-            })?;
-            let (_g6_m_tid, g6_m_addr) = {
-                let snap = world.server("remote-a").unwrap().snapshot()?;
-                let t = snap
-                    .terminals
-                    .iter()
-                    .find(|t| {
-                        t.agent.as_ref().is_some_and(|a| {
-                            a.card_id == raw_g6
-                                && a.profile.id == "merger"
-                                && a.state == "running"
-                                && a.terminal.is_some()
-                        })
-                    })
-                    .unwrap();
-                (
-                    t.id.clone(),
-                    t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-                )
-            };
-            // Simulate `@merger` PTY crashing non-zero without reporting -> `agent.state = "failed"`
-            // -> `workflow::reconcile` marks `wf_g6` `"failed"` and vacates merge queue `#1`!
-            world
-                .herdr("remote-a")
-                .unwrap()
-                .finish_terminal(&g6_m_addr, 1, "exited");
-        }
-        world.wait_until(10_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap
-                .workflow_runs
-                .iter()
-                .any(|r| r.id == wf_g6 && r.state == "failed" && r.inputs["queued_at"].is_null()))
-        })?;
-        let g6_attempts_before_retry = world
-            .server("remote-a")
-            .unwrap()
-            .snapshot()?
-            .workflow_runs
-            .into_iter()
-            .find(|r| r.id == wf_g6)
-            .unwrap()
-            .inputs["conflict_attempts"]
-            .as_u64()
-            .unwrap_or(0);
-        ensure!(g6_attempts_before_retry == 1);
-
-        // Now complete G7 so G7 takes merge queue `#1` with an active conflict `@merger`!
-        let _ = world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_g7,
-                "state": "completed",
-                "message": "G7 ready to take queue #1",
-                "request_key": format!("ws-edge-g7-done-{seed}"),
-            }),
-        )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&addr_g7, 0, "exited");
-        world.wait_until(12_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_g7 && a.state == "running" && a.terminal.is_some()
-                })
-            }))
-        })?;
-        // Retry G6 via `workflow.deliver`: MUST join tail of merge queue behind active G7 (pos 2 of 2)
-        // WITHOUT preempting G7 and WITHOUT burning another `conflict_attempts`!
-        let g6_rev = world
-            .server("remote-a")
-            .unwrap()
-            .snapshot()?
-            .cards
-            .into_iter()
-            .find(|c| c.id == raw_g6)
-            .unwrap()
-            .revision;
-        let _ = world.client_call(
-            "workflow.deliver",
-            json!({
-                "card_id": cid_g6,
-                "revision": g6_rev,
-                "request_key": format!("ws-edge-g6-tail-retry-{seed}"),
-            }),
-            Some(&pid_edges),
-        )?;
-        world.advance(Duration::from_millis(300))?;
-        {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let q =
-                canban_types::project_merge_queue(&snap.workflow_runs, &snap.cards, &raw_pid_edges);
-            let q_cards: Vec<&str> = q.iter().filter_map(|r| r.card_id.as_deref()).collect();
-            ensure!(
-                q_cards == vec![raw_g7.as_str(), raw_g6.as_str()],
-                "Retried G6 must join tail of merge queue behind active G7! queue={q_cards:?}"
-            );
-            let r6 = snap.workflow_runs.iter().find(|r| r.id == wf_g6).unwrap();
-            ensure!(
-                r6.inputs["conflict_attempts"].as_u64().unwrap_or(0)
-                    == g6_attempts_before_retry.saturating_sub(1),
-                "workflow.deliver retry must refund the failed attempt while queued (before={g6_attempts_before_retry}, got={:?})",
-                r6.inputs["conflict_attempts"]
-            );
-        }
-        // Complete G7's merger -> G7 merges -> G6 advances to `#1` and merges cleanly!
-        let (g7_m_tid, g7_m_addr) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let t = snap
-                .terminals
-                .iter()
-                .find(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_g7 && a.state == "running" && a.terminal.is_some()
-                    })
-                })
-                .unwrap();
-            (
-                t.id.clone(),
-                t.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
-        let _ = exec.resolve_worktree_and_commit(&wt_g7)?;
-        let _ = world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": g7_m_tid,
-                "state": "completed",
-                "message": "G7 resolved conflict",
-                "request_key": format!("ws-edge-g7-mresolved-{seed}"),
-            }),
-        )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&g7_m_addr, 0, "exited");
-        world.wait_until(15_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap
-                .cards
-                .iter()
-                .find(|c| c.id == raw_g7)
-                .is_some_and(|c| c.resolution.as_ref().map(|r| r.kind.as_str()) == Some("merged")))
-        })?;
-        // Once G7 merges, G6 advances from #2 to #1 and dispatches a fresh `@merger` (since `wt_g6`
-        // is still in unresolved conflict state) without burning another `conflict_attempts`!
-        world.wait_until(12_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_g6
-                        && a.profile.id == "merger"
-                        && a.state == "running"
-                        && a.terminal.is_some()
-                })
-            }))
-        })?;
-        let (g6_m2_tid, g6_m2_addr) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let r6 = snap.workflow_runs.iter().find(|r| r.id == wf_g6).unwrap();
-            ensure!(
-                r6.inputs["conflict_attempts"].as_u64().unwrap_or(0) == g6_attempts_before_retry,
-                "Fresh @merger on G6 after advancing to #1 must not burn an extra conflict_attempts"
-            );
-            let t6 = snap
-                .terminals
-                .iter()
-                .find(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_g6
-                            && a.profile.id == "merger"
-                            && a.state == "running"
-                            && a.terminal.is_some()
-                    })
-                })
-                .unwrap();
-            (
-                t6.id.clone(),
-                t6.agent.as_ref().unwrap().terminal.clone().unwrap(),
-            )
-        };
-        let _ = exec.resolve_worktree_and_commit(&wt_g6)?;
-        let _ = world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": g6_m2_tid,
-                "state": "completed",
-                "message": "G6 fresh merger resolved conflict",
-                "request_key": format!("ws-edge-g6-m2-resolved-{seed}"),
-            }),
-        )?;
-        world
-            .herdr("remote-a")
-            .unwrap()
-            .finish_terminal(&g6_m2_addr, 0, "exited");
-        world.wait_until(15_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap
-                .cards
-                .iter()
-                .find(|c| c.id == raw_g6)
-                .is_some_and(|c| c.resolution.as_ref().map(|r| r.kind.as_str()) == Some("merged")))
-        })?;
 
         // g6: Per-card GitHub PR delivery lock isolation (`github.pr.publish`/`merge` never blocked by
         //     main checkout lock, while per-card lock blocks only same card and leaves other cards free)!

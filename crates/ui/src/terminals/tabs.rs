@@ -227,7 +227,6 @@ fn tab(
         let rename = id.clone();
         let hint = e.hint_with_policy(ui.idle_minutes.get());
         let managed = e.is_managed();
-        let has_reclaim_badge = e.is_reclaiming_soon() || e.is_auto_reclaiming();
         let mut tab_button = view()
             .h_full()
             .focusable(true)
@@ -247,7 +246,7 @@ fn tab(
             .label(format!("Tab {hint}"))
             .flex_row()
             .gap_2();
-        if !has_reclaim_badge && let Some(mark_el) = super::labels::status_mark(&e) {
+        if let Some(mark_el) = super::labels::status_mark(&e) {
             tab_button = tab_button.child(mark_el);
         }
         tab_button = tab_button

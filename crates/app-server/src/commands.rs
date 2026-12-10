@@ -1052,6 +1052,7 @@ impl AppServer {
                 }
                 let caller_terminal = self.prepare_adopt_terminal(&p);
                 let mut emit_card = None;
+                let mut superseded_card_id: Option<String> = None;
                 let res = self.mutate(method, &p, |db| {
                     let mut c = super::resolve_card(db, &p)?;
                     if p.get("revision").is_some_and(|v| !v.is_null()) {
@@ -1173,6 +1174,7 @@ impl AppServer {
                                 "superseded",
                                 now_ms,
                             )?;
+                            superseded_card_id = Some(c.id.clone());
                         }
                         cancel_other_pending(db)?;
                         let wf_run = workflow::adopt_stage(
@@ -1206,6 +1208,7 @@ impl AppServer {
                         "superseded",
                         now_ms,
                     )?;
+                    superseded_card_id = Some(c.id.clone());
                     c.stage = target.into();
                     c.board_order = None;
                     canban_kanban::order::place(db, &mut c, None)?;
@@ -1250,6 +1253,9 @@ impl AppServer {
                         "adopted": true,
                     }))
                 })?;
+                if let Some(cid) = superseded_card_id {
+                    self.cancel_card_workflow_turns(&cid);
+                }
                 if p["card_id"].is_null()
                     && let Some(id) = emit_card
                 {
@@ -1257,7 +1263,9 @@ impl AppServer {
                 }
                 Ok(res)
             }
-            "card.move" => self.mutate(method, &p, |db| {
+            "card.move" => {
+                let mut stage_changed_card_id: Option<String> = None;
+                let res = self.mutate(method, &p, |db| {
                 let mut c: Card = db.get(strp(&p, "card_id")?)?;
                 revise(&c, &p)?;
                 ensure!(c.active(), "Restore the Card before moving");
@@ -1335,8 +1343,14 @@ impl AppServer {
                     now_ms,
                 )?;
                 workflow::stop_card(db, &self.herdr_client(), &c.id, "superseded", now_ms)?;
+                stage_changed_card_id = Some(c.id.clone());
                 Ok(serde_json::to_value(c)?)
-            }),
+                })?;
+                if let Some(cid) = stage_changed_card_id {
+                    self.cancel_card_workflow_turns(&cid);
+                }
+                Ok(res)
+            }
             "card.continue" => self.continue_card(p),
             "card.hold_auto_merge" => {
                 ensure!(
@@ -2061,12 +2075,18 @@ impl AppServer {
                     p["execution"].is_null(),
                     "Removing a Card requires an explicit user decision"
                 );
-                self.mutate(method, &p, |db| {
+                let res = self.mutate(method, &p, |db| {
                     let mut c: Card = db.get(strp(&p, "card_id")?)?;
                     revise(&c, &p)?;
-                    canban_kanban::remove_at(db, &mut c, self.now_ms())?;
+                    let now_ms = self.now_ms();
+                    workflow::stop_card(db, &self.herdr_client(), &c.id, "cancelled", now_ms)?;
+                    canban_kanban::remove_at(db, &mut c, now_ms)?;
                     Ok(json!({"removed":true,"card_id":c.id}))
-                })
+                })?;
+                if let Some(cid) = res["card_id"].as_str() {
+                    self.cancel_card_workflow_turns(cid);
+                }
+                Ok(res)
             }
             "card.archive" => self.archive(&p),
             "card.restore" => self.restore(&p),

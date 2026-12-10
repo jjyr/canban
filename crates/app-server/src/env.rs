@@ -456,6 +456,7 @@ impl AppServer {
         )
     }
 
+    #[allow(dead_code)]
     pub(super) fn expected_agent_env_fingerprint_with_db(
         &self,
         db: Db<'_>,

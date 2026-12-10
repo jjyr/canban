@@ -3,6 +3,7 @@
 //! `condition` branching (`source_trust == external_pr` vs trusted local), `notify` steps,
 //! `workflow.decide(rework)` + `approve`, `workflow.stop`, and post-bounce recovery assertions.
 use crate::{
+    acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
     exec::SimShellOutcome,
     github::SimIssue,
     oracle::InvariantOracle,
@@ -190,6 +191,20 @@ pub fn run(seed: u64) -> Result<u64> {
             .map(|(_, r)| r.to_owned())
             .unwrap_or_else(|| cid1.clone());
 
+        // Hold the first Bot ACP turn on a permission prompt so we can deterministically
+        // crash & bounce `remote-a` mid-flight while `work` is in `waiting_agent`.
+        world
+            .acp("remote-a")
+            .context("remote-a SimAcpTransport missing")?
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Working on trusted local feature..." }
+                })],
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
+
         let _ = world.client_call(
             "workflow.start",
             json!({
@@ -202,11 +217,11 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == raw_cid1 && a.terminal.is_some() && a.state == "running"
-                })
-            }))
+            Ok(snap.workflow_runs.iter().any(|r| {
+                r.card_id.as_deref() == Some(raw_cid1.as_str())
+                    && r.state == "waiting_agent"
+                    && r.inputs.get("bot_dispatch").is_some()
+            }) && !snap.pending_actions.is_empty())
         })?;
         // Verify `auto_notify` emitted a durable notification event in the timeline!
         let tl1 = world.client_call(
@@ -222,7 +237,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("workflow_faults.condition_otherwise_notify");
         oracle.check_step_invariants(world)?;
 
-        // 2. Mid-flight partition + abrupt `crash_server` while `work` agent is running!
+        // 2. Mid-flight partition + abrupt `crash_server` while `work` Bot ACP turn is running!
         world.partition("ui-client", "remote-a");
         let _ = world.client_call(
             "comment.add",
@@ -236,34 +251,68 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_quiescent_invariants(world)?;
         world.hit("workflow_faults.crash_during_agent");
 
-        // Complete `work` -> transitions to `approve_work` (`waiting_approval`).
-        let work_tid = world
-            .server("remote-a")
-            .unwrap()
-            .snapshot()?
-            .terminals
-            .into_iter()
-            .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_cid1))
-            .unwrap()
-            .id;
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": work_tid,
-                "state": "completed",
-                "message": "Initial implementation ready",
-                "request_key": format!("wff-work1-{seed}"),
-            }),
-        )?;
-        world.wait_until(5_000, |w| {
+        // Complete `work` (if startup recovery marked the interrupted Bot ACP turn failed,
+        // retry via `card.continue`; otherwise resolve the pending permission) -> transitions
+        // to `approve_work` (`waiting_approval`).
+        {
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            let wf = snap
+                .workflow_runs
+                .iter()
+                .find(|r| r.card_id.as_deref() == Some(raw_cid1.as_str()))
+                .context("wf missing after crash_during_agent")?;
+            if wf.state == "failed" {
+                let rev = snap
+                    .cards
+                    .iter()
+                    .find(|c| c.id == raw_cid1)
+                    .unwrap()
+                    .revision;
+                let _ = world.client_call(
+                    "card.continue",
+                    json!({
+                        "card_id": cid1,
+                        "revision": rev,
+                        "request_key": format!("wff-continue-1-{seed}"),
+                    }),
+                    Some(&pid),
+                )?;
+            } else if wf.state == "waiting_agent" {
+                for action in &snap.pending_actions {
+                    let _ = world.server_call(
+                        "remote-a",
+                        "action.resolve",
+                        json!({
+                            "action_id": action.id,
+                            "decision": "allow_once",
+                            "resolution_request_key": format!("wff-perm-{}-{seed}", action.id),
+                        }),
+                    );
+                }
+            }
+        }
+        let wait_approval = world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap.workflow_runs.iter().any(|r| {
                 r.card_id.as_deref() == Some(raw_cid1.as_str())
                     && r.state == "waiting_approval"
                     && r.step.as_deref() == Some("approve_work")
             }))
-        })?;
+        });
+        if let Err(err) = wait_approval {
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            let wf = snap
+                .workflow_runs
+                .iter()
+                .find(|r| r.card_id.as_deref() == Some(raw_cid1.as_str()));
+            let acp_a = world.acp("remote-a").unwrap();
+            let acp_st = acp_a.state().lock().unwrap();
+            anyhow::bail!(
+                "{err:#} | wf={wf:?} | pending_actions={:?} | acp_reqs={:?}",
+                snap.pending_actions,
+                acp_st.received_requests
+            );
+        }
 
         // Crash & bounce `remote-a` WHILE paused in `waiting_approval` -> human gate must survive!
         world.crash_server("remote-a")?;
@@ -290,7 +339,7 @@ pub fn run(seed: u64) -> Result<u64> {
         };
         world.hit("workflow_faults.crash_during_approval_gate");
 
-        // Exercise `workflow.decide(rework)` -> re-enters `work` -> complete -> `approve` -> `completed`!
+        // Exercise `workflow.decide(rework)` -> re-enters `work` -> Bot ACP completes -> `approve` -> `completed`!
         let q_wf1 = canban_types::qualify_host_id("remote-a", &wf1_id);
         let _ = world.client_call(
             "workflow.decide",
@@ -306,29 +355,10 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
-            Ok(snap.workflow_runs.iter().any(|r| {
-                r.id == wf1_id
-                    && r.state == "waiting_agent"
-                    && r.step.as_deref() == Some("work")
-                    && r.visit > wf1_visit
-            }))
-        })?;
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": work_tid,
-                "state": "completed",
-                "message": "Added unit tests",
-                "request_key": format!("wff-work2-{seed}"),
-            }),
-        )?;
-        world.wait_until(5_000, |w| {
-            let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap
                 .workflow_runs
                 .iter()
-                .any(|r| r.id == wf1_id && r.state == "waiting_approval"))
+                .any(|r| r.id == wf1_id && r.state == "waiting_approval" && r.visit > wf1_visit))
         })?;
         let (wf1_visit2, rev1_2) = {
             let snap = world.server("remote-a").unwrap().snapshot()?;

@@ -3,6 +3,7 @@
 //! matching, `CardRead.sequence` advancement, `card.attention.clear` (`Notice.read`),
 //! partition + `notifications.read_all` + server bounce non-resurrection, and archived suppression.
 use crate::{
+    acp_fake::SimAcpScriptedTurn,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     world::{SimWorldConfig, run_with_world},
@@ -104,6 +105,25 @@ pub fn run(seed: u64) -> Result<u64> {
         let raw_a2 = strip_host(&cid_a2);
 
         // Start real agent workflows on BOTH `local` and `remote-a`.
+        // Enqueue failing Bot ACP turns on local-server (1 card) and remote-a (2 cards) so each
+        // workflow run transitions to `failed` and raises a real Notice + attention + unread reminder.
+        world
+            .acp("local-server")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                inject_mid_stream_eof: true,
+                ..SimAcpScriptedTurn::default()
+            });
+        for _ in 0..2 {
+            world
+                .acp("remote-a")
+                .unwrap()
+                .enqueue_turn(SimAcpScriptedTurn {
+                    inject_mid_stream_eof: true,
+                    ..SimAcpScriptedTurn::default()
+                });
+        }
+
         let _ = world.client_call(
             "workflow.start",
             json!({
@@ -140,95 +160,25 @@ pub fn run(seed: u64) -> Result<u64> {
                 .server("local-server")
                 .unwrap()
                 .snapshot()?
-                .terminals
+                .workflow_runs
                 .iter()
-                .any(|t| {
-                    t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.card_id == raw_l && a.terminal.is_some())
-                });
+                .any(|r| r.card_id.as_deref() == Some(raw_l.as_str()) && r.state == "failed");
             let remote_snap = w.server("remote-a").unwrap().snapshot()?;
-            let a1_ready = remote_snap.terminals.iter().any(|t| {
-                t.agent
-                    .as_ref()
-                    .is_some_and(|a| a.card_id == raw_a1 && a.terminal.is_some())
-            });
-            let a2_ready = remote_snap.terminals.iter().any(|t| {
-                t.agent
-                    .as_ref()
-                    .is_some_and(|a| a.card_id == raw_a2 && a.terminal.is_some())
-            });
+            let a1_ready = remote_snap
+                .workflow_runs
+                .iter()
+                .any(|r| r.card_id.as_deref() == Some(raw_a1.as_str()) && r.state == "failed");
+            let a2_ready = remote_snap
+                .workflow_runs
+                .iter()
+                .any(|r| r.card_id.as_deref() == Some(raw_a2.as_str()) && r.state == "failed");
             Ok(local_ready && a1_ready && a2_ready)
         })?;
 
-        let tid_l = world
-            .server("local-server")
-            .unwrap()
-            .snapshot()?
-            .terminals
-            .into_iter()
-            .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_l))
-            .unwrap()
-            .id;
-        let (tid_a1, herdr_a1, tid_a2) = {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            let t1 = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_a1))
-                .unwrap();
-            let t2 = snap
-                .terminals
-                .iter()
-                .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == raw_a2))
-                .unwrap();
-            (
-                t1.id.clone(),
-                t1.agent.as_ref().unwrap().terminal.clone().unwrap(),
-                t2.id.clone(),
-            )
-        };
-
-        // 1. Trigger real reminder-producing events on BOTH hosts:
-        //    - Local: blocked report -> raises Notice + attention + unread reminder, then
-        //      completed report -> transitions into `waiting_approval` human gate!
-        //    - Remote-a card 1: Herdr `blocked` status + explicit `execution.report(blocked)` + comment!
-        //    - Remote-a card 2: explicit `execution.report(blocked)` (will later be archived to
-        //      verify stale-reminder suppression).
-        world.server_call(
-            "local-server",
-            "execution.report",
-            json!({
-                "terminal_id": tid_l,
-                "state": "blocked",
-                "message": "Local agent blocked on schema choice",
-                "request_key": format!("rep-l-blocked-{seed}"),
-            }),
-        )?;
-        world.herdr("remote-a").unwrap().set_status_detailed(
-            &herdr_a1,
-            json!({ "state": "blocked", "reason": "approval", "detail": "Waiting for human" }),
-            Some(1),
-        );
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_a1,
-                "state": "blocked",
-                "message": "Remote agent blocked on credentials",
-                "request_key": format!("rep-a1-blocked-{seed}"),
-            }),
-        )?;
-        world.server_call(
-            "remote-a",
-            "execution.report",
-            json!({
-                "terminal_id": tid_a2,
-                "state": "blocked",
-                "message": "Card to be archived later",
-                "request_key": format!("rep-a2-blocked-{seed}"),
-            }),
+        let _ = world.client_call(
+            "comment.add",
+            json!({ "card_id": cid_l, "body": "Follow-up context on local" }),
+            Some(&pid_l),
         )?;
         let _ = world.client_call(
             "comment.add",
@@ -350,26 +300,6 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("notifications.attention_clear");
 
         // Also advance local workflow into `waiting_approval` so a `human_gate` reminder is exercised!
-        let local_herdr_addr = world
-            .server("local-server")
-            .unwrap()
-            .snapshot()?
-            .terminals
-            .iter()
-            .find(|t| t.id == tid_l)
-            .and_then(|t| t.agent.as_ref()?.terminal.clone())
-            .unwrap();
-        world
-            .herdr("local-server")
-            .unwrap()
-            .finish_terminal(&local_herdr_addr, 0, "exited");
-        world.wait_until(5_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
-            Ok(snap
-                .terminals
-                .iter()
-                .any(|t| t.id == tid_l && t.agent.as_ref().is_some_and(|a| a.finished())))
-        })?;
         let local_rev = world
             .server("local-server")
             .unwrap()
@@ -385,25 +315,6 @@ pub fn run(seed: u64) -> Result<u64> {
             Some(&pid_l),
         )?;
         world.wait_until(10_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
-            Ok(snap.terminals.iter().any(|t| {
-                t.id == tid_l
-                    && t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.state == "running" && a.terminal.is_some())
-            }))
-        })?;
-        world.server_call(
-            "local-server",
-            "execution.report",
-            json!({
-                "terminal_id": tid_l,
-                "state": "completed",
-                "message": "Ready for human approval gate",
-                "request_key": format!("rep-l-done-{seed}"),
-            }),
-        )?;
-        world.wait_until(5_000, |w| {
             let snap = w.server("local-server").unwrap().snapshot()?;
             Ok(snap.workflow_runs.iter().any(|r| {
                 r.card_id.as_deref() == Some(raw_l.as_str()) && r.state == "waiting_approval"

@@ -403,6 +403,10 @@ impl AppServer {
                     source_trust,
                     force_new_context: false,
                     extra_system_prompt: None,
+                    workflow_run_id: None,
+                    workflow_step_key: None,
+                    workflow_visit: None,
+                    card_id: None,
                 })?;
             }
         }

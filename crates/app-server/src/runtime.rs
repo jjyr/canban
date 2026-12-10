@@ -2030,7 +2030,7 @@ impl AppServer {
             self.request_deliveries();
             self.request_scripts();
         }
-        let _ = self.pump_cardless_agents();
+        let _ = self.pump_workflow_agent_steps();
         let _ = self.pump_resolved_archives();
         self.observe_terminals()?;
         self.flush_agent_work()?;
@@ -2307,7 +2307,6 @@ impl AppServer {
             })?;
         }
         self.deliver_questions(&client)?;
-        self.close_idle(&client)?;
         let reclaim_at = self.now_ms();
         self.presence.prune_expired(reclaim_at);
         let mut reclaim_snap = self
@@ -2324,120 +2323,7 @@ impl AppServer {
             self.emit("reclaim", None);
         }
         let _ = self.pump_admissions();
-        let snapshot = self.snapshot()?;
-        if self.observer_running.load(Ordering::SeqCst) && self.runtime_inventory().is_err() {
-            return Ok(());
-        }
-        let next_entry =
-            canban_scheduler::next_at(&snapshot, self.config().scheduler.max_agents, self.now_ms());
-        if let Some(next_entry) = next_entry {
-            let admitted = self.store.lock().unwrap().write(|db| {
-                let now_ms = self.now_ms();
-                let mut entry: TerminalEntry = db.get(&next_entry.id)?;
-                let current = db.snapshot()?;
-                if canban_scheduler::active_count_at(&current, now_ms)
-                    >= self.config().scheduler.max_agents
-                    || !canban_scheduler::eligible_at(&current, &entry, now_ms)
-                {
-                    return Ok(None);
-                }
-                let env_matches = entry.agent.as_ref().is_some_and(|a| {
-                    a.applied_env_fingerprint.is_empty()
-                        || self
-                            .expected_agent_env_fingerprint_with_db(db, &current, &entry)
-                            .as_deref()
-                            == Some(a.applied_env_fingerprint.as_str())
-                });
-                let continue_in_place = env_matches
-                    && canban_scheduler::can_continue_in_place_at(&current, &entry, now_ms);
-                let Some(agent) = &mut entry.agent else {
-                    return Ok(None);
-                };
-                let card: Card = db.get(&agent.card_id)?;
-                if !card.active() {
-                    if agent.state == "queued" {
-                        agent.state = "cancelled".into();
-                    }
-                    agent.pending = None;
-                    db.save(&entry)?;
-                    return Ok(None);
-                }
-                if continue_in_place {
-                    return Ok(Some((entry, true, None)));
-                }
-                let stale_terminal = (!agent.finished())
-                    .then(|| {
-                        agent
-                            .terminal
-                            .clone()
-                            .map(|addr| (addr, agent.core_id.clone()))
-                    })
-                    .flatten();
-                if agent.pending.is_some() {
-                    let number = u32::try_from(db.counter(&format!("card-attempt:{}", card.id))?)?;
-                    let had_session = agent.provider_session_id.is_some();
-                    agent.promote_pending_at(now_ms);
-                    agent.card_number = card.number;
-                    agent.number = number;
-                    agent.resume_session = had_session && !agent.trigger.is_automatic();
-                    if !agent.resume_session {
-                        agent.workspace = None;
-                        agent.cwd.clear();
-                        agent.provider_session_id = None;
-                    }
-                    agent.terminal = None;
-                    agent.core_id = None;
-                    agent.observed = None;
-                    agent.output_path = None;
-                    agent.response_path = None;
-                    agent.close_state.clear();
-                    agent.connection_state.clear();
-                }
-                let project: Project = db.get(&agent.project_id)?;
-                agent.directory = Some(if agent.resume_session {
-                    agent
-                        .directory
-                        .clone()
-                        .or_else(|| agent.workspace.as_ref().map(|w| w.directory.clone()))
-                        .or_else(|| card.workspace.as_ref().map(|w| w.directory.clone()))
-                        .unwrap_or_else(|| project.directory.clone())
-                } else {
-                    project.directory.clone()
-                });
-                if agent.started_at.is_none() {
-                    agent.started_at = Some(now_ms);
-                }
-                agent.state = "starting".into();
-                db.save(&entry)?;
-                Ok(Some((entry, false, stale_terminal)))
-            })?;
-            if let Some((entry, continue_in_place, stale_terminal)) = admitted {
-                let res = if continue_in_place {
-                    self.continue_assignment(&entry, &snapshot)
-                } else {
-                    if let Some((addr, expected_core)) = stale_terminal
-                        && expected_core.as_deref().is_none_or(|cid| {
-                            client
-                                .status()
-                                .ok()
-                                .and_then(|s| s["core"]["id"].as_str().map(str::to_owned))
-                                .as_deref()
-                                == Some(cid)
-                        })
-                    {
-                        let _ = client.call("terminal.kill", json!({ "terminal": addr }));
-                    }
-                    self.launch(&entry, &snapshot)
-                };
-                if let Err(e) = res
-                    && !continue_in_place
-                {
-                    let receipt_uncertain =
-                        e.downcast_ref::<crate::LaunchReceiptUncertain>().is_some();
-                    self.launch_failed(&entry, &format!("{e:#}"), receipt_uncertain)?;
-                }
-            }
-        }
+        let _ = self.pump_workflow_agent_steps();
         Ok(())
     }
     pub(super) fn connection_lost(
@@ -2619,6 +2505,7 @@ impl AppServer {
         }
         Ok(())
     }
+    #[allow(dead_code)]
     pub(super) fn launch(&self, entry: &TerminalEntry, snapshot: &Snapshot) -> Result<()> {
         let _gate = self.terminal_gate.lock().unwrap();
         let att = entry
@@ -3006,6 +2893,7 @@ impl AppServer {
         }
         Ok(())
     }
+    #[allow(dead_code)]
     pub(super) fn launch_failed(
         &self,
         entry: &TerminalEntry,
@@ -3156,6 +3044,7 @@ impl AppServer {
     }
 
     /// Drives cardless `WorkflowRun`s (`card_id: None`) paused at `waiting_agent` steps.
+    #[allow(dead_code)]
     pub(crate) fn pump_cardless_agents(&self) -> Result<()> {
         if !self.observer_running.load(Ordering::SeqCst) {
             return Ok(());

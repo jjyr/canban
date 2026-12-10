@@ -71,7 +71,13 @@ pub fn resume(ui: Ui, id: &str) {
         json!({"card_id":row.card.id,"profile_id":att.profile.id,"expected_terminal_id":&row.id});
     super::attach_launch_size(&mut params, ui, true);
     dispatch_then(ui, "agent.open", params, move |value| {
-        if ui.location() == origin && value["terminal_id"].as_str().is_some() {
+        if ui.location() != origin {
+            return;
+        }
+        if crate::sessions::handle_routed_to_bot(ui, &value) {
+            return;
+        }
+        if value["terminal_id"].as_str().is_some() {
             ui.open_card_with_terminal(card_for_open, Some(row.id.clone()));
         }
     });

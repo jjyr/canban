@@ -764,14 +764,14 @@ pub fn open_card_agent(ui: Ui, card_id: &str, profile_id: Option<&str>) {
     };
     let source_page = ui.page.get_untracked();
     let in_card_workspace = source_page != "terminals";
-    if in_card_workspace {
-        if source_page != "card" || ui.card.get_untracked() != card.id {
-            ui.open_card(card.id.clone());
-        }
-        ui.card_terminal_open.set(true);
-        ui.card_terminal_focused.set(true);
-    }
     if !crate::backend::is_connected() {
+        if in_card_workspace {
+            if source_page != "card" || ui.card.get_untracked() != card.id {
+                ui.open_card(card.id.clone());
+            }
+            ui.card_terminal_open.set(true);
+            ui.card_terminal_focused.set(true);
+        }
         let id = gallery_create_entry(
             ui,
             json!({"project_id":card.project_id,"card_id":card.id,"agent":true}),
@@ -789,6 +789,9 @@ pub fn open_card_agent(ui: Ui, card_id: &str, profile_id: Option<&str>) {
     attach_launch_size(&mut params, ui, in_card_workspace);
     let target_card = card.id;
     dispatch_then(ui, "agent.open", params, move |v| {
+        if crate::sessions::handle_routed_to_bot(ui, &v) {
+            return;
+        }
         let Some(id) = v["terminal_id"].as_str().map(str::to_owned) else {
             return;
         };

@@ -1,6 +1,22 @@
 //! Shared default Agent profile lookup and Card session helpers.
 use crate::presenter::*;
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// If `agent.open` routed to a Bot Chat thread, navigate to that thread and return `true`.
+pub(crate) fn handle_routed_to_bot(ui: Ui, reply: &Value) -> bool {
+    if reply["routed_to_bot"] == true
+        && let Some(thread_id) = reply["thread_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        ui.card_terminal_open.set(false);
+        ui.card_terminal_focused.set(false);
+        crate::chats::state::open_thread(ui, thread_id.to_owned());
+        return true;
+    }
+    false
+}
 
 /// Explicit Start/Resume intent for a specific Card/profile conversation.
 pub fn open(ui: Ui, card: String, profile: String) {
@@ -27,7 +43,13 @@ pub fn open(ui: Ui, card: String, profile: String) {
     let mut params = json!({"card_id":card,"profile_id":profile});
     crate::terminals::attach_launch_size(&mut params, ui, true);
     dispatch_then(ui, "agent.open", params, move |v| {
-        if ui.location() == origin && v["terminal_id"].as_str().is_some() {
+        if ui.location() != origin {
+            return;
+        }
+        if handle_routed_to_bot(ui, &v) {
+            return;
+        }
+        if v["terminal_id"].as_str().is_some() {
             ui.open_card_with_terminal(card_for_open, Some(conversation));
         }
     });

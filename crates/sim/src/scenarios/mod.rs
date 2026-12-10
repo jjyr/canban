@@ -29,6 +29,7 @@ mod ui_hover_stability;
 pub mod ui_perf_async;
 pub mod web_flaky_reconnect_and_stream;
 pub mod web_gateway_lifecycle;
+pub mod workflow_bot_acp_execution;
 pub mod workflow_faults;
 pub mod workspaces_delivery;
 
@@ -76,6 +77,7 @@ pub enum Scenario {
     MultiHostWebPayload,
     WebFlakyReconnectAndStream,
     WebGatewayLifecycle,
+    WorkflowBotAcpExecution,
     Chaos,
 }
 
@@ -87,7 +89,6 @@ impl Scenario {
         Scenario::ClientPages,
         Scenario::EnvSync,
         Scenario::HerdrLifecycle,
-        Scenario::Reclaim,
         Scenario::Notifications,
         Scenario::SchedulesAndBudget,
         Scenario::WorkflowFaults,
@@ -109,6 +110,7 @@ impl Scenario {
         Scenario::MultiHostWebPayload,
         Scenario::WebFlakyReconnectAndStream,
         Scenario::WebGatewayLifecycle,
+        Scenario::WorkflowBotAcpExecution,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -141,6 +143,7 @@ impl Scenario {
             Scenario::MultiHostWebPayload => "multi_host_web_payload",
             Scenario::WebFlakyReconnectAndStream => "web_flaky_reconnect_and_stream",
             Scenario::WebGatewayLifecycle => "web_gateway_lifecycle",
+            Scenario::WorkflowBotAcpExecution => "workflow_bot_acp_execution",
             Scenario::Chaos => "chaos",
         }
     }
@@ -191,9 +194,12 @@ impl Scenario {
             "web_gateway_lifecycle" | "web_gateway" | "web_push" => {
                 Ok(Scenario::WebGatewayLifecycle)
             }
+            "workflow_bot_acp_execution" | "workflow_bot_acp" | "bot_acp" => {
+                Ok(Scenario::WorkflowBotAcpExecution)
+            }
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => bail!(
-                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, multi_host_web_payload, web_flaky_reconnect_and_stream, web_gateway_lifecycle, chaos"
+                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, multi_host_web_payload, web_flaky_reconnect_and_stream, web_gateway_lifecycle, workflow_bot_acp_execution, chaos"
             ),
         }
     }
@@ -229,6 +235,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::MultiHostWebPayload => multi_host_web_payload::run(seed),
         Scenario::WebFlakyReconnectAndStream => web_flaky_reconnect_and_stream::run(seed),
         Scenario::WebGatewayLifecycle => web_gateway_lifecycle::run(seed),
+        Scenario::WorkflowBotAcpExecution => workflow_bot_acp_execution::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

@@ -731,6 +731,7 @@ fn drive_at<Q: QueueHandler>(
     queue: &mut Q,
     now_ms: u64,
 ) -> Result<()> {
+    let _ = (config, queue);
     while run.state == "running" {
         if let Some(removed) = run.inputs["stop_after_step"].as_str()
             && run.step.as_deref() != Some(removed)
@@ -772,18 +773,10 @@ fn drive_at<Q: QueueHandler>(
                 next: continuation,
                 ..
             } => {
-                let project: Project = db.get(&card.project_id)?;
-                let profile = canban_scheduler::select_for_agent_step(
-                    config,
-                    Some(&project),
-                    card.assignee.as_deref(),
-                    default_agent.as_deref(),
-                    override_agent.as_deref(),
-                )
-                .map(|p| p.id)
-                .ok()
-                .or(override_agent)
-                .or(default_agent);
+                let bot_ref = override_agent
+                    .clone()
+                    .or_else(|| card.assignee.clone())
+                    .or_else(|| default_agent.clone());
                 let rework_label = match run.inputs["rework_origin"].as_str() {
                     Some("merge_conflict") => "Merge conflict to resolve before delivery",
                     Some("script_failure") => "Workflow script failure to fix",
@@ -807,72 +800,32 @@ fn drive_at<Q: QueueHandler>(
                     )
                 };
                 let trigger_note = trigger_event_note(&run.inputs);
-                let stage = Stage {
-                    id: card.stage.clone(),
-                    name: card.stage.clone(),
-                    execute: true,
-                    profile,
-                    instruction: format!("{instruction}{rework_note}{trigger_note}{prior_steps}"),
-                    on_completed: None,
-                    require_human_review: false,
-                };
-                let trigger = if run.inputs["legacy"] == true {
-                    ExecutionTrigger::StageEntry
-                } else {
-                    ExecutionTrigger::Workflow
-                };
-                if let Some(mut entry) = queue.enqueue(
-                    db, config, card, &project, &stage, trigger, None, None, now_ms,
-                )? {
-                    let step_ref = format!("{key}:{}", run.visit);
-                    if let Some(agent) = &mut entry.agent {
-                        let (require_human_review, on_completed) = if run.inputs["legacy"] == true {
-                            let following = run.definition.steps[&key]
-                                .next()
-                                .and_then(|n| run.definition.steps.get(n));
-                            let req_rev = matches!(following, Some(WorkflowStep::Approval { .. }));
-                            let movement = match following {
-                                Some(WorkflowStep::Approval { next, .. }) => {
-                                    next.as_ref().and_then(|n| run.definition.steps.get(n))
-                                }
-                                other => other,
-                            };
-                            let on_done = match movement {
-                                Some(WorkflowStep::Move { column, .. }) => Some(column.clone()),
-                                _ => None,
-                            };
-                            (req_rev, on_done)
-                        } else {
-                            (false, None)
-                        };
-                        if let Some(p) = &mut agent.pending {
-                            p.workflow_run_id = Some(run.id.clone());
-                            p.workflow_step = Some(step_ref.clone());
-                            if run.inputs["legacy"] == true {
-                                p.require_human_review = require_human_review;
-                                p.on_completed = on_completed;
-                            }
-                        } else {
-                            agent.workflow_run_id = Some(run.id.clone());
-                            agent.workflow_step = Some(step_ref.clone());
-                            if run.inputs["legacy"] == true {
-                                agent.require_human_review = require_human_review;
-                                agent.on_completed = on_completed;
-                            }
-                        }
-                    }
-                    db.save(&entry)?;
-                    db.conn.execute("UPDATE events SET data=json_set(data,'$.data.workflow_run_id',?2,'$.data.workflow_step',?3,'$.data.origin','workflow') WHERE json_extract(data,'$.data.terminal_id')=?1 AND json_extract(data,'$.kind')='execution.queued'",[entry.id.as_str(),run.id.as_str(),step_ref.as_str()])?;
-                    run.terminal_id = Some(entry.id);
-                    run.state = "waiting_agent".into();
-                    run.inputs["title"] = json!(card.title);
-                    run.inputs["body"] = json!(card.body);
-                    run.input_digest = digest(db, card);
-                    run.inputs["pending_next"] = json!(continuation);
-                } else {
-                    run.state = "blocked".into();
-                    run.error = card.attention.clone();
+                let full_instruction =
+                    format!("{instruction}{rework_note}{trigger_note}{prior_steps}");
+                if let Some(obj) = run.inputs.as_object_mut() {
+                    obj.remove("bot_dispatch");
                 }
+                run.terminal_id = None;
+                run.state = "waiting_agent".into();
+                run.inputs["title"] = json!(card.title);
+                run.inputs["body"] = json!(card.body);
+                run.input_digest = digest(db, card);
+                run.inputs["pending_next"] = json!(continuation);
+                run.inputs["pending_agent"] = json!({
+                    "step": key,
+                    "visit": run.visit,
+                    "bot_ref": bot_ref,
+                    "default_agent": default_agent,
+                    "override_agent": override_agent,
+                    "instruction": full_instruction,
+                });
+                record_at(
+                    db,
+                    run,
+                    "workflow.agent_queued",
+                    &format!("Queued bot agent step {key}"),
+                    now_ms,
+                )?;
             }
             WorkflowStep::Script { next: to, .. } => {
                 run.error = None;
@@ -1201,6 +1154,10 @@ pub fn reported_at(
         run.error = None;
         run.state = "running".into();
         return drive_at(db, config, card, &mut run, &mut queue, now_ms);
+    }
+    if let Some(obj) = run.inputs.as_object_mut() {
+        obj.remove("pending_agent");
+        obj.remove("bot_dispatch");
     }
     run.outputs.insert(key.clone(),json!({"report_id":report.id,"path":report.path,"message":report.message,"terminal_id":term_id,"run_number":run_num}));
     run.history.push(

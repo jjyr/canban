@@ -138,7 +138,6 @@ struct InspectorAgentRow {
     turn: Option<u64>,
     shell_command: Option<String>,
     queued_next: Option<String>,
-    reclaim_notice: Option<String>,
     host_label: Option<String>,
 }
 
@@ -636,15 +635,6 @@ fn build_inspector_model(ui: Ui, card_id: &str, card_number: u64) -> InspectorMo
                 first_meaningful_line(&p.instruction)
                     .unwrap_or_else(|| "Follow-up task queued".into())
             });
-            let reclaim_notice = live_entry.and_then(|e| {
-                if e.is_auto_reclaiming() {
-                    Some("Auto-reclaiming…".into())
-                } else if e.is_reclaiming_soon() {
-                    Some("Reclaiming soon".into())
-                } else {
-                    None
-                }
-            });
             let host_label = multi_host.then(|| {
                 let hid = snapshot.card_host(card_id);
                 crate::hosts::host_name(ui, hid)
@@ -671,7 +661,6 @@ fn build_inspector_model(ui: Ui, card_id: &str, card_number: u64) -> InspectorMo
                 turn: None,
                 shell_command: None,
                 queued_next,
-                reclaim_notice,
                 host_label,
             });
         }
@@ -733,13 +722,6 @@ fn build_inspector_model(ui: Ui, card_id: &str, card_number: u64) -> InspectorMo
                     }
                 }
             });
-        let reclaim_notice = if entry.is_auto_reclaiming() {
-            Some("Auto-reclaiming…".into())
-        } else if entry.is_reclaiming_soon() {
-            Some("Reclaiming soon".into())
-        } else {
-            None
-        };
         let host_label = multi_host.then(|| crate::hosts::host_name(ui, &entry.host_id));
 
         rows.push(InspectorAgentRow {
@@ -760,7 +742,6 @@ fn build_inspector_model(ui: Ui, card_id: &str, card_number: u64) -> InspectorMo
             turn,
             shell_command,
             queued_next: None,
-            reclaim_notice,
             host_label,
         });
     }
@@ -1037,7 +1018,7 @@ fn inspector_agent_row(ui: Ui, row: InspectorAgentRow) -> View {
         );
     }
 
-    // Row 3: Structured context lines (instruction / workflow step / turn / shell command / reclaim / host)
+    // Row 3: Structured context lines (instruction / workflow step / turn / shell command / host)
     if let Some(excerpt) = &row.instruction_excerpt {
         card = card.child(
             text(excerpt.clone())
@@ -1056,9 +1037,6 @@ fn inspector_agent_row(ui: Ui, row: InspectorAgentRow) -> View {
     }
     if let Some(cmd) = &row.shell_command {
         meta_parts.push(cmd.clone());
-    }
-    if let Some(reclaim) = &row.reclaim_notice {
-        meta_parts.push(reclaim.clone());
     }
     if let Some(host) = &row.host_label {
         meta_parts.push(format!("Host: {host}"));
