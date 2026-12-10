@@ -1062,6 +1062,27 @@ impl AppServer {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return;
         };
+        #[derive(serde::Deserialize)]
+        struct DiskCommandsCache {
+            runtimes: BTreeMap<String, Vec<BotCommandInfo>>,
+            #[serde(default)]
+            probed_at_ms: BTreeMap<String, u64>,
+        }
+        if let Ok(disk) = serde_json::from_str::<DiskCommandsCache>(&raw) {
+            let mut cache = self.acp_runtime.runtime_commands.lock().unwrap();
+            for (k, v) in disk.runtimes {
+                if !v.is_empty() {
+                    cache.entry(k).or_insert(v);
+                }
+            }
+            drop(cache);
+            let mut probed = self.acp_runtime.runtime_last_probed_ms.lock().unwrap();
+            for (k, ts) in disk.probed_at_ms {
+                probed.entry(k).or_insert(ts);
+            }
+            return;
+        }
+        // Backward-compatible load for legacy plain map format.
         let Ok(map) = serde_json::from_str::<BTreeMap<String, Vec<BotCommandInfo>>>(&raw) else {
             return;
         };
@@ -1081,12 +1102,22 @@ impl AppServer {
         {
             return;
         }
-        let snapshot = self.acp_runtime.runtime_commands.lock().unwrap().clone();
-        if snapshot.is_empty() {
+        let runtimes = self.acp_runtime.runtime_commands.lock().unwrap().clone();
+        if runtimes.is_empty() {
             return;
         }
+        let probed_at_ms = self
+            .acp_runtime
+            .runtime_last_probed_ms
+            .lock()
+            .unwrap()
+            .clone();
+        let payload = json!({
+            "runtimes": runtimes,
+            "probed_at_ms": probed_at_ms,
+        });
         let path = self.runtime_commands_cache_path();
-        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, bytes).is_ok() {
                 let _ = std::fs::rename(&tmp, &path);
@@ -1095,7 +1126,7 @@ impl AppServer {
     }
 
     pub(crate) fn maybe_spawn_background_commands_probe(&self, raw_agent: &str) {
-        const COMMANDS_REFRESH_TTL_MS: u64 = 10 * 60 * 1000;
+        const COMMANDS_REFRESH_TTL_MS: u64 = 24 * 60 * 60 * 1000;
         let Some(profile_kind) = canban_profiles::AcpBackendKind::parse(raw_agent) else {
             return;
         };

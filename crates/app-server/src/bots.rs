@@ -448,6 +448,7 @@ impl AppServer {
         let now_ms = self.now_ms();
         let mut invalidate_sessions = false;
         let mut became_disabled = false;
+        let mut runtime_switch_notice: Option<(String, ChatMessage)> = None;
         let result = self.mutate("bot.update", &p, |db| {
             let mut bot = db
                 .get_bot(&bot_id)?
@@ -559,18 +560,44 @@ impl AppServer {
                 || bot.permission_policy != orig_permission_policy
                 || bot.enabled != orig_enabled;
 
-            // Keep the bot's primary thread title aligned with its name.
+            // Keep the bot's primary thread title aligned with its name, and record a visible
+            // system divider when switching ACP runtime on a thread with existing history.
             let primary_thread = match db.get_chat_thread_by_owner(&ThreadOwner::Bot {
                 bot_id: bot.id.clone(),
             })? {
                 Some(th) => Some(th),
                 None => db.get_chat_thread(&bot_thread_id(&bot.id))?,
             };
-            if let Some(mut thread) = primary_thread
-                && thread.title != bot.name
-            {
-                thread.title = bot.name.clone();
-                db.save_chat_thread(&thread)?;
+            if let Some(mut thread) = primary_thread {
+                if thread.title != bot.name {
+                    thread.title = bot.name.clone();
+                    db.save_chat_thread(&thread)?;
+                }
+                if bot.acp_agent != orig_acp_agent && thread.last_sequence > 0 {
+                    let rt_label = match bot.acp_agent.as_str() {
+                        "agy" => "Antigravity (agy)",
+                        "codex" => "Codex (codex)",
+                        "pi" => "Pi (pi)",
+                        other => other,
+                    };
+                    let msg = ChatMessage {
+                        id: format!("msg-{}", self.next_id()),
+                        thread_id: thread.id.clone(),
+                        sequence: 0,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::System,
+                        sender_id: "system".to_owned(),
+                        profile_id: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: format!("Switched to {rt_label} · New session"),
+                        }],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms,
+                        updated_at: now_ms,
+                    };
+                    let (saved, _) = db.append_chat_message(&msg)?;
+                    runtime_switch_notice = Some((thread.id, saved));
+                }
             }
             Ok(json!({ "bot": bot }))
         })?;
@@ -578,6 +605,9 @@ impl AppServer {
             self.cancel_bot_turns(&bot_id);
         } else if invalidate_sessions {
             self.invalidate_bot_sessions(&bot_id);
+        }
+        if let Some((tid, sys_msg)) = runtime_switch_notice {
+            self.emit_chat_delta(&tid, &sys_msg);
         }
         self.emit("chat", None);
         self.emit("schedules", None);

@@ -1880,6 +1880,23 @@ fn render_message(
         row.pt_3()
     };
 
+    if msg.sender_kind == ChatSenderKind::System
+        && msg.parts.len() == 1
+        && let ChatContentPart::Text { text: notice } = &msg.parts[0]
+    {
+        return row.child(
+            view()
+                .w_full()
+                .py_1()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(view().flex_1().h(px(1.)).bg(BORDER))
+                .child(muted(notice.clone()).text_size(px(11.5)).flex_shrink_0())
+                .child(view().flex_1().h(px(1.)).bg(BORDER)),
+        );
+    }
+
     if is_user {
         let bubble = view()
             .max_w(Percentage(0.78))
