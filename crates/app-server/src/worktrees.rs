@@ -152,15 +152,7 @@ impl AppServer {
                 Some(&card_id),
                 now_ms,
             )?;
-            card.created_by = if self.github_transport.is_some() {
-                self.github.status().login
-            } else {
-                self.github
-                    .status()
-                    .login
-                    .or_else(|| self.github_cli.login())
-            }
-            .unwrap_or_else(|| "Local".into());
+            card.created_by = self.active_github_login().unwrap_or_else(|| "Local".into());
             card.branch = Some(wt.branch.clone());
             card.base_commit = wt.base_commit.clone();
             card.worktree = Some(wt.path.clone());

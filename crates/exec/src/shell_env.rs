@@ -92,7 +92,10 @@ impl LocalEnvPolicy {
     /// `"collaborator"`, `"external_pr"`, etc.). Only `"local"` and `"collaborator"`
     /// are treated as trusted.
     pub fn for_source_trust(inherit_host_setting: bool, source_trust: Option<&str>) -> Self {
-        let trusted = matches!(source_trust, Some("local" | "collaborator"));
+        let trusted = matches!(
+            source_trust,
+            Some("local" | "collaborator" | "trusted_owner")
+        );
         Self::resolve(inherit_host_setting, trusted)
     }
 }

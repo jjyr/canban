@@ -75,13 +75,17 @@ pub fn run(seed: u64) -> Result<u64> {
             "Primary Host snapshot must never re-embed remote host projects"
         );
 
-        // Use remote-a's auto-provisioned Project Bot (remote-a's Main bot is demoted/disabled).
-        let proj_a_bots = world.server_call(
+        // Create an explicit project-scoped Bot on remote-a (remote-a's Main bot is demoted/disabled).
+        let proj_a_bot = world.server_call(
             "remote-a",
-            "bot.list",
-            json!({ "scope": "project", "scope_id": pid_a_raw }),
+            "bot.create",
+            json!({
+                "name": "Remote A Bot",
+                "scope": "project",
+                "scope_id": pid_a_raw,
+            }),
         )?;
-        let proj_a_bot_id = proj_a_bots["bots"][0]["id"]
+        let proj_a_bot_id = proj_a_bot["bot"]["id"]
             .as_str()
             .context("remote-a project bot missing")?
             .to_owned();

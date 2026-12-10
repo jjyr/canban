@@ -49,6 +49,10 @@ pub(crate) struct RepoWatermark {
     pub baseline_at: String,
     pub issues_since: String,
     pub comments_since: String,
+    #[serde(default)]
+    pub pulls_since: String,
+    #[serde(default)]
+    pub pulls_baseline_at: String,
 }
 
 pub(crate) fn format_iso8601_utc(ms: u64) -> String {
@@ -419,7 +423,7 @@ fn observe_with_cards(
     let mut is_baseline = old.is_none() && !collection_known;
     if old.is_none() {
         if section == "overview" {
-            let opened = kind == "issue"
+            let opened = matches!(kind, "issue" | "pr")
                 && baseline_at
                     .zip(value["created_at"].as_str())
                     .is_some_and(|(baseline, created)| created >= baseline);
@@ -599,7 +603,7 @@ impl AppServer {
                 _ => return Ok(()),
             }
         };
-        let current_login = self.github.status().login;
+        let current_login = self.active_github_login();
         let now_ms = self.now_ms();
         self.store.lock().unwrap().write(|db| {
             if section == "overview" {

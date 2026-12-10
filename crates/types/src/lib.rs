@@ -2329,7 +2329,7 @@ impl Card {
         }
         match &self.content {
             CardContent::Local => "local",
-            CardContent::GitHubIssue { .. } => "collaborator",
+            CardContent::GitHubIssue { .. } => "external",
             CardContent::GitHubPr { .. } => "external_pr",
         }
     }

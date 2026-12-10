@@ -451,6 +451,7 @@ impl AppServer {
                 Change {
                     issue,
                     comments: Vec::new(),
+                    source_trust: None,
                 },
                 true,
                 p["instructions"].as_str().unwrap_or(""),
@@ -469,15 +470,7 @@ impl AppServer {
         let client = self.github_client()?.refreshing();
         let generation = self.github.generation();
         let cards = self.store.lock().unwrap().db().list::<Card>()?;
-        let login = if self.github_transport.is_some() {
-            self.github.status().login
-        } else {
-            self.github
-                .status()
-                .login
-                .or_else(|| self.github_cli.login())
-        }
-        .unwrap_or_default();
+        let login = self.active_github_login().unwrap_or_default();
         let sync = integration::pull_requests::fetch(&client, project, &cards, &login)?;
         let changes = sync.changes;
         if !changes.is_empty() {

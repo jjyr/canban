@@ -52,7 +52,10 @@ pub(crate) struct HerdrLaunchOutcome {
 }
 
 pub(crate) fn is_trusted_source(source_trust: Option<&str>) -> bool {
-    matches!(source_trust, None | Some("local" | "collaborator"))
+    matches!(
+        source_trust,
+        Some("local" | "collaborator" | "trusted_owner")
+    )
 }
 
 pub(crate) fn mask_secrets(text: &str, secrets: &[Zeroizing<String>]) -> String {
@@ -472,7 +475,7 @@ impl AppServer {
             .as_deref()
             .and_then(|id| snapshot.workflow_runs.iter().find(|r| r.id == id))
             .map(|run| run.custom_env_for_step(pending.workflow_step.as_deref()));
-        let trust = card.map(Card::trust_level);
+        let trust = card.map(Card::trust_level).or(Some("local"));
         let resolved_config = self.config();
         resolve_effective_env(
             db,

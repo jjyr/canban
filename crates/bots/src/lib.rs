@@ -167,9 +167,9 @@ impl SourceTrust {
     }
 
     pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim() {
-            "untrusted_external" => Self::UntrustedExternal,
-            _ => Self::TrustedOwner,
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "trusted_owner" | "local" | "collaborator" => Self::TrustedOwner,
+            _ => Self::UntrustedExternal,
         }
     }
 

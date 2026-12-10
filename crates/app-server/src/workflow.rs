@@ -513,14 +513,20 @@ pub(super) fn materialize_workflow_run_bot_outputs(
         let expires_at = ask.get("expires_at").and_then(Value::as_u64);
         let on_timeout = ask.get("on_timeout").cloned().unwrap_or(Value::Null);
         let default_choice = ask.get("default_choice").cloned().unwrap_or(Value::Null);
-        let card_opt = run
-            .card_id
-            .as_deref()
-            .and_then(|cid| db.get::<Card>(cid).ok());
         let raw_trust = run.inputs["source_trust"]
             .as_str()
             .or_else(|| run.inputs["event"]["data"]["source_trust"].as_str());
-        let source_trust = resolve_effective_source_trust(raw_trust, card_opt.as_ref());
+        let source_trust = if let Some(cid) = run.card_id.as_deref() {
+            match db.get::<Card>(cid) {
+                Ok(card) => resolve_effective_source_trust(raw_trust, Some(&card)),
+                Err(_) => SourceTrust::UntrustedExternal,
+            }
+        } else {
+            crate::scripts::cardless_run_source_trust(run)
+                .or(raw_trust)
+                .map(SourceTrust::from_str_lossy)
+                .unwrap_or(SourceTrust::UntrustedExternal)
+        };
         let action_id = format!("bot_ask:{}:{}:{}", run.id, step, visit);
         let payload = json!({
             "workflow_run_id": run.id,

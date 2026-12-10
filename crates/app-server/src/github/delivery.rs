@@ -500,14 +500,7 @@ impl AppServer {
             seed_pr_activity_cache(&client, &next.repository, next.number, &payload);
             Some(payload)
         };
-        let current_login = if self.github_transport.is_some() {
-            self.github.status().login
-        } else {
-            self.github
-                .status()
-                .login
-                .or_else(|| self.github_cli.login())
-        };
+        let current_login = self.active_github_login();
         let pr_draft = remote["draft"].as_bool().unwrap_or(false);
         let mut ci_event_emitted = false;
         let mut activity_emitted = false;
@@ -847,14 +840,7 @@ impl AppServer {
             seed_pr_activity_cache(&client, &source.repository, source.number, &payload);
             Some(payload)
         };
-        let current_login = if self.github_transport.is_some() {
-            self.github.status().login
-        } else {
-            self.github
-                .status()
-                .login
-                .or_else(|| self.github_cli.login())
-        };
+        let current_login = self.active_github_login();
         let mut ci_event_emitted = false;
         let mut activity_emitted = false;
         if !skip_checks || !skip_activity {

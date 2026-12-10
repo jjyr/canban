@@ -303,7 +303,7 @@ impl AppServer {
             return entry.default_models.clone();
         }
         let resolved_probe_env = self
-            .resolve_runtime_env(profile, None, &BTreeMap::new(), None, None)
+            .resolve_runtime_env(profile, None, &BTreeMap::new(), None, Some("local"))
             .ok();
         let empty_map = BTreeMap::new();
         let empty_set = BTreeSet::new();

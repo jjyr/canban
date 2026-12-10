@@ -114,15 +114,31 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("project id missing")?
             .to_owned();
 
-        // Locate the auto-provisioned Project Bot and update its memory.
-        let bots_val = world.server_call(
+        // Confirm project.create does not auto-provision a Project Bot under the Two-Layer model,
+        // then create an explicit project-scoped Bot to exercise scoped memory, promotion, and bundle sync.
+        let initial_bots_val = world.server_call(
             "local-server",
             "bot.list",
             json!({ "scope": "project", "scope_id": pid }),
         )?;
-        let proj_bot_id = bots_val["bots"][0]["id"]
+        ensure!(
+            initial_bots_val["bots"]
+                .as_array()
+                .is_some_and(|arr| arr.is_empty()),
+            "project.create must not auto-provision a project bot, got: {initial_bots_val}"
+        );
+        let created_proj_bot = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Delivery Project Bot",
+                "scope": "project",
+                "scope_id": pid,
+            }),
+        )?;
+        let proj_bot_id = created_proj_bot["bot"]["id"]
             .as_str()
-            .context("auto-provisioned project bot missing")?
+            .context("created project bot missing")?
             .to_owned();
         let proj_thread_id = bot_thread_id(&proj_bot_id);
         let mem_note = format!("Delivery Bot Memory seed={seed}");

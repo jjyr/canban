@@ -1446,17 +1446,7 @@ impl AppServer {
                 }
             }
 
-            if records.bots.is_empty() {
-                let imported_project: Project = db.get(&pid)?;
-                let default_acp = self.default_acp_agent();
-                crate::bots::provision_project_bot_in_tx(
-                    db,
-                    &imported_project,
-                    &default_acp,
-                    now_ms,
-                    self.id_gen.as_ref(),
-                )?;
-            } else {
+            if !records.bots.is_empty() {
                 let mut used_slugs = db.list_bot_slugs()?;
                 for bot in &records.bots {
                     let mut imported = bot.clone();
