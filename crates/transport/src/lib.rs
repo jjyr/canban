@@ -19,9 +19,12 @@ pub use client::{
     rpc_read_timeout,
 };
 pub use framing::{
-    AsyncIo, MAX_FRAME_BYTES, PrefixedStream, TransportStream, read_bounded_line, write_json_line,
+    AsyncIo, FrameReadStats, FrameWriteStats, MAX_FRAME_BYTES, PrefixedStream, TransportStream,
+    ZSTD_COMPRESS_MIN_BYTES, ZSTD_FRAME_MAGIC, is_compression_excluded_method, read_bounded_line,
+    read_bounded_line_sync, read_bounded_line_with_stats, write_json_frame_async, write_json_line,
     write_json_line_async,
 };
+pub use mux::TransportWireStats;
 pub use noise::{
     DeterministicNoiseRng, HostKeyMismatchError, MAX_NOISE_CHUNK_PLAINTEXT, MAX_NOISE_MESSAGE_LEN,
     NOISE_ACK, NOISE_AEAD_TAG_LEN, NOISE_HANDSHAKE_TIMEOUT, NOISE_PATTERN, NOISE_PREFACE,

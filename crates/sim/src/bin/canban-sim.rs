@@ -1045,6 +1045,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "multi_host_web_payload.mobile_strip_verified",
     "multi_host_web_payload.if_none_match_verified",
     "multi_host_web_payload.gzip_compression_verified",
+    "multi_host_web_payload.transport_zstd_verified",
     "multi_host_web_payload.bounce_resync_verified",
 ];
 
@@ -1197,6 +1198,7 @@ const MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE: &[&str] = &[
     "multi_host_web_payload.mobile_strip_verified",
     "multi_host_web_payload.if_none_match_verified",
     "multi_host_web_payload.gzip_compression_verified",
+    "multi_host_web_payload.transport_zstd_verified",
     "multi_host_web_payload.bounce_resync_verified",
 ];
 

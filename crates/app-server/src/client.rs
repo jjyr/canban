@@ -644,11 +644,11 @@ fn subscribe_session(
     canban_transport::write_json_line(&mut write_io, &req)?;
 
     let mut reader = BufReader::new(read_io);
-    let mut line = String::new();
-    let n = (&mut reader).take(48 * 1024 * 1024).read_line(&mut line)?;
-    if n == 0 || !line.ends_with('\n') {
+    let Some(line) =
+        canban_transport::read_bounded_line_sync(&mut reader, canban_transport::MAX_FRAME_BYTES)?
+    else {
         return Ok(false);
-    }
+    };
     let reply: Value = serde_json::from_str(&line)?;
     if let Some(err) = reply.get("error") {
         let msg = err["message"].as_str().unwrap_or("app.subscribe failed");
@@ -671,11 +671,13 @@ fn subscribe_session(
     on_ready();
 
     loop {
-        line.clear();
-        let n = (&mut reader).take(48 * 1024 * 1024).read_line(&mut line)?;
-        if n == 0 || !line.ends_with('\n') {
+        let Some(line) = canban_transport::read_bounded_line_sync(
+            &mut reader,
+            canban_transport::MAX_FRAME_BYTES,
+        )?
+        else {
             return Ok(false);
-        }
+        };
         if weak.strong_count() == 0 || is_closed() {
             return Ok(true);
         }

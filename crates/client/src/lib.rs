@@ -23,7 +23,7 @@ pub use connector::{
 };
 pub use multi_host::{
     ChiefMigrationReport, ClientEvent, MultiHostClient, MultiHostClientOptions, RemoteClient,
-    RemoteClientConfig,
+    RemoteClientConfig, RemoteTransportWireSnapshot,
 };
 pub use pairing::{
     AddrProbeResult, PairingInvite, format_pairing_uri, is_tailscale_ip, parse_pairing_invite,

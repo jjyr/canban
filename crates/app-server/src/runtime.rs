@@ -1,6 +1,7 @@
 use super::*;
 use canban_transport::{
-    MAX_FRAME_BYTES, TransportStream, read_bounded_line, write_json_line_async,
+    MAX_FRAME_BYTES, TransportStream, is_compression_excluded_method, read_bounded_line,
+    write_json_frame_async, write_json_line_async,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -208,6 +209,7 @@ impl AppServer {
             has_pipelined_bytes: false,
             device_id: None,
             client_pubkey: None,
+            compress_zstd: false,
             stop_rx: self.stop_receiver(),
         };
         serve_stream(self, accepted).await
@@ -424,6 +426,7 @@ async fn serve_stream(
 ) -> Result<()> {
     let mut initial_request = accepted.initial_request;
     let mut has_initial_pipelined = accepted.has_pipelined_bytes;
+    let compress_zstd = accepted.compress_zstd;
     let mut stop_rx = accepted.stop_rx;
     let (read_half, mut writer) = tokio::io::split(accepted.stream);
     let mut reader = tokio::io::BufReader::new(read_half);
@@ -494,11 +497,20 @@ async fn serve_stream(
                 let _ = write_json_line_async(&mut writer, &err_reply).await;
                 return Ok(());
             }
-            return handle_subscribe(server, id, input["params"].clone(), reader, writer, stop_rx)
-                .await;
+            return handle_subscribe(
+                server,
+                id,
+                input["params"].clone(),
+                reader,
+                writer,
+                compress_zstd,
+                stop_rx,
+            )
+            .await;
         }
 
         first = false;
+        let compress_reply = compress_zstd && !is_compression_excluded_method(&method);
         let srv = server.clone();
         let params = input["params"].clone();
         let call_res = server
@@ -526,11 +538,11 @@ async fn serve_stream(
         };
         let write_res = tokio::time::timeout(
             Duration::from_secs(90),
-            write_json_line_async(&mut writer, &reply),
+            write_json_frame_async(&mut writer, &reply, compress_reply),
         )
         .await;
         if deferred_stop.0.is_some() {
-            if matches!(write_res, Ok(Ok(()))) {
+            if matches!(write_res, Ok(Ok(_))) {
                 let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
                 let _ = tokio::time::timeout(Duration::from_millis(250), async {
                     let mut drain = [0u8; 64];
@@ -543,10 +555,10 @@ async fn serve_stream(
                 .await;
             }
             deferred_stop.trigger_now();
-            write_res??;
+            let _ = write_res??;
             return Ok(());
         }
-        write_res??;
+        let _ = write_res??;
         if server.stopped() {
             return Ok(());
         }
@@ -559,18 +571,31 @@ async fn handle_subscribe(
     params: Value,
     reader: tokio::io::BufReader<tokio::io::ReadHalf<TransportStream>>,
     writer: tokio::io::WriteHalf<TransportStream>,
+    compress_zstd: bool,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let push_rx = server.subscribe_push();
-    handle_subscribe_with_rx(server, id, params, reader, writer, stop_rx, push_rx).await
+    handle_subscribe_with_rx(
+        server,
+        id,
+        params,
+        reader,
+        writer,
+        compress_zstd,
+        stop_rx,
+        push_rx,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_subscribe_with_rx<R, W>(
     server: Arc<AppServer>,
     id: Value,
     params: Value,
     mut reader: tokio::io::BufReader<R>,
     mut writer: W,
+    compress_zstd: bool,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     mut push_rx: tokio::sync::broadcast::Receiver<state::PushEvent>,
 ) -> Result<()>
@@ -756,11 +781,11 @@ where
         if let Some(frame) = msg {
             match tokio::time::timeout(
                 Duration::from_secs(30),
-                write_json_line_async(&mut writer, &frame),
+                write_json_frame_async(&mut writer, &frame, compress_zstd),
             )
             .await
             {
-                Ok(Ok(())) => {}
+                Ok(Ok(_)) => {}
                 Ok(Err(_)) | Err(_) => return Ok(()),
             }
         }

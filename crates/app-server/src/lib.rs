@@ -3,8 +3,10 @@ use canban_storage::{Db, Store};
 use canban_types::*;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::io::BufRead;
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{

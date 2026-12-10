@@ -23,6 +23,7 @@ snow.workspace = true
 tokio.workspace = true
 yamux.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

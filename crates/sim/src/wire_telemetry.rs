@@ -4,6 +4,7 @@
 //! [`WirePayloadTracker`] and flushes it into a worker-thread-local accumulator on drop/exit
 //! (matching [`crate::trace::CoverageTracker`]) so `canban-sim` can print an aggregated ASCII
 //! report across parallel seeds.
+use canban_transport::TransportWireStats;
 use flate2::{Compression, write::GzEncoder};
 use serde_json::Value;
 use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, io::Write as _};
@@ -32,6 +33,7 @@ pub struct RpcPayloadSample {
     pub req_raw_bytes: usize,
     pub resp_raw_bytes: usize,
     pub resp_gzip_bytes: usize,
+    pub resp_zstd_bytes: usize,
 }
 
 /// Aggregated per-`(channel, method)` wire payload statistics.
@@ -41,8 +43,10 @@ pub struct MethodPayloadStats {
     pub total_req_raw_bytes: u64,
     pub total_resp_raw_bytes: u64,
     pub total_resp_gzip_bytes: u64,
+    pub total_resp_zstd_bytes: u64,
     pub max_resp_raw_bytes: usize,
     pub max_resp_gzip_bytes: usize,
+    pub max_resp_zstd_bytes: usize,
     resp_raw_samples: Vec<usize>,
 }
 
@@ -54,8 +58,10 @@ impl MethodPayloadStats {
         self.total_req_raw_bytes += sample.req_raw_bytes as u64;
         self.total_resp_raw_bytes += sample.resp_raw_bytes as u64;
         self.total_resp_gzip_bytes += sample.resp_gzip_bytes as u64;
+        self.total_resp_zstd_bytes += sample.resp_zstd_bytes as u64;
         self.max_resp_raw_bytes = self.max_resp_raw_bytes.max(sample.resp_raw_bytes);
         self.max_resp_gzip_bytes = self.max_resp_gzip_bytes.max(sample.resp_gzip_bytes);
+        self.max_resp_zstd_bytes = self.max_resp_zstd_bytes.max(sample.resp_zstd_bytes);
         if self.resp_raw_samples.len() < MAX_RETAINED_SAMPLES {
             self.resp_raw_samples.push(sample.resp_raw_bytes);
         }
@@ -66,8 +72,10 @@ impl MethodPayloadStats {
         self.total_req_raw_bytes += other.total_req_raw_bytes;
         self.total_resp_raw_bytes += other.total_resp_raw_bytes;
         self.total_resp_gzip_bytes += other.total_resp_gzip_bytes;
+        self.total_resp_zstd_bytes += other.total_resp_zstd_bytes;
         self.max_resp_raw_bytes = self.max_resp_raw_bytes.max(other.max_resp_raw_bytes);
         self.max_resp_gzip_bytes = self.max_resp_gzip_bytes.max(other.max_resp_gzip_bytes);
+        self.max_resp_zstd_bytes = self.max_resp_zstd_bytes.max(other.max_resp_zstd_bytes);
         let remaining = MAX_RETAINED_SAMPLES.saturating_sub(self.resp_raw_samples.len());
         if remaining > 0 {
             self.resp_raw_samples
@@ -83,6 +91,12 @@ impl MethodPayloadStats {
 
     pub fn avg_resp_gzip_bytes(&self) -> usize {
         self.total_resp_gzip_bytes
+            .checked_div(self.count)
+            .unwrap_or(0) as usize
+    }
+
+    pub fn avg_resp_zstd_bytes(&self) -> usize {
+        self.total_resp_zstd_bytes
             .checked_div(self.count)
             .unwrap_or(0) as usize
     }
@@ -103,6 +117,13 @@ pub fn gzip_len(bytes: &[u8]) -> usize {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     let _ = enc.write_all(bytes);
     enc.finish().map(|v| v.len()).unwrap_or(bytes.len())
+}
+
+/// Computes deterministic zstd byte length using level 1 compression (matching `crates/transport`).
+pub fn zstd_len(bytes: &[u8]) -> usize {
+    zstd::bulk::compress(bytes, 1)
+        .map(|v| v.len())
+        .unwrap_or(bytes.len())
 }
 
 /// Breaks down a `Snapshot` JSON object's serialized byte size by top-level field.
@@ -136,6 +157,11 @@ pub struct WirePayloadTracker {
     full_snapshot_fields: BTreeMap<String, usize>,
     /// Peak observed byte size per top-level `Snapshot` field in `view: "mobile"` responses.
     mobile_snapshot_fields: BTreeMap<String, usize>,
+    /// Aggregated real `crates/transport` `Noise_XX + yamux/1` zstd wire stats.
+    pub transport_raw_bytes: u64,
+    pub transport_wire_bytes: u64,
+    pub transport_compressed_frames: u64,
+    pub transport_total_frames: u64,
 }
 
 impl WirePayloadTracker {
@@ -144,7 +170,7 @@ impl WirePayloadTracker {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.methods.is_empty()
+        self.methods.is_empty() && self.transport_total_frames == 0
     }
 
     pub fn methods(&self) -> &BTreeMap<(WireChannel, String), MethodPayloadStats> {
@@ -157,6 +183,27 @@ impl WirePayloadTracker {
 
     pub fn mobile_snapshot_fields(&self) -> &BTreeMap<String, usize> {
         &self.mobile_snapshot_fields
+    }
+
+    pub fn transport_wire_stats(&self) -> TransportWireStats {
+        TransportWireStats {
+            raw_bytes: self.transport_raw_bytes,
+            wire_bytes: self.transport_wire_bytes,
+            compressed_frames: self.transport_compressed_frames,
+            total_frames: self.transport_total_frames,
+        }
+    }
+
+    /// Accumulates real `crates/transport` `Noise_XX + yamux/1` zstd wire stats.
+    pub fn record_transport_wire_stats(&mut self, stats: TransportWireStats) {
+        self.transport_raw_bytes = self.transport_raw_bytes.saturating_add(stats.raw_bytes);
+        self.transport_wire_bytes = self.transport_wire_bytes.saturating_add(stats.wire_bytes);
+        self.transport_compressed_frames = self
+            .transport_compressed_frames
+            .saturating_add(stats.compressed_frames);
+        self.transport_total_frames = self
+            .transport_total_frames
+            .saturating_add(stats.total_frames);
     }
 
     /// Records an RPC request/response JSON payload pair under `(channel, method)` and returns
@@ -174,6 +221,7 @@ impl WirePayloadTracker {
             req_raw_bytes: req_bytes.len(),
             resp_raw_bytes: resp_bytes.len(),
             resp_gzip_bytes: gzip_len(&resp_bytes),
+            resp_zstd_bytes: zstd_len(&resp_bytes),
         };
 
         let label = if method == "app.state" {
@@ -228,6 +276,7 @@ impl WirePayloadTracker {
             &mut self.mobile_snapshot_fields,
             &other.mobile_snapshot_fields,
         );
+        self.record_transport_wire_stats(other.transport_wire_stats());
     }
 
     /// Formats a compact, deterministic ASCII table report of wire payload measurements.
@@ -237,29 +286,38 @@ impl WirePayloadTracker {
         }
         let mut out = String::new();
         let _ = writeln!(out, "\nWire Payload Telemetry:");
-        let _ = writeln!(
-            out,
-            "  {:<11} {:<24} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}",
-            "CHANNEL", "METHOD", "CALLS", "AVG RAW", "P95 RAW", "MAX RAW", "AVG GZIP", "MAX GZIP"
-        );
-        let _ = writeln!(
-            out,
-            "  {:-<11} {:-<24} {:-<6} {:-<9} {:-<9} {:-<9} {:-<9} {:-<9}",
-            "", "", "", "", "", "", "", ""
-        );
-        for ((channel, method), stats) in &self.methods {
+        if !self.methods.is_empty() {
             let _ = writeln!(
                 out,
-                "  {:<11} {:<24} {:>6} {:>8}B {:>8}B {:>8}B {:>8}B {:>8}B",
-                channel.as_str(),
-                method,
-                stats.count,
-                stats.avg_resp_raw_bytes(),
-                stats.p95_resp_raw_bytes(),
-                stats.max_resp_raw_bytes,
-                stats.avg_resp_gzip_bytes(),
-                stats.max_resp_gzip_bytes,
+                "  {:<11} {:<24} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}",
+                "CHANNEL",
+                "METHOD",
+                "CALLS",
+                "AVG RAW",
+                "P95 RAW",
+                "MAX RAW",
+                "AVG GZIP",
+                "AVG ZSTD"
             );
+            let _ = writeln!(
+                out,
+                "  {:-<11} {:-<24} {:-<6} {:-<9} {:-<9} {:-<9} {:-<9} {:-<9}",
+                "", "", "", "", "", "", "", ""
+            );
+            for ((channel, method), stats) in &self.methods {
+                let _ = writeln!(
+                    out,
+                    "  {:<11} {:<24} {:>6} {:>8}B {:>8}B {:>8}B {:>8}B {:>8}B",
+                    channel.as_str(),
+                    method,
+                    stats.count,
+                    stats.avg_resp_raw_bytes(),
+                    stats.p95_resp_raw_bytes(),
+                    stats.max_resp_raw_bytes,
+                    stats.avg_resp_gzip_bytes(),
+                    stats.avg_resp_zstd_bytes(),
+                );
+            }
         }
 
         // app.state Full vs Mobile vs Unchanged comparison
@@ -268,14 +326,17 @@ impl WirePayloadTracker {
             let full_avg = self.full_state_stats.avg_resp_raw_bytes();
             let mobile_avg = self.mobile_state_stats.avg_resp_raw_bytes();
             let mobile_gz_avg = self.mobile_state_stats.avg_resp_gzip_bytes();
+            let mobile_zstd_avg = self.mobile_state_stats.avg_resp_zstd_bytes();
             if full_avg > 0 && mobile_avg > 0 {
                 let raw_reduction_pct =
                     100.0 * (full_avg as f64 - mobile_avg as f64) / (full_avg as f64);
                 let gz_vs_full_pct =
                     100.0 * (full_avg as f64 - mobile_gz_avg as f64) / (full_avg as f64);
+                let zstd_vs_full_pct =
+                    100.0 * (full_avg as f64 - mobile_zstd_avg as f64) / (full_avg as f64);
                 let _ = writeln!(
                     out,
-                    "    full avg: {}B (max {}B) -> mobile avg: {}B (max {}B, {:+.1}% raw) -> mobile gzip avg: {}B ({:+.1}% vs full raw)",
+                    "    full avg: {}B (max {}B) -> mobile avg: {}B (max {}B, {:+.1}% raw) -> mobile gzip avg: {}B ({:+.1}% vs full raw) -> mobile zstd avg: {}B ({:+.1}% vs full raw)",
                     full_avg,
                     self.full_state_stats.max_resp_raw_bytes,
                     mobile_avg,
@@ -283,6 +344,8 @@ impl WirePayloadTracker {
                     -raw_reduction_pct,
                     mobile_gz_avg,
                     -gz_vs_full_pct,
+                    mobile_zstd_avg,
+                    -zstd_vs_full_pct,
                 );
             }
             if self.unchanged_state_stats.count > 0 {
@@ -294,6 +357,25 @@ impl WirePayloadTracker {
                     self.unchanged_state_stats.max_resp_raw_bytes,
                 );
             }
+        }
+
+        // Real crates/transport Noise_XX + yamux/1 zstd wire totals
+        if self.transport_total_frames > 0 {
+            let savings_pct = if self.transport_raw_bytes > 0 {
+                100.0 * (self.transport_raw_bytes as f64 - self.transport_wire_bytes as f64)
+                    / (self.transport_raw_bytes as f64)
+            } else {
+                0.0
+            };
+            let _ = writeln!(
+                out,
+                "\n  Transport Noise_XX + yamux/1 zstd Wire Totals:\n    {}B -> {}B ({:+.1}%) across {}/{} compressed frames",
+                self.transport_raw_bytes,
+                self.transport_wire_bytes,
+                -savings_pct,
+                self.transport_compressed_frames,
+                self.transport_total_frames,
+            );
         }
 
         // Top 8 Snapshot fields by byte size

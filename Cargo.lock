@@ -840,6 +840,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "turmoil",
+ "zstd 0.13.4",
 ]
 
 [[package]]
@@ -925,6 +926,7 @@ dependencies = [
  "tokio",
  "yamux",
  "zeroize",
+ "zstd 0.13.4",
 ]
 
 [[package]]

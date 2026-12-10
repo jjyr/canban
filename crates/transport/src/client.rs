@@ -3,10 +3,11 @@
 //! synchronous `mux://` socketpair bridge.
 use crate::{
     framing::{
-        AsyncIo, MAX_FRAME_BYTES, PrefixedStream, TransportStream, read_bounded_line,
-        write_json_line, write_json_line_async,
+        AsyncIo, MAX_FRAME_BYTES, PrefixedStream, TransportStream, is_compression_excluded_method,
+        read_bounded_line, read_bounded_line_with_stats, write_json_frame_async, write_json_line,
+        write_json_line_async,
     },
-    mux::{MuxClient, connect_mux},
+    mux::{MuxClient, TransportWireStats, connect_mux_with_compression},
     noise::{NoiseKeypair, NoiseRngFactory, client_handshake_xx, decode_pubkey, system_noise_rng},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -444,6 +445,7 @@ where
     let mut reader = tokio::io::BufReader::new(read_half);
     let mut params = json!({
         "protocol": "yamux/1",
+        "compression": "zstd",
         "device_name": device_name,
     });
     match auth {
@@ -500,10 +502,14 @@ where
         result["ready"] == true,
         "Remote AppServer rejected transport.mux (yamux/1) upgrade"
     );
+    let zstd_enabled = result["compression"].as_str() == Some("zstd");
     let leftover = reader.buffer().to_vec();
     let encrypted = reader.into_inner().unsplit(writer);
     Ok(MuxConnectResult {
-        mux: Arc::new(connect_mux(PrefixedStream::new(leftover, encrypted))),
+        mux: Arc::new(connect_mux_with_compression(
+            PrefixedStream::new(leftover, encrypted),
+            zstd_enabled,
+        )),
         remote_pubkey,
     })
 }
@@ -518,9 +524,10 @@ async fn mux_rpc_call_async(mux: Arc<MuxClient>, method: String, params: Value) 
         "method": method,
         "params": params,
     });
-    tokio::time::timeout(
+    let compress = mux.zstd_enabled() && !is_compression_excluded_method(&method);
+    let write_stats = tokio::time::timeout(
         Duration::from_secs(30),
-        write_json_line_async(&mut writer, &req),
+        write_json_frame_async(&mut writer, &req, compress),
     )
     .await
     .map_err(|_| {
@@ -529,11 +536,16 @@ async fn mux_rpc_call_async(mux: Arc<MuxClient>, method: String, params: Value) 
             "Timed out sending multiplexed RPC request",
         )
     })??;
+    mux.record_frame(
+        write_stats.raw_bytes,
+        write_stats.wire_bytes,
+        write_stats.compressed,
+    );
 
     let read_timeout = rpc_read_timeout(&method);
-    let line_opt = tokio::time::timeout(
+    let frame_opt = tokio::time::timeout(
         read_timeout,
-        read_bounded_line(&mut reader, MAX_FRAME_BYTES),
+        read_bounded_line_with_stats(&mut reader, MAX_FRAME_BYTES),
     )
     .await
     .map_err(|_| {
@@ -542,13 +554,18 @@ async fn mux_rpc_call_async(mux: Arc<MuxClient>, method: String, params: Value) 
             format!("Timed out waiting for multiplexed RPC reply to {method}"),
         )
     })??;
-    let Some(line) = line_opt else {
+    let Some((line, read_stats)) = frame_opt else {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "Remote AppServer closed multiplexed RPC stream",
         )
         .into());
     };
+    mux.record_frame(
+        read_stats.raw_bytes,
+        read_stats.wire_bytes,
+        read_stats.compressed,
+    );
     decode_rpc_reply(&line)
 }
 
@@ -711,6 +728,14 @@ impl ClientTransport {
 
     pub fn is_mux(&self) -> bool {
         self.mux.is_some()
+    }
+
+    pub fn zstd_enabled(&self) -> bool {
+        self.mux.as_ref().is_some_and(|m| m.zstd_enabled())
+    }
+
+    pub fn transport_wire_stats(&self) -> Option<TransportWireStats> {
+        self.mux.as_ref().map(|m| m.wire_stats())
     }
 
     pub fn relay_endpoint(&self) -> String {

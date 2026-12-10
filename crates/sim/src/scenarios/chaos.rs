@@ -6694,6 +6694,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         oracle.check_at_most_once(world)?;
         oracle.check_quiescent_invariants(world)?;
 
+        let _ = world.sample_remote_transport_wire_stats();
         Ok(finalize_digest(world))
     })
 }

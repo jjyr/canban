@@ -36,3 +36,4 @@ serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 turmoil = "0.7"
+zstd.workspace = true

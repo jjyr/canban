@@ -23,7 +23,12 @@ use canban_types::AppEvent;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
 use tokio::sync::mpsc;
 
 pub const DEFAULT_PORT: u16 = 7421;
@@ -109,7 +114,9 @@ impl GatewayBackend {
                     loop {
                         match push_rx.recv().await {
                             Ok(ev) => {
-                                if tx.send(item_from_push_event(ev)).is_err() {
+                                if let Some(item) = item_from_push_event(ev)
+                                    && tx.send(item).is_err()
+                                {
                                     break;
                                 }
                             }
@@ -130,11 +137,12 @@ impl GatewayBackend {
                 });
             }
             Self::Remote(client) => {
-                let mut client_rx =
-                    client.subscribe_topics(&["snapshot", "update", "utilities", "usage", "herdr"]);
+                let mut client_rx = client.subscribe_topics(&["snapshot", "usage"]);
                 tokio::spawn(async move {
                     while let Some(ev) = client_rx.recv().await {
-                        if tx.send(item_from_client_event(ev)).is_err() {
+                        if let Some(item) = item_from_client_event(ev)
+                            && tx.send(item).is_err()
+                        {
                             break;
                         }
                     }
@@ -145,14 +153,19 @@ impl GatewayBackend {
     }
 }
 
-fn item_from_push_event(ev: PushEvent) -> GatewayStreamItem {
+fn is_desktop_only_topic(topic: &str) -> bool {
+    matches!(topic, "terminals" | "terminal" | "herdr")
+}
+
+fn item_from_push_event(ev: PushEvent) -> Option<GatewayStreamItem> {
     match ev {
+        PushEvent::StateChanged { topic, .. } if is_desktop_only_topic(topic) => None,
         PushEvent::StateChanged {
             seq,
             topic,
             card_id,
             github_revision,
-        } => GatewayStreamItem::Frame(WebEventFrame {
+        } => Some(GatewayStreamItem::Frame(WebEventFrame {
             kind: "event",
             topic: topic.to_owned(),
             id: Some(seq.to_string()),
@@ -160,36 +173,21 @@ fn item_from_push_event(ev: PushEvent) -> GatewayStreamItem {
                 "card_id": card_id,
                 "github_revision": github_revision,
             })),
-        }),
-        PushEvent::UpdateChanged { seq, state } => GatewayStreamItem::Frame(WebEventFrame {
-            kind: "event",
-            topic: "update.changed".to_owned(),
-            id: Some(seq.to_string()),
-            payload: Some(state),
-        }),
-        PushEvent::UtilitiesChanged { seq, state } => GatewayStreamItem::Frame(WebEventFrame {
-            kind: "event",
-            topic: "utilities.changed".to_owned(),
-            id: Some(seq.to_string()),
-            payload: Some(state),
-        }),
-        PushEvent::UsageChanged { seq, state } => GatewayStreamItem::Frame(WebEventFrame {
+        })),
+        PushEvent::UpdateChanged { .. }
+        | PushEvent::UtilitiesChanged { .. }
+        | PushEvent::HerdrInstall { .. } => None,
+        PushEvent::UsageChanged { seq, state } => Some(GatewayStreamItem::Frame(WebEventFrame {
             kind: "event",
             topic: "usage.changed".to_owned(),
             id: Some(seq.to_string()),
             payload: Some(state),
-        }),
-        PushEvent::HerdrInstall { seq, state } => GatewayStreamItem::Frame(WebEventFrame {
-            kind: "event",
-            topic: "herdr.install".to_owned(),
-            id: Some(seq.to_string()),
-            payload: Some(state),
-        }),
+        })),
         PushEvent::ChatDelta {
             seq,
             thread_id,
             message,
-        } => GatewayStreamItem::Frame(WebEventFrame {
+        } => Some(GatewayStreamItem::Frame(WebEventFrame {
             kind: "event",
             topic: "chat.delta".to_owned(),
             id: Some(seq.to_string()),
@@ -197,52 +195,40 @@ fn item_from_push_event(ev: PushEvent) -> GatewayStreamItem {
                 "thread_id": thread_id,
                 "message": message,
             })),
-        }),
+        })),
         PushEvent::WebSessionRevoked { session_id, .. } => {
-            GatewayStreamItem::SessionRevoked(session_id)
+            Some(GatewayStreamItem::SessionRevoked(session_id))
         }
     }
 }
 
-fn item_from_client_event(ev: ClientPushEvent) -> GatewayStreamItem {
+fn item_from_client_event(ev: ClientPushEvent) -> Option<GatewayStreamItem> {
     match ev {
+        ClientPushEvent::State(AppEvent::Changed { topic, .. }) if is_desktop_only_topic(topic) => {
+            None
+        }
         ClientPushEvent::State(AppEvent::Changed { topic, card_id }) => {
-            GatewayStreamItem::Frame(WebEventFrame {
+            Some(GatewayStreamItem::Frame(WebEventFrame {
                 kind: "event",
                 topic: topic.to_owned(),
                 id: None,
                 payload: Some(json!({ "card_id": card_id })),
-            })
+            }))
         }
-        ClientPushEvent::UpdateChanged(state) => GatewayStreamItem::Frame(WebEventFrame {
-            kind: "event",
-            topic: "update.changed".to_owned(),
-            id: None,
-            payload: Some(state),
-        }),
-        ClientPushEvent::UtilitiesChanged(state) => GatewayStreamItem::Frame(WebEventFrame {
-            kind: "event",
-            topic: "utilities.changed".to_owned(),
-            id: None,
-            payload: Some(state),
-        }),
-        ClientPushEvent::UsageChanged(state) => GatewayStreamItem::Frame(WebEventFrame {
+        ClientPushEvent::UpdateChanged(_)
+        | ClientPushEvent::UtilitiesChanged(_)
+        | ClientPushEvent::HerdrInstall(_) => None,
+        ClientPushEvent::UsageChanged(state) => Some(GatewayStreamItem::Frame(WebEventFrame {
             kind: "event",
             topic: "usage.changed".to_owned(),
             id: None,
             payload: Some(state),
-        }),
-        ClientPushEvent::HerdrInstall(state) => GatewayStreamItem::Frame(WebEventFrame {
-            kind: "event",
-            topic: "herdr.install".to_owned(),
-            id: None,
-            payload: Some(state),
-        }),
+        })),
         ClientPushEvent::ChatDelta {
             seq,
             thread_id,
             message,
-        } => GatewayStreamItem::Frame(WebEventFrame {
+        } => Some(GatewayStreamItem::Frame(WebEventFrame {
             kind: "event",
             topic: "chat.delta".to_owned(),
             id: Some(seq.to_string()),
@@ -250,9 +236,9 @@ fn item_from_client_event(ev: ClientPushEvent) -> GatewayStreamItem {
                 "thread_id": thread_id,
                 "message": message,
             })),
-        }),
+        })),
         ClientPushEvent::WebSessionRevoked { session_id, .. } => {
-            GatewayStreamItem::SessionRevoked(session_id)
+            Some(GatewayStreamItem::SessionRevoked(session_id))
         }
     }
 }
@@ -329,9 +315,19 @@ pub fn is_rpc_allowed(method: &str) -> bool {
     ALLOWED_EXACT.contains(&method) || ALLOWED_PREFIXES.iter().any(|p| method.starts_with(p))
 }
 
+struct CachedStaticAsset {
+    source_path: Option<PathBuf>,
+    raw_len: usize,
+    modified: Option<SystemTime>,
+    raw_bytes: Bytes,
+    gzip_bytes: Option<Bytes>,
+}
+
 struct GatewayState {
     backend: GatewayBackend,
     assets_dir: Option<PathBuf>,
+    nsh_js_cache: Mutex<Option<CachedStaticAsset>>,
+    wasm_cache: Mutex<Option<CachedStaticAsset>>,
 }
 
 /// Builds the Axum router for the Canban WebUI gateway.
@@ -339,6 +335,8 @@ pub fn router(backend: GatewayBackend, assets_dir: Option<PathBuf>) -> Router {
     let state = Arc::new(GatewayState {
         backend,
         assets_dir,
+        nsh_js_cache: Mutex::new(None),
+        wasm_cache: Mutex::new(None),
     });
     Router::new()
         .route("/api/auth/pair", post(auth_pair))
@@ -984,6 +982,37 @@ fn build_compressible_response(
     resp
 }
 
+fn build_precompressed_response(
+    headers: &HeaderMap,
+    status: StatusCode,
+    content_type: &'static str,
+    cache_control: Option<&'static str>,
+    raw_bytes: Bytes,
+    gzip_bytes: Option<Bytes>,
+) -> Response {
+    let (body, compressed) = if accepts_gzip(headers)
+        && let Some(gz) = gzip_bytes
+    {
+        (gz, true)
+    } else {
+        (raw_bytes, false)
+    };
+    let mut resp = (status, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Some(cc) = cache_control {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+    }
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if compressed {
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    resp
+}
+
 fn load_asset(
     assets_dir: Option<&PathBuf>,
     filename: &str,
@@ -1001,7 +1030,7 @@ fn load_asset(
     resp
 }
 
-fn find_wasm_bytes(assets_dir: Option<&PathBuf>) -> Option<Vec<u8>> {
+fn find_wasm_path(assets_dir: Option<&PathBuf>) -> Option<(PathBuf, usize, Option<SystemTime>)> {
     let mut candidates = Vec::new();
     if let Some(dir) = assets_dir {
         candidates.push(dir.join("canban_web.wasm"));
@@ -1016,13 +1045,51 @@ fn find_wasm_bytes(assets_dir: Option<&PathBuf>) -> Option<Vec<u8>> {
         candidates.push(dir.join("canban_web.wasm"));
     }
     for path in candidates {
-        if let Ok(bytes) = std::fs::read(&path)
-            && !bytes.is_empty()
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() > 0
         {
-            return Some(bytes);
+            return Some((path, meta.len() as usize, meta.modified().ok()));
         }
     }
     None
+}
+
+fn load_cached_static_asset(
+    cache: &Mutex<Option<CachedStaticAsset>>,
+    source_path: Option<PathBuf>,
+    expected_len: usize,
+    modified: Option<SystemTime>,
+    embedded: Option<&'static [u8]>,
+) -> Option<(Bytes, Option<Bytes>)> {
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.source_path == source_path
+        && entry.raw_len == expected_len
+        && entry.modified == modified
+    {
+        return Some((entry.raw_bytes.clone(), entry.gzip_bytes.clone()));
+    }
+
+    let raw_bytes = match &source_path {
+        Some(path) => Bytes::from(std::fs::read(path).ok()?),
+        None => Bytes::from_static(embedded?),
+    };
+    let actual_len = raw_bytes.len();
+    let gzip_bytes = gzip_compress(&raw_bytes)
+        .filter(|gz| gz.len() < actual_len)
+        .map(Bytes::from);
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedStaticAsset {
+            source_path,
+            raw_len: actual_len,
+            modified,
+            raw_bytes: raw_bytes.clone(),
+            gzip_bytes: gzip_bytes.clone(),
+        });
+    }
+    Some((raw_bytes, gzip_bytes))
 }
 
 async fn serve_index(State(state): State<Arc<GatewayState>>) -> Response {
@@ -1035,30 +1102,50 @@ async fn serve_index(State(state): State<Arc<GatewayState>>) -> Response {
 }
 
 async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
-    let bytes = state
-        .assets_dir
-        .as_ref()
-        .and_then(|dir| std::fs::read(dir.join("nsh.js")).ok())
-        .unwrap_or_else(|| EMBEDDED_NSH_JS.to_vec());
-    build_compressible_response(
+    let disk_source = state.assets_dir.as_ref().and_then(|dir| {
+        let path = dir.join("nsh.js");
+        let meta = std::fs::metadata(&path).ok()?;
+        meta.is_file()
+            .then(|| (path, meta.len() as usize, meta.modified().ok()))
+    });
+    let (source_path, expected_len, modified, embedded) = match disk_source {
+        Some((path, len, mtime)) => (Some(path), len, mtime, None),
+        None => (None, EMBEDDED_NSH_JS.len(), None, Some(EMBEDDED_NSH_JS)),
+    };
+    let (raw_bytes, gzip_bytes) = load_cached_static_asset(
+        &state.nsh_js_cache,
+        source_path,
+        expected_len,
+        modified,
+        embedded,
+    )
+    .unwrap_or_else(|| (Bytes::from_static(EMBEDDED_NSH_JS), None));
+    build_precompressed_response(
         &headers,
         StatusCode::OK,
         "application/javascript; charset=utf-8",
         Some("no-cache"),
-        bytes,
-        0,
+        raw_bytes,
+        gzip_bytes,
     )
 }
 
 async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
-    match find_wasm_bytes(state.assets_dir.as_ref()) {
-        Some(bytes) => build_compressible_response(
+    let Some((path, expected_len, modified)) = find_wasm_path(state.assets_dir.as_ref()) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "canban_web.wasm is not available; build canban-web-app for wasm32-unknown-unknown or pass --assets-dir",
+        )
+            .into_response();
+    };
+    match load_cached_static_asset(&state.wasm_cache, Some(path), expected_len, modified, None) {
+        Some((raw_bytes, gzip_bytes)) => build_precompressed_response(
             &headers,
             StatusCode::OK,
             "application/wasm",
             Some("no-cache"),
-            bytes,
-            0,
+            raw_bytes,
+            gzip_bytes,
         ),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,

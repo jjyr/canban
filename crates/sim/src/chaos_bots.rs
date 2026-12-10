@@ -1178,6 +1178,12 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     mobile_sample.resp_raw_bytes,
                     mobile_sample.resp_gzip_bytes,
                 );
+                ensure!(
+                    mobile_sample.resp_zstd_bytes < mobile_sample.resp_raw_bytes,
+                    "CHAOS WEB PAYLOAD: zstd failed to compress mobile app.state on {target_host} (raw={}B, zstd={}B)",
+                    mobile_sample.resp_raw_bytes,
+                    mobile_sample.resp_zstd_bytes,
+                );
             }
 
             // Compute bytes removed by mobile stripping; when desktop-only fields exceed the
@@ -1254,6 +1260,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 );
             }
 
+            let _ = world.sample_remote_transport_wire_stats();
             world.hit("chaos.web.mobile_payload_budget");
         }
     }

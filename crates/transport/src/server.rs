@@ -6,10 +6,7 @@ use crate::{
         self, AuthorizedDeviceStore, NoiseAuthOutcome, PairingCodeStore, RevocationBus,
         TailscalePeerVerifier, TailscaleSessionRegistry,
     },
-    framing::{
-        AsyncIo, MAX_FRAME_BYTES, PrefixedStream, TransportStream, read_bounded_line,
-        write_json_line_async,
-    },
+    framing::{AsyncIo, PrefixedStream, TransportStream, read_bounded_line, write_json_line_async},
     noise::{NoiseKeypair, NoiseRngFactory, ServerHandshakeOutcome, server_handshake_xx},
 };
 use anyhow::Result;
@@ -49,6 +46,8 @@ pub struct AcceptedStream {
     pub device_id: Option<String>,
     /// Authenticated peer's base64url Noise X25519 static public key (`None` on Unix sockets).
     pub client_pubkey: Option<String>,
+    /// True when the peer negotiated `"compression": "zstd"` during `transport.mux`.
+    pub compress_zstd: bool,
     pub stop_rx: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -99,6 +98,7 @@ pub fn spawn_unix_listener<H, Fut>(
                                     has_pipelined_bytes: false,
                                     device_id: None,
                                     client_pubkey: None,
+                                    compress_zstd: false,
                                     stop_rx: conn_stop,
                                 })
                                 .await;
@@ -261,12 +261,13 @@ where
     let client_static = *noise_stream.remote_static();
     let client_pubkey_b64 = noise_stream.remote_pubkey_b64();
 
+    const PRE_AUTH_MAX_FRAME_BYTES: usize = 64 * 1024;
     let (read_half, mut writer) = tokio::io::split(noise_stream);
     let mut reader = tokio::io::BufReader::new(read_half);
     let line_opt = tokio::select! {
         biased;
         _ = stop_rx.changed() => return Ok(()),
-        res = tokio::time::timeout(Duration::from_secs(20), read_bounded_line(&mut reader, MAX_FRAME_BYTES)) => {
+        res = tokio::time::timeout(Duration::from_secs(20), read_bounded_line(&mut reader, PRE_AUTH_MAX_FRAME_BYTES)) => {
             match res {
                 Ok(Ok(opt)) => opt,
                 Ok(Err(e)) => return Err(e.into()),
@@ -361,18 +362,23 @@ where
             .await;
             return Ok(());
         }
+        let compress_zstd = input["params"]["compression"].as_str() == Some("zstd");
+        let mut result = json!({
+            "ready": true,
+            "protocol": "yamux/1",
+            "server_id": cfg.server_id,
+            "server_pubkey": cfg.server_keypair.public_b64(),
+            "api_version": cfg.api_version,
+            "device_id": device_id,
+            "auth_mode": auth_kind,
+        });
+        if compress_zstd {
+            result["compression"] = json!("zstd");
+        }
         let reply = json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": {
-                "ready": true,
-                "protocol": "yamux/1",
-                "server_id": cfg.server_id,
-                "server_pubkey": cfg.server_keypair.public_b64(),
-                "api_version": cfg.api_version,
-                "device_id": device_id,
-                "auth_mode": auth_kind,
-            },
+            "result": result,
         });
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -388,6 +394,7 @@ where
             cfg,
             device_id,
             client_pubkey_b64,
+            compress_zstd,
             stop_rx,
             inline_auth,
             handler,
@@ -413,6 +420,7 @@ where
         has_pipelined_bytes,
         device_id: Some(device_id),
         client_pubkey: Some(client_pubkey_b64),
+        compress_zstd: false,
         stop_rx: conn_stop_rx,
     })
     .await;
@@ -428,6 +436,7 @@ async fn handle_mux_session<S, H, Fut>(
     cfg: Arc<ServerTransportConfig>,
     device_id: String,
     client_pubkey: String,
+    compress_zstd: bool,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     inline_auth: bool,
     handler: Arc<H>,
@@ -464,6 +473,7 @@ where
                         has_pipelined_bytes: false,
                         device_id: Some(did),
                         client_pubkey: Some(cpk),
+                        compress_zstd,
                         stop_rx: child_stop,
                     })
                     .await;

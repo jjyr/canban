@@ -417,6 +417,12 @@ pub fn run(seed: u64) -> Result<u64> {
             mobile_sample.resp_raw_bytes,
             mobile_sample.resp_gzip_bytes,
         );
+        ensure!(
+            mobile_sample.resp_zstd_bytes < mobile_sample.resp_raw_bytes,
+            "zstd must compress mobile app.state (raw={}B, zstd={}B)",
+            mobile_sample.resp_raw_bytes,
+            mobile_sample.resp_zstd_bytes,
+        );
         // Verify full snapshot actually had desktop-only fields that mobile stripped!
         let full_snap = full_resp["snapshot"]
             .as_object()
@@ -548,6 +554,36 @@ pub fn run(seed: u64) -> Result<u64> {
             "gzip must compress refreshed mobile app.state"
         );
 
+        // 4b. Verify real `crates/transport` `Noise_XX + yamux/1` zstd negotiation & wire savings
+        // across all remote host links before bounce.
+        let pre_bounce_transport = world.sample_remote_transport_wire_stats();
+        for expected_remote in ["remote-a", "remote-b"] {
+            let (_, snap) = pre_bounce_transport
+                .iter()
+                .find(|(_, s)| s.host_id == expected_remote)
+                .with_context(|| {
+                    format!(
+                        "missing connected remote transport stats for '{expected_remote}' (found: {pre_bounce_transport:?})"
+                    )
+                })?;
+            ensure!(
+                snap.zstd_enabled,
+                "remote host '{expected_remote}' failed to negotiate transport zstd compression"
+            );
+            ensure!(
+                snap.stats.compressed_frames > 0,
+                "remote host '{expected_remote}' had 0 zstd-compressed frames (stats={:?})",
+                snap.stats,
+            );
+            ensure!(
+                snap.stats.wire_bytes < snap.stats.raw_bytes,
+                "remote host '{expected_remote}' zstd transport wire_bytes ({}) did not beat raw_bytes ({})",
+                snap.stats.wire_bytes,
+                snap.stats.raw_bytes,
+            );
+        }
+        world.hit("multi_host_web_payload.transport_zstd_verified");
+
         // 5. Server crash + bounce + reconnect resync across hosts.
         world.crash_server("remote-a")?;
         world.advance(Duration::from_millis(200))?;
@@ -593,6 +629,21 @@ pub fn run(seed: u64) -> Result<u64> {
             post_bounce_sample.resp_raw_bytes,
         );
         world.hit("multi_host_web_payload.bounce_resync_verified");
+
+        // Capture post-bounce transport wire stats and confirm reconnected links still negotiate zstd.
+        let post_bounce_transport = world.sample_remote_transport_wire_stats();
+        for expected_remote in ["remote-a", "remote-b"] {
+            let (_, snap) = post_bounce_transport
+                .iter()
+                .find(|(_, s)| s.host_id == expected_remote)
+                .with_context(|| {
+                    format!("post-bounce missing connected remote transport stats for '{expected_remote}'")
+                })?;
+            ensure!(
+                snap.zstd_enabled,
+                "post-bounce remote host '{expected_remote}' failed to re-negotiate transport zstd"
+            );
+        }
 
         oracle.check_quiescent_invariants(world)?;
 

@@ -21,12 +21,13 @@ pub use canban_app_server::{FsDurability, ScriptExecutionMode};
 use canban_client::{
     ClientCapabilities, ClientEvent, ConnectFuture, HostConnector, InlineHostsFileStore,
     LocalHostDriver, MultiHostClient, MultiHostClientOptions, RemoteClientConfig,
+    RemoteTransportWireSnapshot,
 };
 pub use canban_storage::{StorageFaultInjector, StorageFaultKind};
 use canban_transport::{
     ClientTransport, DeterministicNoiseRng, MAX_FRAME_BYTES, NoiseKeypair, NoiseRngFactory,
-    TailscalePeerIdentity, TailscalePeerVerifier, TcpAuthMode, load_or_create_client_keypair,
-    read_bounded_line, write_json_line_async,
+    TailscalePeerIdentity, TailscalePeerVerifier, TcpAuthMode, TransportWireStats,
+    load_or_create_client_keypair, read_bounded_line, write_json_line_async,
 };
 use canban_types::{
     Config, FailpointEvent, Failpoints, GlobalEnvSyncStatus, HostSummary, HostTransport,
@@ -1016,6 +1017,7 @@ pub struct SimWorld {
     stream_fault_policy: StreamFaultPolicy,
     coverage: Mutex<CoverageTracker>,
     wire_telemetry: Mutex<WirePayloadTracker>,
+    transport_wire_watermarks: Mutex<BTreeMap<(String, u64, String, u64), TransportWireStats>>,
     sim: turmoil::Sim<'static>,
     shared_elapsed_ms: Arc<AtomicU64>,
     partitioned_pairs: BTreeSet<(String, String)>,
@@ -1334,6 +1336,7 @@ impl SimWorld {
             stream_fault_policy,
             coverage: Mutex::new(CoverageTracker::new()),
             wire_telemetry: Mutex::new(WirePayloadTracker::new()),
+            transport_wire_watermarks: Mutex::new(BTreeMap::new()),
             sim,
             shared_elapsed_ms,
             partitioned_pairs: BTreeSet::new(),
@@ -1704,6 +1707,45 @@ impl SimWorld {
             .lock()
             .unwrap()
             .record_rpc(channel, method, req, resp)
+    }
+
+    /// Samples real `Noise_XX + yamux/1` transport wire stats from all live simulated clients'
+    /// connected remote hosts, recording any incremental delta since the previous sample into this
+    /// world's [`WirePayloadTracker`], and returns the current live snapshots.
+    pub fn sample_remote_transport_wire_stats(&self) -> Vec<(String, RemoteTransportWireSnapshot)> {
+        let mut snapshots = Vec::new();
+        let mut watermarks = self.transport_wire_watermarks.lock().unwrap();
+        let mut tracker = self.wire_telemetry.lock().unwrap();
+        for (client_name, handle) in &self.clients {
+            let Some(client) = handle.client() else {
+                continue;
+            };
+            let boot_gen = handle.boot_generation.load(Ordering::SeqCst);
+            for snap in client.remote_transport_wire_stats() {
+                let key = (
+                    client_name.clone(),
+                    boot_gen,
+                    snap.host_id.clone(),
+                    snap.conn_gen,
+                );
+                let prev = watermarks.get(&key).copied().unwrap_or_default();
+                let delta = TransportWireStats {
+                    raw_bytes: snap.stats.raw_bytes.saturating_sub(prev.raw_bytes),
+                    wire_bytes: snap.stats.wire_bytes.saturating_sub(prev.wire_bytes),
+                    compressed_frames: snap
+                        .stats
+                        .compressed_frames
+                        .saturating_sub(prev.compressed_frames),
+                    total_frames: snap.stats.total_frames.saturating_sub(prev.total_frames),
+                };
+                if delta.total_frames > 0 || delta.raw_bytes > 0 {
+                    tracker.record_transport_wire_stats(delta);
+                }
+                watermarks.insert(key, snap.stats);
+                snapshots.push((client_name.clone(), snap));
+            }
+        }
+        snapshots
     }
 
     /// Returns a formatted ASCII report of this world's recorded wire payload telemetry.

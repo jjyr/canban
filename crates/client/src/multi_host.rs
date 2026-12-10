@@ -123,6 +123,15 @@ pub struct MultiHostClientOptions {
     pub fs_durability: FsDurability,
 }
 
+/// Snapshot of a connected remote host's `Noise_XX + yamux/1` transport wire compression stats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTransportWireSnapshot {
+    pub host_id: String,
+    pub conn_gen: u64,
+    pub zstd_enabled: bool,
+    pub stats: canban_transport::TransportWireStats,
+}
+
 /// Real-time events emitted by [`RemoteClient`] across all connected hosts.
 #[derive(Clone, Debug)]
 pub enum ClientEvent {
@@ -1209,6 +1218,26 @@ impl MultiHostClient {
         } else {
             self.call_routed(method, params, None)
         }
+    }
+
+    /// Returns `Noise_XX + yamux/1` transport wire compression stats for every currently connected
+    /// remote host.
+    pub fn remote_transport_wire_stats(&self) -> Vec<RemoteTransportWireSnapshot> {
+        let guard = self.hosts.read().unwrap();
+        let mut out = Vec::new();
+        for (host_id, slot) in guard.iter() {
+            if let Some(client) = &slot.client
+                && let Some(stats) = client.transport_wire_stats()
+            {
+                out.push(RemoteTransportWireSnapshot {
+                    host_id: host_id.clone(),
+                    conn_gen: slot.conn_gen,
+                    zstd_enabled: client.zstd_enabled(),
+                    stats,
+                });
+            }
+        }
+        out
     }
 
     /// Returns the active underlying [`ClientTransport`] for `host_id` (including `"local"`).

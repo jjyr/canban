@@ -322,16 +322,69 @@ impl<T: AsyncRead + AsyncWrite + Unpin> MuxDriver<T> {
     }
 }
 
+/// Snapshot of transport-level framing and compression counters for a multiplexed session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportWireStats {
+    pub raw_bytes: u64,
+    pub wire_bytes: u64,
+    pub compressed_frames: u64,
+    pub total_frames: u64,
+}
+
+#[derive(Default)]
+struct WireStatsCounters {
+    raw_bytes: AtomicU64,
+    wire_bytes: AtomicU64,
+    compressed_frames: AtomicU64,
+    total_frames: AtomicU64,
+}
+
+impl WireStatsCounters {
+    fn record(&self, raw_bytes: usize, wire_bytes: usize, compressed: bool) {
+        self.raw_bytes
+            .fetch_add(raw_bytes as u64, Ordering::Relaxed);
+        self.wire_bytes
+            .fetch_add(wire_bytes as u64, Ordering::Relaxed);
+        if compressed {
+            self.compressed_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        self.total_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> TransportWireStats {
+        TransportWireStats {
+            raw_bytes: self.raw_bytes.load(Ordering::Relaxed),
+            wire_bytes: self.wire_bytes.load(Ordering::Relaxed),
+            compressed_frames: self.compressed_frames.load(Ordering::Relaxed),
+            total_frames: self.total_frames.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MuxClient {
     open_tx: mpsc::Sender<oneshot::Sender<Result<MuxStream>>>,
     close_signal: Arc<CloseSignal>,
     close_waker: Arc<AtomicWaker>,
+    zstd_enabled: bool,
+    wire_stats: Arc<WireStatsCounters>,
 }
 
 impl MuxClient {
     pub fn is_closed(&self) -> bool {
         self.close_signal.is_closed() || self.open_tx.is_closed()
+    }
+
+    pub fn zstd_enabled(&self) -> bool {
+        self.zstd_enabled
+    }
+
+    pub fn record_frame(&self, raw_bytes: usize, wire_bytes: usize, compressed: bool) {
+        self.wire_stats.record(raw_bytes, wire_bytes, compressed);
+    }
+
+    pub fn wire_stats(&self) -> TransportWireStats {
+        self.wire_stats.snapshot()
     }
 
     pub async fn open_stream(&self) -> Result<MuxStream> {
@@ -389,6 +442,7 @@ impl Drop for MuxServer {
 fn spawn_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: T,
     mode: yamux::Mode,
+    zstd_enabled: bool,
 ) -> (Option<MuxClient>, Option<MuxServer>) {
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(512);
@@ -429,6 +483,8 @@ fn spawn_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 open_tx,
                 close_signal,
                 close_waker,
+                zstd_enabled,
+                wire_stats: Arc::new(WireStatsCounters::default()),
             }),
             None,
         )
@@ -446,12 +502,19 @@ fn spawn_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 pub fn connect_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(io: T) -> MuxClient {
-    let (client, _) = spawn_mux(io, yamux::Mode::Client);
+    connect_mux_with_compression(io, false)
+}
+
+pub fn connect_mux_with_compression<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: T,
+    zstd_enabled: bool,
+) -> MuxClient {
+    let (client, _) = spawn_mux(io, yamux::Mode::Client, zstd_enabled);
     client.expect("client mode yields MuxClient")
 }
 
 pub fn accept_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(io: T) -> MuxServer {
-    let (_, server) = spawn_mux(io, yamux::Mode::Server);
+    let (_, server) = spawn_mux(io, yamux::Mode::Server, false);
     server.expect("server mode yields MuxServer")
 }
 
