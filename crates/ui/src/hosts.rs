@@ -863,6 +863,15 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                                     )
                                                     .disabled(|| true),
                                                 );
+                                            } else if matches!(
+                                                h.connection,
+                                                HostConnectionState::KeyMismatch { .. }
+                                            ) {
+                                                actions = actions.child(compact_action(
+                                                    "Re-pair…",
+                                                    Variant::Danger,
+                                                    move |_| open_connect_modal(ui),
+                                                ));
                                             } else {
                                                 if row_entry.is_mismatch {
                                                     let h_upd = h.clone();
@@ -1002,6 +1011,33 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                                     .child(actions)
                                             });
 
+                                        if let HostConnectionState::KeyMismatch {
+                                            expected_fingerprint,
+                                            actual_fingerprint,
+                                            ..
+                                        } = &h.connection
+                                        {
+                                            let mut parts = Vec::new();
+                                            if !expected_fingerprint.is_empty() {
+                                                parts.push(format!(
+                                                    "Expected: {expected_fingerprint}"
+                                                ));
+                                            }
+                                            if !actual_fingerprint.is_empty() {
+                                                parts.push(format!(
+                                                    "Received: {actual_fingerprint}"
+                                                ));
+                                            }
+                                            if !parts.is_empty() {
+                                                row = row.child(
+                                                    muted(parts.join(" · "))
+                                                        .font_family(MONO_FONT)
+                                                        .text_color(DANGER)
+                                                        .text_size(px(11.))
+                                                        .select_text(),
+                                                );
+                                            }
+                                        }
                                         if let Some(err) = err_opt {
                                             let display_err = canban_types::sanitize_error_message(
                                                 &err,
@@ -2815,6 +2851,7 @@ fn run_device_rpc(
 pub fn settings_section_view(ui: Ui) -> impl IntoElement {
     let renaming_id = signal(Option::<String>::None);
     let rename_draft = signal(String::new());
+    let remove_confirm_id = signal(Option::<String>::None);
     let saved_map = signal(Vec::<SavedHost>::new());
     let devices_live = signal(PairedDevicesPreview::default());
     let devices_loading = signal(false);
@@ -2911,6 +2948,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
         let summaries = effective_hosts(ui);
         let saved = saved_map.get();
         let editing = renaming_id.get();
+        let removing = remove_confirm_id.get();
 
         let mut list = view()
             .rounded(px(RADIUS))
@@ -2937,6 +2975,19 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
             let hid_edit = h.id.clone();
             let cur_name = h.name.clone();
             let is_editing = editing.as_deref() == Some(h.id.as_str());
+            let is_removing = removing.as_deref() == Some(h.id.as_str());
+            let key_mismatch_info = match &h.connection {
+                HostConnectionState::KeyMismatch {
+                    expected_fingerprint,
+                    actual_fingerprint,
+                    error,
+                } => Some((
+                    expected_fingerprint.clone(),
+                    actual_fingerprint.clone(),
+                    error.clone(),
+                )),
+                _ => None,
+            };
 
             let mut controls = view().flex_row().flex_wrap().items_center().gap_1p5();
             if !h.is_local {
@@ -2946,6 +2997,12 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                             compact_action("Updating…", Variant::Secondary, |_| {})
                                 .disabled(|| true),
                         );
+                    } else if key_mismatch_info.is_some() {
+                        controls = controls.child(compact_action(
+                            "Re-pair…",
+                            Variant::Danger,
+                            move |_| open_connect_modal(ui),
+                        ));
                     } else {
                         if matches!(h.connection, HostConnectionState::ApiMismatch { .. }) {
                             let h_upd = h.clone();
@@ -2988,29 +3045,13 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                         }),
                     )
                     .child(compact_action("Rename", Variant::Quiet, move |_| {
+                        remove_confirm_id.set(None);
                         rename_draft.set(cur_name.clone());
                         renaming_id.set(Some(hid_edit.clone()));
                     }))
                     .child(compact_action("Remove", Variant::Danger, move |_| {
-                        if let Some(backend) =
-                            crate::backend::get().filter(|b| b.has_host_registry())
-                        {
-                            if let Err(e) = backend.remove_host(&hid_remove) {
-                                ui.operation_error.set(format!("{e:#}"));
-                            } else {
-                                if ui.settings_host.get_untracked() == hid_remove {
-                                    ui.settings_host.set("local".into());
-                                }
-                                reload_saved();
-                                refresh(ui);
-                                ui.notify("Removed remote host");
-                            }
-                        } else {
-                            ui.hosts.update(|rows| rows.retain(|x| x.id != hid_remove));
-                            ui.snapshot.update(|s| {
-                                s.host_summaries.remove(&hid_remove);
-                            });
-                        }
+                        renaming_id.set(None);
+                        remove_confirm_id.set(Some(hid_remove.clone()));
                     }));
             }
             controls = controls.child(compact_action(
@@ -3056,6 +3097,94 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                     .font_family(MONO_FONT)
                     .text_size(px(11.5)),
                 );
+
+            if let Some((expected_fp, actual_fp, err_msg)) = key_mismatch_info {
+                let mut detail_parts = Vec::new();
+                if !expected_fp.is_empty() {
+                    detail_parts.push(format!("Expected: {expected_fp}"));
+                }
+                if !actual_fp.is_empty() {
+                    detail_parts.push(format!("Received: {actual_fp}"));
+                }
+                let summary = if detail_parts.is_empty() {
+                    if err_msg.is_empty() {
+                        "Host key fingerprint changed. Re-pair to verify.".to_owned()
+                    } else {
+                        err_msg
+                    }
+                } else {
+                    format!("Host key fingerprint changed · {}", detail_parts.join(" · "))
+                };
+                row = row.child(notice(summary, Tone::Danger));
+            }
+
+            if is_removing {
+                let confirm_id = hid.clone();
+                let pending_count = h.pending_mutations;
+                let prompt = if pending_count > 0 {
+                    format!(
+                        "Remove {}? {} queued offline operation{} will be discarded.",
+                        h.name,
+                        pending_count,
+                        if pending_count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("Remove {}?", h.name)
+                };
+                row = row.child(
+                    view()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(BORDER)
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            label(prompt)
+                                .text_size(px(12.5))
+                                .text_color(if pending_count > 0 { DANGER } else { TEXT }),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(compact_action("Cancel", Variant::Quiet, move |_| {
+                                    remove_confirm_id.set(None);
+                                }))
+                                .child(compact_action(
+                                    "Confirm Remove",
+                                    Variant::Danger,
+                                    move |_| {
+                                        remove_confirm_id.set(None);
+                                        if let Some(backend) =
+                                            crate::backend::get().filter(|b| b.has_host_registry())
+                                        {
+                                            if let Err(e) = backend.remove_host(&confirm_id) {
+                                                ui.operation_error.set(format!("{e:#}"));
+                                            } else {
+                                                if ui.settings_host.get_untracked() == confirm_id {
+                                                    ui.settings_host.set("local".into());
+                                                }
+                                                reload_saved();
+                                                refresh(ui);
+                                                ui.notify("Removed remote host");
+                                            }
+                                        } else {
+                                            ui.hosts.update(|rows| {
+                                                rows.retain(|x| x.id != confirm_id)
+                                            });
+                                            ui.snapshot.update(|s| {
+                                                s.host_summaries.remove(&confirm_id);
+                                            });
+                                        }
+                                    },
+                                )),
+                        ),
+                );
+            }
 
             if is_editing {
                 let save_id = hid.clone();

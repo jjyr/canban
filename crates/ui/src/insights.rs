@@ -363,6 +363,57 @@ fn fetch_merged_segments(
             }
         }
     }
+    // Dwell is always recorded on the local desktop daemon, tagged with the qualified remote
+    // `project_id`. When viewing a remote Project or remote Host, also merge local Dwell segments
+    // for that target so `Me` time reflects local focus time instead of `0s`.
+    let remote_target_host = if !ctx.scope.is_empty() && ctx.owner_host != "local" {
+        Some(ctx.owner_host)
+    } else if ctx.scope.is_empty() && !ctx.scope_host.is_empty() && ctx.scope_host != "local" {
+        Some(ctx.scope_host)
+    } else {
+        None
+    };
+    if let Some(target_host) = remote_target_host {
+        let mut local_params = serde_json::json!({
+            "from_ms": from_ms,
+            "to_ms": to_ms,
+            "host_id": "local",
+        });
+        if !ctx.scope.is_empty() {
+            local_params["project_id"] = serde_json::json!(ctx.scope);
+        }
+        if let Ok(val) = crate::routed_call("insights.activity", local_params, None)
+            && let Ok(parsed) = serde_json::from_value::<Vec<ActivitySegment>>(
+                val.get("segments")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        {
+            let mut local_dwell_sum = 0u64;
+            for seg in parsed {
+                if seg.kind != canban_types::ActivityKind::Dwell {
+                    continue;
+                }
+                let matches_target = if !ctx.scope.is_empty() {
+                    seg.project_id.as_deref() == Some(ctx.scope)
+                } else {
+                    seg.project_id
+                        .as_deref()
+                        .is_some_and(|pid| ctx.snap.project_host(pid) == target_host)
+                };
+                if matches_target {
+                    local_dwell_sum = local_dwell_sum.saturating_add(seg.duration_ms());
+                    segments.push(seg);
+                }
+            }
+            if local_dwell_sum > 0
+                && let Some(totals) = host_totals
+            {
+                let e = totals.entry(target_host.to_owned()).or_default();
+                e.0 = e.0.saturating_add(local_dwell_sum);
+            }
+        }
+    }
     segments.sort_by_key(|s| (s.start_ms, s.end_ms));
     segments
 }
@@ -479,6 +530,70 @@ fn fetch_merged_buckets(
                     ctx.snap.host_display_name(&hid).to_owned(),
                     host_unavailable_entry(&hid, ctx.snap, ctx.hosts).1,
                 ));
+            }
+        }
+    }
+    let remote_target_host = if !ctx.scope.is_empty() && ctx.owner_host != "local" {
+        Some(ctx.owner_host)
+    } else if ctx.scope.is_empty() && !ctx.scope_host.is_empty() && ctx.scope_host != "local" {
+        Some(ctx.scope_host)
+    } else {
+        None
+    };
+    if let Some(target_host) = remote_target_host {
+        let mut local_params = serde_json::json!({
+            "boundaries": boundaries,
+            "host_id": "local",
+        });
+        if !ctx.scope.is_empty() {
+            local_params["project_id"] = serde_json::json!(ctx.scope);
+        }
+        if let Ok(val) = crate::routed_call("insights.activity_buckets", local_params, None)
+            && let Ok(mut parsed) = serde_json::from_value::<Vec<ActivityBucket>>(
+                val.get("buckets")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        {
+            let mut local_dwell_sum = 0u64;
+            for b in &mut parsed {
+                b.agent_ms = 0;
+                b.by_agent.clear();
+                if !ctx.scope.is_empty() {
+                    let mut keep = BTreeMap::new();
+                    if let Some(mut pt) = b.by_project.remove(ctx.scope) {
+                        pt.agent_ms = 0;
+                        if pt.dwell_ms > 0 {
+                            keep.insert(ctx.scope.to_owned(), pt);
+                        }
+                    }
+                    b.by_project = keep;
+                    local_dwell_sum = local_dwell_sum.saturating_add(b.dwell.total());
+                } else {
+                    let mut keep = BTreeMap::new();
+                    let mut matched_dwell = 0u64;
+                    for (pid, mut pt) in std::mem::take(&mut b.by_project) {
+                        if ctx.snap.project_host(&pid) == target_host && pt.dwell_ms > 0 {
+                            pt.agent_ms = 0;
+                            matched_dwell = matched_dwell.saturating_add(pt.dwell_ms);
+                            keep.insert(pid, pt);
+                        }
+                    }
+                    b.by_project = keep;
+                    b.dwell = DwellBucketTotals {
+                        card: 0,
+                        terminal: 0,
+                        other: matched_dwell,
+                    };
+                    local_dwell_sum = local_dwell_sum.saturating_add(matched_dwell);
+                }
+            }
+            if local_dwell_sum > 0 {
+                if let Some(totals) = host_totals {
+                    let e = totals.entry(target_host.to_owned()).or_default();
+                    e.0 = e.0.saturating_add(local_dwell_sum);
+                }
+                per_host.push(parsed);
             }
         }
     }
@@ -824,12 +939,6 @@ pub fn intent(ui: Ui, operation: &str) {
     match operation {
         "today" => {
             select_date(ui, None);
-            if matches!(
-                ui.insights.range.get_untracked(),
-                RangeWindow::Today | RangeWindow::Days7
-            ) {
-                set_range(ui, RangeWindow::Days14);
-            }
         }
         "previous-day" | "next-day" => {
             let actual = current_today(ui);

@@ -299,7 +299,27 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                 .into_iter()
                 .filter(|e| {
                     is_legacy_comment_event(e)
-                        && cutoff.is_none_or(|created| e.created_at <= created)
+                        && cutoff.is_some_and(|created| e.created_at <= created)
+                })
+                .collect();
+            events.sort_by_key(|e| (e.sequence, e.created_at));
+            events
+        }
+    });
+
+    // Human notes posted via `comment.add` (either before any ChatThread exists or after
+    // `thread_created_at`) stay directly visible in the Card conversation feed.
+    let recent_notes = computed({
+        let cid = card_id.clone();
+        move || {
+            let cutoff = meta.with(|m| m.thread_created_at);
+            let mut events: Vec<Event> = ui
+                .card_timelines
+                .with(|m| m.get(&cid).map(|st| st.events.clone()).unwrap_or_default())
+                .into_iter()
+                .filter(|e| {
+                    is_legacy_comment_event(e)
+                        && cutoff.is_none_or(|created| e.created_at > created)
                 })
                 .collect();
             events.sort_by_key(|e| (e.sequence, e.created_at));
@@ -324,6 +344,7 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
         .child(dynamic(move || {
             let m = meta.get();
             let msgs = messages.get();
+            let notes = recent_notes.get();
             let is_loading = loading.get();
             let has_legacy = legacy_comments.with(|v| !v.is_empty());
 
@@ -336,11 +357,11 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
 
             let mut col = view().w_full().gap_1p5();
 
-            if is_loading && msgs.is_empty() {
+            if is_loading && msgs.is_empty() && notes.is_empty() {
                 return col.child(muted("Loading thread…")).into_element();
             }
 
-            if msgs.is_empty() && m.open_actions.is_empty() {
+            if msgs.is_empty() && m.open_actions.is_empty() && notes.is_empty() {
                 if has_legacy {
                     return col.into_element();
                 }
@@ -404,7 +425,7 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                     .active_profile_id
                     .as_deref()
                     .map(|p| format!("@{p}"))
-                    .unwrap_or_else(|| "Agent".to_owned());
+                    .unwrap_or_else(|| "Task Bot".to_owned());
                 let state_text = match state {
                     AcpSessionState::Starting => format!("{role_label} starting…"),
                     AcpSessionState::WaitingPermission => {
@@ -434,6 +455,38 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                         .child(compact_action("Cancel", Variant::Quiet, move |_| {
                             dispatch(ui, "chat.cancel", json!({ "thread_id": tid_cancel }));
                         })),
+                );
+            }
+
+            for ev in &notes {
+                let actor = if ev.actor.trim().is_empty() {
+                    "You".to_owned()
+                } else {
+                    ev.actor.clone()
+                };
+                let body = legacy_comment_body(ev);
+                col = col.child(
+                    view()
+                        .w_full()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(BORDER)
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    label(actor)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(MUTED),
+                                )
+                                .child(muted(compact_age(ui, ev.created_at)).text_size(px(11.))),
+                        )
+                        .child(super::markdown(ui, move || body.clone())),
                 );
             }
 

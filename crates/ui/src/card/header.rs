@@ -109,7 +109,11 @@ fn close(ui: Ui) {
     ui.close_card();
 }
 fn terminal_button(ui: Ui) -> View {
-    let selected = computed(move || ui.page.get() == "card" && ui.files.sidebar_open.get());
+    let selected = computed(move || {
+        ui.page.get() == "card"
+            && ui.files.sidebar_open.get()
+            && ui.files.workbench_tab.get() == crate::files::sidebar::WorkbenchTab::Shell
+    });
     let has_live = computed(move || {
         let cid = ui.card_id();
         !cid.is_empty() && !crate::terminals::card_live_entries_for_ui(ui, &cid).is_empty()
@@ -183,9 +187,7 @@ fn terminal_button(ui: Ui) -> View {
                 .disabled(move || {
                     ui.pending.get()
                         || ui.current_card().is_none_or(|c| {
-                            c.archived_at.is_some()
-                                && !ui.files.sidebar_open.get()
-                                && !has_live.get()
+                            c.archived_at.is_some() && !selected.get() && !has_live.get()
                         })
                 })
                 .accessibility_label(move || Some(btn_model.with(|m| m.2.clone()).into()))
@@ -221,19 +223,23 @@ fn menu(ui: Ui, draft: Signal<Draft>, reading: Reading) {
             ("Attachments…", 1),
             ("Workspace details…", 2),
         ] {
-            items.push(MenuItem::new(title).on_select(move || {
-                if let Some(mut d) = draft.try_get() {
-                    match kind {
-                        0 => {
-                            d.editing = true;
+            items.push(
+                MenuItem::new(title)
+                    .disabled(kind == 0 && card.archived_at.is_some())
+                    .on_select(move || {
+                        if let Some(mut d) = draft.try_get() {
+                            match kind {
+                                0 => {
+                                    d.editing = true;
+                                }
+                                1 => d.details = true,
+                                _ => d.workspace_details = true,
+                            }
+                            draft.try_set(d);
+                            reading.top();
                         }
-                        1 => d.details = true,
-                        _ => d.workspace_details = true,
-                    }
-                    draft.try_set(d);
-                    reading.top();
-                }
-            }));
+                    }),
+            );
         }
         items.push(MenuItem::separator());
         if let Some(p) = ui.current_project() {

@@ -3301,7 +3301,179 @@ fn render_pr_embed(ui: Ui, embed: &RichEmbed) -> View {
         .child(actions)
 }
 
+fn render_card_embed(ui: Ui, embed: &RichEmbed) -> View {
+    let card_id = embed
+        .resource_ref
+        .as_ref()
+        .filter(|r| r.kind == "card" && !r.id.is_empty())
+        .map(|r| r.id.clone())
+        .or_else(|| {
+            embed.payload["card_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let fallback_title = embed.title.clone();
+    let fallback_stage = embed
+        .status
+        .clone()
+        .or_else(|| {
+            embed.payload["stage"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let res_ref = embed.resource_ref.clone();
+
+    let live_info = computed({
+        let cid = card_id.clone();
+        let fallback_title = fallback_title.clone();
+        let fallback_stage = fallback_stage.clone();
+        move || {
+            if cid.is_empty() {
+                return (
+                    None::<u64>,
+                    fallback_title.clone(),
+                    fallback_stage.clone(),
+                    None::<canban_types::AcpSessionState>,
+                );
+            }
+            ui.snapshot.with(|s| {
+                let card = s.cards.iter().find(|c| c.id == cid);
+                let number = card.map(|c| c.number);
+                let title = card
+                    .map(|c| c.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| fallback_title.clone());
+                let stage = card
+                    .map(|c| {
+                        s.projects
+                            .iter()
+                            .find(|p| p.id == c.project_id)
+                            .and_then(|p| p.workflow.stages.iter().find(|st| st.id == c.stage))
+                            .map(|st| st.name.clone())
+                            .unwrap_or_else(|| c.stage.clone())
+                    })
+                    .unwrap_or_else(|| fallback_stage.clone());
+                let expected_tid = canban_types::resource_thread_id("card", &cid);
+                let tid = s
+                    .chat_threads
+                    .iter()
+                    .find(|t| {
+                        t.id == expected_tid
+                            || (t.owner.owner_kind() == "card" && t.owner.owner_id() == cid)
+                    })
+                    .map(|t| t.id.as_str())
+                    .unwrap_or(expected_tid.as_str());
+                let acp_state = s
+                    .acp_sessions
+                    .iter()
+                    .find(|a| a.thread_id == tid && a.state.is_active())
+                    .map(|a| a.state)
+                    .or_else(|| {
+                        s.chat_threads
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .and_then(|t| t.active_acp_state)
+                            .filter(|st| st.is_active())
+                    });
+                (number, title, stage, acp_state)
+            })
+        }
+    });
+
+    let cid_open = card_id.clone();
+    view().w_full().child(
+        press_target()
+            .w_full()
+            .pl_3()
+            .pr_2p5()
+            .py_2()
+            .bg(INSET)
+            .hover(|s| s.bg(SELECTED))
+            .border_l(px(2.))
+            .border_color(ACCENT)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .on_press(move |_: &()| {
+                if !cid_open.is_empty() {
+                    ui.focused_pane().open_card(cid_open.clone());
+                } else if let Some(ref res) = res_ref {
+                    state::open_resource_ref(ui, res);
+                }
+            })
+            .child(dynamic(move || {
+                let (number, title, stage, acp_state) = live_info.get();
+                let mut left = view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w(px(0.))
+                    .flex_1();
+                if let Some(num) = number {
+                    left = left.child(
+                        muted(format!("#{num}"))
+                            .text_size(px(12.))
+                            .tabular_nums()
+                            .flex_shrink_0(),
+                    );
+                }
+                left = left.child(
+                    label(title)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(12.5))
+                        .truncate()
+                        .min_w(px(0.)),
+                );
+                let mut right = view().flex_row().items_center().gap_1p5().flex_shrink_0();
+                if let Some(st) = acp_state {
+                    let (bot_label, tone) = match st {
+                        canban_types::AcpSessionState::Starting => ("Starting", Tone::Info),
+                        canban_types::AcpSessionState::WaitingPermission => {
+                            ("Needs approval", Tone::Attention)
+                        }
+                        _ => ("Running", Tone::Info),
+                    };
+                    right = right.child(status(bot_label, tone));
+                }
+                if !stage.is_empty() {
+                    right = right.child(status(stage, Tone::Neutral));
+                }
+                right = right.child(
+                    icon_tinted(Icon::Forward, MUTED)
+                        .w(px(12.))
+                        .h(px(12.))
+                        .flex_shrink_0(),
+                );
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(left)
+                    .child(right)
+                    .into_element()
+            })),
+    )
+}
+
 fn render_rich_embed(ui: Ui, embed: &RichEmbed) -> impl IntoElement {
+    if embed.kind == "card"
+        || embed.kind == "card_status"
+        || embed
+            .resource_ref
+            .as_ref()
+            .is_some_and(|r| r.kind == "card")
+    {
+        return render_card_embed(ui, embed);
+    }
     if embed.kind == "worktree" {
         return render_worktree_embed(ui, embed);
     }
@@ -3408,6 +3580,47 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
                 })
             }));
     }
+    // Keep Card review/merge gates calm in Chats: status + entry only, opening the Card page.
+    let card_only_entry = card.resource_ref.as_ref().is_some_and(|r| r.kind == "card")
+        && !matches!(card.kind.as_str(), "permission" | "card_proposal");
+    if card_only_entry {
+        let res_open = card.resource_ref.clone();
+        return view()
+            .w_full()
+            .pl_3()
+            .pr_2p5()
+            .py_2()
+            .bg(INSET)
+            .border_l(px(2.))
+            .border_color(if host_offline { MUTED } else { ATTENTION })
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .child(
+                        label(card.title.clone())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.5))
+                            .truncate()
+                            .min_w(px(0.)),
+                    )
+                    .child(status(effective_status.to_owned(), Tone::Attention))
+                    .children(host_offline.then(|| status("Offline", Tone::Neutral))),
+            )
+            .children(res_open.map(|res| {
+                compact_action("Open Card", Variant::Quiet, move |_| {
+                    state::open_resource_ref(ui, &res);
+                })
+            }));
+    }
+
     let action_id = card.action_id.clone();
 
     let mut header = view()

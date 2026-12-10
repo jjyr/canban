@@ -6,7 +6,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
         move || {
             dynamic(move || {
                 let popup = ui.utility_popup.get();
-                if popup == "shortcuts" || popup == "card-project" || popup == "terminal-font" {
+                if popup == "card-project" || popup == "terminal-font" {
                     if popup == "terminal-font" {
                         ensure_fonts_loaded(ui);
                         let show_all = signal(false);
@@ -130,80 +130,38 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         )
                         .into_element();
                     }
-                    let project_mode = popup == "card-project";
                     let choices = computed(move || {
                         let query = ui.utility_query.get().to_lowercase();
-                        if project_mode {
-                            return ui.snapshot.with(|s| {
-                                s.projects
-                                    .iter()
-                                    .filter(|p| p.name.to_lowercase().contains(&query))
-                                    .map(|p| SearchChoice {
-                                        attention: 0,
-                                        id: p.id.clone(),
-                                        title: p.name.clone(),
-                                        detail: p.directory.clone(),
-                                        icon: Icon::Projects,
-                                        selected: ui.card_target.get() == p.id,
-                                    })
-                                    .collect()
-                            });
-                        }
-                        crate::quick_open::matching_commands(&query)
-                            .into_iter()
-                            .map(|c| SearchChoice {
-                                attention: 0,
-                                id: c.id.into(),
-                                title: c.title.into(),
-                                detail: if c.display.is_empty() {
-                                    c.context.into()
-                                } else {
-                                    format!("{} · {}", c.display, c.context)
-                                },
-                                icon: if c.id.contains("agent") {
-                                    Icon::Agent
-                                } else {
-                                    Icon::Keyboard
-                                },
-                                selected: false,
-                            })
-                            .collect()
+                        ui.snapshot.with(|s| {
+                            s.projects
+                                .iter()
+                                .filter(|p| p.name.to_lowercase().contains(&query))
+                                .map(|p| SearchChoice {
+                                    attention: 0,
+                                    id: p.id.clone(),
+                                    title: p.name.clone(),
+                                    detail: p.directory.clone(),
+                                    icon: Icon::Projects,
+                                    selected: ui.card_target.get() == p.id,
+                                })
+                                .collect()
+                        })
                     });
                     return search_dialog(
-                        move || {
-                            if project_mode {
-                                "Choose Card Project".into()
-                            } else {
-                                "Shortcuts".into()
-                            }
-                        },
+                        move || "Choose Card Project".into(),
                         ui.utility_query,
                         choices,
                         move |id| {
-                            if project_mode {
-                                ui.card_target.set(id);
-                                close(ui);
-                            } else {
-                                crate::commands::execute(ui, &id);
-                            }
+                            ui.card_target.set(id);
+                            close(ui);
                         },
                         move || close(ui),
-                        move || {
-                            if project_mode {
-                                "Search Projects…".into()
-                            } else {
-                                "Search actions or shortcuts…".into()
-                            }
-                        },
-                        if project_mode {
-                            action("Create a Project…", Variant::Quiet, move |_| {
-                                close(ui);
-                                ui.navigate("new-project");
-                            })
-                            .into_element()
-                        } else {
-                            muted("Select an action to run it · Esc to close").into_element()
-                        },
+                        move || "Search Projects…".into(),
+                        action("Create a Project…", Variant::Quiet, move |_| {
+                            close(ui);
+                            ui.navigate("new-project");
+                        })
+                        .into_element(),
                     )
                     .into_element();
                 }

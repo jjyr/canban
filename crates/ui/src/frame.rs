@@ -160,10 +160,12 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                 }
                 "insights" => crate::insights::chrome_bar(ui).into_element(),
                 "schedules" => crate::schedules::chrome_bar(ui).into_element(),
-                "github-account" => {
-                    subpage_chrome(ui, Some(("← Chats", "chats")), "GitHub / Account & access")
-                        .into_element()
-                }
+                "github-account" => subpage_chrome(
+                    ui,
+                    Some(("← Settings", "settings")),
+                    "GitHub / Account & access",
+                )
+                .into_element(),
                 "github-repository" => {
                     subpage_chrome(ui, Some(("← Board", "board")), move || {
                         ui.current_project()
@@ -537,9 +539,9 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .overflow_hidden()
                         .px_3()
                         .py_2()
-                        .bg(canban_ui_kit::tokens::ATTENTION_SURFACE)
+                        .bg(canban_ui_kit::tokens::DANGER_SURFACE)
                         .border_1()
-                        .border_color(canban_ui_kit::tokens::ATTENTION)
+                        .border_color(canban_ui_kit::tokens::DANGER)
                         .rounded(px(8.))
                         .flex_row()
                         .items_start()
@@ -554,7 +556,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .child(
                             scroll().flex_1().min_w(px(0.)).max_h(px(300.)).child(
                                 canban_ui_kit::label(move || err_text.get())
-                                    .text_color(canban_ui_kit::tokens::ATTENTION)
+                                    .text_color(canban_ui_kit::tokens::DANGER)
                                     .select_text()
                                     .w_full()
                                     .min_w(px(0.)),
