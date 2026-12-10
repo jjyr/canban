@@ -797,8 +797,9 @@ pub fn open_card_agent(ui: Ui, card_id: &str, profile_id: Option<&str>) {
         };
         if ui.page.get_untracked() == "card" && ui.card.get_untracked() == target_card {
             select_card_tab(ui, &target_card, id);
-            ui.card_terminal_open.set(true);
-            ui.card_terminal_focused.set(true);
+            ui.card_terminal_open.set(false);
+            ui.card_terminal_focused.set(false);
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
         } else if source_page == "terminals" {
             ui.open_terminal(id);
         }
@@ -866,10 +867,14 @@ pub fn create_in_card(ui: Ui, project_id: String, card_id: String, agent: bool) 
             ui,
             json!({"project_id":project_id,"card_id":card_id,"agent":agent}),
         );
+        if !agent {
+            ui.files.shell_terminal_id.set(id.clone());
+        }
         if ui.page.get_untracked() == "card" && ui.card.get_untracked() == card_id {
             select_card_tab(ui, &card_id, id);
-            ui.card_terminal_open.set(true);
-            ui.card_terminal_focused.set(true);
+            ui.card_terminal_open.set(false);
+            ui.card_terminal_focused.set(false);
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
         } else {
             ui.open_terminal(id);
         }
@@ -885,10 +890,14 @@ pub fn create_in_card(ui: Ui, project_id: String, card_id: String, agent: bool) 
         let Some(id) = v["id"].as_str().map(str::to_owned) else {
             return;
         };
+        if !agent {
+            ui.files.shell_terminal_id.set(id.clone());
+        }
         if ui.page.get_untracked() == "card" && ui.card.get_untracked() == target_card {
             select_card_tab(ui, &target_card, id);
-            ui.card_terminal_open.set(true);
-            ui.card_terminal_focused.set(true);
+            ui.card_terminal_open.set(false);
+            ui.card_terminal_focused.set(false);
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
         } else if source_page == "terminals" {
             ui.open_terminal(id);
         }
@@ -1464,6 +1473,10 @@ fn apply_tab_removal(ui: Ui, id: &str, fallback: Option<String>) {
 }
 
 pub fn cycle(ui: Ui, forward: bool) {
+    if crate::files::sidebar::is_shell_focused_untracked(ui) {
+        crate::files::sidebar::cycle_shell(ui, forward);
+        return;
+    }
     if ui.page.get_untracked() == "card"
         && ui.card_terminal_open.get_untracked()
         && let Some(c) = ui.current_card()
@@ -1504,6 +1517,10 @@ pub fn cycle(ui: Ui, forward: bool) {
     ui.select_terminal_in_scope(tabs[next].clone());
 }
 pub fn select_tab_index(ui: Ui, index: usize) {
+    if crate::files::sidebar::is_shell_focused_untracked(ui) {
+        crate::files::sidebar::select_shell_index(ui, index);
+        return;
+    }
     if ui.page.get_untracked() == "card"
         && ui.card_terminal_open.get_untracked()
         && let Some(c) = ui.current_card()
@@ -1562,8 +1579,13 @@ pub fn bindings(ui: Ui) {
     effect(move || {
         let on_terminals = ui.page.get() == "terminals";
         let on_card_terminal = ui.page.get() == "card" && ui.card_terminal_open.get();
-        if !ui.pane_is_active()
-            || (!on_terminals && !on_card_terminal)
+        let on_workbench_shell = ui.files.sidebar_open.get()
+            && ui.files.sidebar_focused.get()
+            && ui.files.workbench_tab.get() == crate::files::sidebar::WorkbenchTab::Shell;
+        let active_side = ui.panes.active.get() == ui.pane_side;
+        if !active_side
+            || (!on_workbench_shell
+                && (!ui.pane_is_active() || (!on_terminals && !on_card_terminal)))
             || ui.quick_open.get()
             || ui.terminal_rename.get().is_some()
             || ui.terminal_close_confirm.get().is_some()
@@ -1585,6 +1607,18 @@ pub fn bindings(ui: Ui) {
                     ..Default::default()
                 },
                 move |_| {
+                    if crate::files::sidebar::is_shell_focused_untracked(ui) {
+                        match action {
+                            1 => crate::files::sidebar::close_active_shell(ui),
+                            2 => crate::files::sidebar::cycle_shell(ui, true),
+                            3 => crate::files::sidebar::cycle_shell(ui, false),
+                            n @ 11..=19 => {
+                                crate::files::sidebar::select_shell_index(ui, usize::from(n - 11))
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
                     match action {
                         1 => {
                             if ui.page.get_untracked() == "card" {

@@ -514,14 +514,6 @@ pub const CATALOG: &[Command] = &[
         keywords: "archived projects restore storage cold archive",
     },
     Command {
-        id: "popout-card-terminal",
-        title: "Pop Out Card Terminal to Terminals",
-        key: "",
-        display: "Card",
-        context: "Card",
-        keywords: "full screen expand pty",
-    },
-    Command {
         id: "open-terminal-diff",
         title: "View Terminal Changes in Git",
         key: "",
@@ -632,38 +624,6 @@ pub const CATALOG: &[Command] = &[
         display: "Card",
         context: "Card",
         keywords: "close reopen lifecycle",
-    },
-    Command {
-        id: "toggle-terminal-sidebar",
-        title: "Toggle Terminal Sidebar",
-        key: "",
-        display: "Terminals",
-        context: "Terminals",
-        keywords: "tree panel hide show",
-    },
-    Command {
-        id: "terminals-collapse-others",
-        title: "Terminals: Collapse Other Worktrees",
-        key: "",
-        display: "Terminals",
-        context: "Terminals",
-        keywords: "fold collapse worktree project sidebar tree",
-    },
-    Command {
-        id: "terminals-expand-all",
-        title: "Terminals: Expand All Worktrees",
-        key: "",
-        display: "Terminals",
-        context: "Terminals",
-        keywords: "unfold expand worktree project sidebar tree",
-    },
-    Command {
-        id: "rename-terminal",
-        title: "Rename Current Terminal Tab…",
-        key: "",
-        display: "Terminals",
-        context: "Terminals",
-        keywords: "label title",
     },
     Command {
         id: "interrupt-terminal",
@@ -1030,18 +990,6 @@ pub fn execute(ui: Ui, id: &str) {
             crate::insights::intent(ui, "compare-week");
             ui.navigate("insights");
         }
-        "insights-metric-merged" => {
-            crate::insights::intent(ui, "metric-merged");
-            ui.navigate("insights");
-        }
-        "insights-metric-dwell" => {
-            crate::insights::intent(ui, "metric-dwell");
-            ui.navigate("insights");
-        }
-        "insights-metric-agent" => {
-            crate::insights::intent(ui, "metric-agent");
-            ui.navigate("insights");
-        }
         "insights-group-profile" => {
             crate::insights::intent(ui, "group-profile");
             ui.navigate("insights");
@@ -1060,34 +1008,6 @@ pub fn execute(ui: Ui, id: &str) {
         }
         "insights-sort-merged" => {
             crate::insights::intent(ui, "sort-merged");
-            ui.navigate("insights");
-        }
-        "insights-cards-created" => {
-            crate::insights::intent(ui, "cards-created");
-            ui.navigate("insights");
-        }
-        "insights-cards-merged" => {
-            crate::insights::intent(ui, "cards-merged");
-            ui.navigate("insights");
-        }
-        "insights-cards-close" => {
-            crate::insights::intent(ui, "cards-close");
-            ui.navigate("insights");
-        }
-        "insights-hourly-merged" => {
-            crate::insights::intent(ui, "hourly-merged");
-            ui.navigate("insights");
-        }
-        "insights-hourly-created" => {
-            crate::insights::intent(ui, "hourly-created");
-            ui.navigate("insights");
-        }
-        "insights-hourly-runs" => {
-            crate::insights::intent(ui, "hourly-runs");
-            ui.navigate("insights");
-        }
-        "insights-toggle-initial-sync" => {
-            crate::insights::intent(ui, "toggle-initial-sync");
             ui.navigate("insights");
         }
         "insights-sort-wip" => {
@@ -1122,10 +1042,6 @@ pub fn execute(ui: Ui, id: &str) {
             } else {
                 ui.notify("Select a Project first");
             }
-        }
-        "insights-toggle-24h" => {
-            crate::insights::intent(ui, "toggle-timeline-24h");
-            ui.navigate("insights");
         }
         "go-workflows" => {
             ui.workflows.section.set("workflows".into());
@@ -1239,13 +1155,6 @@ pub fn execute(ui: Ui, id: &str) {
         "toggle-workbench-shell" | "toggle-card-terminal" => {
             crate::files::sidebar::toggle_shell(ui);
         }
-        "popout-card-terminal" => {
-            if !ui.card_id().is_empty() {
-                crate::card::terminal::pop_out(ui);
-            } else {
-                ui.navigate("terminals");
-            }
-        }
         "open-terminal-diff" => crate::terminals::worktrees::open_current_diff(ui),
         "sync-terminal-git" => crate::terminals::worktrees::sync_current_git(ui),
         "copy-card-branch" => crate::card::changes::copy_branch(ui),
@@ -1327,7 +1236,7 @@ pub fn execute(ui: Ui, id: &str) {
             }
         }
         "edit-card" => {
-            if let Some(c) = ui.current_card() {
+            if let Some(c) = ui.current_card().filter(|c| c.archived_at.is_none()) {
                 let key = format!("card:{}", c.id);
                 let mut d = ui
                     .drafts
@@ -1335,92 +1244,6 @@ pub fn execute(ui: Ui, id: &str) {
                     .unwrap_or_else(|| crate::drafts::Draft::card(&c));
                 d.editing = !d.editing;
                 crate::drafts::put(ui, key, d);
-            }
-        }
-        "edit-last-comment" => {
-            if let Some(c) = ui.current_card().filter(|c| c.active()) {
-                let latest = ui.card_timelines.with_untracked(|timelines| {
-                    timelines
-                        .get(&c.id)
-                        .into_iter()
-                        .flat_map(|st| st.events.iter())
-                        .filter(|e| {
-                            e.card_id == c.id && e.kind == "comment.created" && e.actor == "user"
-                        })
-                        .max_by_key(|e| e.sequence)
-                        .map(|e| (e.id.clone(), e.sequence))
-                });
-                if let Some((eid, seq)) = latest {
-                    if ui.page.get_untracked() != "card"
-                        && !(ui.page.get_untracked() == "review"
-                            && ui.review_state.card_drawer_open.get_untracked())
-                    {
-                        ui.open_card(c.id);
-                    }
-                    ui.card_event.set(Some(seq));
-                    ui.deleting_comment.set(None);
-                    ui.editing_comment.set(Some(eid));
-                } else {
-                    ui.notify("No user comments to edit on this Card");
-                }
-            } else {
-                ui.notify("Open an active Card or GitHub conversation first");
-            }
-        }
-        "delete-last-comment" => {
-            if ui.page.get_untracked() == "review"
-                && ui.review_state.mode.get_untracked() == "github_pr"
-            {
-                let my_login = crate::github::active_login_untracked(ui);
-                let target = ui.review_state.compare_data.with_untracked(|cd| {
-                    cd["threads"].as_array().and_then(|arr| {
-                        arr.iter().rev().find_map(|entry| {
-                            let cid = entry["id"].as_u64().unwrap_or(0);
-                            let author = entry["user"]["login"].as_str().unwrap_or("");
-                            (cid > 0
-                                && my_login
-                                    .as_deref()
-                                    .is_some_and(|me| author.eq_ignore_ascii_case(me)))
-                            .then_some(cid)
-                        })
-                    })
-                });
-                if let Some(cid) = target {
-                    batch(move || {
-                        ui.review_state.remote_delete_error.set(String::new());
-                        ui.review_state.editing_remote_comment.set(None);
-                        ui.review_state.deleting_remote_comment.set(Some(cid));
-                    });
-                } else {
-                    ui.notify("No inline PR comments authored by you on this diff");
-                }
-            } else if let Some(c) = ui.current_card().filter(|c| c.active()) {
-                let latest = ui.card_timelines.with_untracked(|timelines| {
-                    timelines
-                        .get(&c.id)
-                        .into_iter()
-                        .flat_map(|st| st.events.iter())
-                        .filter(|e| {
-                            e.card_id == c.id && e.kind == "comment.created" && e.actor == "user"
-                        })
-                        .max_by_key(|e| e.sequence)
-                        .map(|e| (e.id.clone(), e.sequence))
-                });
-                if let Some((eid, seq)) = latest {
-                    if ui.page.get_untracked() != "card"
-                        && !(ui.page.get_untracked() == "review"
-                            && ui.review_state.card_drawer_open.get_untracked())
-                    {
-                        ui.open_card(c.id);
-                    }
-                    ui.card_event.set(Some(seq));
-                    ui.editing_comment.set(None);
-                    ui.deleting_comment.set(Some(eid));
-                } else {
-                    ui.notify("No user comments to delete on this Card");
-                }
-            } else {
-                ui.notify("Open an active Card or GitHub conversation first");
             }
         }
         "open-last-github-comment" => {
@@ -1554,18 +1377,8 @@ pub fn execute(ui: Ui, id: &str) {
             }
         }
         "new-terminal" => {
-            if ui.page.get_untracked() == "card"
-                && ui.card_terminal_open.get_untracked()
-                && let Some(c) = ui.current_card()
-            {
-                crate::terminals::create_in_card(ui, c.project_id, c.id, false);
-                ui.terminal_focus.update(|v| *v += 1);
-            } else if ui.page.get_untracked() == "terminals" {
-                crate::terminals::new_tab(ui);
-                ui.terminal_focus.update(|v| *v += 1);
-            } else {
-                crate::terminals::open_global(ui);
-            }
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+            crate::files::sidebar::create_auxiliary_shell(ui);
         }
         "new-worktree" => {
             let pid = ui.project.get_untracked();
@@ -1579,36 +1392,24 @@ pub fn execute(ui: Ui, id: &str) {
             if target.is_empty() {
                 ui.navigate("new-project");
             } else {
-                ui.navigate("terminals");
                 ui.worktree_modal.set(Some(target));
             }
         }
-        "close-terminal" if ui.page.get_untracked() == "terminals" => {
-            crate::terminals::close_tab(ui, &ui.terminal_selection.get_untracked())
-        }
-        "close-terminal"
-            if ui.page.get_untracked() == "card" && ui.card_terminal_open.get_untracked() =>
-        {
-            let cid = ui.card_id();
-            if let Some(entry) = crate::card::terminal::select_entry_for_card(ui, &cid) {
-                crate::terminals::close_entry(ui, &entry.saved.id);
+        "close-terminal" => {
+            if ui.files.sidebar_open.get_untracked()
+                && ui.files.workbench_tab.get_untracked()
+                    == crate::files::sidebar::WorkbenchTab::Shell
+            {
+                crate::files::sidebar::close_active_shell(ui);
             }
         }
         "next-tab" => {
-            if ui.page.get_untracked() == "card" && ui.card_terminal_open.get_untracked() {
-                crate::terminals::cycle(ui, true);
-            } else {
-                ui.navigate("terminals");
-                crate::terminals::cycle(ui, true);
-            }
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+            crate::files::sidebar::cycle_shell(ui, true);
         }
         "previous-tab" => {
-            if ui.page.get_untracked() == "card" && ui.card_terminal_open.get_untracked() {
-                crate::terminals::cycle(ui, false);
-            } else {
-                ui.navigate("terminals");
-                crate::terminals::cycle(ui, false);
-            }
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+            crate::files::sidebar::cycle_shell(ui, false);
         }
         id if id.starts_with("terminal-tab-") => {
             if let Some(n) = id
@@ -1616,58 +1417,23 @@ pub fn execute(ui: Ui, id: &str) {
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&n| (1..=9).contains(&n))
             {
-                if !(ui.page.get_untracked() == "card" && ui.card_terminal_open.get_untracked()) {
-                    ui.navigate("terminals");
-                }
-                crate::terminals::select_tab_index(ui, n - 1);
-            }
-        }
-        "toggle-terminal-sidebar" => {
-            ui.navigate("terminals");
-            ui.terminal_sidebar.update(|v| *v = !*v);
-        }
-        "terminals-collapse-others" => {
-            ui.navigate("terminals");
-            ui.terminal_sidebar.set(true);
-            crate::terminals::tree::collapse_other_worktrees(ui);
-        }
-        "terminals-expand-all" => {
-            ui.navigate("terminals");
-            ui.terminal_sidebar.set(true);
-            crate::terminals::tree::expand_all_worktrees(ui);
-        }
-        "rename-terminal" => {
-            if ui.page.get_untracked() == "card" && ui.card_terminal_open.get_untracked() {
-                let cid = ui.card_id();
-                if let Some(entry) = crate::card::terminal::select_entry_for_card(ui, &cid) {
-                    ui.terminal_rename.set(Some(entry.saved.id));
-                }
-            } else {
-                let sel = ui.terminal_selection.get_untracked();
-                if !sel.is_empty() {
-                    ui.navigate("terminals");
-                    ui.terminal_rename.set(Some(sel));
-                }
+                crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+                crate::files::sidebar::select_shell_index(ui, n - 1);
             }
         }
         "interrupt-terminal" => {
-            let entry =
-                if ui.page.get_untracked() == "card" && ui.card_terminal_open.get_untracked() {
-                    let cid = ui.card_id();
-                    crate::card::terminal::select_entry_for_card(ui, &cid)
-                } else {
-                    crate::terminals::current(ui)
-                };
-            if let Some(e) = entry {
-                if e.agent
-                    .as_ref()
-                    .and_then(|a| a.agent())
-                    .is_some_and(|a| !a.finished() && a.terminal.is_some())
-                {
-                    dispatch(ui, "agent.interrupt", json!({"terminal_id": e.saved.id}));
-                } else if !e.ended() && e.binding().is_some() {
-                    dispatch(ui, "terminal.interrupt", json!({"terminal_id": e.saved.id}));
-                }
+            let active_id = ui.files.shell_terminal_id.get_untracked();
+            let entry = ui.terminal_entries.with_untracked(|rows| {
+                rows.iter()
+                    .find(|e| e.saved.id == active_id && e.listed() && e.saved.agent.is_none())
+                    .or_else(|| rows.iter().find(|e| e.listed() && e.saved.agent.is_none()))
+                    .cloned()
+            });
+            if let Some(e) = entry
+                && !e.ended()
+                && e.binding().is_some()
+            {
+                dispatch(ui, "terminal.interrupt", json!({"terminal_id": e.saved.id}));
             }
         }
         "choose-theme" => crate::utilities::open(ui, "theme"),

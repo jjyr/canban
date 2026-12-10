@@ -42,6 +42,24 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 },
                 move |_| ui.task_submit.update(|n| *n += 1),
             );
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !ui.has_blocking_overlay() && ui.open_popovers.get_untracked() == 0 {
+                        draft.update(|d| d.editing = false);
+                    }
+                },
+            );
+        }
+    });
+    let archived = computed(move || ui.current_card().is_none_or(|c| c.archived_at.is_some()));
+    effect(move || {
+        if archived.get() && draft.with_untracked(|d| d.editing) {
+            draft.update(|d| d.editing = false);
         }
     });
     view()
@@ -64,7 +82,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             reading.top();
                         },
                     )
-                    .disabled(move || editing.get()),
+                    .disabled(move || editing.get() || archived.get()),
                 ),
         )
         .child(dynamic(move || {
@@ -137,16 +155,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                         || super::attachments::busy(draft, false)
                                 }),
                             )
-                            .child(
-                                compact_action("Cancel", Variant::Quiet, move |_| {
-                                    draft.update(|d| d.editing = false)
-                                })
-                                .disabled(move || {
-                                    ui.pending.get()
-                                        || draft.with(|d| d.title.trim().is_empty())
-                                        || super::attachments::busy(draft, false)
-                                }),
-                            ),
+                            .child(compact_action("Close", Variant::Quiet, move |_| {
+                                draft.update(|d| d.editing = false)
+                            })),
                     )
                     .into_element();
             }
@@ -185,6 +196,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 }))
                 .child(dynamic(move || {
                     if show_empty_body_prompt.get() {
+                        if archived.get() {
+                            return muted("No description").into_element();
+                        }
                         return canban_ui_kit::press_target()
                             .self_start()
                             .py_1()

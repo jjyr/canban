@@ -557,6 +557,11 @@ impl Ui {
         self.quick_open.get_untracked()
             || !self.utility_popup.get_untracked().is_empty()
             || self.native_modal.get_untracked()
+            || self.project_picker.get_untracked()
+            || self.agent_popover.open_card.get_untracked().is_some()
+            || self.files.has_modal_open_untracked()
+            || self.chats.new_bot_open.get_untracked()
+            || self.chats.acp_picker_open.get_untracked()
             || self.review_state.repository_picker.get_untracked()
             || self.open_popovers.get_untracked() > 0
             || self.quick_merge.get_untracked().is_some()

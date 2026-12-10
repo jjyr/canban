@@ -4,13 +4,14 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 use serde_json::json;
 
-pub const SECTION_COUNT: usize = 10;
+pub const SECTION_COUNT: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SectionId {
     Appearance,
     Terminal,
     Environment,
+    GitHub,
     Hosts,
     Updates,
     Scheduling,
@@ -25,6 +26,7 @@ impl SectionId {
         Self::Appearance,
         Self::Terminal,
         Self::Environment,
+        Self::GitHub,
         Self::Hosts,
         Self::Updates,
         Self::Scheduling,
@@ -39,6 +41,7 @@ impl SectionId {
             Self::Appearance => "appearance",
             Self::Terminal => "terminal",
             Self::Environment => "environment",
+            Self::GitHub => "github",
             Self::Hosts => "hosts",
             Self::Updates => "updates",
             Self::Scheduling => "scheduling",
@@ -54,6 +57,7 @@ impl SectionId {
             "appearance" | "theme" => Some(Self::Appearance),
             "terminal" | "terminal-env" => Some(Self::Terminal),
             "environment" => Some(Self::Environment),
+            "github" | "github-account" => Some(Self::GitHub),
             "hosts" => Some(Self::Hosts),
             "updates" => Some(Self::Updates),
             "scheduling" => Some(Self::Scheduling),
@@ -74,6 +78,7 @@ impl SectionId {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
             Self::Environment => "Environment & Secrets",
+            Self::GitHub => "GitHub",
             Self::Hosts => "Hosts & Pairing",
             Self::Updates => "Updates",
             Self::Scheduling => "Scheduling",
@@ -1081,6 +1086,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                         SectionId::Environment => {
                                             global_env_section(ui).into_element()
                                         }
+                                        SectionId::GitHub => github_section(ui).into_element(),
                                         SectionId::Hosts => view()
                                             .gap_5()
                                             .min_w(px(0.))
@@ -1109,6 +1115,62 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         ),
                 ),
         )
+}
+
+fn github_section(ui: Ui) -> impl IntoElement {
+    let model = computed(move || {
+        let gh = ui.github.gh_status.get();
+        let app = ui.github_account.get();
+        let gh_connected = gh["state"].as_str() == Some("connected");
+        let gh_login = gh["login"]
+            .as_str()
+            .filter(|_| gh_connected)
+            .map(str::to_owned);
+        let app_connected = app.state == "connected";
+        let app_login = app.login.filter(|_| app_connected);
+        (gh_connected, gh_login, app_connected, app_login)
+    });
+    settings_section("GitHub", "Account & access (gh CLI primary)").child(
+        settings_group().row(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(dynamic(move || {
+                    let (gh_ok, gh_login, app_ok, app_login) = model.get();
+                    let (status_label, tone) = if let Some(login) = gh_login {
+                        (format!("gh CLI · @{login}"), Tone::Success)
+                    } else if let Some(login) = app_login {
+                        (format!("GitHub App · @{login}"), Tone::Success)
+                    } else if gh_ok || app_ok {
+                        ("Connected".to_owned(), Tone::Success)
+                    } else {
+                        ("Not connected".to_owned(), Tone::Neutral)
+                    };
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(Icon::GitHub).w(px(16.)).h(px(16.)))
+                        .child(label("GitHub Account & Access").font_weight(FontWeight::MEDIUM))
+                        .child(status(status_label, tone))
+                        .into_element()
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(compact_action(
+                            "Account & Access…",
+                            Variant::Primary,
+                            move |_| ui.navigate("github-account"),
+                        )),
+                ),
+        ),
+    )
 }
 
 fn acp_runtimes_section(ui: Ui) -> impl IntoElement {

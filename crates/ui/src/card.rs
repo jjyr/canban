@@ -153,6 +153,86 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             reading.reader.check(ui);
         }
     });
+    let mark_read_card = card.id.clone();
+    let last_marked_read = stored(0u64);
+    effect(move || {
+        let page = ui.page.get();
+        let active_card = ui.card.get();
+        let review_drawer_open = ui.review_state.card_drawer_open.get();
+        let fg = crate::reminders::foreground();
+        let blocked = ui.has_blocking_overlay() || ui.open_popovers.get() > 0;
+        let latest_seq = ui.index.with(|idx| {
+            idx.last_event_by_card
+                .get(&mark_read_card)
+                .copied()
+                .unwrap_or(0)
+        });
+        let timeline_seq = ui.card_timelines.with(|timelines| {
+            timelines
+                .get(&mark_read_card)
+                .and_then(|st| st.events.iter().map(|e| e.sequence).max())
+                .unwrap_or(0)
+        });
+        let target_seq = latest_seq.max(timeline_seq);
+        let card_visible = page == "card" || (page == "review" && review_drawer_open);
+        if !fg || blocked || !card_visible || active_card != mark_read_card || target_seq == 0 {
+            return;
+        }
+        let already_read = ui
+            .snapshot
+            .with(|s| canban_notifications::read_sequence(s, &mark_read_card));
+        if target_seq <= already_read || target_seq <= last_marked_read.get() {
+            return;
+        }
+        let prev_marked = last_marked_read.get();
+        last_marked_read.replace(target_seq);
+        let cid = mark_read_card.clone();
+        if !crate::backend::is_connected() {
+            ui.snapshot.update(|s| {
+                let project_id = s
+                    .cards
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .map(|c| c.project_id.clone())
+                    .unwrap_or_default();
+                if let Some(old) = s.card_reads.iter_mut().find(|r| r.card_id == cid) {
+                    old.sequence = old.sequence.max(target_seq);
+                } else {
+                    s.card_reads.push(canban_types::CardRead {
+                        id: cid.clone(),
+                        project_id,
+                        card_id: cid,
+                        sequence: target_seq,
+                    });
+                }
+            });
+            return;
+        }
+        ui.spawn(async move {
+            let cid_rpc = cid.clone();
+            let result = blocking(move || {
+                crate::routed_call(
+                    "notifications.read",
+                    serde_json::json!({ "card_id": cid_rpc, "sequence": target_seq }),
+                    None,
+                )
+            })
+            .await;
+            if let Ok(Ok(value)) = result
+                && let Ok(read) = serde_json::from_value::<canban_types::CardRead>(value)
+            {
+                ui.snapshot.update(|s| {
+                    if let Some(old) = s.card_reads.iter_mut().find(|r| r.card_id == read.card_id) {
+                        old.sequence = old.sequence.max(read.sequence);
+                    } else {
+                        s.card_reads.push(read);
+                    }
+                });
+            } else if last_marked_read.get() == target_seq {
+                last_marked_read.replace(prev_marked);
+            }
+        });
+    });
     let viewport_height = stored(0f32);
     let reminder_card = card.id.clone();
     let unread_updates = computed(move || {

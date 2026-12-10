@@ -597,12 +597,38 @@ pub fn activate(ui: Ui, row: Candidate) {
         Target::Card(id) => {
             ui.open_card(id);
         }
-        Target::Agent(id) | Target::Terminal(id) => ui.open_terminal(id),
+        Target::Agent(id) | Target::Terminal(id) => {
+            let entry = ui
+                .terminal_entries
+                .with_untracked(|rows| rows.iter().find(|e| e.saved.id == id).cloned());
+            if let Some(entry) = entry {
+                if entry.saved.agent.is_none() && entry.listed() {
+                    ui.files.shell_terminal_id.set(id);
+                    crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+                } else if let Some(card) = entry.card {
+                    ui.open_card(card.id);
+                } else {
+                    crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+                }
+            } else {
+                crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+            }
+        }
         Target::Worktree(wt_id) => {
-            crate::terminals::worktrees::activate_scope(
-                ui,
-                &crate::terminals::worktrees::WorktreeScope::ManagedWorktree(wt_id),
-            );
+            if let Some(wt) = ui
+                .snapshot
+                .with_untracked(|s| s.worktrees.iter().find(|w| w.id == wt_id).cloned())
+            {
+                crate::files::sidebar::open_worktree_tab(
+                    ui,
+                    crate::files::WorkbenchWorktreeTarget {
+                        project_id: wt.project_id,
+                        branch: wt.branch,
+                        worktree_path: wt.path,
+                    },
+                    crate::files::sidebar::WorkbenchTab::Shell,
+                );
+            }
         }
         Target::Schedule(sid) => {
             let scope = ui.snapshot.with_untracked(|s| {

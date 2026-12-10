@@ -129,14 +129,23 @@ pub fn go(ui: Ui, forward: bool) {
         let entry = crate::terminals::entries(&ui.snapshot.get_untracked())
             .into_iter()
             .find(|e| e.saved.id == target.terminal);
-        if entry.as_ref().is_none_or(|e| !e.listed()) {
-            target.terminal.clear();
-            if let Some(card) = entry.and_then(|e| e.card) {
-                target.page = "card".into();
-                target.project = card.project_id;
-                target.card = card.id;
-                target.standalone = true;
+        if let Some(entry) = entry {
+            if entry.listed() {
+                if entry.saved.agent.is_none() {
+                    ui.files.shell_terminal_id.set(entry.saved.id);
+                    crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+                }
+            } else {
+                target.terminal.clear();
+                if let Some(card) = entry.card {
+                    target.page = "card".into();
+                    target.project = card.project_id;
+                    target.card = card.id;
+                    target.standalone = true;
+                }
             }
+        } else {
+            target.terminal.clear();
         }
     }
     if target.page == "terminals" && ui.terminal_in_other_pane(&target.terminal) {
