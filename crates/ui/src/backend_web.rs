@@ -26,6 +26,14 @@ const DEFAULT_ORIGIN: &str = "http://127.0.0.1:7421";
 const INITIAL_RECONNECT_MS: u64 = 500;
 const MAX_RECONNECT_MS: u64 = 15_000;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WsConnectionState {
+    #[default]
+    Disconnected,
+    Reconnecting,
+    Connected,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebSessionStatus {
     #[serde(default)]
@@ -72,7 +80,9 @@ struct WebState {
     ws_installed: bool,
     ws_connected: bool,
     ws_had_open: bool,
+    ws_had_disconnect: bool,
     ws_wanted: bool,
+    ws_state: Option<Signal<WsConnectionState>>,
     reconnect_ms: u64,
     reconnect_scheduled: bool,
     auth_checking: bool,
@@ -98,7 +108,9 @@ impl Default for WebState {
             ws_installed: false,
             ws_connected: false,
             ws_had_open: false,
+            ws_had_disconnect: false,
             ws_wanted: false,
+            ws_state: None,
             reconnect_ms: INITIAL_RECONNECT_MS,
             reconnect_scheduled: false,
             auth_checking: false,
@@ -432,6 +444,56 @@ fn static_topic(raw: &str) -> &'static str {
     }
 }
 
+fn ensure_ws_state_signal() -> Signal<WsConnectionState> {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(sig) = st.ws_state {
+            sig
+        } else {
+            let initial = if st.ws_connected {
+                WsConnectionState::Connected
+            } else if st.ws_wanted && st.authenticated {
+                WsConnectionState::Reconnecting
+            } else {
+                WsConnectionState::Disconnected
+            };
+            let sig = signal(initial);
+            st.ws_state = Some(sig);
+            sig
+        }
+    })
+}
+
+fn set_ws_state(next: WsConnectionState) {
+    STATE.with(|s| {
+        if let Some(sig) = s.borrow().ws_state {
+            let _ = sig.try_set(next);
+        }
+    });
+}
+
+pub fn ws_connection_state() -> WsConnectionState {
+    ensure_ws_state_signal().get()
+}
+
+pub fn retry_ws_connect() {
+    install_ws_bridge();
+    let should_connect = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated || st.ws_connected {
+            return false;
+        }
+        st.ws_wanted = true;
+        st.reconnect_ms = INITIAL_RECONNECT_MS;
+        st.reconnect_scheduled = false;
+        true
+    });
+    if should_connect {
+        set_ws_state(WsConnectionState::Reconnecting);
+        host_post("canban:ws:connect", json!({ "path": "/api/events" }));
+    }
+}
+
 fn schedule_reconnect() {
     let delay_ms = STATE.with(|s| {
         let mut st = s.borrow_mut();
@@ -444,6 +506,7 @@ fn schedule_reconnect() {
         Some(current)
     });
     if let Some(ms) = delay_ms {
+        set_ws_state(WsConnectionState::Reconnecting);
         set_timeout(Duration::from_millis(ms), move || {
             let should_connect = STATE.with(|s| {
                 let mut st = s.borrow_mut();
@@ -451,6 +514,7 @@ fn schedule_reconnect() {
                 st.ws_wanted && st.authenticated && !st.ws_connected
             });
             if should_connect {
+                set_ws_state(WsConnectionState::Reconnecting);
                 host_post("canban:ws:connect", json!({ "path": "/api/events" }));
             }
         });
@@ -458,6 +522,7 @@ fn schedule_reconnect() {
 }
 
 pub fn install_ws_bridge() {
+    let _ = ensure_ws_state_signal();
     let already = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.ws_installed {
@@ -526,16 +591,19 @@ pub fn install_ws_bridge() {
         let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
         match state {
             "open" => {
-                let was_reconnect = STATE.with(|s| {
+                let needs_resync = STATE.with(|s| {
                     let mut st = s.borrow_mut();
                     st.ws_connected = true;
                     st.reconnect_ms = INITIAL_RECONNECT_MS;
-                    let prev = st.ws_had_open;
+                    st.reconnect_scheduled = false;
+                    let resync = st.ws_had_open || st.ws_had_disconnect;
                     st.ws_had_open = true;
-                    prev
+                    st.ws_had_disconnect = false;
+                    resync
                 });
+                set_ws_state(WsConnectionState::Connected);
                 send_presence(FOREGROUND.with(Cell::get));
-                if was_reconnect {
+                if needs_resync {
                     broadcast_event(BackendEvent::local(AppEvent::Changed {
                         topic: "resync",
                         card_id: None,
@@ -543,16 +611,24 @@ pub fn install_ws_bridge() {
                 }
             }
             "closed" | "error" => {
-                let should_check_auth = STATE.with(|s| {
+                let (should_check_auth, next_state) = STATE.with(|s| {
                     let mut st = s.borrow_mut();
                     st.ws_connected = false;
-                    if st.authenticated && st.ws_wanted && !st.auth_checking {
+                    st.ws_had_disconnect = true;
+                    let next = if st.authenticated && st.ws_wanted {
+                        WsConnectionState::Reconnecting
+                    } else {
+                        WsConnectionState::Disconnected
+                    };
+                    let check = if st.authenticated && st.ws_wanted && !st.auth_checking {
                         st.auth_checking = true;
                         true
                     } else {
                         false
-                    }
+                    };
+                    (check, next)
                 });
+                set_ws_state(next_state);
                 if should_check_auth {
                     spawn(async move {
                         let res = auth_session().await;
@@ -579,11 +655,16 @@ pub fn install_ws_bridge() {
 
 pub fn connect_events() {
     install_ws_bridge();
-    STATE.with(|s| {
+    let already_connected = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.ws_wanted = true;
         st.reconnect_ms = INITIAL_RECONNECT_MS;
+        st.reconnect_scheduled = false;
+        st.ws_connected
     });
+    if !already_connected {
+        set_ws_state(WsConnectionState::Reconnecting);
+    }
     host_post("canban:ws:connect", json!({ "path": "/api/events" }));
 }
 
@@ -592,8 +673,10 @@ pub fn disconnect_events() {
         let mut st = s.borrow_mut();
         st.ws_wanted = false;
         st.ws_connected = false;
+        st.ws_had_disconnect = false;
         st.reconnect_scheduled = false;
     });
+    set_ws_state(WsConnectionState::Disconnected);
     host_post("canban:ws:close", json!({}));
 }
 
@@ -618,6 +701,7 @@ pub fn on_foreground() {
         st.authenticated && st.ws_wanted && !st.ws_connected
     });
     if should_reconnect {
+        set_ws_state(WsConnectionState::Reconnecting);
         host_post("canban:ws:connect", json!({ "path": "/api/events" }));
     }
 }

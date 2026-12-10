@@ -206,7 +206,13 @@ fn mobile_card_row(
 
     let branch = card.branch.clone().filter(|b| !b.is_empty());
     let has_pr = pr_view.is_some();
-    let has_footer = !tags.is_empty() || branch.is_some() || replies > 0 || has_terminal || has_pr;
+    #[cfg(target_arch = "wasm32")]
+    let _ = (has_terminal, terminal_tint);
+    #[cfg(not(target_arch = "wasm32"))]
+    let show_terminal = has_terminal;
+    #[cfg(target_arch = "wasm32")]
+    let show_terminal = false;
+    let has_footer = !tags.is_empty() || branch.is_some() || replies > 0 || show_terminal || has_pr;
 
     let mut card_surface = press_target()
         .w_full()
@@ -297,6 +303,7 @@ fn mobile_card_row(
             );
         }
 
+        #[allow(unused_mut)]
         let mut footer = view()
             .w_full()
             .pt_0p5()
@@ -306,6 +313,7 @@ fn mobile_card_row(
             .gap_2()
             .child(meta_left);
 
+        #[cfg(not(target_arch = "wasm32"))]
         if has_terminal {
             let term_cid = card.id.clone();
             footer = footer.child(
@@ -362,6 +370,7 @@ fn mobile_card_row(
     let mut menu_items = vec![
         MenuButtonItem::new("open", "Open Card").icon("doc.text"),
         MenuButtonItem::new("edit", "Edit Card").icon("pencil"),
+        #[cfg(not(target_arch = "wasm32"))]
         MenuButtonItem::new("terminal", "Open Terminal").icon("terminal"),
         MenuButtonItem::new("diff", "View Diff").icon("arrow.left.arrow.right.square"),
     ];
@@ -403,6 +412,7 @@ fn mobile_card_row(
             match raw {
                 "open" => state.push_card(cid_menu.clone(), CardSegment::Conversation),
                 "edit" => state.open_sheet(MobileSheet::EditCard(cid_menu.clone())),
+                #[cfg(not(target_arch = "wasm32"))]
                 "terminal" => state.push_card(cid_menu.clone(), CardSegment::Shell),
                 "diff" => state.push_card(cid_menu.clone(), CardSegment::Diff),
                 "resolve" => {
@@ -729,6 +739,7 @@ pub(crate) fn move_card_sheet_body(
             })
             .collect();
 
+        #[cfg(not(target_arch = "wasm32"))]
         let term_cid = card.id.clone();
         let edit_cid = card.id.clone();
         let resolved = card.resolved();
@@ -744,39 +755,36 @@ pub(crate) fn move_card_sheet_body(
                     .child(hairline_list_inset(stage_rows, 16.0)),
             );
         }
+        let action_row = view().w_full().flex_row().gap_2().child(
+            mobile_inline_button("Edit", Variant::Secondary, move |_| {
+                state.open_sheet(MobileSheet::EditCard(edit_cid.clone()));
+            })
+            .flex_1(),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let action_row = action_row.child(
+            mobile_inline_button("Terminal", Variant::Secondary, move |_| {
+                state.close_sheet();
+                state.push_card(term_cid.clone(), CardSegment::Shell);
+            })
+            .flex_1(),
+        );
         col.child(
-            view()
-                .w_full()
-                .flex_row()
-                .gap_2()
-                .child(
-                    mobile_inline_button("Edit", Variant::Secondary, move |_| {
-                        state.open_sheet(MobileSheet::EditCard(edit_cid.clone()));
-                    })
-                    .flex_1(),
-                )
-                .child(
-                    mobile_inline_button("Terminal", Variant::Secondary, move |_| {
+            action_row.child(
+                mobile_inline_button(
+                    if resolved { "Reopen" } else { "Resolve" },
+                    Variant::Secondary,
+                    move |_| {
+                        if resolved {
+                            crate::card::resolve_reopen(ui, card.clone());
+                        } else {
+                            crate::card::resolve_start(ui, card.clone());
+                        }
                         state.close_sheet();
-                        state.push_card(term_cid.clone(), CardSegment::Shell);
-                    })
-                    .flex_1(),
+                    },
                 )
-                .child(
-                    mobile_inline_button(
-                        if resolved { "Reopen" } else { "Resolve" },
-                        Variant::Secondary,
-                        move |_| {
-                            if resolved {
-                                crate::card::resolve_reopen(ui, card.clone());
-                            } else {
-                                crate::card::resolve_start(ui, card.clone());
-                            }
-                            state.close_sheet();
-                        },
-                    )
-                    .flex_1(),
-                ),
+                .flex_1(),
+            ),
         )
         .into_element()
     })

@@ -15,6 +15,31 @@ const PAIR_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const PAIR_RATE_WINDOW_MS: u64 = 60_000;
 const PAIR_MAX_FAILED_ATTEMPTS: usize = 5;
 const PAIR_LOCKOUT_MS: u64 = 60_000;
+const DEFAULT_WEB_SERVER_PORT: u16 = 7421;
+const DEFAULT_WEB_SERVER_BIND: &str = "127.0.0.1";
+
+/// Controllable lifecycle seam for the managed Mobile WebUI HTTP/WebSocket gateway.
+/// Implemented by `canban-web::LiveWebGatewayController` in production and mockable in DST.
+pub trait WebGatewayController: Send + Sync {
+    fn status(&self) -> canban_types::WebServerStatus;
+    fn start(
+        &self,
+        cfg: canban_types::WebServerStartConfig,
+    ) -> anyhow::Result<canban_types::WebServerStatus>;
+    fn stop(&self) -> anyhow::Result<canban_types::WebServerStatus>;
+}
+
+pub(crate) fn default_stopped_web_server_status() -> canban_types::WebServerStatus {
+    canban_types::WebServerStatus {
+        running: false,
+        port: DEFAULT_WEB_SERVER_PORT,
+        bind_addr: DEFAULT_WEB_SERVER_BIND.to_owned(),
+        url: None,
+        tailscale_serve: false,
+        tailscale_url: None,
+        error: None,
+    }
+}
 
 #[derive(Clone, Debug)]
 struct PendingPairCode {
@@ -205,6 +230,49 @@ impl AppServer {
 
     pub fn has_foreground_web_session_id(&self, session_id: &str) -> bool {
         self.web_presence.has_foreground_session(session_id)
+    }
+
+    pub fn set_web_gateway_controller(&self, controller: Arc<dyn WebGatewayController>) {
+        *self.web_gateway_controller.lock().unwrap() = Some(controller);
+    }
+
+    pub(super) fn web_server_status_rpc(&self) -> Result<Value> {
+        let ctrl = self.web_gateway_controller.lock().unwrap().clone();
+        let status = match ctrl {
+            Some(c) => c.status(),
+            None => default_stopped_web_server_status(),
+        };
+        Ok(serde_json::to_value(status)?)
+    }
+
+    pub(super) fn web_server_start_rpc(&self, p: Value) -> Result<Value> {
+        let cfg = canban_types::WebServerStartConfig {
+            port: p
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok()),
+            tailscale_serve: p
+                .get("tailscale_serve")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        let ctrl = self
+            .web_gateway_controller
+            .lock()
+            .unwrap()
+            .clone()
+            .context("WebUI gateway controller is not configured on this daemon")?;
+        let status = ctrl.start(cfg)?;
+        Ok(serde_json::to_value(status)?)
+    }
+
+    pub(super) fn web_server_stop_rpc(&self) -> Result<Value> {
+        let ctrl = self.web_gateway_controller.lock().unwrap().clone();
+        let status = match ctrl {
+            Some(c) => c.stop()?,
+            None => default_stopped_web_server_status(),
+        };
+        Ok(serde_json::to_value(status)?)
     }
 
     pub(super) fn web_pair_create_rpc(&self, p: Value) -> Result<Value> {

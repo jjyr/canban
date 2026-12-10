@@ -2862,3 +2862,28 @@ pub struct WebPushMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
 }
+
+/// Runtime status of the managed Mobile WebUI HTTP/WebSocket gateway.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebServerStatus {
+    pub running: bool,
+    pub port: u16,
+    pub bind_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub tailscale_serve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Configuration for starting the managed Mobile WebUI gateway.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebServerStartConfig {
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub tailscale_serve: bool,
+}

@@ -1,7 +1,10 @@
 //! HTTP/WebSocket gateway and PWA asset server for Canban WebUI.
 
+pub mod controller;
 pub mod qr;
 pub mod tailscale;
+
+pub use controller::{LiveWebGatewayController, PersistedWebServerConfig};
 
 use anyhow::{Context, Result};
 use axum::{

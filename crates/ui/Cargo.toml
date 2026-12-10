@@ -38,6 +38,7 @@ chrono.workspace = true
 anyhow.workspace = true
 url = "2"
 regex = "1"
+qrcode.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 signal-hook = { version = "0.3", default-features = false, optional = true }

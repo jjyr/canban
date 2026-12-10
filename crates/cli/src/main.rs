@@ -829,6 +829,15 @@ fn run() -> Result<()> {
         };
         let app = canban_app_server::AppServer::open(home, std::env::current_exe()?)?;
         let _runtime = app.start_with_listen(override_listen)?;
+        let web_controller = std::sync::Arc::new(canban_web::LiveWebGatewayController::new(
+            app.clone(),
+            app.exec_runner().clone(),
+            app.home.clone(),
+        ));
+        app.set_web_gateway_controller(web_controller.clone());
+        if let Err(err) = web_controller.auto_start_if_enabled() {
+            eprintln!("Warning: failed to auto-start WebUI gateway: {err:#}");
+        }
         println!("Canban AppServer listening at {}", app.endpoint().display());
         for tcp in app.bound_tcp_addrs() {
             println!("Canban TCP listener bound at {tcp} (Noise_XX E2EE)");

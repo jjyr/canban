@@ -20,6 +20,21 @@ pub fn enable_tailscale_serve(runner: &dyn CommandRunner, port: u16) -> Result<S
     tailscale_https_url(runner)
 }
 
+/// Disables the Tailscale Serve HTTPS handler (`tailscale serve --https=443 off`).
+pub fn disable_tailscale_serve(runner: &dyn CommandRunner) -> Result<()> {
+    let spec = CommandSpec::new("tailscale").args(["serve", "--https=443", "off"]);
+    let output = runner
+        .run(&spec)
+        .context("Failed to execute `tailscale serve --https=443 off`")?;
+    ensure!(
+        output.success(),
+        "`tailscale serve --https=443 off` failed (exit {}): {}",
+        output.status_code,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
 /// Queries `tailscale status --json` and returns `https://<Self.DNSName>`.
 pub fn tailscale_https_url(runner: &dyn CommandRunner) -> Result<String> {
     let spec = CommandSpec::new("tailscale").args(["status", "--json"]);

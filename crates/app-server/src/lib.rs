@@ -28,6 +28,7 @@ mod updates;
 mod web;
 pub mod web_push;
 pub use state::PushEvent;
+pub use web::WebGatewayController;
 pub use web_push::{
     UreqWebPushTransport, WebPushDeliveryStats, WebPushHttpRequest, WebPushSendOutcome,
     WebPushTransport,
@@ -166,6 +167,7 @@ pub struct AppServer {
     pairing_codes: Arc<auth::PairingCodeStore>,
     web_pairing: web::WebPairingStore,
     web_presence: web::WebPresenceStore,
+    web_gateway_controller: Mutex<Option<Arc<dyn web::WebGatewayController>>>,
     web_push_transport: Mutex<Arc<dyn web_push::WebPushTransport>>,
     vapid_keys: Mutex<Option<Arc<web_push::VapidKeys>>>,
     device_revocations: canban_transport::RevocationBus,
@@ -1026,6 +1028,7 @@ impl AppServer {
             pairing_codes,
             web_pairing: web::WebPairingStore::default(),
             web_presence: web::WebPresenceStore::default(),
+            web_gateway_controller: Mutex::new(None),
             web_push_transport: Mutex::new(Arc::new(web_push::UreqWebPushTransport::default())),
             vapid_keys: Mutex::new(None),
             device_revocations,
@@ -1358,6 +1361,9 @@ impl AppServer {
     }
     pub fn stop_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
         self.stop_tx.subscribe()
+    }
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime_handle.lock().unwrap().clone()
     }
     pub fn subscribe_push(&self) -> tokio::sync::broadcast::Receiver<state::PushEvent> {
         self.push_tx.subscribe()

@@ -981,6 +981,12 @@ pub(crate) fn pushed_page(
     initial_segment: CardSegment,
 ) -> impl IntoElement {
     // This signal belongs to the pushed route, which can outlive the row that opened it.
+    #[cfg(target_arch = "wasm32")]
+    let initial_segment = if initial_segment == CardSegment::Shell {
+        CardSegment::Conversation
+    } else {
+        initial_segment
+    };
     let segment_sig = signal(initial_segment);
     ui.ensure_card_timeline(card_id.clone());
 
@@ -1325,6 +1331,10 @@ pub(crate) fn pushed_page(
                             move || segment_sig.get().index(),
                             move |idx| {
                                 if let Some(next) = CardSegment::from_index(idx) {
+                                    #[cfg(target_arch = "wasm32")]
+                                    if next == CardSegment::Shell {
+                                        return;
+                                    }
                                     segment_sig.set(next);
                                 }
                             },
@@ -1355,6 +1365,10 @@ pub(crate) fn pushed_page(
                                 if let Some(next) = CardSegment::from_index(*idx as usize)
                                     && segment_sig.get_untracked() != next
                                 {
+                                    #[cfg(target_arch = "wasm32")]
+                                    if next == CardSegment::Shell {
+                                        return;
+                                    }
                                     trigger_haptic(Haptic::Selection);
                                     segment_sig.set(next);
                                 }

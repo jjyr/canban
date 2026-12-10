@@ -1970,6 +1970,7 @@ fn handle_workbench_action(
                 state.open_sheet(MobileSheet::ProjectPicker);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         "shell" => {
             if let Some(tid) = m.shell_terminal_id.clone() {
                 state.push_terminal(tid);
@@ -3037,6 +3038,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             let m_board = m.clone();
             let m_diff = m.clone();
             let m_files = m.clone();
+            #[cfg(not(target_arch = "wasm32"))]
             let m_shell = m.clone();
             vec![
                 HeaderItem::symbol("ellipsis.circle")
@@ -3079,6 +3081,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         MenuItem::new("Files").symbol("folder").on_select(move || {
                             handle_workbench_action(ui, state, &m_files, "files", bot_settings_open)
                         }),
+                        #[cfg(not(target_arch = "wasm32"))]
                         MenuItem::new("Shell")
                             .symbol("terminal")
                             .on_select(move || {
@@ -3103,6 +3106,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     MenuButtonItem::new("board", "Board"),
                     MenuButtonItem::new("diff", "Diff"),
                     MenuButtonItem::new("files", "Files"),
+                    #[cfg(not(target_arch = "wasm32"))]
                     MenuButtonItem::new("shell", "Shell"),
                 ])
                 .on_select(move |id: &SharedString| {
@@ -3164,6 +3168,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                             MenuButtonItem::new("board", "Board"),
                             MenuButtonItem::new("diff", "Diff"),
                             MenuButtonItem::new("files", "Files"),
+                            #[cfg(not(target_arch = "wasm32"))]
                             MenuButtonItem::new("shell", "Shell"),
                         ])
                         .on_select(move |id: &SharedString| {

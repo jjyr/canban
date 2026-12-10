@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#101318">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -11,8 +12,29 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Canban</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #101318; overflow: hidden; }
-  #app { position: fixed; inset: 0; }
+  :root {
+    --sat: env(safe-area-inset-top, 0px);
+    --sar: env(safe-area-inset-right, 0px);
+    --sab: env(safe-area-inset-bottom, 0px);
+    --sal: env(safe-area-inset-left, 0px);
+  }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    background: #101318;
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
+  }
+  #app {
+    position: fixed;
+    top: var(--sat);
+    right: var(--sar);
+    bottom: var(--sab);
+    left: var(--sal);
+    overflow: hidden;
+  }
   #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
     font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #8a8a8e; }
 </style>
@@ -42,8 +64,29 @@
     });
   }
 
+  const appEl = document.getElementById("app");
   const status = document.getElementById("status");
   const params = new URLSearchParams(location.search);
+
+  function syncVisualViewport() {
+    const vv = window.visualViewport;
+    if (!vv || !appEl) return;
+    const kbHeight = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
+    const kbOpen = kbHeight > 60 && vv.scale <= 1.01;
+    appEl.style.top = vv.offsetTop > 0 ? `${Math.round(vv.offsetTop)}px` : "var(--sat)";
+    appEl.style.bottom = kbOpen ? `${kbHeight}px` : "var(--sab)";
+    appEl.style.left = vv.offsetLeft > 0 ? `${Math.round(vv.offsetLeft)}px` : "var(--sal)";
+    appEl.style.right = "var(--sar)";
+    if (window.scrollY !== 0 || window.scrollX !== 0) {
+      window.scrollTo(0, 0);
+    }
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncVisualViewport);
+    window.visualViewport.addEventListener("scroll", syncVisualViewport);
+    window.addEventListener("resize", syncVisualViewport);
+    syncVisualViewport();
+  }
 
   function closeSocket() {
     if (activeSocket) {

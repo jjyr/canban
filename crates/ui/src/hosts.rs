@@ -3,7 +3,7 @@
 use crate::presenter::*;
 use canban_types::*;
 use canban_ui_kit::{tokens::*, *};
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 use serde_json::json;
 use std::time::Duration;
 
@@ -813,183 +813,224 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                     move |_| open_connect_modal(ui),
                                 )),
                         )
-                        .child(scroll().max_h(px(420.)).child(dynamic(move || {
-                            let list = rows_memo.get();
-                            let mut col = view().gap_0().min_w(px(0.));
-                            for (idx, row_entry) in list.iter().enumerate() {
-                                let h = &row_entry.summary;
-                                let hid_term = h.id.clone();
-                                let hid_rec = h.id.clone();
-                                let hid_set = h.id.clone();
-                                let hid_diag = h.id.clone();
-                                let tone = status_tone(h);
-                                let err_opt = row_entry.err_opt.clone();
-                                let is_local = h.is_local;
-                                let is_conn = row_entry.is_conn;
-                                let is_upd = row_entry.is_upd;
-                                let hid_status = h.id.clone();
-                                let initial_status = row_entry.initial_status.clone();
-                                let status_text = move || {
-                                    effective_hosts(ui)
-                                        .into_iter()
-                                        .find(|row| row.id == hid_status)
-                                        .map(|row| {
-                                            SharedString::from(row.connection.short_status())
-                                        })
-                                        .unwrap_or_else(|| {
-                                            SharedString::from(initial_status.clone())
-                                        })
-                                };
-                                let status_chip = if is_upd {
-                                    live_status(status_text, tone)
-                                } else {
-                                    status(status_text, tone)
-                                };
+                        .child(
+                            scroll()
+                                .max_h(px(520.))
+                                .child(dynamic(move || {
+                                    let list = rows_memo.get();
+                                    let mut col = view().gap_0().min_w(px(0.));
+                                    for (idx, row_entry) in list.iter().enumerate() {
+                                        let h = &row_entry.summary;
+                                        let hid_term = h.id.clone();
+                                        let hid_rec = h.id.clone();
+                                        let hid_set = h.id.clone();
+                                        let hid_diag = h.id.clone();
+                                        let tone = status_tone(h);
+                                        let err_opt = row_entry.err_opt.clone();
+                                        let is_local = h.is_local;
+                                        let is_conn = row_entry.is_conn;
+                                        let is_upd = row_entry.is_upd;
+                                        let hid_status = h.id.clone();
+                                        let initial_status = row_entry.initial_status.clone();
+                                        let status_text = move || {
+                                            effective_hosts(ui)
+                                                .into_iter()
+                                                .find(|row| row.id == hid_status)
+                                                .map(|row| {
+                                                    SharedString::from(
+                                                        row.connection.short_status(),
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    SharedString::from(initial_status.clone())
+                                                })
+                                        };
+                                        let status_chip = if is_upd {
+                                            live_status(status_text, tone)
+                                        } else {
+                                            status(status_text, tone)
+                                        };
 
-                                let mut actions =
-                                    view().flex_row().flex_wrap().items_center().gap_1();
-                                if !is_local {
-                                    if is_upd {
-                                        actions = actions.child(
-                                            compact_action("Updating…", Variant::Secondary, |_| {})
-                                                .disabled(|| true),
-                                        );
-                                    } else {
-                                        if row_entry.is_mismatch {
-                                            let h_upd = h.clone();
+                                        let mut actions =
+                                            view().flex_row().flex_wrap().items_center().gap_1();
+                                        if !is_local {
+                                            if is_upd {
+                                                actions = actions.child(
+                                                    compact_action(
+                                                        "Updating…",
+                                                        Variant::Secondary,
+                                                        |_| {},
+                                                    )
+                                                    .disabled(|| true),
+                                                );
+                                            } else {
+                                                if row_entry.is_mismatch {
+                                                    let h_upd = h.clone();
+                                                    actions = actions.child(compact_action(
+                                                        "Update Daemon",
+                                                        Variant::Primary,
+                                                        move |_| {
+                                                            update_host_daemon(ui, h_upd.clone())
+                                                        },
+                                                    ));
+                                                }
+                                                actions = actions.child(compact_action(
+                                                    "Reconnect",
+                                                    if is_conn {
+                                                        Variant::Quiet
+                                                    } else {
+                                                        Variant::Secondary
+                                                    },
+                                                    move |_| {
+                                                        reconnect_host(ui, Some(hid_rec.clone()))
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                        if is_conn {
                                             actions = actions.child(compact_action(
-                                                "Update Daemon",
-                                                Variant::Primary,
-                                                move |_| update_host_daemon(ui, h_upd.clone()),
+                                                "Terminal",
+                                                Variant::Quiet,
+                                                move |_| open_host_terminal(ui, hid_term.clone()),
                                             ));
                                         }
-                                        actions = actions.child(compact_action(
-                                            "Reconnect",
-                                            if is_conn {
-                                                Variant::Quiet
-                                            } else {
-                                                Variant::Secondary
-                                            },
-                                            move |_| reconnect_host(ui, Some(hid_rec.clone())),
-                                        ));
-                                    }
-                                }
-                                if is_conn {
-                                    actions = actions.child(compact_action(
-                                        "Terminal",
-                                        Variant::Quiet,
-                                        move |_| open_host_terminal(ui, hid_term.clone()),
-                                    ));
-                                }
-                                actions = actions
-                                    .child(compact_action("Settings", Variant::Quiet, move |_| {
-                                        open_host_settings(ui, hid_set.clone(), "scheduling")
-                                    }))
-                                    .child(compact_action(
-                                        "Diagnostics",
-                                        Variant::Quiet,
-                                        move |_| {
-                                            open_host_settings(ui, hid_diag.clone(), "diagnostics")
-                                        },
-                                    ));
+                                        actions = actions
+                                            .child(compact_action(
+                                                "Settings",
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    open_host_settings(
+                                                        ui,
+                                                        hid_set.clone(),
+                                                        "scheduling",
+                                                    )
+                                                },
+                                            ))
+                                            .child(compact_action(
+                                                "Diagnostics",
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    open_host_settings(
+                                                        ui,
+                                                        hid_diag.clone(),
+                                                        "diagnostics",
+                                                    )
+                                                },
+                                            ));
 
-                                let mut row = view()
-                                    .px_3p5()
-                                    .py_3()
-                                    .gap_1p5()
-                                    .min_w(px(0.))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
+                                        let mut row = view()
+                                            .px_3p5()
+                                            .py_3()
+                                            .gap_1p5()
+                                            .min_w(px(0.))
                                             .child(
                                                 view()
                                                     .flex_row()
                                                     .items_center()
+                                                    .justify_between()
                                                     .gap_2()
-                                                    .min_w(px(0.))
-                                                    .child(live_dot(dot_color_for_tone(tone)))
                                                     .child(
-                                                        label(h.name.clone())
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .truncate(),
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .min_w(px(0.))
+                                                            .child(live_dot(dot_color_for_tone(
+                                                                tone,
+                                                            )))
+                                                            .child(
+                                                                label(h.name.clone())
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .truncate(),
+                                                            )
+                                                            .child(badge(
+                                                                h.transport_label.clone(),
+                                                            )),
                                                     )
-                                                    .child(badge(h.transport_label.clone())),
+                                                    .child(status_chip),
                                             )
-                                            .child(status_chip),
-                                    )
-                                    .child({
-                                        let mut meta = view()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                muted(format!(
-                                                    "{} · {} project{} · {}/{} agents",
-                                                    h.endpoint_label,
-                                                    h.project_count,
-                                                    if h.project_count == 1 { "" } else { "s" },
-                                                    h.active_agents,
-                                                    h.max_agents
-                                                ))
-                                                .text_size(px(11.5)),
-                                            );
-                                        if h.pending_mutations > 0 {
-                                            meta = meta.child(badge(format!(
-                                                "{} pending",
-                                                h.pending_mutations
-                                            )));
-                                        }
-                                        if h.sync_conflicts > 0 {
-                                            meta = meta.child(status(
-                                                format!(
-                                                    "{} sync issue{}",
-                                                    h.sync_conflicts,
-                                                    if h.sync_conflicts == 1 { "" } else { "s" }
-                                                ),
-                                                Tone::Attention,
-                                            ));
-                                        }
-                                        view()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(meta)
-                                            .child(actions)
-                                    });
+                                            .child({
+                                                let mut meta = view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        muted(format!(
+                                                            "{} · {} project{} · {}/{} agents",
+                                                            h.endpoint_label,
+                                                            h.project_count,
+                                                            if h.project_count == 1 {
+                                                                ""
+                                                            } else {
+                                                                "s"
+                                                            },
+                                                            h.active_agents,
+                                                            h.max_agents
+                                                        ))
+                                                        .text_size(px(11.5)),
+                                                    );
+                                                if h.pending_mutations > 0 {
+                                                    meta = meta.child(badge(format!(
+                                                        "{} pending",
+                                                        h.pending_mutations
+                                                    )));
+                                                }
+                                                if h.sync_conflicts > 0 {
+                                                    meta = meta.child(status(
+                                                        format!(
+                                                            "{} sync issue{}",
+                                                            h.sync_conflicts,
+                                                            if h.sync_conflicts == 1 {
+                                                                ""
+                                                            } else {
+                                                                "s"
+                                                            }
+                                                        ),
+                                                        Tone::Attention,
+                                                    ));
+                                                }
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(meta)
+                                                    .child(actions)
+                                            });
 
-                                if let Some(err) = err_opt {
-                                    let display_err = canban_types::sanitize_error_message(
-                                        &err,
-                                        canban_types::MAX_ERROR_MESSAGE_BYTES,
-                                    );
-                                    row = row.child(
-                                        scroll().max_h(px(120.)).min_w(px(0.)).child(
-                                            muted(display_err)
-                                                .text_color(if h.needs_attention() {
-                                                    DANGER
-                                                } else {
-                                                    ATTENTION
-                                                })
-                                                .text_size(px(11.5))
-                                                .select_text()
-                                                .w_full()
-                                                .min_w(px(0.)),
-                                        ),
-                                    );
-                                }
-                                if idx + 1 < list.len() {
-                                    row = row.border_b_1().border_color(BORDER);
-                                }
-                                col = col.child(row);
-                            }
-                            col
-                        })))
+                                        if let Some(err) = err_opt {
+                                            let display_err = canban_types::sanitize_error_message(
+                                                &err,
+                                                canban_types::MAX_ERROR_MESSAGE_BYTES,
+                                            );
+                                            row = row.child(
+                                                scroll().max_h(px(120.)).min_w(px(0.)).child(
+                                                    muted(display_err)
+                                                        .text_color(if h.needs_attention() {
+                                                            DANGER
+                                                        } else {
+                                                            ATTENTION
+                                                        })
+                                                        .text_size(px(11.5))
+                                                        .select_text()
+                                                        .w_full()
+                                                        .min_w(px(0.)),
+                                                ),
+                                            );
+                                        }
+                                        if idx + 1 < list.len() {
+                                            row = row.border_b_1().border_color(BORDER);
+                                        }
+                                        col = col.child(row);
+                                    }
+                                    col
+                                }))
+                                .child(mobile_webui_section(ui, true)),
+                        )
                         .child(
                             view()
                                 .px_3p5()
@@ -3492,6 +3533,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
         }
         view().gap_2().min_w(px(0.)).child(header).child(card)
     }))
+    .child(mobile_webui_section(ui, false))
     .child(dynamic(move || {
         let open = cli_guide_open.get();
         let cmd = "canban service install --tailscale && canban pair --tailscale";
@@ -3541,5 +3583,574 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
             body,
         )
         .into_element()
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WebPairCodeState {
+    code: String,
+    expires_at: u64,
+}
+
+fn format_web_pair_code(code: &str) -> String {
+    let clean: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if clean.len() == 8 {
+        format!("{}-{}", &clean[..4], &clean[4..])
+    } else {
+        clean
+    }
+}
+
+fn format_expiry_countdown(expires_at: u64, now_ms: u64) -> String {
+    if expires_at <= now_ms {
+        return "Expired".to_owned();
+    }
+    let secs = expires_at.saturating_sub(now_ms) / 1000;
+    if secs >= 60 {
+        format!("Expires in {}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("Expires in {secs}s")
+    }
+}
+
+fn web_pair_base_url(status: &WebServerStatus) -> String {
+    if status.tailscale_serve
+        && let Some(ts) = status.tailscale_url.as_deref().filter(|s| !s.is_empty())
+    {
+        return ts.trim_end_matches('/').to_owned();
+    }
+    if let Some(url) = status.url.as_deref().filter(|s| !s.is_empty()) {
+        return url.trim_end_matches('/').to_owned();
+    }
+    let bind = if status.bind_addr.is_empty() {
+        "127.0.0.1"
+    } else {
+        status.bind_addr.as_str()
+    };
+    let port = if status.port == 0 { 7421 } else { status.port };
+    format!("http://{bind}:{port}")
+}
+
+fn qr_svg_markup(data: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(data.as_bytes()).ok()?;
+    let width = code.width();
+    let quiet = 2usize;
+    let total = width + quiet * 2;
+    let mut path_d = String::with_capacity(width * width * 8);
+    use std::fmt::Write as _;
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] == qrcode::Color::Dark {
+                let _ = write!(path_d, "M{} {}h1v1h-1z", x + quiet, y + quiet);
+            }
+        }
+    }
+    Some(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" shape-rendering="crispEdges"><rect width="{total}" height="{total}" fill="#ffffff"/><path d="{path_d}" fill="#000000"/></svg>"##
+    ))
+}
+
+fn default_web_server_status() -> WebServerStatus {
+    WebServerStatus {
+        running: false,
+        port: 7421,
+        bind_addr: "127.0.0.1".to_owned(),
+        url: None,
+        tailscale_serve: false,
+        tailscale_url: None,
+        error: None,
+    }
+}
+
+fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
+    let web_status = signal(default_web_server_status());
+    let web_sessions = signal(Vec::<WebSessionInfo>::new());
+    let web_busy = signal(false);
+    let web_err = signal(Option::<String>::None);
+    let pair_open = signal(false);
+    let pair_state = signal(Option::<WebPairCodeState>::None);
+    let pair_busy = signal(false);
+    let now_tick = signal(canban_types::now());
+
+    let tick = set_interval(Duration::from_secs(1), move || {
+        if pair_open.get_untracked() {
+            let _ = now_tick.try_set(canban_types::now());
+        }
+    });
+    cleanup(move || drop(tick));
+
+    let apply_status = move |val: serde_json::Value| {
+        if let Ok(st) = serde_json::from_value::<WebServerStatus>(val) {
+            let err = st.error.clone();
+            let _ = web_status.try_set(st);
+            if err.is_some() {
+                let _ = web_err.try_set(err);
+            }
+        }
+    };
+
+    let reload_sessions = move || {
+        if !crate::backend::is_connected() {
+            return;
+        }
+        ui.spawn(async move {
+            let res = blocking(move || {
+                crate::backend::call_local("web.session.list", json!({ "include_revoked": false }))
+            })
+            .await;
+            if let Ok(Ok(val)) = res
+                && let Ok(list) = serde_json::from_value::<Vec<WebSessionInfo>>(
+                    val.get("sessions").cloned().unwrap_or(json!([])),
+                )
+            {
+                let _ = web_sessions.try_set(list);
+            }
+        });
+    };
+
+    let reload_status = move || {
+        if !crate::backend::is_connected() {
+            return;
+        }
+        ui.spawn(async move {
+            let res =
+                blocking(move || crate::backend::call_local("web.server.status", json!({}))).await;
+            if let Ok(Ok(val)) = res {
+                apply_status(val);
+            }
+        });
+    };
+
+    reload_status();
+    reload_sessions();
+
+    let request_pair_code = move || {
+        if !crate::backend::is_connected() {
+            let exp = canban_types::now().saturating_add(600_000);
+            pair_state.set(Some(WebPairCodeState {
+                code: "ABCD2345".to_owned(),
+                expires_at: exp,
+            }));
+            now_tick.set(canban_types::now());
+            return;
+        }
+        run_device_rpc(
+            ui,
+            pair_busy,
+            web_err,
+            "web.pair.create",
+            json!({}),
+            move |val| {
+                let code = val["code"].as_str().unwrap_or_default().to_owned();
+                let expires_at = val["expires_at"].as_u64().unwrap_or(0);
+                if !code.is_empty() {
+                    let _ = pair_state.try_set(Some(WebPairCodeState { code, expires_at }));
+                    let _ = now_tick.try_set(canban_types::now());
+                }
+            },
+        );
+    };
+
+    let start_or_update_server = move |tailscale_serve: bool| {
+        let cur = web_status.get_untracked();
+        let port = if cur.port == 0 { 7421 } else { cur.port };
+        if !crate::backend::is_connected() {
+            web_err.set(None);
+            web_status.set(WebServerStatus {
+                running: true,
+                port,
+                bind_addr: "127.0.0.1".to_owned(),
+                url: Some(format!("http://127.0.0.1:{port}")),
+                tailscale_serve,
+                tailscale_url: tailscale_serve
+                    .then(|| "https://this-mac.tailnet.ts.net".to_owned()),
+                error: None,
+            });
+            return;
+        }
+        run_device_rpc(
+            ui,
+            web_busy,
+            web_err,
+            "web.server.start",
+            json!({ "port": port, "tailscale_serve": tailscale_serve }),
+            move |val| {
+                apply_status(val);
+            },
+        );
+    };
+
+    let stop_server = move || {
+        if !crate::backend::is_connected() {
+            let cur = web_status.get_untracked();
+            web_err.set(None);
+            pair_open.set(false);
+            web_status.set(WebServerStatus {
+                running: false,
+                port: cur.port,
+                bind_addr: cur.bind_addr,
+                url: None,
+                tailscale_serve: cur.tailscale_serve,
+                tailscale_url: None,
+                error: None,
+            });
+            return;
+        }
+        run_device_rpc(
+            ui,
+            web_busy,
+            web_err,
+            "web.server.stop",
+            json!({}),
+            move |val| {
+                let _ = pair_open.try_set(false);
+                apply_status(val);
+            },
+        );
+    };
+
+    let mut container = view().gap_2p5().min_w(px(0.));
+    if in_popover {
+        container = container.px_3p5().py_3().border_t_1().border_color(BORDER);
+    } else {
+        container = container.pt_3().border_t_1().border_color(BORDER);
+    }
+
+    container.child(dynamic(move || {
+        let st = web_status.get();
+        let sessions = web_sessions.get();
+        let err = web_err.get();
+        let is_pair_open = pair_open.get();
+        let pair = pair_state.get();
+        let is_pair_busy = pair_busy.get();
+        let running = st.running;
+        let ts_on = st.tailscale_serve;
+        let port = if st.port == 0 { 7421 } else { st.port };
+        let display_url = if running {
+            Some(web_pair_base_url(&st))
+        } else {
+            None
+        };
+
+        let header = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.))
+                    .child(
+                        muted("MOBILE WEBUI")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(if running {
+                        SUCCESS
+                    } else {
+                        MUTED
+                    }))
+                    .child(
+                        muted(if running {
+                            format!("Running · :{port}")
+                        } else {
+                            "Stopped".to_owned()
+                        })
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5)),
+                    ),
+            )
+            .child(if running {
+                compact_action("Stop", Variant::Secondary, move |_| stop_server())
+                    .disabled(move || web_busy.get())
+            } else {
+                compact_action("Start", Variant::Primary, move |_| {
+                    start_or_update_server(ts_on)
+                })
+                .disabled(move || web_busy.get())
+            });
+
+        let ts_row = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(label("Tailscale Serve").text_size(px(12.)))
+                    .child(
+                        switch(
+                            "Tailscale Serve",
+                            move || web_status.get().tailscale_serve,
+                            move |next| {
+                                if web_status.get_untracked().running {
+                                    start_or_update_server(next);
+                                } else {
+                                    web_status.update(|s| s.tailscale_serve = next);
+                                }
+                            },
+                        )
+                        .disabled(move || web_busy.get()),
+                    ),
+            )
+            .child(
+                compact_action(
+                    if is_pair_open {
+                        "Hide QR"
+                    } else {
+                        "Pair Phone"
+                    },
+                    Variant::Secondary,
+                    move |_| {
+                        let next = !pair_open.get_untracked();
+                        pair_open.set(next);
+                        if next {
+                            let expired = pair_state
+                                .get_untracked()
+                                .is_none_or(|p| p.expires_at <= canban_types::now());
+                            if expired {
+                                request_pair_code();
+                            }
+                        }
+                    },
+                )
+                .disabled(move || !running || pair_busy.get()),
+            );
+
+        let url_row = display_url.map(|url_text| {
+            let url_copy = url_text.clone();
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_w(px(0.))
+                .child(
+                    muted(url_text)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .truncate()
+                        .select_text()
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .child(compact_action("Copy", Variant::Quiet, move |_| {
+                    copy_text(ui, url_copy.clone());
+                    ui.notify("Copied WebUI URL");
+                }))
+        });
+
+        let err_row = err.map(|msg| {
+            let display_err =
+                canban_types::sanitize_error_message(&msg, canban_types::MAX_ERROR_MESSAGE_BYTES);
+            muted(display_err)
+                .text_color(DANGER)
+                .text_size(px(11.5))
+                .select_text()
+        });
+
+        let pair_row = if is_pair_open && running {
+            let base = web_pair_base_url(&st);
+            let body = if let Some(p) = pair {
+                let pair_url = format!("{base}/?pair={}", p.code);
+                let pair_url_copy = pair_url.clone();
+                let formatted_code = format_web_pair_code(&p.code);
+                let expires_at = p.expires_at;
+                let qr_el = qr_svg_markup(&pair_url).map(|markup| {
+                    svg(ImageSrc::svg_markup(&markup))
+                        .w(px(136.))
+                        .h(px(136.))
+                        .rounded(px(4.))
+                });
+                view()
+                    .pt_2p5()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .children(qr_el)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .gap_1p5()
+                            .child(
+                                label(formatted_code)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .select_text(),
+                            )
+                            .child(
+                                muted(move || format_expiry_countdown(expires_at, now_tick.get()))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.5)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .pt_0p5()
+                                    .child(
+                                        compact_action(
+                                            "Regenerate",
+                                            Variant::Secondary,
+                                            move |_| request_pair_code(),
+                                        )
+                                        .disabled(move || pair_busy.get()),
+                                    )
+                                    .child(compact_action(
+                                        "Copy Link",
+                                        Variant::Quiet,
+                                        move |_| {
+                                            copy_text(ui, pair_url_copy.clone());
+                                            ui.notify("Copied pairing link");
+                                        },
+                                    )),
+                            ),
+                    )
+                    .into_element()
+            } else if is_pair_busy {
+                view()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .child(muted("Generating…").text_size(px(11.5)))
+                    .into_element()
+            } else {
+                view()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        muted("Pairing failed")
+                            .text_color(DANGER)
+                            .text_size(px(11.5)),
+                    )
+                    .child(compact_action("Retry", Variant::Secondary, move |_| {
+                        request_pair_code()
+                    }))
+                    .into_element()
+            };
+            Some(body)
+        } else {
+            None
+        };
+
+        let mut devices_col = view()
+            .pt_2p5()
+            .border_t_1()
+            .border_color(BORDER)
+            .gap_1p5()
+            .min_w(px(0.))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                muted("PAIRED WEB DEVICES")
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(badge(format!("{}", sessions.len()))),
+                    )
+                    .child(compact_action("Refresh", Variant::Quiet, move |_| {
+                        reload_status();
+                        reload_sessions();
+                    })),
+            );
+
+        if sessions.is_empty() {
+            devices_col = devices_col.child(muted("No paired devices").text_size(px(11.5)));
+        } else {
+            let count = sessions.len();
+            for (idx, sess) in sessions.into_iter().enumerate() {
+                let sid = sess.id.clone();
+                let sid_rpc = sess.id.clone();
+                let dev_label = sess.device_label.clone();
+                let dev_label_notify = sess.device_label.clone();
+                let last_active = format_relative_age(sess.last_seen_at);
+                let mut row = view()
+                    .py_1p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_w(px(0.))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_0p5()
+                            .child(label(dev_label).text_size(px(12.)).truncate())
+                            .child(muted(last_active).font_family(MONO_FONT).text_size(px(11.))),
+                    )
+                    .child(
+                        compact_action("Revoke", Variant::Quiet, move |_| {
+                            if !crate::backend::is_connected() {
+                                web_sessions.update(|list| list.retain(|s| s.id != sid));
+                                ui.notify(format!("Revoked {dev_label_notify}"));
+                                return;
+                            }
+                            let sid_remove = sid.clone();
+                            let label_done = dev_label_notify.clone();
+                            run_device_rpc(
+                                ui,
+                                web_busy,
+                                web_err,
+                                "web.session.revoke",
+                                json!({ "id": sid_rpc }),
+                                move |_| {
+                                    web_sessions.update(|list| {
+                                        list.retain(|s| s.id != sid_remove);
+                                    });
+                                    ui.notify(format!("Revoked {label_done}"));
+                                },
+                            );
+                        })
+                        .disabled(move || web_busy.get()),
+                    );
+                if idx + 1 < count {
+                    row = row.border_b_1().border_color(BORDER);
+                }
+                devices_col = devices_col.child(row);
+            }
+        }
+
+        view()
+            .gap_2()
+            .min_w(px(0.))
+            .child(header)
+            .child(ts_row)
+            .children(url_row)
+            .children(err_row)
+            .children(pair_row)
+            .child(devices_col)
     }))
 }

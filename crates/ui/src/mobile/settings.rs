@@ -2,14 +2,15 @@
 //! device-local Theme picker persisted via local `utilities.configure`,
 //! Primary Host (`* Chief` execution machine) selector,
 //! pushed `HostDetail` page, Offline Sync Queue sheet, and Host Diagnostics sheet.
+#[cfg(not(target_arch = "wasm32"))]
+use super::chrome::confirm_destructive;
 use super::{
     MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, MOBILE_SUBHEAD, confirm_destructive,
-        disclosure_chevron, empty_state, hairline_list, hairline_list_inset,
-        host_connection_status, is_mobile_os, mobile_footnote, mobile_inline_button,
-        mobile_subhead, mobile_switch, mobile_title, section_header, surface_block,
-        tab_scroll_bottom_pad, trigger_haptic,
+        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, MOBILE_SUBHEAD, disclosure_chevron,
+        empty_state, hairline_list, hairline_list_inset, host_connection_status, is_mobile_os,
+        mobile_footnote, mobile_inline_button, mobile_subhead, mobile_switch, mobile_title,
+        section_header, surface_block, tab_scroll_bottom_pad, trigger_haptic,
     },
     is_tailscale_auto_host, mobile_hosts,
 };
@@ -59,6 +60,7 @@ fn dispatch_sync(ui: Ui, host_id: String, mutation_id: String, action: SyncActio
     let _ = (host_id, mutation_id, action);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn toggle_host_enabled(ui: Ui, host_id: String, next_enabled: bool) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
@@ -85,6 +87,7 @@ fn toggle_host_enabled(ui: Ui, host_id: String, next_enabled: bool) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn remove_host_action(ui: Ui, host_id: String) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
@@ -207,6 +210,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 let theme_name = current_theme_name(ui);
                 let primary_host_label = current_primary_host_name(&hosts, ui);
 
+                #[allow(unused_mut)]
                 let mut host_rows: Vec<AnyElement> = hosts
                     .into_iter()
                     .map(|host| {
@@ -285,38 +289,9 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     })
                     .collect();
 
-                let has_any_host = !host_rows.is_empty();
-                host_rows.push(
-                    press_target()
-                        .w_full()
-                        .min_h(px(50.))
-                        .px_4()
-                        .py_2p5()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.72))
-                        .child(icon_tinted(Icon::Plus, ACCENT).w(px(18.)).h(px(18.)))
-                        .child(
-                            text("Pair Machine")
-                                .text_size(px(15.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ACCENT),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            state.open_pairing(None);
-                        })
-                        .into_element(),
-                );
-                if has_any_host {
-                    let disc_count = state.discovered_hosts.with(|h| h.len());
-                    let disc_badge = if disc_count > 0 {
-                        Some(status(format!("{disc_count} found"), Tone::Info))
-                    } else {
-                        None
-                    };
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let has_any_host = !host_rows.is_empty();
                     host_rows.push(
                         press_target()
                             .w_full()
@@ -325,44 +300,77 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .py_2p5()
                             .flex_row()
                             .items_center()
-                            .justify_between()
                             .gap_3()
                             .cursor_pointer()
                             .active(|s| s.opacity(0.72))
+                            .child(icon_tinted(Icon::Plus, ACCENT).w(px(18.)).h(px(18.)))
                             .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(icon_tinted(Icon::Refresh, ACCENT).w(px(17.)).h(px(17.)))
-                                    .child(
-                                        text("Discover on Tailnet")
-                                            .text_size(px(15.5))
-                                            .text_color(TEXT)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .flex_shrink_0()
-                                    .children(disc_badge)
-                                    .child(disclosure_chevron()),
+                                text("Pair Machine")
+                                    .text_size(px(15.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ACCENT),
                             )
                             .on_press(move |_: &()| {
                                 trigger_haptic(Haptic::Selection);
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    state.open_sheet(MobileSheet::DiscoverHosts);
-                                    super::pairing::run_tailnet_discovery(ui, state, None, false);
-                                }
+                                state.open_pairing(None);
                             })
                             .into_element(),
                     );
+                    if has_any_host {
+                        let disc_count = state.discovered_hosts.with(|h| h.len());
+                        let disc_badge = if disc_count > 0 {
+                            Some(status(format!("{disc_count} found"), Tone::Info))
+                        } else {
+                            None
+                        };
+                        host_rows.push(
+                            press_target()
+                                .w_full()
+                                .min_h(px(50.))
+                                .px_4()
+                                .py_2p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .cursor_pointer()
+                                .active(|s| s.opacity(0.72))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_3()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(
+                                            icon_tinted(Icon::Refresh, ACCENT)
+                                                .w(px(17.))
+                                                .h(px(17.)),
+                                        )
+                                        .child(
+                                            text("Discover on Tailnet")
+                                                .text_size(px(15.5))
+                                                .text_color(TEXT)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_shrink_0()
+                                        .children(disc_badge)
+                                        .child(disclosure_chevron()),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    state.open_sheet(MobileSheet::DiscoverHosts);
+                                    super::pairing::run_tailnet_discovery(ui, state, None, false);
+                                })
+                                .into_element(),
+                        );
+                    }
                 }
 
                 let hosts_section = view()
@@ -734,67 +742,77 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 #[cfg(not(target_arch = "wasm32"))]
                 let notifications_section: Option<View> = None;
 
-                let sync_tone = if conflicts > 0 || failed > 0 {
-                    Tone::Attention
-                } else if total_sync > 0 {
-                    Tone::Info
-                } else {
-                    Tone::Success
-                };
-                let (_, sync_fg) = tone_colors(sync_tone);
-                let sync_badge_text = if conflicts > 0 {
-                    format!("{total_sync} · {conflicts} issue")
-                } else if total_sync > 0 {
-                    format!("{total_sync} queued")
-                } else {
-                    "Synced".to_owned()
-                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let sync_section: Option<View> = {
+                    let sync_tone = if conflicts > 0 || failed > 0 {
+                        Tone::Attention
+                    } else if total_sync > 0 {
+                        Tone::Info
+                    } else {
+                        Tone::Success
+                    };
+                    let (_, sync_fg) = tone_colors(sync_tone);
+                    let sync_badge_text = if conflicts > 0 {
+                        format!("{total_sync} · {conflicts} issue")
+                    } else if total_sync > 0 {
+                        format!("{total_sync} queued")
+                    } else {
+                        "Synced".to_owned()
+                    };
 
-                let sync_row = press_target()
-                    .w_full()
-                    .min_h(px(50.))
-                    .px_4()
-                    .py_2p5()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .cursor_pointer()
-                    .active(|s| s.opacity(0.72))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(icon_tinted(Icon::Refresh, sync_fg).w(px(17.)).h(px(17.)))
-                            .child(
-                                text("Offline Sync Queue")
-                                    .text_size(px(15.5))
-                                    .text_color(TEXT)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .child(status(sync_badge_text, sync_tone))
-                            .child(disclosure_chevron()),
-                    )
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        state.open_sheet(MobileSheet::SyncConflicts);
-                    })
-                    .into_element();
+                    let sync_row = press_target()
+                        .w_full()
+                        .min_h(px(50.))
+                        .px_4()
+                        .py_2p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.72))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(icon_tinted(Icon::Refresh, sync_fg).w(px(17.)).h(px(17.)))
+                                .child(
+                                    text("Offline Sync Queue")
+                                        .text_size(px(15.5))
+                                        .text_color(TEXT)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(status(sync_badge_text, sync_tone))
+                                .child(disclosure_chevron()),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            state.open_sheet(MobileSheet::SyncConflicts);
+                        })
+                        .into_element();
 
-                let sync_section = view()
-                    .w_full()
-                    .child(view().px_4().child(section_header("SYNC", None)))
-                    .child(hairline_list(vec![sync_row]));
+                    Some(
+                        view()
+                            .w_full()
+                            .child(view().px_4().child(section_header("SYNC", None)))
+                            .child(hairline_list(vec![sync_row])),
+                    )
+                };
+                #[cfg(target_arch = "wasm32")]
+                let sync_section: Option<View> = {
+                    let _ = (total_sync, conflicts, failed);
+                    None
+                };
 
                 view()
                     .w_full()
@@ -803,7 +821,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .child(acp_runtimes_section)
                     .child(prefs_section)
                     .children(notifications_section)
-                    .child(sync_section)
+                    .children(sync_section)
                     .into_element()
             })),
     )
@@ -1165,7 +1183,9 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                         )
                         .into_element();
 
-                    let auth_label = if is_tailscale_auto_host(&host.id) {
+                    let auth_label = if host.transport_label.eq_ignore_ascii_case("web") {
+                        host.transport_label.clone()
+                    } else if is_tailscale_auto_host(&host.id) {
                         format!("{} · Tailscale WhoIs", host.transport_label)
                     } else {
                         format!("{} · Noise E2EE", host.transport_label)
@@ -1229,6 +1249,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                         )));
                     }
 
+                    #[cfg(not(target_arch = "wasm32"))]
                     if !host.is_local {
                         let hid_toggle = host.id.clone();
                         let hid_reconn = host.id.clone();
@@ -1351,6 +1372,51 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                                     vec![enabled_row, reconnect_row, diag_row, remove_row],
                                     16.0,
                                 )),
+                        );
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = is_enabled;
+                        let hid_diag = host.id.clone();
+                        let diag_row = press_target()
+                            .w_full()
+                            .min_h(px(50.))
+                            .px_4()
+                            .py_2p5()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .cursor_pointer()
+                            .active(|s| s.opacity(0.72))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        icon_tinted(Icon::Diagnostics, MUTED).w(px(17.)).h(px(17.)),
+                                    )
+                                    .child(
+                                        text("Diagnostics & Logs")
+                                            .text_size(px(MOBILE_BODY))
+                                            .text_color(TEXT),
+                                    ),
+                            )
+                            .child(disclosure_chevron())
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                ui.settings_host.set(hid_diag.clone());
+                                crate::diagnostics::refresh_diagnostics(ui);
+                                state.open_sheet(MobileSheet::Diagnostics(hid_diag.clone()));
+                            })
+                            .into_element();
+
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .child(view().px_4().child(section_header("ACTIONS", None)))
+                                .child(hairline_list_inset(vec![diag_row], 16.0)),
                         );
                     }
 

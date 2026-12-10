@@ -401,6 +401,20 @@ pub(crate) fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) 
     }
     #[cfg(not(target_arch = "wasm32"))]
     review::handle_host_events(ui, &plan.host_events);
+    #[cfg(target_arch = "wasm32")]
+    if plan.host_events.iter().any(|e| {
+        matches!(
+            e.app_event(),
+            Some(canban_types::AppEvent::Changed {
+                topic: "resync" | "review",
+                ..
+            })
+        )
+    }) {
+        ui.review_state.read_cache.with(|cache| {
+            cache.invalidate_scope("local", None);
+        });
+    }
     if plan.bump_env_sync_epoch {
         ui.env_sync_epoch.update(|v| *v += 1);
     }

@@ -755,6 +755,7 @@ fn gallery_root_header(
                 .child(icon_tinted(Icon::Refresh, ACCENT).w(px(16.)).h(px(16.)))
                 .on_press(move |_: &()| crate::presenter::refresh(ui))
                 .into_element(),
+            #[cfg(not(target_arch = "wasm32"))]
             MobileTab::Settings => press_target()
                 .min_h(px(34.))
                 .px_3()
@@ -772,6 +773,8 @@ fn gallery_root_header(
                 )
                 .on_press(move |_: &()| state.open_pairing(None))
                 .into_element(),
+            #[cfg(target_arch = "wasm32")]
+            MobileTab::Settings => view().into_element(),
         };
 
         let left: AnyElement = if m.tab == MobileTab::Board {
@@ -977,6 +980,68 @@ fn ios_retained_tab_stack(
         .child(stack.size_full())
 }
 
+#[cfg(target_arch = "wasm32")]
+fn ws_reconnect_banner() -> impl IntoElement {
+    when(
+        move || {
+            crate::backend_web::ws_connection_state()
+                != crate::backend_web::WsConnectionState::Connected
+        },
+        move || {
+            let label = move || match crate::backend_web::ws_connection_state() {
+                crate::backend_web::WsConnectionState::Disconnected => "Disconnected",
+                crate::backend_web::WsConnectionState::Reconnecting => "Reconnecting…",
+                crate::backend_web::WsConnectionState::Connected => "",
+            };
+            view()
+                .w_full()
+                .min_h(px(36.))
+                .px_4()
+                .py_1p5()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(BORDER)
+                .bg(ATTENTION_SURFACE)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(ATTENTION))
+                        .child(
+                            text(label)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ATTENTION),
+                        ),
+                )
+                .child(
+                    press_target()
+                        .min_h(px(26.))
+                        .px_2p5()
+                        .rounded(px(6.))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.65))
+                        .child(
+                            text("Retry")
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ACCENT),
+                        )
+                        .on_press(move |_: &()| {
+                            crate::backend_web::retry_ws_connect();
+                        }),
+                )
+        },
+    )
+}
+
 /// Reusable production mobile shell rendered by [`CanbanMobile`] and Gallery phone scenes.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let show_onboarding = computed(move || {
@@ -1067,13 +1132,10 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .child(stack.size_full())
                 .child(tab_bar_el)
         } else {
-            view()
-                .size_full()
-                .flex_col()
-                .min_h(px(0.))
-                .bg(BACKGROUND)
-                .child(stack.flex_1().min_h(px(0.)))
-                .child(tab_bar_el)
+            let shell = view().size_full().flex_col().min_h(px(0.)).bg(BACKGROUND);
+            #[cfg(target_arch = "wasm32")]
+            let shell = shell.child(ws_reconnect_banner());
+            shell.child(stack.flex_1().min_h(px(0.))).child(tab_bar_el)
         }
     };
 
