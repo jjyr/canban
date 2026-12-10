@@ -1207,7 +1207,7 @@ pub fn Bootstrap() -> impl IntoElement {
                     });
                 },
                 move || {
-                    drop(set_clipboard(&cmd_for_copy));
+                    drop(set_clipboard_text(&cmd_for_copy));
                     copy_status.set("Copied".into());
                 },
             )

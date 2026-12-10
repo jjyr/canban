@@ -143,7 +143,7 @@ fn blocks(
 ) {
     for node in nodes {
         match node {
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
+            Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                 inlines(content, lookup, profiles, known_tags, project, prose)
             }
             Block::Blockquote { children, .. } => {
@@ -254,7 +254,7 @@ pub(crate) fn content_links(source: &str) -> Vec<String> {
     fn walk(nodes: &[Block], out: &mut Vec<String>) {
         for node in nodes {
             match node {
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
+                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     inline(content, out)
                 }
                 Block::Blockquote { children, .. } => walk(children, out),

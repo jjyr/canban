@@ -188,7 +188,7 @@ pub fn body_tags(body: &str, known: &BTreeMap<String, String>) -> Vec<String> {
     ) {
         for node in nodes {
             match node {
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
+                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     walk_inlines(content, known, record);
                 }
                 Block::List { items, .. } => {

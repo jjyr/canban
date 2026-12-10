@@ -2635,7 +2635,7 @@ pub fn open_resource(ui: Ui, card_id: String, path: String) {
 }
 
 pub fn copy_text(ui: Ui, value: String) {
-    drop(set_clipboard(&value));
+    drop(set_clipboard_text(&value));
     ui.notify("Copied to clipboard");
 }
 pub struct ParsedTimelinePage {

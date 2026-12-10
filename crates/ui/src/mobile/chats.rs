@@ -203,7 +203,7 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
                                     )
                                     .on_press(move |_: &()| {
                                         trigger_haptic(Haptic::Selection);
-                                        drop(set_clipboard(&copy_code));
+                                        drop(set_clipboard_text(&copy_code));
                                         ui.notify("Copied");
                                     }),
                             ),
@@ -3769,7 +3769,7 @@ fn render_mobile_message(
                     )
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
-                        drop(set_clipboard(&copy_val));
+                        drop(set_clipboard_text(&copy_val));
                         ui.notify("Copied");
                     }),
             ),

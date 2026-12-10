@@ -158,7 +158,7 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
         .hover(|s| s.bg(INSET))
         .accessibility_label("Copy code")
         .on_press(move |_: &()| {
-            drop(set_clipboard(&code_copy));
+            drop(set_clipboard_text(&code_copy));
             on_copy();
             let next = epoch.get_untracked().wrapping_add(1);
             epoch.set(next);
@@ -451,7 +451,7 @@ impl MarkdownInput {
                     let receive = receive.clone();
                     let files = clipboard_files();
                     let image = clipboard_image();
-                    let text = clipboard_string();
+                    let text = clipboard_text();
                     let api = self.editor.api::<EditorApi>();
                     let original = api.as_ref().map(|a| (a.value(), a.selections()));
                     spawn(async move {

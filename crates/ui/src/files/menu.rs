@@ -4,7 +4,7 @@ use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
 use std::path::PathBuf;
 
 fn copy_path(ui: Ui, path: String) {
-    drop(set_clipboard(&path));
+    drop(set_clipboard_text(&path));
     ui.notify("Copied path");
 }
 

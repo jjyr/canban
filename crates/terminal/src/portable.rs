@@ -85,7 +85,7 @@ impl GhosttyEmulator {
         }
         if let Some(clip) = self.model.take_clipboard() {
             if try_os().is_some() {
-                drop(set_clipboard(clip.clone()));
+                drop(set_clipboard_text(clip.clone()));
             }
             self.last_clipboard = Some(clip);
         }
@@ -505,7 +505,7 @@ impl ControllerSlot {
         if let Some(text) = clip
             && try_os().is_some()
         {
-            drop(set_clipboard(text));
+            drop(set_clipboard_text(text));
         }
         self.seen_rev = rev;
     }
@@ -639,7 +639,7 @@ impl TerminalEmulator for SharedSessionEmulator {
         if let Some(text) = clip
             && try_os().is_some()
         {
-            drop(set_clipboard(text));
+            drop(set_clipboard_text(text));
         }
         slot.seen_rev = rev;
     }
@@ -971,7 +971,7 @@ fn mount_terminal_surface(
                                     return;
                                 }
                             }
-                            let text = clipboard_string().await;
+                            let text = clipboard_text().await;
                             if !text.is_empty() {
                                 slot_async.borrow().paste_text_to_pty(&text);
                             }
@@ -1006,7 +1006,7 @@ fn mount_terminal_surface(
                     if let Some(text) = clip
                         && try_os().is_some()
                     {
-                        drop(set_clipboard(text));
+                        drop(set_clipboard_text(text));
                     }
                     if status_sig.get_untracked() != next_pill {
                         status_sig.set(next_pill);
@@ -1244,7 +1244,7 @@ fn mount_terminal_surface(
             move || {
                 let slot_async = slot_bar_paste.clone();
                 spawn(async move {
-                    let text = clipboard_string().await;
+                    let text = clipboard_text().await;
                     if !text.is_empty() {
                         slot_async.borrow().paste_text_to_pty(&text);
                     }

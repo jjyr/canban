@@ -477,7 +477,7 @@ pub(crate) fn mount_mobile_terminal(
         }
     };
 
-    let rows = virtual_list(count, {
+    let rows = list(count, {
         let slot_row = slot.clone();
         move |at| {
             let cells = {

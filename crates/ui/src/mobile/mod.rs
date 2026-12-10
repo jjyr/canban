@@ -1014,7 +1014,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         move || {
                                             let msg = ui.operation_error.get_untracked();
                                             if !msg.is_empty() {
-                                                drop(set_clipboard(&msg));
+                                                drop(set_clipboard_text(&msg));
                                                 ui.status.set("Copied error to clipboard".into());
                                             }
                                         },

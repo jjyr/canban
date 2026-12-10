@@ -220,7 +220,7 @@ pub(crate) fn pairing_panel(ui: Ui, state: MobileState) -> impl IntoElement {
             },
             move |_| {
                 ui.spawn(async move {
-                    let clip = clipboard_string().await;
+                    let clip = clipboard_text().await;
                     let trimmed = clip.trim().to_owned();
                     if trimmed.is_empty() {
                         let _ = state.pairing_error.try_set(

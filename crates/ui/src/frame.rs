@@ -576,7 +576,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                     move || {
                                         let msg = err_text.get_untracked();
                                         if !msg.is_empty() {
-                                            drop(set_clipboard(&msg));
+                                            drop(set_clipboard_text(&msg));
                                             ui.status.set("Copied error to clipboard".into());
                                         }
                                     },

@@ -1799,7 +1799,7 @@ fn render_message(
             INSET,
             Placement::Top,
             move || {
-                drop(set_clipboard(&copy_text));
+                drop(set_clipboard_text(&copy_text));
                 ui.notify("Copied");
             },
         ));
