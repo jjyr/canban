@@ -2081,8 +2081,11 @@ impl AppServer {
                 .with_memory(memory)
                 .with_recent_messages(recent_messages)
                 .build();
-            if matches!(thread.owner, canban_bots::ThreadOwner::Bot { .. })
-                || thread.id.starts_with("thread:bot:")
+            if req.card_id.is_none()
+                && req.workflow_run_id.is_none()
+                && req.cwd.is_none()
+                && (matches!(thread.owner, canban_bots::ThreadOwner::Bot { .. })
+                    || thread.id.starts_with("thread:bot:"))
             {
                 let bot_workspace_guidance = format!(
                     "Workspace Policy:\n\

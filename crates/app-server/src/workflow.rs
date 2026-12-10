@@ -201,6 +201,42 @@ fn resolve_default_project_or_main_bot(
 /// Computes the effective [`SourceTrust`] by combining any explicit source-trust string
 /// (e.g. `"external_pr"`, `"external"`, `"untrusted_external"`) with the Card's trust level.
 /// Any untrusted signal propagates as [`SourceTrust::UntrustedExternal`].
+/// Resolves fail-closed [`SourceTrust`] for a [`WorkflowRun`] (both `bot.ask` and `agent` steps).
+/// Any untrusted signal on the Card, `trigger_event`, or explicit `inputs["source_trust"]`
+/// propagates as [`SourceTrust::UntrustedExternal`].
+fn resolve_workflow_run_source_trust(
+    db: Db<'_>,
+    run: &WorkflowRun,
+    card: Option<&Card>,
+) -> SourceTrust {
+    let raw_trust = run.inputs["source_trust"]
+        .as_str()
+        .or_else(|| run.inputs["event"]["data"]["source_trust"].as_str());
+    if let Some(cid) = run.card_id.as_deref() {
+        let fetched = if card.is_none() {
+            db.get::<Card>(cid).ok()
+        } else {
+            None
+        };
+        let resolved_card = card.or(fetched.as_ref());
+        return match resolved_card {
+            Some(c) => resolve_effective_source_trust(raw_trust, Some(c)),
+            None => SourceTrust::UntrustedExternal,
+        };
+    }
+    let explicit_untrusted = raw_trust
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|raw| SourceTrust::from_str_lossy(raw) == SourceTrust::UntrustedExternal);
+    let event_untrusted = crate::scripts::cardless_run_source_trust(run)
+        .is_none_or(|raw| SourceTrust::from_str_lossy(raw) == SourceTrust::UntrustedExternal);
+    if explicit_untrusted || event_untrusted {
+        SourceTrust::UntrustedExternal
+    } else {
+        SourceTrust::TrustedOwner
+    }
+}
+
 pub(crate) fn resolve_effective_source_trust(
     explicit: Option<&str>,
     card: Option<&Card>,
@@ -513,20 +549,7 @@ pub(super) fn materialize_workflow_run_bot_outputs(
         let expires_at = ask.get("expires_at").and_then(Value::as_u64);
         let on_timeout = ask.get("on_timeout").cloned().unwrap_or(Value::Null);
         let default_choice = ask.get("default_choice").cloned().unwrap_or(Value::Null);
-        let raw_trust = run.inputs["source_trust"]
-            .as_str()
-            .or_else(|| run.inputs["event"]["data"]["source_trust"].as_str());
-        let source_trust = if let Some(cid) = run.card_id.as_deref() {
-            match db.get::<Card>(cid) {
-                Ok(card) => resolve_effective_source_trust(raw_trust, Some(&card)),
-                Err(_) => SourceTrust::UntrustedExternal,
-            }
-        } else {
-            crate::scripts::cardless_run_source_trust(run)
-                .or(raw_trust)
-                .map(SourceTrust::from_str_lossy)
-                .unwrap_or(SourceTrust::UntrustedExternal)
-        };
+        let source_trust = resolve_workflow_run_source_trust(db, run, None);
         let action_id = format!("bot_ask:{}:{}:{}", run.id, step, visit);
         let payload = json!({
             "workflow_run_id": run.id,
@@ -822,10 +845,7 @@ impl AppServer {
                     now_ms,
                 )?;
 
-                let raw_trust = run.inputs["source_trust"]
-                    .as_str()
-                    .or_else(|| run.inputs["event"]["data"]["source_trust"].as_str());
-                let source_trust = resolve_effective_source_trust(raw_trust, card.as_ref());
+                let source_trust = resolve_workflow_run_source_trust(db, &run, card.as_ref());
 
                 run.inputs["bot_dispatch"] = json!({
                     "step": step_key,

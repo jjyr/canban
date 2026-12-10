@@ -9,6 +9,8 @@ struct BotPickerOption {
     profile_id: String,
 }
 
+static NEXT_CARD_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Clone, PartialEq, Eq)]
 struct QueuedCardMessage {
     text: String,
@@ -53,7 +55,6 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let note_mode: Signal<bool> = signal(false);
     let queued: Signal<Vec<QueuedCardMessage>> = signal(Vec::new());
     let cancelled_stream = stored(false);
-    let send_seq = stored(0u64);
 
     let role_options = computed(move || {
         let current_project = ui.current_card().map(|c| c.project_id).unwrap_or_default();
@@ -138,7 +139,11 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         let card = card.clone();
         let key = key.clone();
         let clear_composer = clear_composer.clone();
-        move |body: String, role: String, method: &'static str, clear_on_ok: bool| {
+        move |body: String,
+              role: String,
+              method: &'static str,
+              clear_on_ok: bool,
+              restore_on_err: Vec<QueuedCardMessage>| {
             let current_draft = draft.get_untracked();
             let selected_opt = role_options.with_untracked(|opts| {
                 opts.iter()
@@ -163,14 +168,13 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             let card_id = card.clone();
             let key_done = key.clone();
             let thread_id = super::chat::resolve_card_thread_id(ui, &card_id);
-            let req_num = send_seq.get().wrapping_add(1);
-            send_seq.replace(req_num);
+            let req_num = NEXT_CARD_REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let prefix = if method == "chat.steer" {
                 "ui-card-steer"
             } else {
                 "ui-card"
             };
-            let client_request_key = format!("{prefix}:{card_id}:{req_num}");
+            let client_request_key = format!("{prefix}:{card_id}:{}:{req_num}", ui.now_ms());
 
             let mut payload = json!({
                 "thread_id": thread_id,
@@ -236,6 +240,13 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     );
                 }
                 Err(error) => {
+                    if !restore_on_err.is_empty() {
+                        queued.update(|list| {
+                            let mut restored = restore_on_err;
+                            restored.append(list);
+                            *list = restored;
+                        });
+                    }
                     let mut value = draft.try_get().unwrap_or_else(|| {
                         ui.drafts
                             .with(|m| m.get(&key_done).cloned().unwrap_or_default())
@@ -251,10 +262,17 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let steer_queue = {
         let dispatch_task_bot = dispatch_task_bot.clone();
         move || {
+            if ui.current_card().is_none_or(|c| c.archived_at.is_some())
+                || ui.is_method_pending("chat.steer")
+                || super::attachments::busy(draft, true)
+            {
+                return;
+            }
             let items = queued.get_untracked();
             if items.is_empty() {
                 return;
             }
+            let backup = items.clone();
             queued.set(Vec::new());
             let role = items
                 .last()
@@ -267,7 +285,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if !combined.is_empty() {
-                dispatch_task_bot(combined, role, "chat.steer", false);
+                cancelled_stream.replace(true);
+                dispatch_task_bot(combined, role, "chat.steer", false, backup);
             }
         }
     };
@@ -285,7 +304,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             let body = comment.get_untracked();
             if !body.trim().is_empty() {
                 let role = selected_role.get_untracked();
-                dispatch_task_bot(body, role, "chat.steer", true);
+                cancelled_stream.replace(true);
+                dispatch_task_bot(body, role, "chat.steer", true, Vec::new());
             } else {
                 steer_queue();
             }
@@ -343,7 +363,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             let now_streaming = streaming.get();
             let was_streaming = prev_streaming.replace(now_streaming);
             if was_streaming && !now_streaming {
-                if cancelled_stream.replace(false) {
+                if cancelled_stream.replace(false) || ui.is_method_pending("chat.steer") {
                     return;
                 }
                 let next_item = queued.with_untracked(|items| items.first().cloned());
@@ -353,7 +373,13 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             items.remove(0);
                         }
                     });
-                    dispatch_task_bot(item.text, item.role, "chat.send", false);
+                    dispatch_task_bot(
+                        item.text.clone(),
+                        item.role.clone(),
+                        "chat.send",
+                        false,
+                        vec![item],
+                    );
                 }
             }
         }
@@ -502,7 +528,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 return;
             }
             let role = selected_role.get_untracked();
-            dispatch_task_bot(body, role, "chat.send", true);
+            dispatch_task_bot(body, role, "chat.send", true, Vec::new());
         }
     });
 
@@ -708,9 +734,16 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             .items_center()
                             .gap_1()
                             .flex_shrink_0()
-                            .child(compact_action("Steer", Variant::Primary, move |_| {
-                                steer();
-                            }))
+                            .child(
+                                compact_action("Steer", Variant::Primary, move |_| {
+                                    steer();
+                                })
+                                .disabled(move || {
+                                    ui.current_card().is_none_or(|c| c.archived_at.is_some())
+                                        || ui.is_method_pending("chat.steer")
+                                        || super::attachments::busy(draft, true)
+                                }),
+                            )
                             .child(compact_action("Edit", Variant::Quiet, move |_| {
                                 edit_head();
                             }))
@@ -765,9 +798,18 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                 let enqueue = enqueue_current.clone();
                                 let steer = steer_now.clone();
                                 actions = actions
-                                    .child(compact_action("Queue", Variant::Secondary, move |_| {
-                                        enqueue();
-                                    }))
+                                    .child(
+                                        compact_action("Queue", Variant::Secondary, move |_| {
+                                            enqueue();
+                                        })
+                                        .disabled(
+                                            move || {
+                                                ui.current_card()
+                                                    .is_none_or(|c| c.archived_at.is_some())
+                                                    || super::attachments::busy(draft, true)
+                                            },
+                                        ),
+                                    )
                                     .child(
                                         compact_action("Steer", Variant::Primary, move |_| {
                                             steer();

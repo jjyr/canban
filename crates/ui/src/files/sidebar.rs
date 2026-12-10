@@ -637,7 +637,7 @@ fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
                     {
                         return true;
                     }
-                    is_main && tb_state.is_some()
+                    (is_main || scoped_pid.is_some()) && tb_state.is_some()
                 };
 
             let mut rows: Vec<BotCardRow> = s

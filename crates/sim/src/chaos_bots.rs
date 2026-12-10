@@ -680,19 +680,45 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             let Ok(tsnap) = tsrv.snapshot() else {
                 return Ok(());
             };
-            let Some(proj_bot) = tsnap
+            let (proj_bot_id, project) = if let Some(proj_bot) = tsnap
                 .bots
                 .iter()
                 .find(|b| b.scope == BotScope::Project && b.enabled && b.scope_id.is_some())
-            else {
-                return Ok(());
+            {
+                let Some(project_id) = proj_bot.scope_id.clone() else {
+                    return Ok(());
+                };
+                let Some(project) = tsnap.projects.iter().find(|p| p.id == project_id).cloned()
+                else {
+                    return Ok(());
+                };
+                (proj_bot.id.clone(), project)
+            } else {
+                let Some(project) = tsnap
+                    .projects
+                    .iter()
+                    .find(|p| !p.directory.trim().is_empty() && Path::new(&p.directory).exists())
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                let Ok(created) = world.server_call(
+                    &target_host,
+                    "bot.create",
+                    json!({
+                        "name": format!("Chaos Project Bot {tag}"),
+                        "scope": "project",
+                        "scope_id": project.id,
+                    }),
+                ) else {
+                    return Ok(());
+                };
+                let Some(id) = created["bot"]["id"].as_str().map(str::to_owned) else {
+                    return Ok(());
+                };
+                (id, project)
             };
-            let Some(project_id) = proj_bot.scope_id.clone() else {
-                return Ok(());
-            };
-            let Some(project) = tsnap.projects.iter().find(|p| p.id == project_id).cloned() else {
-                return Ok(());
-            };
+            let project_id = project.id.clone();
             if project.directory.trim().is_empty() || !Path::new(&project.directory).exists() {
                 return Ok(());
             }
@@ -702,7 +728,6 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             {
                 exec.register_git_repo(&project.directory, SimGitRepo::default());
             }
-            let proj_bot_id = proj_bot.id.clone();
             let proj_thread_id = canban_bots::bot_thread_id(&proj_bot_id);
 
             // Always exercise fast in-process Project Bot `canban_worktree_list` + `canban_worktree_status` MCP.

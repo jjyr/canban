@@ -48,7 +48,7 @@ In the desktop `Chats` view, the collapsible right-hand Workbench separates Bot-
 
 ### Built-in `canban-pty` for manual `>_ Shell`
 
-- **External `canban-herdr` retired:** Canban embeds its own `openpty`-backed `canban-pty` runtime directly inside `canband`. There is no external `herdr-core` daemon setup gate or external PTY dependency.
+- **External `canban-herdr` retired:** Canban embeds its own `openpty`-backed `canban-pty` runtime directly inside `canband`, replacing external `canban-herdr` PTY execution.
 - **Strictly manual human terminal operations:** `>_ Shell` (in the Project Workbench or a Card's `Shell` tab) is exclusively for ad-hoc human shell commands (running tests, inspecting git state, debugging). Agents never run inside `>_ Shell` PTYs; 100% of agent execution runs over ACP.
 
 ## Cross-platform alignment

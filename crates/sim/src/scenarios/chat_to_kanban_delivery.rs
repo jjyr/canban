@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
-    exec::SimGitRepo,
+    exec::{SimGitRepo, SimShellOutcome},
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     world::{SimWorldConfig, run_with_world},
@@ -100,6 +100,9 @@ pub fn run(seed: u64) -> Result<u64> {
         world.servers["local-server"]
             .exec
             .register_git_repo(&dir, SimGitRepo::default());
+        world.servers["local-server"]
+            .exec
+            .set_shell_default("echo ok", SimShellOutcome::ok("ok\n"));
         let proj = world.client_call(
             "project.create",
             json!({

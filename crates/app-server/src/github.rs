@@ -333,7 +333,14 @@ impl AppServer {
                 self.emit("github", None);
                 Ok(json!({"disconnected":true}))
             }
-            "github.installations" => self.github.client()?.get("/user/installations"),
+            "github.installations" => {
+                let client = if self.github_transport.is_some() {
+                    self.github_client()?
+                } else {
+                    self.github.client()?
+                };
+                client.get("/user/installations")
+            }
             "project.detect_github" => {
                 let directory = p["directory"].as_str().unwrap_or("");
                 let remote = p["remote"].as_str().unwrap_or("origin");

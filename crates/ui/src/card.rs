@@ -160,7 +160,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         let active_card = ui.card.get();
         let review_drawer_open = ui.review_state.card_drawer_open.get();
         let fg = crate::reminders::foreground();
-        let blocked = ui.has_blocking_overlay() || ui.open_popovers.get() > 0;
+        let blocked = ui.has_blocking_overlay_tracked();
         let latest_seq = ui.index.with(|idx| {
             idx.last_event_by_card
                 .get(&mark_read_card)

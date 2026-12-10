@@ -579,6 +579,32 @@ impl Ui {
             || self.schedules.agent_open.get_untracked()
             || self.schedules.artifact.with_untracked(Option::is_some)
     }
+    pub fn has_blocking_overlay_tracked(self) -> bool {
+        self.quick_open.get()
+            || !self.utility_popup.get().is_empty()
+            || self.native_modal.get()
+            || self.project_picker.get()
+            || self.agent_popover.open_card.get().is_some()
+            || self.files.has_modal_open()
+            || self.chats.new_bot_open.get()
+            || self.chats.acp_picker_open.get()
+            || self.review_state.repository_picker.get()
+            || self.open_popovers.get() > 0
+            || self.quick_merge.get().is_some()
+            || self.resolve_confirm.get().is_some()
+            || self.terminal_rename.get().is_some()
+            || self.terminal_close_confirm.get().is_some()
+            || self.worktree_modal.get().is_some()
+            || self.worktree_promote.get().is_some()
+            || self.worktree_remove_confirm.get().is_some()
+            || self.project_archive_confirm.get().is_some()
+            || self.project_restore_modal.get().is_some()
+            || self.review_state.discard_confirm.get().is_some()
+            || self.schedules.create_modal.get()
+            || self.schedules.yaml_open.get()
+            || self.schedules.agent_open.get()
+            || self.schedules.artifact.with(Option::is_some)
+    }
     pub fn close_card(self) {
         batch(move || {
             self.editing_comment.set(None);

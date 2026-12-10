@@ -1284,10 +1284,21 @@ impl AppServer {
                     }
                     return Ok(serde_json::to_value(c)?);
                 }
-                // Moving a resolved Card to another stage automatically reopens it so it
-                // cannot sit in an active column with a stale Resolved badge and skipped automation.
-                if c.resolved() {
+                // Moving a non-merged resolved Card to another stage automatically reopens it
+                // (for user invocations) so it cannot sit in an active column with a stale
+                // Resolved badge and skipped automation.
+                if c.resolution.is_some() && !c.merged() && p["execution"].is_null() {
                     c.resolution = None;
+                    log(
+                        db,
+                        &c,
+                        "card.reopened",
+                        "user",
+                        "Card reopened on stage move",
+                        None,
+                        json!({"from": from, "to": target}),
+                        self.now_ms(),
+                    )?;
                 }
                 // Ordinary queued work from a stage the user has left must not
                 // start later. Already-running executions are deliberately not drained.
