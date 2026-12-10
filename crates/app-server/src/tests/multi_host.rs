@@ -2,69 +2,16 @@ use super::*;
 use crate::hosts::desktop_multi_host_client;
 
 #[cfg(unix)]
-fn write_echo_mock_hc(path: &Path, core_id: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(
-        path,
-        format!(
-            r#"#!/usr/bin/python3
-import json, sys
-first = sys.stdin.buffer.readline()
-if not first:
-    sys.exit(0)
-try:
-    msg = json.loads(first.decode())
-except Exception:
-    msg = None
-if isinstance(msg, dict) and msg.get("method") == "hello":
-    def handle(req):
-        m = req.get("method")
-        if m == "hello":
-            res = {{}}
-        elif m == "server.status":
-            res = {{"core": {{"id": "{core_id}"}}}}
-        elif m == "events.subscribe":
-            res = {{"seq": 1, "terminals": []}}
-        else:
-            res = {{}}
-        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": res}}) + "\n")
-        sys.stdout.flush()
-    handle(msg)
-    for raw in sys.stdin.buffer:
-        line = raw.decode().strip()
-        if line:
-            handle(json.loads(line))
-else:
-    sys.stdout.buffer.write(first)
-    sys.stdout.buffer.flush()
-    while True:
-        chunk = sys.stdin.buffer.read1(4096)
-        if not chunk:
-            break
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.buffer.flush()
-"#
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-#[cfg(unix)]
 #[test]
 fn single_tcp_yamux_multiplexes_rpc_subscribe_and_multiple_herdr_relays() {
     let dir = tempfile::tempdir().unwrap();
     let local_home = dir.path().join("local-home");
     let remote_home = dir.path().join("remote-home");
-    let core_id = format!("core-mux-{}", id());
-    let mock_hc = dir.path().join("mock-hc");
-    write_echo_mock_hc(&mock_hc, &core_id);
 
     let local_app = AppServer::open(local_home.clone(), PathBuf::from("/bin/echo")).unwrap();
     let _local_running = local_app.start_with_listen(None).unwrap();
 
     let remote_app = AppServer::open(remote_home.clone(), PathBuf::from("/bin/echo")).unwrap();
-    remote_app.config.write().unwrap().hc = mock_hc.to_string_lossy().into_owned();
     let desktop_client_kp = canban_transport::load_or_create_client_keypair(
         &local_home,
         true,
@@ -82,6 +29,34 @@ fn single_tcp_yamux_multiplexes_rpc_subscribe_and_multiple_herdr_relays() {
             trust_tailscale_self: true,
         }))
         .unwrap();
+    let core_id = remote_app.herdr_client().status().unwrap()["core"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let term_1 = remote_app
+        .herdr_client()
+        .launch(
+            vec!["/bin/cat".into()],
+            dir.path().to_str().unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap()["terminal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let term_2 = remote_app
+        .herdr_client()
+        .launch(
+            vec!["/bin/cat".into()],
+            dir.path().to_str().unwrap(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap()["terminal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let remote_addr = remote_app.bound_tcp_addrs()[0].clone();
     let remote_pubkey = remote_app.server_pubkey();
     let remote_proj: Project = serde_json::from_value(
@@ -131,14 +106,11 @@ fn single_tcp_yamux_multiplexes_rpc_subscribe_and_multiple_herdr_relays() {
     );
 
     // Open TWO concurrent herdr.connect terminal relays over the single TCP yamux session.
-    let term_1 = format!("term-mux-1-{}", id());
-    let term_2 = format!("term-mux-2-{}", id());
-    let mut tr1 =
-        canban_herdr::transport::connect_view_fenced(&relay_cfg, Some(&term_1), None).unwrap();
-    let mut tr2 =
-        canban_herdr::transport::connect_view_fenced(&relay_cfg, Some(&term_2), None).unwrap();
-    assert_eq!(canban_herdr::activity::get(&core_id, &term_1).viewers, 1);
-    assert_eq!(canban_herdr::activity::get(&core_id, &term_2).viewers, 1);
+    let pty_client = canban_pty::Client::new(relay_cfg);
+    let att1 = pty_client.attach(&term_1, 80, 24).unwrap();
+    let att2 = pty_client.attach(&term_2, 80, 24).unwrap();
+    assert_eq!(canban_pty::activity::get(&core_id, &term_1).viewers, 1);
+    assert_eq!(canban_pty::activity::get(&core_id, &term_2).viewers, 1);
     assert_eq!(
         remote_app.active_tcp_count(),
         1,
@@ -165,23 +137,29 @@ fn single_tcp_yamux_multiplexes_rpc_subscribe_and_multiple_herdr_relays() {
         }));
     }
 
-    let mut w1 = tr1.writer.take().unwrap();
-    let mut r1 = tr1.reader.take().unwrap();
-    let mut w2 = tr2.writer.take().unwrap();
-    let mut r2 = tr2.reader.take().unwrap();
-    let p1 = b"stream-one-payload\n";
-    let p2 = b"stream-two-payload\n";
-    w1.write_all(p1).unwrap();
-    w1.flush().unwrap();
-    w2.write_all(p2).unwrap();
-    w2.flush().unwrap();
+    att1.input(b"stream-one-payload\n", false).unwrap();
+    att2.input(b"stream-two-payload\n", false).unwrap();
 
-    let mut buf1 = vec![0u8; p1.len()];
-    let mut buf2 = vec![0u8; p2.len()];
-    r1.read_exact(&mut buf1).unwrap();
-    r2.read_exact(&mut buf2).unwrap();
-    assert_eq!(&buf1, p1);
-    assert_eq!(&buf2, p2);
+    let wait_for_text = |att: &canban_pty::stream::Attachment, needle: &str| {
+        let mut buf = Vec::new();
+        let dl = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < dl {
+            if let Ok(Some(canban_pty::stream::Event::Data(chunk))) =
+                att.recv(Duration::from_millis(50))
+            {
+                buf.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&buf).contains(needle) {
+                    return;
+                }
+            }
+        }
+        panic!(
+            "timed out waiting for {needle:?}, got {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+    };
+    wait_for_text(&att1, "stream-one-payload");
+    wait_for_text(&att2, "stream-two-payload");
 
     for h in rpc_handles {
         h.join().unwrap();
@@ -189,25 +167,27 @@ fn single_tcp_yamux_multiplexes_rpc_subscribe_and_multiple_herdr_relays() {
     assert_eq!(remote_app.active_tcp_count(), 1);
 
     // Close both terminal relays: viewer counts return to 0 while the shared TCP link stays open.
-    drop(w1);
-    drop(r1);
-    drop(tr1);
-    drop(w2);
-    drop(r2);
-    drop(tr2);
+    drop(att1);
+    drop(att2);
     let dl = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < dl {
-        if canban_herdr::activity::get(&core_id, &term_1).viewers == 0
-            && canban_herdr::activity::get(&core_id, &term_2).viewers == 0
+        if canban_pty::activity::get(&core_id, &term_1).viewers == 0
+            && canban_pty::activity::get(&core_id, &term_2).viewers == 0
         {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(canban_herdr::activity::get(&core_id, &term_1).viewers, 0);
-    assert_eq!(canban_herdr::activity::get(&core_id, &term_2).viewers, 0);
+    assert_eq!(canban_pty::activity::get(&core_id, &term_1).viewers, 0);
+    assert_eq!(canban_pty::activity::get(&core_id, &term_2).viewers, 0);
     assert_eq!(remote_app.active_tcp_count(), 1);
 
+    let _ = remote_app
+        .herdr_client()
+        .call("terminal.kill", json!({"terminal": term_1}));
+    let _ = remote_app
+        .herdr_client()
+        .call("terminal.kill", json!({"terminal": term_2}));
     drop(remote_transport);
     registry.set_host_enabled("home-linux", false).unwrap();
     let dl2 = std::time::Instant::now() + Duration::from_secs(3);

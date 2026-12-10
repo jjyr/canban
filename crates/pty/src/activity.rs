@@ -6,15 +6,18 @@ use std::{
         mpsc::{SyncSender, TrySendError},
     },
 };
+
 #[derive(Clone, Copy, Default)]
 pub struct Activity {
     pub viewers: usize,
     pub last_at: u64,
 }
+
 fn registry() -> &'static Mutex<HashMap<(String, String), Activity>> {
     static REGISTRY: OnceLock<Mutex<HashMap<(String, String), Activity>>> = OnceLock::new();
     REGISTRY.get_or_init(Default::default)
 }
+
 pub fn get(core: &str, terminal: &str) -> Activity {
     registry()
         .lock()
@@ -23,9 +26,11 @@ pub fn get(core: &str, terminal: &str) -> Activity {
         .copied()
         .unwrap_or_default()
 }
+
 pub struct Viewer {
     key: (String, String),
 }
+
 impl Viewer {
     pub fn new(core: &str, terminal: &str) -> Self {
         let key = (core.into(), terminal.into());
@@ -37,6 +42,7 @@ impl Viewer {
         changed();
         Self { key }
     }
+
     pub fn touch(&self) {
         if let Some(a) = registry().lock().unwrap().get_mut(&self.key) {
             a.last_at = canban_types::now();
@@ -44,6 +50,7 @@ impl Viewer {
         changed();
     }
 }
+
 impl Drop for Viewer {
     fn drop(&mut self) {
         if let Some(a) = registry().lock().unwrap().get_mut(&self.key) {

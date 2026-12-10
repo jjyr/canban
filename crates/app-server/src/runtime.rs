@@ -3,7 +3,9 @@ use canban_transport::{
     MAX_FRAME_BYTES, TransportStream, is_compression_excluded_method, read_bounded_line,
     write_json_frame_async, write_json_line_async,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
+use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[cfg(test)]
 pub(super) fn uuid_session_id() -> String {
@@ -1313,19 +1315,13 @@ async fn github_sync_loop(
     }
 }
 
-struct FastAttachInfo {
-    channel: u32,
-    automatic_input: bool,
-    resized_on_attach: bool,
-}
-
 fn encode_herdr_frame_into(
     buf: &mut Vec<u8>,
     channel: u32,
     kind: u8,
     payload: &[u8],
 ) -> Result<()> {
-    ensure!(payload.len() <= 16 * 1024 * 1024, "Herdr frame too large");
+    ensure!(payload.len() <= 16 * 1024 * 1024, "PTY frame too large");
     buf.extend_from_slice(&channel.to_le_bytes());
     buf.push(kind);
     buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1340,7 +1336,7 @@ async fn read_herdr_frame_async<R: tokio::io::AsyncRead + Unpin>(
     reader.read_exact(&mut header).await?;
     let channel = u32::from_le_bytes(header[..4].try_into().unwrap());
     let len = u32::from_le_bytes(header[5..].try_into().unwrap()) as usize;
-    ensure!(len <= 16 * 1024 * 1024, "Invalid Herdr frame length");
+    ensure!(len <= 16 * 1024 * 1024, "Invalid PTY frame length");
     let mut body = vec![0u8; len];
     if len > 0 {
         reader.read_exact(&mut body).await?;
@@ -1348,142 +1344,39 @@ async fn read_herdr_frame_async<R: tokio::io::AsyncRead + Unpin>(
     Ok((channel, header[4], body))
 }
 
-async fn server_fast_attach_herdr(
-    child_stdin: &mut tokio::process::ChildStdin,
-    child_stdout: tokio::process::ChildStdout,
-    terminal: &str,
-    attach_spec: &Value,
-) -> Result<(tokio::process::ChildStdout, Vec<u8>, FastAttachInfo)> {
-    let mut reader = tokio::io::BufReader::new(child_stdout);
-    let hello_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "hello",
-        "params": {
-            "generation": 1,
-            "framed": true,
-            "features": ["automatic_input"],
-        },
-    });
-    write_json_line_async(child_stdin, &hello_req).await?;
-    let hello_line =
-        canban_transport::read_bounded_line(&mut reader, canban_transport::MAX_FRAME_BYTES)
-            .await?
-            .context("Herdr closed connection during fast-attach handshake")?;
-    let hello_reply: Value = serde_json::from_str(&hello_line)?;
-    ensure!(
-        hello_reply.get("error").is_none(),
-        "Herdr handshake: {hello_reply}"
-    );
-    let hello_auto = hello_reply["result"]["features"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|x| x == "automatic_input"));
-    let supports_get = hello_reply["result"]["methods"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|x| x == "terminal.get"));
-
-    let cols = attach_spec["cols"]
-        .as_u64()
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(80)
-        .max(2);
-    let rows = attach_spec["rows"]
-        .as_u64()
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(24)
-        .max(1);
-    let history = attach_spec["history"].as_u64().unwrap_or(400).min(2000);
-    let mut attach_params = json!({
-        "terminal": terminal,
-        "cols": cols,
-        "rows": rows,
-        "history": history,
-    });
-    if attach_spec["display"].is_object() {
-        attach_params["display"] = attach_spec["display"].clone();
+fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
     }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
 
-    let attach_id: u64 = if supports_get {
-        let get_req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "terminal.get",
-            "params": { "terminal": terminal },
-        });
-        let attach_req = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "terminal.attach",
-            "params": attach_params,
-        });
-        let mut batch = Vec::new();
-        encode_herdr_frame_into(&mut batch, 0, 0, &serde_json::to_vec(&get_req)?)?;
-        encode_herdr_frame_into(&mut batch, 0, 0, &serde_json::to_vec(&attach_req)?)?;
-        child_stdin.write_all(&batch).await?;
-        child_stdin.flush().await?;
-        3
-    } else {
-        let attach_req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "terminal.attach",
-            "params": attach_params,
-        });
-        let mut batch = Vec::new();
-        encode_herdr_frame_into(&mut batch, 0, 0, &serde_json::to_vec(&attach_req)?)?;
-        child_stdin.write_all(&batch).await?;
-        child_stdin.flush().await?;
-        2
+fn parse_display_facts(v: &Value) -> Option<canban_pty::stream::DisplayFacts> {
+    let obj = v.as_object()?;
+    let facts = canban_pty::stream::DisplayFacts {
+        fg: obj
+            .get("fg")
+            .and_then(Value::as_str)
+            .and_then(parse_hex_rgb),
+        bg: obj
+            .get("bg")
+            .and_then(Value::as_str)
+            .and_then(parse_hex_rgb),
+        cursor: obj
+            .get("cursor")
+            .and_then(Value::as_str)
+            .and_then(parse_hex_rgb),
+        cell: obj.get("cell").and_then(Value::as_array).and_then(|arr| {
+            let w = arr.first()?.as_u64().and_then(|n| u32::try_from(n).ok())?;
+            let h = arr.get(1)?.as_u64().and_then(|n| u32::try_from(n).ok())?;
+            Some((w.max(1), h.max(1)))
+        }),
     };
-
-    let mut prior_size: Option<(u16, u16)> = None;
-    let mut early_frames = Vec::new();
-    let attach_result = loop {
-        let (channel, kind, data) = read_herdr_frame_async(&mut reader).await?;
-        if channel == 0 && kind == 0 {
-            let value: Value = serde_json::from_slice(&data)?;
-            if supports_get && value["id"] == 2 {
-                if value.get("error").is_none()
-                    && let (Some(c), Some(r)) = (
-                        value["result"]["cols"]
-                            .as_u64()
-                            .and_then(|v| u16::try_from(v).ok()),
-                        value["result"]["rows"]
-                            .as_u64()
-                            .and_then(|v| u16::try_from(v).ok()),
-                    )
-                    && c > 0
-                    && r > 0
-                {
-                    prior_size = Some((c, r));
-                }
-                continue;
-            }
-            if value["id"] == attach_id {
-                ensure!(value.get("error").is_none(), "Herdr attach: {value}");
-                break value["result"].clone();
-            }
-        } else {
-            encode_herdr_frame_into(&mut early_frames, channel, kind, &data)?;
-        }
-    };
-    let channel = u32::try_from(
-        attach_result["channel"]
-            .as_u64()
-            .context("Herdr attach channel missing")?,
-    )?;
-    let automatic_input = hello_auto && attach_result["automatic_input"] == true;
-    let resized_on_attach = prior_size.is_some_and(|(c, r)| c != cols || r != rows);
-    early_frames.extend_from_slice(reader.buffer());
-    Ok((
-        reader.into_inner(),
-        early_frames,
-        FastAttachInfo {
-            channel,
-            automatic_input,
-            resized_on_attach,
-        },
-    ))
+    (!facts.is_empty()).then_some(facts)
 }
 
 async fn write_zstd_flushed<W: tokio::io::AsyncWriteExt + Unpin>(
@@ -1515,21 +1408,167 @@ async fn write_zstd_flushed<W: tokio::io::AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-async fn copy_zstd_to_client<R, W>(prefix: Vec<u8>, mut source: R, writer: &mut W) -> Result<()>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWriteExt + Unpin,
-{
-    use zstd::stream::raw::{Encoder, Operation, OutBuffer};
-    let mut encoder = Encoder::new(1)?;
-    let mut out_buf = vec![0u8; 64 * 1024];
-    if !prefix.is_empty() {
-        write_zstd_flushed(&mut encoder, &prefix, &mut out_buf, writer).await?;
-    }
-    let mut in_buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = source.read(&mut in_buf).await?;
-        if n == 0 {
+enum PtyWriteCmd {
+    Input(Vec<u8>),
+    AutoInput(Vec<u8>),
+    Resize(u16, u16),
+    Focus(bool),
+    Facts(canban_pty::stream::DisplayFacts),
+}
+
+async fn stream_pty_attachment(
+    attachment: canban_pty::stream::Attachment,
+    channel: u32,
+    mut reader: tokio::io::BufReader<tokio::io::ReadHalf<TransportStream>>,
+    mut writer: tokio::io::WriteHalf<TransportStream>,
+    want_zstd: bool,
+    target: Option<(String, String)>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let input_writer = attachment.input_writer();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop_flag);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<PtyWriteCmd>(64);
+
+    let pty_writer = tokio::task::spawn_blocking(move || {
+        while let Some(cmd) = write_rx.blocking_recv() {
+            match cmd {
+                PtyWriteCmd::Input(data) => {
+                    let _ = input_writer.input(&data);
+                }
+                PtyWriteCmd::AutoInput(data) => {
+                    let _ = input_writer.automatic_input(&data);
+                }
+                PtyWriteCmd::Resize(cols, rows) => {
+                    let _ = input_writer.resize(cols, rows);
+                }
+                PtyWriteCmd::Focus(on) => {
+                    let _ = input_writer.focus(on);
+                }
+                PtyWriteCmd::Facts(facts) => {
+                    let _ = input_writer.facts(&facts);
+                }
+            }
+        }
+    });
+
+    let pty_reader = tokio::task::spawn_blocking(move || {
+        use canban_pty::stream::Event;
+        while !reader_stop.load(Ordering::SeqCst) {
+            match attachment.recv(Duration::from_millis(50)) {
+                Ok(Some(Event::Data(data))) => {
+                    let mut frame = Vec::with_capacity(9 + data.len());
+                    if encode_herdr_frame_into(&mut frame, channel, 0, &data).is_err()
+                        || out_tx.blocking_send(frame).is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(Event::Resize(cols, rows))) => {
+                    let payload = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+                    let mut frame = Vec::with_capacity(13);
+                    if encode_herdr_frame_into(&mut frame, channel, 3, &payload).is_err()
+                        || out_tx.blocking_send(frame).is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(Event::Closed(payload))) => {
+                    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                    let mut frame = Vec::with_capacity(9 + bytes.len());
+                    if encode_herdr_frame_into(&mut frame, channel, 2, &bytes).is_ok() {
+                        let _ = out_tx.blocking_send(frame);
+                    }
+                    break;
+                }
+                Ok(Some(Event::Lost(_))) | Err(_) => break,
+                Ok(None) => {}
+            }
+        }
+        attachment.abort();
+    });
+
+    let mut to_pty = tokio::spawn(async move {
+        loop {
+            let (ch, kind, data) = match read_herdr_frame_async(&mut reader).await {
+                Ok(frame) => frame,
+                Err(e) => {
+                    if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+                        && io_err.kind() == std::io::ErrorKind::UnexpectedEof
+                    {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            };
+            if ch != channel {
+                continue;
+            }
+            match kind {
+                0 => {
+                    if !data.is_empty()
+                        && let Some((core, terminal)) = &target
+                    {
+                        canban_pty::activity::touch(core, terminal);
+                    }
+                    if write_tx.send(PtyWriteCmd::Input(data)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                6 => {
+                    if write_tx.send(PtyWriteCmd::AutoInput(data)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                1 => {}
+                2 => return Ok(()),
+                3 if data.len() == 4 => {
+                    let cols = u16::from_le_bytes(data[..2].try_into().unwrap());
+                    let rows = u16::from_le_bytes(data[2..].try_into().unwrap());
+                    if write_tx
+                        .send(PtyWriteCmd::Resize(cols, rows))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                4 if data.len() == 1 => {
+                    if data[0] == 1
+                        && let Some((core, terminal)) = &target
+                    {
+                        canban_pty::activity::touch(core, terminal);
+                    }
+                    if write_tx
+                        .send(PtyWriteCmd::Focus(data[0] != 0))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                5 => {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&data)
+                        && let Some(facts) = parse_display_facts(&val)
+                        && write_tx.send(PtyWriteCmd::Facts(facts)).await.is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut to_client = tokio::spawn(async move {
+        let res: Result<()> = if want_zstd {
+            use zstd::stream::raw::{Encoder, Operation, OutBuffer};
+            let mut encoder = Encoder::new(1)?;
+            let mut out_buf = vec![0u8; 64 * 1024];
+            while let Some(chunk) = out_rx.recv().await {
+                write_zstd_flushed(&mut encoder, &chunk, &mut out_buf, &mut writer).await?;
+            }
             loop {
                 let mut out = OutBuffer::around(&mut out_buf);
                 let rem = encoder.finish(&mut out, true)?;
@@ -1541,10 +1580,53 @@ where
                 }
             }
             writer.flush().await?;
-            return Ok(());
+            Ok(())
+        } else {
+            while let Some(chunk) = out_rx.recv().await {
+                writer.write_all(&chunk).await?;
+                writer.flush().await?;
+            }
+            Ok(())
+        };
+        let _ = writer.shutdown().await;
+        res
+    });
+
+    let mut to_pty_done = false;
+    let mut to_client_done = false;
+    tokio::select! {
+        biased;
+        _ = stop_rx.changed() => {}
+        _ = &mut to_pty => {
+            to_pty_done = true;
+            stop_flag.store(true, Ordering::SeqCst);
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {}
+                _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    let _ = (&mut to_client).await;
+                    to_client_done = true;
+                }) => {}
+            }
         }
-        write_zstd_flushed(&mut encoder, &in_buf[..n], &mut out_buf, writer).await?;
+        _ = &mut to_client => {
+            to_client_done = true;
+        }
     }
+
+    stop_flag.store(true, Ordering::SeqCst);
+    if !to_pty_done {
+        to_pty.abort();
+        let _ = to_pty.await;
+    }
+    if !to_client_done {
+        to_client.abort();
+        let _ = to_client.await;
+    }
+    let _ = pty_reader.await;
+    // Do not block forever on a stalled child's master_writer during disconnect teardown.
+    drop(pty_writer);
+    Ok(())
 }
 
 async fn handle_herdr_connect(
@@ -1586,7 +1668,7 @@ async fn handle_herdr_connect(
             }
         };
         let target = Some((core_id.clone(), terminal.clone()));
-        let viewer = Some(canban_herdr::activity::Viewer::new(&core_id, terminal));
+        let viewer = Some(canban_pty::activity::Viewer::new(&core_id, terminal));
         (target, viewer)
     } else {
         (None, None)
@@ -1596,151 +1678,185 @@ async fn handle_herdr_connect(
         return Ok(());
     }
 
-    let config = server.config();
-    let mut cmd = tokio::process::Command::from(canban_herdr::transport::command(&config));
-    let mut child = match cmd
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(e) => {
-            let _ = write_json_line_async(
-                &mut writer,
-                &json!({"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":format!("{e:#}")}}),
-            )
-            .await;
-            return Err(e.into());
-        }
-    };
-    let mut child_stdin = child.stdin.take().unwrap();
-    let child_stdout = child.stdout.take().unwrap();
+    let backend = server.pty_backend().clone();
 
-    let (mut child_stdout, stdout_prefix, fast_attach) = if let (Some(term), Some(spec)) =
-        (terminal.as_deref(), attach_spec.as_ref())
-    {
-        match tokio::time::timeout(
-            Duration::from_secs(12),
-            server_fast_attach_herdr(&mut child_stdin, child_stdout, term, spec),
-        )
-        .await
-        {
-            Ok(Ok((stdout, prefix, info))) => (stdout, prefix, Some(info)),
-            Ok(Err(e)) => {
+    if let (Some(term), Some(spec)) = (terminal.as_deref(), attach_spec.as_ref()) {
+        let cols = spec["cols"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(80)
+            .max(2);
+        let rows = spec["rows"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(24)
+            .max(1);
+        let display = parse_display_facts(&spec["display"]);
+        let term_owned = term.to_owned();
+        let attach_backend = backend.clone();
+        let attach_res = tokio::task::spawn_blocking(move || {
+            attach_backend.attach(&term_owned, cols, rows, display.as_ref())
+        })
+        .await?;
+        let attachment = match attach_res {
+            Ok(att) => att,
+            Err(e) => {
                 let _ = write_json_line_async(
-                        &mut writer,
-                        &json!({"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":format!("{e:#}")}}),
-                    )
-                    .await;
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                    &mut writer,
+                    &json!({"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":format!("{e:#}")}}),
+                )
+                .await;
                 return Err(e);
             }
-            Err(_) => {
-                let err = anyhow::anyhow!("Timed out attaching to local Herdr PTY {term}");
-                let _ = write_json_line_async(
-                        &mut writer,
-                        &json!({"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":format!("{err:#}")}}),
-                    )
-                    .await;
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err);
+        };
+        let mut reply_result = json!({
+            "ready": true,
+            "attached": true,
+            "channel": 1,
+            "automatic_input": attachment.automatic_input,
+            "resized_on_attach": attachment.resized_on_attach,
+        });
+        if want_zstd {
+            reply_result["compression"] = json!("zstd-s2c");
+        }
+        write_json_line_async(&mut writer, &json!({"result": reply_result})).await?;
+        let reader = tokio::io::BufReader::new(read_half);
+        let res =
+            stream_pty_attachment(attachment, 1, reader, writer, want_zstd, target, stop_rx).await;
+        drop(_viewer);
+        return res;
+    }
+
+    write_json_line_async(&mut writer, &json!({"result": {"ready": true}})).await?;
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let hello_line = tokio::select! {
+        biased;
+        _ = stop_rx.changed() => return Ok(()),
+        line = canban_transport::read_bounded_line(&mut reader, canban_transport::MAX_FRAME_BYTES) => {
+            match line? {
+                Some(l) => l,
+                None => return Ok(()),
             }
         }
-    } else {
-        (child_stdout, Vec::new(), None)
+    };
+    let hello_req: Value = serde_json::from_str(&hello_line)?;
+    let hello_id = hello_req.get("id").cloned().unwrap_or_else(|| json!(1));
+    write_json_line_async(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": hello_id,
+            "result": {
+                "generation": 1,
+                "framed": true,
+                "methods": ["terminal.get", "terminal.attach"],
+                "features": ["automatic_input"],
+            }
+        }),
+    )
+    .await?;
+
+    let attachment = loop {
+        let (ch, kind, data) = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => return Ok(()),
+            res = read_herdr_frame_async(&mut reader) => match res {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+                        && io_err.kind() == std::io::ErrorKind::UnexpectedEof
+                    {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        if ch != 0 || kind != 0 {
+            continue;
+        }
+        let req: Value = serde_json::from_slice(&data)?;
+        let req_id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req["method"].as_str().unwrap_or("");
+        let req_params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        if method == "terminal.attach" {
+            let term_name = req_params["terminal"]
+                .as_str()
+                .or(terminal.as_deref())
+                .unwrap_or("")
+                .to_owned();
+            let cols = req_params["cols"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(80)
+                .max(2);
+            let rows = req_params["rows"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(24)
+                .max(1);
+            let display = parse_display_facts(&req_params["display"]);
+            let attach_backend = backend.clone();
+            let attach_res = tokio::task::spawn_blocking(move || {
+                attach_backend.attach(&term_name, cols, rows, display.as_ref())
+            })
+            .await?;
+            match attach_res {
+                Ok(att) => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "channel": 1,
+                            "automatic_input": att.automatic_input,
+                        }
+                    });
+                    let mut frame = Vec::new();
+                    encode_herdr_frame_into(&mut frame, 0, 0, &serde_json::to_vec(&reply)?)?;
+                    writer.write_all(&frame).await?;
+                    writer.flush().await?;
+                    break att;
+                }
+                Err(e) => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": format!("{e:#}")},
+                    });
+                    let mut frame = Vec::new();
+                    encode_herdr_frame_into(&mut frame, 0, 0, &serde_json::to_vec(&reply)?)?;
+                    writer.write_all(&frame).await?;
+                    writer.flush().await?;
+                    return Err(e);
+                }
+            }
+        } else {
+            let call_backend = backend.clone();
+            let method_owned = method.to_owned();
+            let call_res =
+                tokio::task::spawn_blocking(move || call_backend.call(&method_owned, req_params))
+                    .await?;
+            let reply = match call_res {
+                Ok(res) => json!({"jsonrpc": "2.0", "id": req_id, "result": res}),
+                Err(e) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": format!("{e:#}")},
+                }),
+            };
+            let mut frame = Vec::new();
+            encode_herdr_frame_into(&mut frame, 0, 0, &serde_json::to_vec(&reply)?)?;
+            writer.write_all(&frame).await?;
+            writer.flush().await?;
+        }
     };
 
-    let mut reply_result = json!({"ready": true});
-    if let Some(info) = &fast_attach {
-        reply_result["attached"] = json!(true);
-        reply_result["channel"] = json!(info.channel);
-        reply_result["automatic_input"] = json!(info.automatic_input);
-        reply_result["resized_on_attach"] = json!(info.resized_on_attach);
-    }
-    if want_zstd {
-        reply_result["compression"] = json!("zstd-s2c");
-    }
-    write_json_line_async(&mut writer, &json!({"result": reply_result})).await?;
-
-    let expect_hello = fast_attach.is_none();
-    let mut to_herdr = tokio::spawn(async move {
-        let mut source = read_half;
-        let res = if target.is_some() {
-            relay_input_async(&mut source, &mut child_stdin, target, expect_hello).await
-        } else {
-            tokio::io::copy(&mut source, &mut child_stdin)
-                .await
-                .map(|_| ())
-                .map_err(Into::into)
-        };
-        let _ = child_stdin.shutdown().await;
-        drop(child_stdin);
-        res
-    });
-
-    let mut to_client = tokio::spawn(async move {
-        let res = if want_zstd {
-            copy_zstd_to_client(stdout_prefix, child_stdout, &mut writer).await
-        } else {
-            let prefix_res: Result<()> = if stdout_prefix.is_empty() {
-                Ok(())
-            } else {
-                writer
-                    .write_all(&stdout_prefix)
-                    .await
-                    .map_err(anyhow::Error::from)
-            };
-            match prefix_res {
-                Ok(()) => tokio::io::copy(&mut child_stdout, &mut writer)
-                    .await
-                    .map(|_| ())
-                    .map_err(anyhow::Error::from),
-                Err(e) => Err(e),
-            }
-        };
-        let _ = writer.shutdown().await;
-        res
-    });
-
-    let mut to_herdr_done = false;
-    let mut to_client_done = false;
-    tokio::select! {
-        biased;
-        _ = stop_rx.changed() => {}
-        _ = &mut to_herdr => {
-            to_herdr_done = true;
-            tokio::select! {
-                biased;
-                _ = stop_rx.changed() => {}
-                _ = tokio::time::timeout(Duration::from_millis(500), async {
-                    let _ = (&mut to_client).await;
-                    to_client_done = true;
-                }) => {}
-            }
-        }
-        _ = &mut to_client => {
-            to_client_done = true;
-        }
-    }
-
-    if !to_herdr_done {
-        to_herdr.abort();
-        let _ = to_herdr.await;
-    }
-    if !to_client_done {
-        to_client.abort();
-        let _ = to_client.await;
-    }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let res = stream_pty_attachment(attachment, 1, reader, writer, false, target, stop_rx).await;
     drop(_viewer);
-    Ok(())
+    res
 }
 
+#[cfg(test)]
 async fn relay_input_async<R, W>(
     source: R,
     writer: &mut W,
@@ -1779,7 +1895,7 @@ where
             && (header[4] == 0 && !data.is_empty() || header[4] == 4 && data == [1])
             && let Some((core, terminal)) = &target
         {
-            canban_herdr::activity::touch(core, terminal);
+            canban_pty::activity::touch(core, terminal);
         }
         writer.write_all(&header).await?;
         writer.write_all(&data).await?;
@@ -1975,7 +2091,7 @@ impl AppServer {
                 if finished && run.output_path.is_none() {
                     let _ = self.capture_output(&entry);
                 }
-                let observed = canban_herdr::observation(value);
+                let observed = canban_pty::observation(value);
                 self.observe_lifecycle(&entry, &observed)?;
                 if run.observed.as_ref() != Some(&observed)
                     || run.connection_state != "connected"
@@ -2363,7 +2479,7 @@ impl AppServer {
         self.emit("runtime", Some(card_id));
         Ok(())
     }
-    pub(super) fn deliver_questions(&self, client: &canban_herdr::Client) -> Result<()> {
+    pub(super) fn deliver_questions(&self, client: &canban_pty::Client) -> Result<()> {
         let snapshot = self.snapshot()?;
         for question in snapshot
             .questions
@@ -2805,7 +2921,7 @@ impl AppServer {
                         "Herdr did not deliver the initial task: {v}. Inspect this terminal before retrying."
                     )
                 });
-            run.observed = Some(canban_herdr::observation(&terminal));
+            run.observed = Some(canban_pty::observation(&terminal));
             run.lifecycle.observed_at = Some(self.now_ms());
             run.connection_state = "connected".into();
             run.state = "running".into();
@@ -2952,7 +3068,7 @@ impl AppServer {
     /// inventory first (`fresh = false`), falling back to the alternate source when unavailable.
     pub(super) fn list_herdr_terminals(
         &self,
-        client: &canban_herdr::Client,
+        client: &canban_pty::Client,
         fresh: bool,
     ) -> Option<Vec<Value>> {
         let from_client = || {
@@ -2973,7 +3089,7 @@ impl AppServer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn find_live_labeled_terminal(
         &self,
-        client: &canban_herdr::Client,
+        client: &canban_pty::Client,
         fresh: bool,
         run_label_key: &str,
         run_id: &str,
@@ -3007,7 +3123,7 @@ impl AppServer {
     /// retry cleanup on the next tick without launching duplicates.
     pub(super) fn confirm_orphan_terminal_terminated(
         &self,
-        client: &canban_herdr::Client,
+        client: &canban_pty::Client,
         addr: &str,
         expected_core: Option<&str>,
     ) -> bool {
@@ -3636,8 +3752,8 @@ mod tests {
     fn async_relay_input_touches_activity_only_on_human_input() {
         let core = format!("async-relay-core-{}", uuid_session_id());
         let terminal = "term-1".to_owned();
-        let _lease = canban_herdr::activity::Viewer::new(&core, &terminal);
-        let before = canban_herdr::activity::get(&core, &terminal).last_at;
+        let _lease = canban_pty::activity::Viewer::new(&core, &terminal);
+        let before = canban_pty::activity::get(&core, &terminal).last_at;
         std::thread::sleep(Duration::from_millis(5));
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3657,10 +3773,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(forwarded_non_human, non_human);
-        assert_eq!(
-            canban_herdr::activity::get(&core, &terminal).last_at,
-            before
-        );
+        assert_eq!(canban_pty::activity::get(&core, &terminal).last_at, before);
 
         let mut human = b"{\"method\":\"viewer\"}\n".to_vec();
         encode_relay_frame(&mut human, 7, 0, b"human input");
@@ -3673,66 +3786,16 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(forwarded_human, human);
-        assert!(canban_herdr::activity::get(&core, &terminal).last_at > before);
+        assert!(canban_pty::activity::get(&core, &terminal).last_at > before);
     }
 
     #[cfg(unix)]
     #[test]
     fn async_herdr_connect_relay_forwards_bytes_and_cleans_up_viewer_and_tcp_count() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        let core_id = format!("core-relay-{}", uuid_session_id());
-        let term_id = format!("term-relay-{}", uuid_session_id());
-        let mock_hc = dir.path().join("mock-hc");
-        std::fs::write(
-            &mock_hc,
-            format!(
-                r#"#!/usr/bin/python3
-import json, os, sys
-first = sys.stdin.buffer.readline()
-if not first:
-    sys.exit(0)
-try:
-    msg = json.loads(first.decode())
-except Exception:
-    msg = None
-if isinstance(msg, dict) and msg.get("method") == "hello":
-    def handle(req):
-        m = req.get("method")
-        if m == "hello":
-            res = {{}}
-        elif m == "server.status":
-            res = {{"core": {{"id": "{core_id}"}}}}
-        elif m == "events.subscribe":
-            res = {{"seq": 1, "terminals": []}}
-        else:
-            res = {{}}
-        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": res}}) + "\n")
-        sys.stdout.flush()
-    handle(msg)
-    for raw in sys.stdin.buffer:
-        line = raw.decode().strip()
-        if line:
-            handle(json.loads(line))
-else:
-    sys.stdout.buffer.write(first)
-    sys.stdout.buffer.flush()
-    while True:
-        chunk = sys.stdin.buffer.read1(4096)
-        if not chunk:
-            break
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.buffer.flush()
-"#
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&mock_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let app = AppServer::open(home.clone(), PathBuf::from("/bin/echo")).unwrap();
-        app.config.write().unwrap().hc = mock_hc.to_string_lossy().into_owned();
         let running = app
             .start_with_listen(Some(ServerListenConfig {
                 tailscale: false,
@@ -3741,6 +3804,21 @@ else:
                 trust_tailscale_self: true,
             }))
             .unwrap();
+        let core_id = app.herdr_client().status().unwrap()["core"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let launched = app
+            .herdr_client()
+            .launch(
+                vec!["/bin/cat".into()],
+                dir.path().to_str().unwrap(),
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+        let term_id = launched["terminal"].as_str().unwrap().to_owned();
+
         let addr = app.bound_tcp_addrs().into_iter().next().unwrap();
         let server_pk = app.server_pubkey();
         let client_kp = Arc::new(canban_transport::NoiseKeypair::generate().unwrap());
@@ -3765,7 +3843,10 @@ else:
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "herdr.connect",
-                "params": {"terminal": term_id},
+                "params": {
+                    "terminal": term_id,
+                    "attach": {"cols": 80, "rows": 24},
+                },
             }),
         )
         .unwrap();
@@ -3775,36 +3856,62 @@ else:
         reader.read_line(&mut ready_line).unwrap();
         let ready_json: Value = serde_json::from_str(&ready_line).unwrap();
         assert_eq!(ready_json["result"]["ready"], true);
+        assert_eq!(ready_json["result"]["attached"], true);
+        let channel = ready_json["result"]["channel"].as_u64().unwrap() as u32;
 
-        let before_activity = canban_herdr::activity::get(&core_id, &term_id);
+        let before_activity = canban_pty::activity::get(&core_id, &term_id);
         assert_eq!(before_activity.viewers, 1);
         assert_eq!(app.active_tcp_count(), 1);
 
         std::thread::sleep(Duration::from_millis(5));
-        let mut relay_payload = b"{\"viewer\":1}\n".to_vec();
-        encode_relay_frame(&mut relay_payload, 3, 0, b"hello relay");
+        let mut relay_payload = Vec::new();
+        encode_relay_frame(&mut relay_payload, channel, 0, b"hello relay\n");
         write_io.write_all(&relay_payload).unwrap();
         write_io.flush().unwrap();
 
-        let mut echoed = vec![0u8; relay_payload.len()];
-        std::io::Read::read_exact(&mut reader, &mut echoed).unwrap();
-        assert_eq!(echoed, relay_payload);
-        assert!(canban_herdr::activity::get(&core_id, &term_id).last_at > before_activity.last_at);
+        let mut collected = Vec::new();
+        let dl = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < dl {
+            let mut hdr = [0u8; 9];
+            std::io::Read::read_exact(&mut reader, &mut hdr).unwrap();
+            let ch = u32::from_le_bytes(hdr[..4].try_into().unwrap());
+            let kind = hdr[4];
+            let len = u32::from_le_bytes(hdr[5..].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            }
+            if ch == channel && kind == 0 {
+                collected.extend_from_slice(&body);
+                if String::from_utf8_lossy(&collected).contains("hello relay") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&collected).contains("hello relay"),
+            "expected echoed PTY bytes, got {:?}",
+            String::from_utf8_lossy(&collected)
+        );
+        assert!(canban_pty::activity::get(&core_id, &term_id).last_at > before_activity.last_at);
 
         drop(reader);
         drop(write_io);
         drop(transport);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if canban_herdr::activity::get(&core_id, &term_id).viewers == 0
+            if canban_pty::activity::get(&core_id, &term_id).viewers == 0
                 && app.active_tcp_count() == 0
             {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(canban_herdr::activity::get(&core_id, &term_id).viewers, 0);
+        assert_eq!(canban_pty::activity::get(&core_id, &term_id).viewers, 0);
         assert_eq!(app.active_tcp_count(), 0);
+        let _ = app
+            .herdr_client()
+            .call("terminal.kill", json!({"terminal": term_id}));
         drop(running);
     }
 }

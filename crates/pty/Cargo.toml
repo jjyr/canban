@@ -1,10 +1,10 @@
 [package]
-name = "canban-herdr"
+name = "canban-pty"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Herdr PTY session client, streaming, and host transport for Canban."
+description = "Built-in Unix PTY session manager, streaming, and relay transport for Canban."
 homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -12,10 +12,8 @@ categories.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 canban-exec.workspace = true
 canban-types.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

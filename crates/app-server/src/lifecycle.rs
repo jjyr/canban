@@ -559,7 +559,7 @@ impl AppServer {
         earliest
     }
 
-    pub(super) fn close_idle(&self, client: &canban_herdr::Client) -> Result<()> {
+    pub(super) fn close_idle(&self, client: &canban_pty::Client) -> Result<()> {
         let snapshot = self.snapshot()?;
         let idle_minutes = self.config().scheduler.idle_minutes;
         let check_at = self.now_ms();

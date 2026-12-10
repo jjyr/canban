@@ -23,7 +23,7 @@ local-host = [
     "dep:canban-updater",
     "dep:canban-scheduler",
     "dep:signal-hook",
-    "canban-terminal/herdr-local",
+    "canban-terminal/pty-local",
 ]
 web-client = ["dep:nsh-platform-web"]
 

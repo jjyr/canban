@@ -19,6 +19,7 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+libc = "0.2"
 png = "0.17"
 qrcode = { version = "0.14", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -65,7 +66,7 @@ canban-timeline = { path = "crates/timeline" }
 canban-notifications = { path = "crates/notifications" }
 canban-workflow-engine = { path = "crates/workflow-engine" }
 canban-scheduler = { path = "crates/scheduler" }
-canban-herdr = { path = "crates/herdr" }
+canban-pty = { path = "crates/pty" }
 canban-workspaces = { path = "crates/workspaces" }
 canban-transport = { path = "crates/transport" }
 canban-app-server = { path = "crates/app-server" }

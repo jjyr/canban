@@ -12,8 +12,8 @@ categories.workspace = true
 links = "ghostty-vt"
 
 [features]
-default = ["herdr-local"]
-herdr-local = ["dep:canban-herdr", "dep:canban-exec"]
+default = ["pty-local"]
+pty-local = ["dep:canban-pty", "dep:canban-exec"]
 
 [dependencies]
 canban-profiler.workspace = true
@@ -23,7 +23,7 @@ serde_json.workspace = true
 nsh-core.workspace = true
 nsh-base.workspace = true
 canban-exec = { workspace = true, optional = true }
-canban-herdr = { workspace = true, optional = true }
+canban-pty = { workspace = true, optional = true }
 canban-transport.workspace = true
 canban-types.workspace = true
 tokio.workspace = true

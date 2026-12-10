@@ -1,6 +1,7 @@
 //! Unified local command construction and user shell `PATH` resolution.
 #![allow(clippy::disallowed_methods)]
 
+pub mod host;
 pub mod shell_env;
 
 use std::{

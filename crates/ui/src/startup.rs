@@ -88,16 +88,6 @@ pub fn ready() {
     request_animation_frame(|_| record("ready", true.into()));
 }
 
-fn write_upgrade_ready(home: &std::path::Path) {
-    if let Ok(token) = std::env::var("CANBAN_UPGRADE_TOKEN") {
-        let path = home.join("updates").join(format!("ui-ready-{token}"));
-        let _ = canban_updater::atomic(
-            &path,
-            &serde_json::to_vec(&canban_updater::Build::current()).unwrap_or_default(),
-        );
-    }
-}
-
 /// Pre-window fallback when `prepare()` or CLI discovery fails before the main
 /// desktop root can mount.
 pub fn show(error: &anyhow::Error) {
@@ -502,45 +492,6 @@ impl Default for HerdrSetupView {
     }
 }
 
-impl HerdrSetupView {
-    fn from_check(home: String, check: &Value) -> Self {
-        let install_phase = check["install"]["phase"].as_str().unwrap_or("idle");
-        let logs = check["install"]["logs"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let install_error = check["install"]["error"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let probe_error = check["error"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        Self {
-            home,
-            api_version: canban_app_server::API_VERSION,
-            installed: check["installed"] == true,
-            default_hc: check["default_hc"].as_bool().unwrap_or(true),
-            configured_hc: check["configured_hc"].as_str().unwrap_or("hc").to_owned(),
-            resolved_hc: check["resolved_hc"].as_str().map(str::to_owned),
-            install_command: check["install_command"]
-                .as_str()
-                .unwrap_or(DISPLAY_INSTALL_COMMAND)
-                .to_owned(),
-            error: install_error.or(probe_error),
-            installing: install_phase == "installing",
-            checking: false,
-            logs,
-        }
-    }
-}
-
 #[derive(Clone)]
 enum Stage {
     Checking,
@@ -552,10 +503,6 @@ enum Stage {
     AppServerError {
         home: String,
         detail: String,
-    },
-    HerdrSetup {
-        app: Arc<canban_app_server::AppClient>,
-        state: HerdrSetupView,
     },
     Workspace,
 }
@@ -587,9 +534,6 @@ impl PartialEq for Stage {
                     detail: d2,
                 },
             ) => h1 == h2 && d1 == d2,
-            (Self::HerdrSetup { app: a1, state: s1 }, Self::HerdrSetup { app: a2, state: s2 }) => {
-                Arc::ptr_eq(a1, a2) && s1 == s2
-            }
             _ => false,
         }
     }
@@ -601,7 +545,6 @@ enum BootOutcome {
         cards: Option<usize>,
         elapsed_ms: u64,
     },
-    HerdrSetup(Arc<canban_app_server::AppClient>, HerdrSetupView),
     BackendOlder(canban_app_server::BackendOlder, String),
     AppServerError(String),
 }
@@ -676,24 +619,6 @@ fn apply_boot_event(progress: &mut BootProgress, event: BootEvent) {
     }
 }
 
-fn parse_herdr_install_payload(inst: &Value) -> (&str, Vec<String>, Option<String>) {
-    let phase = inst["phase"].as_str().unwrap_or("idle");
-    let logs = inst["logs"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let err = inst["error"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    (phase, logs, err)
-}
-
 fn schedule_boot_clock(
     stage: Signal<Stage>,
     boot: Signal<BootProgress>,
@@ -735,127 +660,14 @@ pub fn Bootstrap() -> impl IntoElement {
     let elapsed_ms = signal(0_u64);
     let boot_started = stored(Instant::now());
     let show_checking_panel = signal(false);
-    let copy_status = signal(String::new());
-    let install_watching = stored(false);
-    let recheck_count = stored(0_u32);
 
     set_timeout(Duration::from_millis(140), move || {
         let _ = show_checking_panel.try_set(true);
     });
 
-    let watch_herdr_install: Rc<dyn Fn(Arc<canban_app_server::AppClient>, String)> =
-        Rc::new(move |app, home_str| {
-            if install_watching.try_with(|w| *w) == Some(true) {
-                return;
-            }
-            let _ = install_watching.try_with(|w| *w = true);
-            root_owner.run(move || {
-                spawn(async move {
-                    let mut rx = app.subscribe_topics(&["herdr"]);
-                    let app_init = app.clone();
-                    let polled =
-                        blocking(move || app_init.call("herdr.check", json!({"probe": false})))
-                            .await;
-                    let (mut phase, mut logs, mut install_err) = match polled {
-                        Ok(Ok(val)) => {
-                            let (p, l, e) = parse_herdr_install_payload(&val["install"]);
-                            (p.to_owned(), l, e)
-                        }
-                        _ => (String::new(), Vec::new(), None),
-                    };
-                    if phase == "installing" {
-                        if matches!(stage.try_get(), Some(Stage::HerdrSetup { .. })) {
-                            let initial_logs = logs.clone();
-                            stage.update(|s| {
-                                if let Stage::HerdrSetup { state, .. } = s {
-                                    state.installing = true;
-                                    state.logs = initial_logs;
-                                }
-                            });
-                        }
-                        while let Some(ev) = rx.recv().await {
-                            if !matches!(stage.try_get(), Some(Stage::HerdrSetup { .. })) {
-                                break;
-                            }
-                            if let canban_app_server::ClientPushEvent::HerdrInstall(inst) = ev {
-                                let (next_phase, next_logs, next_err) =
-                                    parse_herdr_install_payload(&inst);
-                                phase = next_phase.to_owned();
-                                logs = next_logs;
-                                install_err = next_err;
-                                if phase == "installing" {
-                                    let push_logs = logs.clone();
-                                    stage.update(|s| {
-                                        if let Stage::HerdrSetup { state, .. } = s {
-                                            state.installing = true;
-                                            state.logs = push_logs;
-                                        }
-                                    });
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    drop(rx);
-                    let _ = install_watching.try_with(|w| *w = false);
-                    if !matches!(stage.try_get(), Some(Stage::HerdrSetup { .. })) {
-                        return;
-                    }
-                    let app_verify = app.clone();
-                    let full = blocking(move || -> Result<(Value, bool)> {
-                        let check = app_verify.call("herdr.check", json!({}))?;
-                        if check["ready"] == true {
-                            finalize_workspace(app_verify)?;
-                            return Ok((check, true));
-                        }
-                        Ok((check, false))
-                    })
-                    .await;
-                    match full {
-                        Ok(Ok((_, true))) => {
-                            let _ = stage.try_set(Stage::Workspace);
-                        }
-                        Ok(Ok((check, false))) => {
-                            let mut next = HerdrSetupView::from_check(home_str, &check);
-                            next.installing = false;
-                            if !logs.is_empty() && next.logs.is_empty() {
-                                next.logs = logs;
-                            }
-                            if let Some(err) = install_err {
-                                next.error = Some(err);
-                            }
-                            let _ = stage.try_set(Stage::HerdrSetup { app, state: next });
-                        }
-                        Ok(Err(err)) => {
-                            if stage.try_get().is_some() {
-                                stage.update(|s| {
-                                    if let Stage::HerdrSetup { state, .. } = s {
-                                        state.installing = false;
-                                        state.error = Some(format!("{err:#}"));
-                                    }
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            if stage.try_get().is_some() {
-                                stage.update(|s| {
-                                    if let Stage::HerdrSetup { state, .. } = s {
-                                        state.installing = false;
-                                        state.error = Some(err.to_string());
-                                    }
-                                });
-                            }
-                        }
-                    }
-                });
-            });
-        });
-
     let run_boot: Rc<dyn Fn()> = Rc::new({
         let home_path = home_path.clone();
         let home_display = home_display.clone();
-        let watch_for_boot = watch_herdr_install.clone();
         move || {
             clear_fatal_exit();
             let started = Instant::now();
@@ -882,9 +694,7 @@ pub fn Bootstrap() -> impl IntoElement {
                 });
             });
             let hp = home_path.clone();
-            let hd = home_display.clone();
             let hd_after = home_display.clone();
-            let watch_after = watch_for_boot.clone();
             root_owner.run(move || {
                 spawn(async move {
                     let outcome = blocking(move || -> BootOutcome {
@@ -923,53 +733,31 @@ pub fn Bootstrap() -> impl IntoElement {
                             server_id: app.server_id().map(str::to_owned),
                             elapsed_ms: started.elapsed().as_millis() as u64,
                         });
-                        match app.call("herdr.check", json!({})) {
-                            Ok(check) if check["ready"] == true => {
-                                let _ = tx.send(BootEvent::HerdrReady {
-                                    version: check["version"].as_str().map(str::to_owned),
-                                    resolved_hc: check["resolved_hc"].as_str().map(str::to_owned),
-                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                        let _ = tx.send(BootEvent::HerdrReady {
+                            version: Some("builtin-pty".into()),
+                            resolved_hc: None,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        });
+                        let _ = tx.send(BootEvent::SnapshotLoading {
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        });
+                        match finalize_workspace(app) {
+                            Ok(counts) => {
+                                let done_ms = started.elapsed().as_millis() as u64;
+                                let projects = counts.map(|(p, _)| p);
+                                let cards = counts.map(|(_, c)| c);
+                                let _ = tx.send(BootEvent::BootComplete {
+                                    projects,
+                                    cards,
+                                    elapsed_ms: done_ms,
                                 });
-                                let _ = tx.send(BootEvent::SnapshotLoading {
-                                    elapsed_ms: started.elapsed().as_millis() as u64,
-                                });
-                                match finalize_workspace(app) {
-                                    Ok(counts) => {
-                                        let done_ms = started.elapsed().as_millis() as u64;
-                                        let projects = counts.map(|(p, _)| p);
-                                        let cards = counts.map(|(_, c)| c);
-                                        let _ = tx.send(BootEvent::BootComplete {
-                                            projects,
-                                            cards,
-                                            elapsed_ms: done_ms,
-                                        });
-                                        BootOutcome::Workspace {
-                                            projects,
-                                            cards,
-                                            elapsed_ms: done_ms,
-                                        }
-                                    }
-                                    Err(err) => BootOutcome::AppServerError(format!("{err:#}")),
+                                BootOutcome::Workspace {
+                                    projects,
+                                    cards,
+                                    elapsed_ms: done_ms,
                                 }
                             }
-                            Ok(check) => {
-                                write_upgrade_ready(&hp);
-                                let view = HerdrSetupView::from_check(hd, &check);
-                                BootOutcome::HerdrSetup(app, view)
-                            }
-                            Err(err) => {
-                                write_upgrade_ready(&hp);
-                                BootOutcome::HerdrSetup(
-                                    app,
-                                    HerdrSetupView {
-                                        home: hd,
-                                        error: Some(format!(
-                                            "Could not verify Herdr Core status: {err:#}"
-                                        )),
-                                        ..Default::default()
-                                    },
-                                )
-                            }
+                            Err(err) => BootOutcome::AppServerError(format!("{err:#}")),
                         }
                     })
                     .await;
@@ -987,16 +775,6 @@ pub fn Bootstrap() -> impl IntoElement {
                                 }
                             });
                             stage.set(Stage::Workspace);
-                        }
-                        Ok(BootOutcome::HerdrSetup(app, view)) => {
-                            let resume_watch = view.installing;
-                            let watch_home = view.home.clone();
-                            let watch_app = app.clone();
-                            ready();
-                            stage.set(Stage::HerdrSetup { app, state: view });
-                            if resume_watch {
-                                watch_after(watch_app, watch_home);
-                            }
                         }
                         Ok(BootOutcome::BackendOlder(old, detail)) => {
                             record_error(&detail);
@@ -1034,7 +812,6 @@ pub fn Bootstrap() -> impl IntoElement {
     });
 
     let retry_boot = run_boot.clone();
-    let watch_for_stage = watch_herdr_install;
     view()
         .flex_1()
         .min_h(px(0.))
@@ -1042,7 +819,6 @@ pub fn Bootstrap() -> impl IntoElement {
         .child(dynamic(move || {
             let current = stage.get();
             let show_checking = matches!(current, Stage::Checking) && show_checking_panel.get();
-            let watch_btn = watch_for_stage.clone();
             untracked(|| match current {
                 Stage::Workspace => crate::workspace_root().into_element(),
                 Stage::Checking => {
@@ -1051,168 +827,39 @@ pub fn Bootstrap() -> impl IntoElement {
                     }
                     checking_screen(boot, elapsed_ms).into_element()
                 }
-        Stage::BackendOlder { home, detail, old } => {
-            let auto_start = std::env::var_os("CANBAN_UPGRADE_TOKEN").is_none();
-            backend_update_screen_auto(home, detail, auto_start, move || {
-                let old = old.clone();
-                async move {
-                    let cli = std::env::current_exe()?.with_file_name("canban");
-                    let app_id = app_id()?;
-                    let result = blocking(move || {
-                        canban_updater::worker::local::prepare(
-                            &old.home,
-                            &cli,
-                            &old.ping,
-                            std::process::id(),
-                            app_id,
-                        )
-                    })
-                    .await;
-                    result.context("Backend updater could not be started")?
-                }
-            })
-            .into_element()
-        }
-        Stage::AppServerError { home, detail } => {
-            let retry = retry_boot.clone();
-            error_screen_with_retry(
-                home,
-                detail,
-                Some(Rc::new(move || {
-                    retry();
-                })),
-            )
-            .into_element()
-        }
-        Stage::HerdrSetup { app, state } => {
-            let app_install = app.clone();
-            let app_check = app.clone();
-            let home_for_check = state.home.clone();
-            let home_for_watch = state.home.clone();
-            let cmd_for_copy = state.install_command.clone();
-            herdr_setup_screen(
-                state,
-                copy_status,
-                move || {
-                    if install_watching.try_with(|w| *w) == Some(true) {
-                        return;
-                    }
-                    copy_status.set(String::new());
-                    stage.update(|s| {
-                        if let Stage::HerdrSetup { state, .. } = s {
-                            state.installing = true;
-                            state.error = None;
-                            if state.logs.is_empty() {
-                                state.logs = vec!["Starting Herdr Core installer…".into()];
-                            }
-                        }
-                    });
-                    let app_call = app_install.clone();
-                    let watch_on_ok = watch_btn.clone();
-                    let home_on_ok = home_for_watch.clone();
-                    root_owner.run(move || {
-                        spawn(async move {
-                            let app_for_rpc = app_call.clone();
-                            let res = blocking(move || app_for_rpc.call("herdr.install", json!({})))
-                                .await;
-                            match res {
-                                Ok(Ok(_)) => {
-                                    watch_on_ok(app_call, home_on_ok);
-                                }
-                                Ok(Err(err)) => {
-                                    stage.update(|s| {
-                                        if let Stage::HerdrSetup { state, .. } = s {
-                                            state.installing = false;
-                                            state.error = Some(format!("{err:#}"));
-                                        }
-                                    });
-                                }
-                                Err(err) => {
-                                    stage.update(|s| {
-                                        if let Stage::HerdrSetup { state, .. } = s {
-                                            state.installing = false;
-                                            state.error = Some(err.to_string());
-                                        }
-                                    });
-                                }
-                            }
-                        });
-                    });
-                },
-                move || {
-                    copy_status.set(String::new());
-                    stage.update(|s| {
-                        if let Stage::HerdrSetup { state, .. } = s {
-                            state.checking = true;
-                        }
-                    });
-                    let app_call = app_check.clone();
-                    let home_label = home_for_check.clone();
-                    root_owner.run(move || {
-                        spawn(async move {
-                            let res = blocking(move || -> Result<(Value, bool)> {
-                                let check = app_call.call("herdr.check", json!({}))?;
-                                if check["ready"] == true {
-                                    finalize_workspace(app_call)?;
-                                    return Ok((check, true));
-                                }
-                                Ok((check, false))
+                Stage::BackendOlder { home, detail, old } => {
+                    let auto_start = std::env::var_os("CANBAN_UPGRADE_TOKEN").is_none();
+                    backend_update_screen_auto(home, detail, auto_start, move || {
+                        let old = old.clone();
+                        async move {
+                            let cli = std::env::current_exe()?.with_file_name("canban");
+                            let app_id = app_id()?;
+                            let result = blocking(move || {
+                                canban_updater::worker::local::prepare(
+                                    &old.home,
+                                    &cli,
+                                    &old.ping,
+                                    std::process::id(),
+                                    app_id,
+                                )
                             })
                             .await;
-                            match res {
-                                Ok(Ok((_, true))) => {
-                                    stage.set(Stage::Workspace);
-                                }
-                                Ok(Ok((check, false))) => {
-                                    let count = recheck_count.get() + 1;
-                                    recheck_count.replace(count);
-                                    let mut next = HerdrSetupView::from_check(home_label, &check);
-                                    next.checking = false;
-                                    let base_err = next.error.take().unwrap_or_else(|| {
-                                        "Herdr Core (`hc`) is still not detected. Install it first or verify PATH, then click Check.".into()
-                                    });
-                                    next.error = Some(if count == 1 {
-                                        format!("Checked just now — {base_err}")
-                                    } else {
-                                        format!("Checked again (#{count}) — {base_err}")
-                                    });
-                                    stage.update(|s| {
-                                        if let Stage::HerdrSetup { state, .. } = s {
-                                            let prev_logs = std::mem::take(&mut state.logs);
-                                            *state = next;
-                                            if state.logs.is_empty() {
-                                                state.logs = prev_logs;
-                                            }
-                                        }
-                                    });
-                                }
-                                Ok(Err(err)) => {
-                                    stage.update(|s| {
-                                        if let Stage::HerdrSetup { state, .. } = s {
-                                            state.checking = false;
-                                            state.error = Some(format!("{err:#}"));
-                                        }
-                                    });
-                                }
-                                Err(err) => {
-                                    stage.update(|s| {
-                                        if let Stage::HerdrSetup { state, .. } = s {
-                                            state.checking = false;
-                                            state.error = Some(err.to_string());
-                                        }
-                                    });
-                                }
-                            }
-                        });
-                    });
-                },
-                move || {
-                    drop(set_clipboard_text(&cmd_for_copy));
-                    copy_status.set("Copied".into());
-                },
-            )
-            .into_element()
-        }
+                            result.context("Backend updater could not be started")?
+                        }
+                    })
+                    .into_element()
+                }
+                Stage::AppServerError { home, detail } => {
+                    let retry = retry_boot.clone();
+                    error_screen_with_retry(
+                        home,
+                        detail,
+                        Some(Rc::new(move || {
+                            retry();
+                        })),
+                    )
+                    .into_element()
+                }
             })
         }))
 }

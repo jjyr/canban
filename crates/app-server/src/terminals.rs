@@ -96,13 +96,13 @@ pub(super) fn shell_command_from_record(
 }
 
 impl AppServer {
-    pub(super) fn parse_terminal_size(value: &Value) -> Option<canban_herdr::TerminalSize> {
+    pub(super) fn parse_terminal_size(value: &Value) -> Option<canban_pty::TerminalSize> {
         let cols = u16::try_from(value.get("cols")?.as_u64()?).ok()?;
         let rows = u16::try_from(value.get("rows")?.as_u64()?).ok()?;
-        canban_herdr::TerminalSize::normalized(cols, rows)
+        canban_pty::TerminalSize::normalized(cols, rows)
     }
 
-    pub(super) fn record_terminal_size(&self, size: canban_herdr::TerminalSize, persist: bool) {
+    pub(super) fn record_terminal_size(&self, size: canban_pty::TerminalSize, persist: bool) {
         *self.last_terminal_size.lock().unwrap() = Some(size);
         if persist {
             let _ = self.utilities.save_terminal_size(&self.home, size);
@@ -111,15 +111,15 @@ impl AppServer {
 
     pub(super) fn resolve_launch_terminal_size(
         &self,
-        explicit: Option<canban_herdr::TerminalSize>,
-    ) -> canban_herdr::TerminalSize {
+        explicit: Option<canban_pty::TerminalSize>,
+    ) -> canban_pty::TerminalSize {
         if let Some(sz) = explicit {
             return sz;
         }
         if let Some(sz) = *self.last_terminal_size.lock().unwrap() {
             return sz;
         }
-        canban_herdr::TerminalSize {
+        canban_pty::TerminalSize {
             cols: DEFAULT_LAUNCH_TERMINAL_COLS,
             rows: DEFAULT_LAUNCH_TERMINAL_ROWS,
         }
@@ -795,7 +795,7 @@ impl AppServer {
                 return None;
             }
             let value = client.get(&terminal).ok()?;
-            return canban_herdr::cwd(&value)
+            return canban_pty::cwd(&value)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
         }
@@ -804,7 +804,7 @@ impl AppServer {
             return None;
         }
         let value = values.iter().find(|v| v["address"] == terminal)?;
-        canban_herdr::cwd(value)
+        canban_pty::cwd(value)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     }
@@ -843,7 +843,7 @@ impl AppServer {
             .is_some_and(|s| !s.trim().is_empty());
         let explicit_card_arg = p["card_id"].as_str().is_some_and(|s| !s.trim().is_empty())
             || super::parse_card_number(&p["card"]).is_some();
-        let host = canban_herdr::host::Host::with_runner(self.config(), self.exec_runner.clone());
+        let host = canban_pty::host::Host::with_runner(self.config(), self.exec_runner.clone());
         let valid_dir = |path: &str| Path::new(path).is_absolute() && host.is_dir(Path::new(path));
         let inherited_dir = inherited_cwd
             .as_deref()
@@ -1458,7 +1458,7 @@ impl AppServer {
         terminal: &str,
         value: &Value,
     ) -> TerminalContext {
-        let cwd = canban_herdr::cwd(value).map(str::to_owned);
+        let cwd = canban_pty::cwd(value).map(str::to_owned);
         let resolved = cwd
             .as_ref()
             .map(|d| self.ops().directory_context_full(s, d))
@@ -1557,7 +1557,7 @@ impl AppServer {
                 wanted.insert(item.id.clone());
                 self.queue_context(&snapshot, &item.id, core, terminal, value);
                 if let Some(context) =
-                    self.cached_context(&item.id, core, terminal, canban_herdr::cwd(value))
+                    self.cached_context(&item.id, core, terminal, canban_pty::cwd(value))
                 {
                     contexts.push(context);
                 }

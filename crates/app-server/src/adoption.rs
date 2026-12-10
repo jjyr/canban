@@ -143,8 +143,7 @@ pub(super) fn bind(
                 || observed_engine == Some(engine.as_str()),
             "Caller Agent does not match the selected Profile"
         );
-        let cwd =
-            canban_herdr::cwd(&prepared.observed).context("Caller directory is unavailable")?;
+        let cwd = canban_pty::cwd(&prepared.observed).context("Caller directory is unavailable")?;
         let workspace = card.workspace.clone().unwrap_or_else(|| WorkspaceBinding {
             directory: project.directory.clone(),
             path: card
@@ -203,7 +202,7 @@ pub(super) fn bind(
         run.directory = Some(workspace.directory.clone());
         run.workspace = Some(workspace);
         run.provider_session_id = context.provider_session_id;
-        run.observed = Some(canban_herdr::observation(&prepared.observed));
+        run.observed = Some(canban_pty::observation(&prepared.observed));
         run.connection_state = "connected".into();
         run.started_at = Some(now_ms);
         run.lifecycle.observed_at = Some(now_ms);

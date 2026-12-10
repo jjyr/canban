@@ -192,20 +192,34 @@ pub trait PtyTransport: Send + Sync + 'static {
     }
 }
 
-/// Local/relay Herdr (`hc`) PTY transport implementation.
-#[cfg(feature = "herdr-local")]
-pub struct HerdrLocalTransport {
+/// Built-in local/relay PTY transport implementation backed by `canban-pty`.
+#[cfg(feature = "pty-local")]
+pub struct LocalPtyTransport {
     config: Config,
+    backend: Option<Arc<dyn canban_pty::PtyBackend>>,
 }
 
-#[cfg(feature = "herdr-local")]
-impl HerdrLocalTransport {
+#[cfg(feature = "pty-local")]
+pub use LocalPtyTransport as HerdrLocalTransport;
+
+#[cfg(feature = "pty-local")]
+impl LocalPtyTransport {
     pub fn new(config: Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            backend: None,
+        }
     }
 
-    fn to_herdr_display(display: &DisplayFacts) -> canban_herdr::stream::DisplayFacts {
-        canban_herdr::stream::DisplayFacts {
+    pub fn with_backend(config: Config, backend: Arc<dyn canban_pty::PtyBackend>) -> Self {
+        Self {
+            config,
+            backend: Some(backend),
+        }
+    }
+
+    fn to_pty_display(display: &DisplayFacts) -> canban_pty::stream::DisplayFacts {
+        canban_pty::stream::DisplayFacts {
             fg: display.fg,
             bg: display.bg,
             cursor: display.cursor,
@@ -214,11 +228,11 @@ impl HerdrLocalTransport {
     }
 }
 
-#[cfg(feature = "herdr-local")]
-struct HerdrWriter(canban_herdr::stream::InputWriter);
+#[cfg(feature = "pty-local")]
+struct LocalPtyWriter(canban_pty::stream::InputWriter);
 
-#[cfg(feature = "herdr-local")]
-impl PtyWriter for HerdrWriter {
+#[cfg(feature = "pty-local")]
+impl PtyWriter for LocalPtyWriter {
     fn write(&self, bytes: &[u8]) -> anyhow::Result<()> {
         self.0.input(bytes)
     }
@@ -236,22 +250,21 @@ impl PtyWriter for HerdrWriter {
     }
 
     fn facts(&self, display: &DisplayFacts) -> anyhow::Result<()> {
-        self.0
-            .facts(&HerdrLocalTransport::to_herdr_display(display))
+        self.0.facts(&LocalPtyTransport::to_pty_display(display))
     }
 }
 
-#[cfg(feature = "herdr-local")]
-struct HerdrAttachment(canban_herdr::stream::Attachment);
+#[cfg(feature = "pty-local")]
+struct LocalPtyAttachment(canban_pty::stream::Attachment);
 
-#[cfg(feature = "herdr-local")]
-impl PtyAttachment for HerdrAttachment {
+#[cfg(feature = "pty-local")]
+impl PtyAttachment for LocalPtyAttachment {
     fn writer(&self) -> Arc<dyn PtyWriter> {
-        Arc::new(HerdrWriter(self.0.input_writer()))
+        Arc::new(LocalPtyWriter(self.0.input_writer()))
     }
 
     fn recv(&mut self, timeout: Duration) -> anyhow::Result<Option<PtyEvent>> {
-        use canban_herdr::stream::Event;
+        use canban_pty::stream::Event;
         let ev = self.0.recv(timeout)?;
         Ok(ev.map(|e| match e {
             Event::Data(data) => PtyEvent::Data(data),
@@ -278,8 +291,7 @@ impl PtyAttachment for HerdrAttachment {
     }
 
     fn facts(&mut self, display: &DisplayFacts) -> anyhow::Result<()> {
-        self.0
-            .facts(&HerdrLocalTransport::to_herdr_display(display))
+        self.0.facts(&LocalPtyTransport::to_pty_display(display))
     }
 
     fn resized_on_attach(&self) -> bool {
@@ -291,48 +303,48 @@ impl PtyAttachment for HerdrAttachment {
     }
 }
 
-#[cfg(feature = "herdr-local")]
-impl PtyTransport for HerdrLocalTransport {
+#[cfg(feature = "pty-local")]
+impl PtyTransport for LocalPtyTransport {
     fn attach(&self, params: &PtyAttachParams) -> anyhow::Result<Box<dyn PtyAttachment>> {
         let relay_fenced = self.config.relay_endpoint.is_some();
-        let client = canban_herdr::Client::new(self.config.clone());
+        let client = canban_pty::Client::with_backend(self.config.clone(), self.backend.clone());
         if !relay_fenced {
             anyhow::ensure!(
                 client.status()?["core"]["id"] == params.core_id,
                 "Original core identity changed"
             );
         }
-        let herdr_display = Self::to_herdr_display(&params.display);
+        let pty_display = Self::to_pty_display(&params.display);
         let mut attachment = client.attach_fenced_with_display(
             &params.terminal,
             params.cols,
             params.rows,
             Some(&params.core_id),
-            Some(&herdr_display),
+            Some(&pty_display),
         )?;
         if !relay_fenced {
             attachment.track_view(&params.core_id, &params.terminal);
         }
-        Ok(Box::new(HerdrAttachment(attachment)))
+        Ok(Box::new(LocalPtyAttachment(attachment)))
     }
 }
 
-#[cfg(not(feature = "herdr-local"))]
+#[cfg(not(feature = "pty-local"))]
 struct UnavailableTransport;
 
-#[cfg(not(feature = "herdr-local"))]
+#[cfg(not(feature = "pty-local"))]
 impl PtyTransport for UnavailableTransport {
     fn attach(&self, _params: &PtyAttachParams) -> anyhow::Result<Box<dyn PtyAttachment>> {
-        anyhow::bail!("herdr-local feature is disabled; provide a custom PtyTransport")
+        anyhow::bail!("pty-local feature is disabled; provide a custom PtyTransport")
     }
 }
 
 fn default_transport(config: Config) -> Arc<dyn PtyTransport> {
-    #[cfg(feature = "herdr-local")]
+    #[cfg(feature = "pty-local")]
     {
-        Arc::new(HerdrLocalTransport::new(config))
+        Arc::new(LocalPtyTransport::new(config))
     }
-    #[cfg(not(feature = "herdr-local"))]
+    #[cfg(not(feature = "pty-local"))]
     {
         let _ = config;
         Arc::new(UnavailableTransport)

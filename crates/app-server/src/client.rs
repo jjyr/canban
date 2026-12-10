@@ -31,7 +31,7 @@ pub struct AppClient {
 pub(crate) fn init_mux_relay_opener() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        canban_herdr::transport::register_relay_opener(Arc::new(
+        canban_pty::transport::register_relay_opener(Arc::new(
             |endpoint, terminal, expected_core_id| {
                 let key = endpoint
                     .strip_prefix("mux://")
@@ -42,7 +42,7 @@ pub(crate) fn init_mux_relay_opener() {
                 let mut app_side = canban_transport::open_mux_bridge(key)?;
                 let _ = app_side.set_read_timeout(Some(Duration::from_secs(90)));
                 let _ = app_side.set_write_timeout(Some(Duration::from_secs(90)));
-                canban_herdr::transport::handshake_relay(
+                canban_pty::transport::handshake_relay(
                     &mut app_side,
                     terminal,
                     expected_core_id,
@@ -50,7 +50,7 @@ pub(crate) fn init_mux_relay_opener() {
                 )?;
                 let _ = app_side.set_read_timeout(None);
                 let _ = app_side.set_write_timeout(Some(Duration::from_secs(10)));
-                canban_herdr::transport::Transport::from_unix_stream(app_side)
+                canban_pty::transport::Transport::from_unix_stream(app_side)
             },
         ));
     });

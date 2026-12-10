@@ -1,4 +1,6 @@
-//! Generation-1 Herdr framed attachment. Closing this viewer never kills its PTY.
+//! PTY viewer attachment — supports both zero-overhead in-process `LocalPtyBackend`
+//! channels and generation-1 framed attachments over remote `canband` relays.
+//! Closing a viewer never kills its PTY.
 use super::*;
 use std::{
     io::Read,
@@ -9,25 +11,16 @@ use std::{
     },
     time::Duration,
 };
+
 pub enum Event {
     Data(Vec<u8>),
     Resize(u16, u16),
     Closed(Value),
     Lost(String),
 }
-pub struct Attachment {
-    viewer: Option<crate::activity::Viewer>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    receiver: mpsc::Receiver<Event>,
-    transport: super::transport::Transport,
-    channel: u32,
-    aborted: AtomicBool,
-    pub automatic_input: bool,
-    pub prior_size: Option<(u16, u16)>,
-    pub resized_on_attach: bool,
-}
-/// Viewer display colors and cell metrics reported to Herdr so display/cell-size
-/// queries (`CSI 14 t`, `CSI 16 t`, OSC 10/11/12) are answered accurately.
+
+/// Viewer display colors and cell metrics reported so display/cell-size queries
+/// (`CSI 14 t`, `CSI 16 t`, OSC 10/11/12) are answered accurately.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisplayFacts {
     pub fg: Option<[u8; 3]>,
@@ -55,66 +48,257 @@ impl DisplayFacts {
     }
 }
 
+/// In-process input & resize sink implemented by `LocalPtyBackend`.
+pub trait LocalPtyInput: Send + Sync {
+    fn write_input(&self, data: &[u8]) -> Result<()>;
+    fn resize(&self, cols: u16, rows: u16) -> Result<()>;
+    fn focus(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    fn facts(&self, _display: &DisplayFacts) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum InputSink {
+    Framed {
+        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        channel: u32,
+        automatic_input: bool,
+    },
+    Local {
+        sink: Arc<dyn LocalPtyInput>,
+    },
+}
+
 /// A dedicated input writer lets human keystrokes bypass output receive waits.
 #[derive(Clone)]
 pub struct InputWriter {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    channel: u32,
-    automatic_input: bool,
+    sink: InputSink,
 }
+
 impl InputWriter {
     pub fn input(&self, data: &[u8]) -> Result<()> {
-        frame(&mut *self.writer.lock().unwrap(), self.channel, 0, data)
+        match &self.sink {
+            InputSink::Framed {
+                writer, channel, ..
+            } => frame(&mut *writer.lock().unwrap(), *channel, 0, data),
+            InputSink::Local { sink } => sink.write_input(data),
+        }
     }
+
     pub fn automatic_input(&self, data: &[u8]) -> Result<()> {
-        let kind = if self.automatic_input { 6 } else { 0 };
-        frame(&mut *self.writer.lock().unwrap(), self.channel, kind, data)
+        match &self.sink {
+            InputSink::Framed {
+                writer,
+                channel,
+                automatic_input,
+            } => {
+                let kind = if *automatic_input { 6 } else { 0 };
+                frame(&mut *writer.lock().unwrap(), *channel, kind, data)
+            }
+            InputSink::Local { sink } => sink.write_input(data),
+        }
     }
+
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        let data = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
-        frame(&mut *self.writer.lock().unwrap(), self.channel, 3, &data)
+        match &self.sink {
+            InputSink::Framed {
+                writer, channel, ..
+            } => {
+                let data = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+                frame(&mut *writer.lock().unwrap(), *channel, 3, &data)
+            }
+            InputSink::Local { sink } => sink.resize(cols, rows),
+        }
     }
+
     pub fn focus(&self, on: bool) -> Result<()> {
-        frame(
-            &mut *self.writer.lock().unwrap(),
-            self.channel,
-            4,
-            &[u8::from(on)],
-        )
+        match &self.sink {
+            InputSink::Framed {
+                writer, channel, ..
+            } => frame(&mut *writer.lock().unwrap(), *channel, 4, &[u8::from(on)]),
+            InputSink::Local { sink } => sink.focus(on),
+        }
     }
+
     pub fn facts(&self, display: &DisplayFacts) -> Result<()> {
-        let data = serde_json::to_vec(&display.to_json())?;
-        frame(&mut *self.writer.lock().unwrap(), self.channel, 5, &data)
+        match &self.sink {
+            InputSink::Framed {
+                writer, channel, ..
+            } => {
+                let data = serde_json::to_vec(&display.to_json())?;
+                frame(&mut *writer.lock().unwrap(), *channel, 5, &data)
+            }
+            InputSink::Local { sink } => sink.facts(display),
+        }
     }
 }
+
+pub struct Attachment {
+    viewer: Option<crate::activity::Viewer>,
+    sink: InputSink,
+    receiver: mpsc::Receiver<Event>,
+    transport: Option<super::transport::Transport>,
+    local_detach: Option<Arc<dyn Fn() + Send + Sync>>,
+    aborted: AtomicBool,
+    pub automatic_input: bool,
+    pub prior_size: Option<(u16, u16)>,
+    pub resized_on_attach: bool,
+}
+
+impl Attachment {
+    /// Construct an in-process PTY attachment backed directly by `LocalPtyBackend`.
+    pub fn from_local(
+        sink: Arc<dyn LocalPtyInput>,
+        receiver: mpsc::Receiver<Event>,
+        detach: Arc<dyn Fn() + Send + Sync>,
+        prior_size: Option<(u16, u16)>,
+        resized_on_attach: bool,
+    ) -> Self {
+        Self {
+            viewer: None,
+            sink: InputSink::Local { sink },
+            receiver,
+            transport: None,
+            local_detach: Some(detach),
+            aborted: AtomicBool::new(false),
+            automatic_input: true,
+            prior_size,
+            resized_on_attach,
+        }
+    }
+
+    pub fn input_writer(&self) -> InputWriter {
+        InputWriter {
+            sink: self.sink.clone(),
+        }
+    }
+
+    pub fn track_view(&mut self, core: &str, terminal: &str) {
+        self.viewer = Some(crate::activity::Viewer::new(core, terminal));
+    }
+
+    pub fn recv(&self, timeout: Duration) -> Result<Option<Event>> {
+        match self.receiver.recv_timeout(timeout) {
+            Ok(v) => Ok(Some(v)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn input(&self, bytes: &[u8], automatic: bool) -> Result<()> {
+        if !automatic && let Some(viewer) = &self.viewer {
+            viewer.touch();
+        }
+        match &self.sink {
+            InputSink::Framed {
+                writer,
+                channel,
+                automatic_input,
+            } => frame(
+                &mut *writer.lock().unwrap(),
+                *channel,
+                if automatic && *automatic_input { 6 } else { 0 },
+                bytes,
+            ),
+            InputSink::Local { sink } => sink.write_input(bytes),
+        }
+    }
+
+    pub fn consumed(&self, len: usize) -> Result<()> {
+        match &self.sink {
+            InputSink::Framed {
+                writer, channel, ..
+            } => frame(
+                &mut *writer.lock().unwrap(),
+                *channel,
+                1,
+                &(len as u32).to_le_bytes(),
+            ),
+            InputSink::Local { .. } => Ok(()),
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.input_writer().resize(cols, rows)
+    }
+
+    pub fn focus(&self, on: bool) -> Result<()> {
+        self.input_writer().focus(on)
+    }
+
+    pub fn facts(&self, display: &DisplayFacts) -> Result<()> {
+        self.input_writer().facts(display)
+    }
+
+    /// Marks the attachment aborted and shuts down the transport / detaches viewer
+    /// without blocking on `writer`.
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+        if let Some(transport) = &self.transport {
+            transport.shutdown();
+        }
+        if let Some(detach) = &self.local_detach {
+            detach();
+        }
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        if !self.aborted.load(Ordering::SeqCst) {
+            match &self.sink {
+                InputSink::Framed {
+                    writer, channel, ..
+                } => {
+                    if let Ok(mut w) = writer.try_lock() {
+                        let _ = frame(&mut *w, *channel, 2, &[]);
+                    }
+                }
+                InputSink::Local { .. } => {}
+            }
+        }
+        if let Some(detach) = self.local_detach.take() {
+            detach();
+        }
+        // Dropping the transport closes only this viewer/relay, never its PTY.
+        let _ = &self.transport;
+    }
+}
+
 fn encode_frame(
     writer: &mut (impl Write + ?Sized),
     channel: u32,
     kind: u8,
     data: &[u8],
 ) -> Result<()> {
-    ensure!(data.len() <= 16 * 1024 * 1024, "Herdr frame too large");
+    ensure!(data.len() <= 16 * 1024 * 1024, "PTY frame too large");
     writer.write_all(&channel.to_le_bytes())?;
     writer.write_all(&[kind])?;
     writer.write_all(&(data.len() as u32).to_le_bytes())?;
     writer.write_all(data)?;
     Ok(())
 }
+
 fn frame(writer: &mut (impl Write + ?Sized), channel: u32, kind: u8, data: &[u8]) -> Result<()> {
     encode_frame(writer, channel, kind, data)?;
     writer.flush()?;
     Ok(())
 }
+
 fn read_frame(reader: &mut impl Read) -> Result<(u32, u8, Vec<u8>)> {
     let mut header = [0; 9];
     reader.read_exact(&mut header)?;
     let channel = u32::from_le_bytes(header[..4].try_into().unwrap());
     let len = u32::from_le_bytes(header[5..].try_into().unwrap()) as usize;
-    ensure!(len <= 16 * 1024 * 1024, "Invalid Herdr frame length");
+    ensure!(len <= 16 * 1024 * 1024, "Invalid PTY frame length");
     let mut body = vec![0; len];
     reader.read_exact(&mut body)?;
     Ok((channel, header[4], body))
 }
+
 impl Client {
     pub fn attach(&self, terminal: &str, cols: u16, rows: u16) -> Result<Attachment> {
         self.attach_fenced(terminal, cols, rows, None)
@@ -138,6 +322,21 @@ impl Client {
         expected_core_id: Option<&str>,
         display: Option<&DisplayFacts>,
     ) -> Result<Attachment> {
+        // Local in-process attachment when no remote relay endpoint is configured.
+        if self.config.relay_endpoint.is_none()
+            && let Some(backend) = &self.backend
+        {
+            if let Some(expected) = expected_core_id {
+                let status = backend.call("server.status", json!({}))?;
+                let actual = status["core"]["id"].as_str().unwrap_or("");
+                ensure!(
+                    actual == expected,
+                    "Core identity mismatch: expected {expected}, got {actual}"
+                );
+            }
+            return backend.attach(terminal, cols, rows, display);
+        }
+
         let mut transport =
             super::transport::connect_view_fenced(&self.config, Some(terminal), expected_core_id)?;
         let setup = (|| -> Result<_> {
@@ -152,7 +351,7 @@ impl Client {
             }
             let line = read_bounded_json_line(&mut reader, MAX_JSON_FRAME_BYTES)?;
             let hello: Value = serde_json::from_str(&line)?;
-            ensure!(hello.get("error").is_none(), "Herdr handshake: {hello}");
+            ensure!(hello.get("error").is_none(), "PTY handshake: {hello}");
             let supports_get = hello["result"]["methods"]
                 .as_array()
                 .is_some_and(|v| v.iter().any(|x| x == "terminal.get"));
@@ -162,7 +361,7 @@ impl Client {
                 2000
             };
             let mut attach_params =
-                json!({"terminal":terminal,"cols":cols,"rows":rows,"history":history});
+                json!({"terminal": terminal, "cols": cols, "rows": rows, "history": history});
             if let Some(d) = display.filter(|d| !d.is_empty()) {
                 attach_params["display"] = d.to_json();
             }
@@ -203,7 +402,7 @@ impl Client {
                         continue;
                     }
                     if value["id"] == attach_id {
-                        ensure!(value.get("error").is_none(), "Herdr attach: {value}");
+                        ensure!(value.get("error").is_none(), "PTY attach: {value}");
                         break value["result"].clone();
                     }
                 }
@@ -211,7 +410,7 @@ impl Client {
             let channel = u32::try_from(
                 result["channel"]
                     .as_u64()
-                    .context("Herdr attach channel missing")?,
+                    .context("PTY attach channel missing")?,
             )?;
             let auto = hello["result"]["features"]
                 .as_array()
@@ -259,90 +458,19 @@ impl Client {
         });
         Ok(Attachment {
             viewer: None,
-            writer: Arc::new(Mutex::new(stdin)),
+            sink: InputSink::Framed {
+                writer: Arc::new(Mutex::new(stdin)),
+                channel,
+                automatic_input,
+            },
             receiver,
-            transport,
-            channel,
+            transport: Some(transport),
+            local_detach: None,
             aborted: AtomicBool::new(false),
             automatic_input,
             prior_size,
             resized_on_attach,
         })
-    }
-}
-impl Attachment {
-    pub fn input_writer(&self) -> InputWriter {
-        InputWriter {
-            writer: self.writer.clone(),
-            channel: self.channel,
-            automatic_input: self.automatic_input,
-        }
-    }
-    pub fn track_view(&mut self, core: &str, terminal: &str) {
-        self.viewer = Some(crate::activity::Viewer::new(core, terminal));
-    }
-    pub fn recv(&self, timeout: Duration) -> Result<Option<Event>> {
-        match self.receiver.recv_timeout(timeout) {
-            Ok(v) => Ok(Some(v)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-    pub fn input(&self, bytes: &[u8], automatic: bool) -> Result<()> {
-        if !automatic && let Some(viewer) = &self.viewer {
-            viewer.touch();
-        }
-        frame(
-            &mut *self.writer.lock().unwrap(),
-            self.channel,
-            if automatic && self.automatic_input {
-                6
-            } else {
-                0
-            },
-            bytes,
-        )
-    }
-    pub fn consumed(&self, len: usize) -> Result<()> {
-        frame(
-            &mut *self.writer.lock().unwrap(),
-            self.channel,
-            1,
-            &(len as u32).to_le_bytes(),
-        )
-    }
-    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        let mut data = cols.to_le_bytes().to_vec();
-        data.extend(rows.to_le_bytes());
-        frame(&mut *self.writer.lock().unwrap(), self.channel, 3, &data)
-    }
-    pub fn focus(&self, on: bool) -> Result<()> {
-        frame(
-            &mut *self.writer.lock().unwrap(),
-            self.channel,
-            4,
-            &[u8::from(on)],
-        )
-    }
-    pub fn facts(&self, display: &DisplayFacts) -> Result<()> {
-        let data = serde_json::to_vec(&display.to_json())?;
-        frame(&mut *self.writer.lock().unwrap(), self.channel, 5, &data)
-    }
-    /// Marks the attachment aborted and shuts down the transport without locking `writer`.
-    pub fn abort(&self) {
-        self.aborted.store(true, Ordering::SeqCst);
-        self.transport.shutdown();
-    }
-}
-impl Drop for Attachment {
-    fn drop(&mut self) {
-        if !self.aborted.load(Ordering::SeqCst)
-            && let Ok(mut w) = self.writer.try_lock()
-        {
-            let _ = frame(&mut *w, self.channel, 2, &[]);
-        }
-        // Dropping the transport closes only this viewer/relay, never its PTY.
-        let _ = &self.transport;
     }
 }
 
@@ -381,143 +509,5 @@ pub fn relay_input(
         writer.write_all(&header)?;
         writer.write_all(&data)?;
         writer.flush()?;
-    }
-}
-
-#[cfg(test)]
-mod relay_tests {
-    use super::*;
-
-    #[test]
-    fn attach_returns_unexpected_eof_on_truncated_hello_frame() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("mock-hc-stream-truncated");
-        std::fs::write(
-            &script,
-            r#"#!/usr/bin/python3
-import sys, json
-line = sys.stdin.readline()
-req = json.loads(line)
-sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'features': []}}))
-sys.stdout.flush()
-sys.exit(0)
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let client = Client::new(Config {
-            hc: script.to_string_lossy().into_owned(),
-            hc_session: "stream-truncated-test".into(),
-            ..Default::default()
-        });
-        let err = match client.attach("t1", 80, 24) {
-            Ok(_) => panic!("expected truncated hello to fail"),
-            Err(err) => err,
-        };
-        assert_eq!(
-            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
-            Some(std::io::ErrorKind::UnexpectedEof),
-            "expected UnexpectedEof, got: {err:#}"
-        );
-    }
-
-    #[test]
-    fn attach_pipelines_terminal_get_to_detect_prior_size_and_falls_back_when_unsupported() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let make_script = |name: &str, advertise_get: bool, prior_cols: u16, prior_rows: u16| {
-            let script = dir.path().join(name);
-            let methods = if advertise_get {
-                r#"["hello", "terminal.get", "terminal.attach"]"#
-            } else {
-                r#"["hello", "terminal.attach"]"#
-            };
-            std::fs::write(
-                &script,
-                format!(
-                    r#"#!/usr/bin/python3
-import sys, json, struct
-
-line = sys.stdin.readline()
-hello = json.loads(line)
-sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": hello["id"], "result": {{"features": ["automatic_input"], "methods": {methods}}}}}) + "\n")
-sys.stdout.flush()
-
-def write_frame(ch, kind, data):
-    sys.stdout.buffer.write(struct.pack("<IBI", ch, kind, len(data)) + data)
-    sys.stdout.buffer.flush()
-
-def read_frame():
-    hdr = sys.stdin.buffer.read(9)
-    if len(hdr) < 9:
-        return None
-    ch, kind, ln = struct.unpack("<IBI", hdr)
-    return ch, kind, sys.stdin.buffer.read(ln)
-
-while True:
-    fr = read_frame()
-    if not fr:
-        break
-    ch, kind, body = fr
-    if ch == 0 and kind == 0:
-        req = json.loads(body.decode())
-        if req["method"] == "terminal.get":
-            res = {{"address": req["params"]["terminal"], "cols": {prior_cols}, "rows": {prior_rows}}}
-            write_frame(0, 0, json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": res}}).encode())
-        elif req["method"] == "terminal.attach":
-            res = {{"channel": 1, "automatic_input": True, "terminal": {{"cols": req["params"]["cols"], "rows": req["params"]["rows"]}}}}
-            write_frame(0, 0, json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": res}}).encode())
-            write_frame(1, 0, b"initial-frame")
-    elif ch == 1 and kind == 2:
-        break
-"#
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            script
-        };
-
-        // 1. Mismatched prior size (200x120 -> 100x30) sets resized_on_attach = true.
-        let s1 = make_script("hc-mismatch", true, 200, 120);
-        let c1 = Client::new(Config {
-            hc: s1.to_string_lossy().into_owned(),
-            hc_session: "stream-get-mismatch".into(),
-            ..Default::default()
-        });
-        let att1 = c1.attach("t1", 100, 30).unwrap();
-        assert_eq!(att1.prior_size, Some((200, 120)));
-        assert!(att1.resized_on_attach);
-        assert!(
-            matches!(att1.recv(Duration::from_secs(1)).unwrap(), Some(Event::Data(d)) if d == b"initial-frame")
-        );
-        drop(att1);
-
-        // 2. Matching prior size (100x30 -> 100x30) sets resized_on_attach = false.
-        let s2 = make_script("hc-same", true, 100, 30);
-        let c2 = Client::new(Config {
-            hc: s2.to_string_lossy().into_owned(),
-            hc_session: "stream-get-same".into(),
-            ..Default::default()
-        });
-        let att2 = c2.attach("t1", 100, 30).unwrap();
-        assert_eq!(att2.prior_size, Some((100, 30)));
-        assert!(!att2.resized_on_attach);
-        drop(att2);
-
-        // 3. Legacy server without terminal.get falls back cleanly without prior_size.
-        let s3 = make_script("hc-legacy", false, 200, 120);
-        let c3 = Client::new(Config {
-            hc: s3.to_string_lossy().into_owned(),
-            hc_session: "stream-get-legacy".into(),
-            ..Default::default()
-        });
-        let att3 = c3.attach("t1", 100, 30).unwrap();
-        assert_eq!(att3.prior_size, None);
-        assert!(!att3.resized_on_attach);
     }
 }

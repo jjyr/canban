@@ -274,7 +274,7 @@ impl AppServer {
         CheckPermit(self)
     }
     pub(super) fn browse_directory(&self, p: Value) -> Result<Value> {
-        let host = canban_herdr::host::Host::with_runner(self.config(), self.exec_runner.clone());
+        let host = canban_pty::host::Host::with_runner(self.config(), self.exec_runner.clone());
         let raw = p["path"].as_str().map(str::trim).filter(|v| !v.is_empty());
         let path = match raw {
             Some("~") => host.home()?,
@@ -342,7 +342,7 @@ impl AppServer {
         terminal: &str,
         value: &Value,
     ) {
-        let Some(cwd) = canban_herdr::cwd(value) else {
+        let Some(cwd) = canban_pty::cwd(value) else {
             return;
         };
         let key = cwd.to_owned();
@@ -535,7 +535,7 @@ impl AppServer {
         terminal: &str,
         value: &Value,
     ) -> Result<TerminalContext> {
-        let cwd = canban_herdr::cwd(value).context("Current directory unavailable")?;
+        let cwd = canban_pty::cwd(value).context("Current directory unavailable")?;
         let key: Key = cwd.into();
         let ttl_ms = 15_000u64;
         let now_ms = self.now_ms();

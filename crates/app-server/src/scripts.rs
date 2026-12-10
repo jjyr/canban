@@ -412,7 +412,7 @@ pub(crate) fn sanitized_step_slug(step_id: &str) -> String {
 }
 
 pub(crate) fn resolve_working_directory(
-    host: &canban_herdr::host::Host,
+    host: &canban_pty::host::Host,
     base: &Path,
     rel: Option<&str>,
 ) -> Result<PathBuf> {
@@ -517,7 +517,7 @@ fn collect_script_outputs(
 }
 
 /// Best-effort termination for any active scripts on `card_id` using an already-held DB lock.
-pub(crate) fn kill_card_scripts_db(db: Db<'_>, client: &canban_herdr::Client, card_id: &str) {
+pub(crate) fn kill_card_scripts_db(db: Db<'_>, client: &canban_pty::Client, card_id: &str) {
     let Ok(all) = db.list::<WorkflowRun>() else {
         return;
     };
@@ -536,7 +536,7 @@ pub(crate) fn kill_card_scripts_db(db: Db<'_>, client: &canban_herdr::Client, ca
 }
 
 /// Best-effort termination for any active script on `run_id` using an already-held DB lock.
-pub(crate) fn kill_run_scripts_db(db: Db<'_>, client: &canban_herdr::Client, run_id: &str) {
+pub(crate) fn kill_run_scripts_db(db: Db<'_>, client: &canban_pty::Client, run_id: &str) {
     let Ok(run) = db.get::<WorkflowRun>(run_id) else {
         return;
     };
@@ -1639,7 +1639,7 @@ pub(crate) fn run_local_process_with_policy_unset_and_runner(
 ) -> Result<(Option<i64>, bool)> {
     ensure!(!argv.is_empty(), "Empty script command");
     let mut merged_env = env.clone();
-    canban_herdr::merge_local_env_with_policy_with_runner(
+    canban_pty::merge_local_env_with_policy_with_runner(
         &mut merged_env,
         hc_env,
         env_policy,

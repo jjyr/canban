@@ -1,6 +1,9 @@
-//! Local process and filesystem operations honoring configured `hc_env` and [`canban_exec::CommandRunner`].
-use super::*;
+//! Local process and filesystem operations honoring configured `hc_env` and [`crate::CommandRunner`].
+use anyhow::{Context, Result, ensure};
+use canban_types::Config;
+use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Output,
     sync::Arc,
@@ -9,14 +12,14 @@ use std::{
 #[derive(Clone)]
 pub struct Host {
     pub hc_env: BTreeMap<String, String>,
-    runner: Arc<dyn canban_exec::CommandRunner>,
+    runner: Arc<dyn crate::CommandRunner>,
 }
 
 impl Default for Host {
     fn default() -> Self {
         Self {
             hc_env: BTreeMap::new(),
-            runner: canban_exec::system_runner(),
+            runner: crate::system_runner(),
         }
     }
 }
@@ -26,7 +29,7 @@ impl Host {
         Self::default()
     }
 
-    pub fn local_with_runner(runner: Arc<dyn canban_exec::CommandRunner>) -> Self {
+    pub fn local_with_runner(runner: Arc<dyn crate::CommandRunner>) -> Self {
         Self {
             hc_env: BTreeMap::new(),
             runner,
@@ -34,17 +37,17 @@ impl Host {
     }
 
     pub fn new(config: Config) -> Self {
-        Self::with_runner(config, canban_exec::system_runner())
+        Self::with_runner(config, crate::system_runner())
     }
 
-    pub fn with_runner(config: Config, runner: Arc<dyn canban_exec::CommandRunner>) -> Self {
+    pub fn with_runner(config: Config, runner: Arc<dyn crate::CommandRunner>) -> Self {
         Self {
             hc_env: config.hc_env,
             runner,
         }
     }
 
-    pub fn runner(&self) -> &Arc<dyn canban_exec::CommandRunner> {
+    pub fn runner(&self) -> &Arc<dyn crate::CommandRunner> {
         &self.runner
     }
 
@@ -65,7 +68,7 @@ impl Host {
         for &(k, v) in envs {
             env_set.insert(k.to_owned(), v.to_owned());
         }
-        let spec = canban_exec::CommandSpec {
+        let spec = crate::CommandSpec {
             program: args[0].to_owned(),
             args: args[1..].iter().map(|s| (*s).to_owned()).collect(),
             cwd: Some(dir.to_path_buf()),

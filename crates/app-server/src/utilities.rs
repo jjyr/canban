@@ -52,7 +52,7 @@ fn normalize_font_size(value: Option<u16>) -> Option<u16> {
 }
 fn normalize_terminal_size(value: Option<[u16; 2]>) -> Option<[u16; 2]> {
     let [cols, rows] = value?;
-    canban_herdr::TerminalSize::normalized(cols, rows).map(|sz| [sz.cols, sz.rows])
+    canban_pty::TerminalSize::normalized(cols, rows).map(|sz| [sz.cols, sz.rows])
 }
 impl From<SavedPreferences> for Preferences {
     fn from(saved: SavedPreferences) -> Self {
@@ -205,15 +205,15 @@ impl Utilities {
         Ok(changed)
     }
 
-    pub(super) fn default_terminal_size(&self) -> Option<canban_herdr::TerminalSize> {
+    pub(super) fn default_terminal_size(&self) -> Option<canban_pty::TerminalSize> {
         let [cols, rows] = self.preferences.lock().unwrap().terminal_size?;
-        canban_herdr::TerminalSize::normalized(cols, rows)
+        canban_pty::TerminalSize::normalized(cols, rows)
     }
 
     pub(super) fn save_terminal_size(
         &self,
         home: &Path,
-        size: canban_herdr::TerminalSize,
+        size: canban_pty::TerminalSize,
     ) -> Result<bool> {
         let normalized = [size.cols, size.rows];
         let mut prefs = self.preferences.lock().unwrap();

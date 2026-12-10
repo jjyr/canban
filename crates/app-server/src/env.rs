@@ -42,7 +42,7 @@ pub(crate) struct HerdrLaunchRequest<'a> {
     pub argv: Vec<String>,
     pub cwd: String,
     pub labels: BTreeMap<String, String>,
-    pub size: Option<canban_herdr::TerminalSize>,
+    pub size: Option<canban_pty::TerminalSize>,
 }
 
 pub(crate) struct HerdrLaunchOutcome {

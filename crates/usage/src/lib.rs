@@ -55,7 +55,7 @@ impl Service {
             e.requested = Some(now);
             let shared = self.entry.clone();
             std::thread::spawn(move || {
-                let result = canban_herdr::host::Host::new(config).python(PROBE, &[]);
+                let result = canban_exec::host::Host::new(config).python(PROBE, &[]);
                 let (hook, payload) = {
                     let mut e = shared.lock().unwrap();
                     e.busy = false;

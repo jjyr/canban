@@ -56,7 +56,7 @@ pub enum ScriptExecutionMode {
 pub struct ServerRuntimeEnv {
     pub clock: Arc<dyn canban_types::Clock>,
     pub id_gen: Arc<dyn canban_types::IdGen>,
-    pub herdr_backend: Option<Arc<dyn canban_herdr::HerdrBackend>>,
+    pub herdr_backend: Option<Arc<dyn canban_pty::PtyBackend>>,
     pub github_transport: Option<Arc<dyn canban_github::HttpTransport>>,
     pub inline_workers: bool,
     pub exec_runner: Arc<dyn canban_exec::CommandRunner>,
@@ -127,7 +127,8 @@ pub struct AppServer {
     self_weak: OnceLock<std::sync::Weak<Self>>,
     clock: Arc<dyn canban_types::Clock>,
     id_gen: Arc<dyn canban_types::IdGen>,
-    herdr_backend: Option<Arc<dyn canban_herdr::HerdrBackend>>,
+    pty_backend: Arc<dyn canban_pty::PtyBackend>,
+    pty_backend_injected: bool,
     github_transport: Option<Arc<dyn canban_github::HttpTransport>>,
     inline_workers: bool,
     exec_runner: Arc<dyn canban_exec::CommandRunner>,
@@ -196,13 +197,12 @@ pub struct AppServer {
     terminal_gate: Mutex<()>,
     workspace_file_writes: Mutex<()>,
     terminal_contexts: Mutex<Vec<TerminalContext>>,
-    last_terminal_size: Mutex<Option<canban_herdr::TerminalSize>>,
+    last_terminal_size: Mutex<Option<canban_pty::TerminalSize>>,
     presence: presence::PresenceTracker,
     inventory: Mutex<observation::Inventory>,
     observer_running: AtomicBool,
     herdr_wake: AtomicBool,
     herdr_notify: Arc<tokio::sync::Notify>,
-    herdr_install: Arc<Mutex<herdr_setup::HerdrInstallState>>,
     check_slots: Mutex<bool>,
     check_signal: std::sync::Condvar,
     runtime_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -967,6 +967,10 @@ impl AppServer {
         let mcp_registry = Arc::new(mcp::McpSessionRegistry::new(clock.clone(), id_gen.clone()));
         let mcp_dispatcher = Arc::new(mcp::build_mcp_dispatcher());
 
+        let pty_backend_injected = herdr_backend.is_some();
+        let pty_backend: Arc<dyn canban_pty::PtyBackend> = herdr_backend.unwrap_or_else(|| {
+            canban_pty::LocalPtyBackend::with_clock(format!("local-{identity}"), clock.clone())
+        });
         let server = Arc::new(Self {
             _development: development
                 .as_ref()
@@ -978,7 +982,8 @@ impl AppServer {
             started_at: clock.now_ms(),
             clock: clock.clone(),
             id_gen: id_gen.clone(),
-            herdr_backend,
+            pty_backend,
+            pty_backend_injected,
             github_transport,
             inline_workers,
             exec_runner,
@@ -1063,7 +1068,6 @@ impl AppServer {
             observer_running: AtomicBool::new(false),
             herdr_wake: AtomicBool::new(false),
             herdr_notify: Arc::new(tokio::sync::Notify::new()),
-            herdr_install: Arc::new(Mutex::new(Default::default())),
             check_slots: Mutex::new(false),
             check_signal: std::sync::Condvar::new(),
             runtime_wake: Mutex::new(None),
@@ -1221,17 +1225,20 @@ impl AppServer {
     pub fn db_changes(&self) -> u64 {
         self.db_changes.load(Ordering::SeqCst)
     }
-    pub(crate) fn herdr_client(&self) -> canban_herdr::Client {
-        canban_herdr::Client::with_backend_and_runner(
+    pub(crate) fn pty_backend(&self) -> &Arc<dyn canban_pty::PtyBackend> {
+        &self.pty_backend
+    }
+    pub(crate) fn herdr_client(&self) -> canban_pty::Client {
+        canban_pty::Client::with_backend_and_runner(
             self.config(),
-            self.herdr_backend.clone(),
+            Some(self.pty_backend.clone()),
             self.exec_runner.clone(),
         )
     }
-    pub(crate) fn herdr_client_with_config(&self, config: Config) -> canban_herdr::Client {
-        canban_herdr::Client::with_backend_and_runner(
+    pub(crate) fn herdr_client_with_config(&self, config: Config) -> canban_pty::Client {
+        canban_pty::Client::with_backend_and_runner(
             config,
-            self.herdr_backend.clone(),
+            Some(self.pty_backend.clone()),
             self.exec_runner.clone(),
         )
     }
@@ -1239,12 +1246,35 @@ impl AppServer {
         &self,
         core: &str,
         terminal: &str,
-    ) -> canban_herdr::activity::Activity {
-        if let Some(backend) = &self.herdr_backend {
-            backend.activity(core, terminal)
-        } else {
-            canban_herdr::activity::get(core, terminal)
-        }
+    ) -> canban_pty::activity::Activity {
+        self.pty_backend.activity(core, terminal)
+    }
+    pub(crate) fn herdr_builtin_status(&self) -> Value {
+        let core_id = self
+            .herdr_client()
+            .status()
+            .ok()
+            .and_then(|v| v["core"]["id"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("local-{}", self.identity));
+        json!({
+            "installed": true,
+            "ready": true,
+            "builtin": true,
+            "version": "builtin-pty",
+            "core_id": core_id,
+            "core": { "id": core_id },
+        })
+    }
+    pub(crate) fn herdr_check(&self, _p: Value) -> Result<Value> {
+        Ok(self.herdr_builtin_status())
+    }
+    pub(crate) fn herdr_install(&self, _p: Value) -> Result<Value> {
+        let mut status = self.herdr_builtin_status();
+        status["install"] = json!({
+            "phase": "succeeded",
+            "builtin": true,
+        });
+        Ok(status)
     }
     pub(crate) async fn run_work<F, T>(&self, f: F) -> Result<T>
     where
@@ -1517,13 +1547,6 @@ impl AppServer {
             topic,
             card_id: None,
             github_revision: gh_rev,
-        });
-    }
-    pub(crate) fn emit_herdr_install(&self) {
-        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.push_tx.send(state::PushEvent::HerdrInstall {
-            seq,
-            state: self.herdr_install_snapshot(),
         });
     }
     pub(crate) fn emit_chat_delta(&self, thread_id: &str, msg: &canban_bots::ChatMessage) {
@@ -1946,7 +1969,6 @@ mod agents;
 mod authoring;
 mod configuration;
 mod events;
-mod herdr_setup;
 mod merge_batch;
 mod project_bundle;
 mod projects;

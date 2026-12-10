@@ -28,7 +28,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-use canban_herdr::HerdrBackend;
+use canban_pty::PtyBackend as _;
 use canban_types::{
     EnvEntryMeta, FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB,
     FP_HERDR_AFTER_SEND_BEFORE_DB, FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,

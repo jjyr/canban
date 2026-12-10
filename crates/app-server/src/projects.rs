@@ -1,6 +1,6 @@
 //! Project directory resolution, updates, and card workspace bindings.
 use super::*;
-use canban_herdr::host::Host;
+use canban_pty::host::Host;
 
 impl AppServer {
     pub(super) fn ops(&self) -> canban_workspaces::Ops {

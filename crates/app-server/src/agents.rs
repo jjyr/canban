@@ -327,9 +327,9 @@ impl AppServer {
             }
         }
         if self.exec_runner.is_system() {
-            canban_herdr::refresh_local_shell_path_if_stale(Duration::from_secs(2));
+            canban_pty::refresh_local_shell_path_if_stale(Duration::from_secs(2));
         }
-        let host = canban_herdr::host::Host::with_runner(config.clone(), self.exec_runner.clone());
+        let host = canban_pty::host::Host::with_runner(config.clone(), self.exec_runner.clone());
         let (probed, probe_error) = match host.probe_binaries(&bins) {
             Ok(map) => (map, None),
             Err(e) => (BTreeMap::new(), Some(format!("{e:#}"))),

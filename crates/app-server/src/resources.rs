@@ -317,7 +317,7 @@ impl AppServer {
                 let mut current: TerminalEntry = db.get(&entry.id)?;
                 if let Some(a) = &mut current.agent {
                     let now_ms = self.now_ms();
-                    a.observed = Some(canban_herdr::observation(&actual));
+                    a.observed = Some(canban_pty::observation(&actual));
                     a.close_state = "closed".into();
                     a.close_requested_at = Some(now_ms);
                     a.lifecycle.close_reason = "archive".into();

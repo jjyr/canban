@@ -173,11 +173,11 @@ impl Inventory {
         let changed = match kind {
             "foreground" => {
                 let prev_agent = canban_profiles::identify_herdr_agent(value);
-                let prev_cwd = canban_herdr::cwd(value).map(str::to_owned);
+                let prev_cwd = canban_pty::cwd(value).map(str::to_owned);
                 let prev_has_fg = value.get("foreground").is_some_and(Value::is_object);
                 value["foreground"] = data.clone();
                 let next_agent = canban_profiles::identify_herdr_agent(value);
-                let next_cwd = canban_herdr::cwd(value).map(str::to_owned);
+                let next_cwd = canban_pty::cwd(value).map(str::to_owned);
                 let next_has_fg = value.get("foreground").is_some_and(Value::is_object);
                 prev_agent != next_agent || prev_cwd != next_cwd || prev_has_fg != next_has_fg
             }
@@ -495,9 +495,9 @@ impl AppServer {
     }
     pub(super) fn start_runtime(self: &Arc<Self>) {
         let runtime_notify = Arc::new(tokio::sync::Notify::new());
-        if self.herdr_backend.is_none() {
+        if !self.pty_backend_injected {
             let activity_notify = Arc::downgrade(&runtime_notify);
-            canban_herdr::activity::subscribe_callback(move || {
+            canban_pty::activity::subscribe_callback(move || {
                 if let Some(notify) = activity_notify.upgrade() {
                     notify.notify_one();
                     true
@@ -548,10 +548,11 @@ async fn observer_loop(
         let config = server.config();
         let config_key =
             serde_json::to_vec(&json!([config.hc, config.hc_session, config.hc_env])).unwrap();
-        let injected_backend = server.herdr_backend.clone();
+        let backend = server.pty_backend.clone();
+        let enforce_heartbeat = server.pty_backend_injected;
         drop(server);
 
-        let result: Result<()> = if let Some(backend) = injected_backend {
+        let result: Result<()> = {
             let msg_notify = Arc::new(tokio::sync::Notify::new());
             let wake_notify = Arc::clone(&msg_notify);
             let sub_res = backend.subscribe(Arc::new(move || wake_notify.notify_one()));
@@ -618,120 +619,29 @@ async fn observer_loop(
                         if let Some(err) = stream_err {
                             break Err(err);
                         }
-                        let last_at = server.inventory.lock().unwrap().last_at;
-                        let now_ms = server.now_ms();
-                        if now_ms.saturating_sub(last_at) > 45_000 {
-                            break Err(anyhow::anyhow!("Herdr event heartbeat timed out"));
-                        }
-                        let remaining = 45_001u64.saturating_sub(now_ms.saturating_sub(last_at));
+                        let sleep_ms = if enforce_heartbeat {
+                            let last_at = server.inventory.lock().unwrap().last_at;
+                            let now_ms = server.now_ms();
+                            if now_ms.saturating_sub(last_at) > 45_000 {
+                                break Err(anyhow::anyhow!("Herdr event heartbeat timed out"));
+                            }
+                            45_001u64
+                                .saturating_sub(now_ms.saturating_sub(last_at))
+                                .min(5_000)
+                        } else {
+                            let now_ms = server.now_ms();
+                            server.inventory.lock().unwrap().last_at = now_ms;
+                            server.observed_at.store(now_ms, Ordering::SeqCst);
+                            5_000
+                        };
                         drop(server);
                         tokio::select! {
                             biased;
                             _ = stop_rx.changed() => return,
                             _ = notify.notified() => {}
                             _ = msg_notify.notified() => {}
-                            _ = tokio::time::sleep(Duration::from_millis(remaining.min(5_000))) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                         }
-                    }
-                }
-            }
-        } else {
-            let subscribe_cfg = config;
-            let sub_res = tokio::select! {
-                biased;
-                res = stop_rx.changed() => {
-                    let _ = res;
-                    return;
-                }
-                join_res = tokio::task::spawn_blocking(move || {
-                    canban_herdr::Client::new(subscribe_cfg).subscribe()
-                }) => {
-                    match join_res {
-                        Ok(res) => res,
-                        Err(e) => Err(anyhow::anyhow!("Herdr subscribe task failed: {e}")),
-                    }
-                }
-            };
-
-            match sub_res {
-                Err(e) => Err(e),
-                Ok(subscription) => {
-                    let Some(server) = weak.upgrade() else {
-                        break;
-                    };
-                    if server.stopped() {
-                        break;
-                    }
-                    let ts = server.now_ms();
-                    {
-                        let mut inv = server.inventory.lock().unwrap();
-                        if !inv.core.is_empty() && inv.core != subscription.core {
-                            inv.close_all_working(ts);
-                        }
-                        inv.core = subscription.core.clone();
-                        inv.generation += 1;
-                        inv.snapshot_at(&subscription.snapshot, ts);
-                        inv.last_at = ts;
-                        inv.freshness_published_at = ts;
-                        inv.error = None;
-                        server.observed_at.store(inv.last_at, Ordering::SeqCst);
-                    }
-                    server.contexts.lock().unwrap().reset();
-                    server.emit("terminals", None);
-                    delay = 1;
-                    drop(server);
-
-                    let stream_weak = weak.clone();
-                    let stream_key = config_key.clone();
-                    let stream_core = subscription.core.clone();
-                    match tokio::task::spawn_blocking(move || -> Option<Result<()>> {
-                        loop {
-                            let server = stream_weak.upgrade()?;
-                            if server.stopped() {
-                                return None;
-                            }
-                            if server.inventory.lock().unwrap().core != stream_core {
-                                return Some(Err(anyhow::anyhow!(
-                                    "Herdr Core identity changed; reconnecting"
-                                )));
-                            }
-                            let config = server.config();
-                            if serde_json::to_vec(&json!([
-                                config.hc,
-                                config.hc_session,
-                                config.hc_env
-                            ]))
-                            .unwrap()
-                                != stream_key
-                            {
-                                return Some(Err(anyhow::anyhow!("Herdr configuration changed")));
-                            }
-                            match subscription.recv_timeout(Duration::from_millis(250)) {
-                                Ok(Ok(message)) => server.apply_observer_message(&message),
-                                Ok(Err(e)) => return Some(Err(e)),
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    return Some(Err(anyhow::anyhow!(
-                                        "Herdr event stream closed or overflowed"
-                                    )));
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    if server
-                                        .now_ms()
-                                        .saturating_sub(server.inventory.lock().unwrap().last_at)
-                                        > 45_000
-                                    {
-                                        return Some(Err(anyhow::anyhow!(
-                                            "Herdr event heartbeat timed out"
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    })
-                    .await
-                    {
-                        Ok(Some(res)) => res,
-                        Ok(None) | Err(_) => return,
                     }
                 }
             }

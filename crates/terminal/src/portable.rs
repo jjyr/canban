@@ -14,7 +14,7 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 use serde_json::Value;
-#[cfg(any(feature = "herdr-local", test))]
+#[cfg(any(feature = "pty-local", test))]
 use std::collections::BTreeSet;
 use std::{
     cell::RefCell,
@@ -140,7 +140,7 @@ pub fn emulator_factory(theme: Option<Value>) -> TerminalEmulatorFactory {
     })
 }
 
-#[cfg(any(feature = "herdr-local", test))]
+#[cfg(any(feature = "pty-local", test))]
 fn is_non_ascii_symbol_font(family: &str) -> bool {
     let lower = family.to_ascii_lowercase();
     lower.contains("emoji")
@@ -151,7 +151,7 @@ fn is_non_ascii_symbol_font(family: &str) -> bool {
         || lower.contains("katex")
 }
 
-#[cfg(any(feature = "herdr-local", test))]
+#[cfg(any(feature = "pty-local", test))]
 pub(crate) fn parse_fc_list_output(all_output: &str, ascii_mono_output: &str) -> InstalledFonts {
     let mut mono_set = BTreeSet::new();
     for line in ascii_mono_output.lines() {
@@ -215,7 +215,7 @@ pub fn try_installed_fonts() -> Option<InstalledFonts> {
 
 /// Discovers installed monospaced and proportional font families on Linux via `fc-list`.
 pub fn installed_fonts() -> InstalledFonts {
-    #[cfg(feature = "herdr-local")]
+    #[cfg(feature = "pty-local")]
     {
         CACHED_FONTS
             .get_or_init(|| {
@@ -239,7 +239,7 @@ pub fn installed_fonts() -> InstalledFonts {
             })
             .clone()
     }
-    #[cfg(not(feature = "herdr-local"))]
+    #[cfg(not(feature = "pty-local"))]
     {
         CACHED_FONTS.get_or_init(InstalledFonts::default).clone()
     }
@@ -1608,7 +1608,7 @@ Adwaita Mono\t100\tFalse
         crate::evict_session("core-lx", "tty-lx-b");
     }
 
-    #[cfg(all(target_os = "linux", feature = "herdr-local"))]
+    #[cfg(all(target_os = "linux", feature = "pty-local"))]
     #[test]
     fn linux_installed_fonts_discovers_host_families_gracefully() {
         let catalog = crate::installed_fonts();

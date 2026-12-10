@@ -1,5 +1,5 @@
 use super::*;
-use canban_herdr::{BackendSubscription, HerdrBackend};
+use canban_pty::{BackendSubscription, HerdrBackend};
 use canban_types::{Clock, DeterministicIdGen};
 use std::sync::atomic::Ordering;
 
@@ -92,7 +92,7 @@ impl HerdrBackend for StubHerdrBackend {
         })
     }
 
-    fn activity(&self, _core: &str, _terminal: &str) -> canban_herdr::activity::Activity {
+    fn activity(&self, _core: &str, _terminal: &str) -> canban_pty::activity::Activity {
         Default::default()
     }
 }

@@ -100,7 +100,7 @@ impl AppServer {
 
     pub(super) fn diagnostics_status(&self) -> Result<Value> {
         if self.exec_runner.is_system() {
-            canban_herdr::refresh_local_shell_path_if_stale(std::time::Duration::from_secs(2));
+            canban_pty::refresh_local_shell_path_if_stale(std::time::Duration::from_secs(2));
         }
         let config = self.config();
         let api_version = self.api_version();

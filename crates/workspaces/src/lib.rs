@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use canban_types::{Card, Project, WorkspaceInfo};
 use std::path::{Path, PathBuf};
 pub struct Ops {
-    pub host: canban_herdr::host::Host,
+    pub host: canban_exec::host::Host,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,15 +43,15 @@ pub(crate) fn format_git_failure_detail(stderr: &[u8], stdout: &[u8]) -> String 
 impl Ops {
     pub fn local() -> Self {
         Self {
-            host: canban_herdr::host::Host::local(),
+            host: canban_exec::host::Host::local(),
         }
     }
-    pub fn with_host(host: canban_herdr::host::Host) -> Self {
+    pub fn with_host(host: canban_exec::host::Host) -> Self {
         Self { host }
     }
     pub fn local_with_runner(runner: std::sync::Arc<dyn canban_exec::CommandRunner>) -> Self {
         Self {
-            host: canban_herdr::host::Host::local_with_runner(runner),
+            host: canban_exec::host::Host::local_with_runner(runner),
         }
     }
     pub fn runner(&self) -> &std::sync::Arc<dyn canban_exec::CommandRunner> {

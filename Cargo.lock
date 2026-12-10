@@ -607,12 +607,12 @@ dependencies = [
  "canban-context",
  "canban-exec",
  "canban-github",
- "canban-herdr",
  "canban-kanban",
  "canban-mcp",
  "canban-notifications",
  "canban-profiler",
  "canban-profiles",
+ "canban-pty",
  "canban-scheduler",
  "canban-storage",
  "canban-sync",
@@ -706,6 +706,8 @@ name = "canban-exec"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "canban-types",
+ "serde_json",
  "tempfile",
 ]
 
@@ -722,18 +724,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "ureq",
-]
-
-[[package]]
-name = "canban-herdr"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "canban-exec",
- "canban-types",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -798,6 +788,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "canban-pty"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "canban-exec",
+ "canban-types",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "canban-scheduler"
 version = "0.1.0"
 dependencies = [
@@ -819,9 +821,9 @@ dependencies = [
  "canban-context",
  "canban-exec",
  "canban-github",
- "canban-herdr",
  "canban-mcp",
  "canban-notifications",
+ "canban-pty",
  "canban-scheduler",
  "canban-storage",
  "canban-sync",
@@ -882,8 +884,8 @@ dependencies = [
  "base64 0.22.1",
  "bindgen",
  "canban-exec",
- "canban-herdr",
  "canban-profiler",
+ "canban-pty",
  "canban-transport",
  "canban-types",
  "cc",
@@ -1012,7 +1014,7 @@ name = "canban-usage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "canban-herdr",
+ "canban-exec",
  "canban-types",
  "serde_json",
 ]
@@ -1068,7 +1070,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "canban-exec",
- "canban-herdr",
  "canban-types",
  "serde",
  "serde_json",

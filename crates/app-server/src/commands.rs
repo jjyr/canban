@@ -536,7 +536,7 @@ impl AppServer {
 
             "config.reload" => {
                 if self.exec_runner.is_system() {
-                    canban_herdr::invalidate_local_shell_path_cache();
+                    canban_pty::invalidate_local_shell_path_cache();
                 }
                 let (c, migration) =
                     Self::read_config_with_runner(&self.home, self.exec_runner.as_ref())?;
@@ -551,7 +551,16 @@ impl AppServer {
                 self.emit("configuration", None);
                 Ok(json!({"reloaded":true}))
             }
-            "herdr.status" => self.herdr_client_with_config(config).status(),
+            "herdr.status" => {
+                let mut status = self.herdr_client_with_config(config).status()?;
+                if let Some(obj) = status.as_object_mut() {
+                    obj.insert("installed".into(), json!(true));
+                    obj.insert("ready".into(), json!(true));
+                    obj.insert("builtin".into(), json!(true));
+                    obj.insert("version".into(), json!("builtin-pty"));
+                }
+                Ok(status)
+            }
             "herdr.check" => self.herdr_check(p),
             "herdr.install" => self.herdr_install(p),
             "herdr.templates" => self

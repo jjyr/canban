@@ -6,7 +6,7 @@ fn latest(db: Db<'_>, id: &str) -> Result<WorkflowRevision> {
 }
 pub(super) fn stop_card(
     db: Db<'_>,
-    client: &canban_herdr::Client,
+    client: &canban_pty::Client,
     card: &str,
     state: &str,
     now_ms: u64,

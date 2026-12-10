@@ -1,6 +1,6 @@
-//! Deterministic in-memory Herdr Core simulator implementing [`canban_herdr::HerdrBackend`].
+//! Deterministic in-memory PTY simulator implementing [`canban_pty::PtyBackend`].
 use anyhow::{Result, bail};
-use canban_herdr::{BackendSubscription, HerdrBackend, activity::Activity};
+use canban_pty::{BackendSubscription, PtyBackend, activity::Activity};
 use canban_types::Clock;
 use serde_json::{Value, json};
 use std::{
@@ -934,7 +934,7 @@ impl SimHerdr {
     }
 }
 
-impl HerdrBackend for SimHerdr {
+impl PtyBackend for SimHerdr {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         let mut st = self.state.lock().unwrap();
         if st.offline {

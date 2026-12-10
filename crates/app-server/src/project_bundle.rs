@@ -9,7 +9,7 @@ use canban_context::{
     },
     read_project_bundle, read_project_bundle_manifest, validate_relative_bundle_path,
 };
-use canban_herdr::host::Host;
+use canban_pty::host::Host;
 use canban_storage::env::SCOPE_PROJECT;
 use canban_types::WorkflowStep;
 use serde::{Deserialize, Serialize};
