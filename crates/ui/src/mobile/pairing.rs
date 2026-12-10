@@ -224,7 +224,7 @@ pub(crate) fn pairing_panel(ui: Ui, state: MobileState) -> impl IntoElement {
                     let trimmed = clip.trim().to_owned();
                     if trimmed.is_empty() {
                         let _ = state.pairing_error.try_set(
-                            "Clipboard is empty. Enter a Tailscale address (host.ts.net or 100.x.y.z) or copy a `canban://` link from Settings -> Remote Access.".into(),
+                            "Clipboard is empty. Enter a Tailscale address (host.ts.net or 100.x.y.z) or copy a `canban://` link from Settings → Hosts & Pairing → Remote Access.".into(),
                         );
                     } else if parse_pairing_input(&trimmed).is_some() {
                         error_for_draft.replace(None);
@@ -846,11 +846,6 @@ pub(crate) fn discover_hosts_sheet_body(ui: Ui, state: MobileState) -> impl Into
                 } else {
                     format!("{} · {} · {}ms", host.os, host.addr, host.rtt_ms)
                 };
-                let (sec_ic, sec_col) = if host.is_tailscale {
-                    (Icon::Check, SUCCESS)
-                } else {
-                    (Icon::TriangleAlert, ATTENTION)
-                };
                 let action_btn = if host.is_tailscale {
                     let h_one = host.clone();
                     mobile_inline_button(
@@ -898,9 +893,11 @@ pub(crate) fn discover_hosts_sheet_body(ui: Ui, state: MobileState) -> impl Into
                                             .items_center()
                                             .gap_1p5()
                                             .child(mobile_title(host.name).truncate())
-                                            .child(
-                                                icon_tinted(sec_ic, sec_col).w(px(13.)).h(px(13.)),
-                                            )
+                                            .children(host.is_tailscale.then(|| {
+                                                icon_tinted(Icon::Check, SUCCESS)
+                                                    .w(px(13.))
+                                                    .h(px(13.))
+                                            }))
                                             .children(
                                                 host.linked_on_host
                                                     .then(|| status("Linked", Tone::Info)),

@@ -1,14 +1,15 @@
-//! Mobile Schedules root tab: configured schedules and recent scheduled runs.
+//! Mobile Schedules page (pushed from Settings): configured schedules and recent scheduled runs.
 use super::{
     CardSegment, MobileState,
     chrome::{
-        empty_state, hairline_divider, hairline_list_inset, mobile_footnote, mobile_inline_button,
-        mobile_title, offline_sync_banner, section_header, tab_scroll_bottom_pad, trigger_haptic,
+        empty_state, hairline_divider, hairline_list_inset, is_android, is_ios, mobile_footnote,
+        mobile_inline_button, mobile_title, offline_sync_banner, section_header, trigger_haptic,
     },
 };
 use crate::presenter::*;
 use canban_ui_kit::{tokens::*, *};
-use nsh_core::{Haptic, prelude::*};
+use nsh_base::nav_page;
+use nsh_core::{Haptic, element::header::HeaderItem, prelude::*};
 use serde_json::json;
 
 #[derive(Clone, PartialEq)]
@@ -109,7 +110,94 @@ fn run_tone(state: &str) -> Tone {
     }
 }
 
-/// Root `Schedules` tab screen.
+/// Pushed `Schedules` page opened from mobile `Settings`.
+pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
+    let mut page = nav_page()
+        .key("mobile-schedules")
+        .title("Schedules")
+        .header_large_title(false)
+        .header_shadow_visible(false)
+        .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
+        .hides_bottom_bar_when_pushed(true)
+        .on_dismiss(move |_: &()| state.pop());
+
+    if is_ios() {
+        page = page.header_right_items(move || {
+            vec![
+                HeaderItem::symbol("arrow.clockwise")
+                    .key("schedules-refresh")
+                    .label("Refresh")
+                    .on_press(move || {
+                        trigger_haptic(Haptic::Selection);
+                        crate::presenter::refresh(ui);
+                    }),
+            ]
+        });
+    } else if is_android() {
+        page = page.header_right(
+            press_target()
+                .w(px(44.))
+                .h(px(44.))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.65))
+                .accessibility_label(Some(SharedString::from("Refresh Schedules")))
+                .child(icon_tinted(Icon::Refresh, ACCENT).w(px(21.)).h(px(21.)))
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    crate::presenter::refresh(ui);
+                }),
+        );
+    } else {
+        page = page.header(
+            view()
+                .w_full()
+                .h(px(52.))
+                .px_3()
+                .border_b_1()
+                .border_color(BORDER)
+                .bg(BACKGROUND)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    press_target()
+                        .min_h(px(40.))
+                        .px_2()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(icon_tinted(Icon::Back, ACCENT).w(px(18.)).h(px(18.)))
+                        .child(
+                            text("Settings")
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ACCENT),
+                        )
+                        .on_press(move |_: &()| state.pop()),
+                )
+                .child(mobile_title("Schedules").truncate().flex_1().min_w(px(0.)))
+                .child(
+                    press_target()
+                        .w(px(34.))
+                        .h(px(34.))
+                        .rounded_full()
+                        .bg(INSET)
+                        .items_center()
+                        .justify_center()
+                        .accessibility_label(Some(SharedString::from("Refresh Schedules")))
+                        .child(icon_tinted(Icon::Refresh, ACCENT).w(px(16.)).h(px(16.)))
+                        .on_press(move |_: &()| crate::presenter::refresh(ui)),
+                ),
+        );
+    }
+
+    page.child(screen(ui, state))
+}
+
+/// Schedules list body.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let model = computed(move || build_schedules_model(ui));
 
@@ -122,7 +210,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             view()
                 .w_full()
                 .pt_2()
-                .pb(px(tab_scroll_bottom_pad()))
+                .pb(px(40.))
                 .gap_5()
                 .child(offline_sync_banner(ui, state, None))
                 .child(dynamic(move || {

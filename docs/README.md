@@ -34,6 +34,7 @@ The latest explicit user decision takes precedence over earlier discussion. Befo
 
 | Document | Purpose |
 | --- | --- |
+| [Two-Layer Architecture: Bot & Card / Task Bot](product/bot-and-task-bot.md) | Canonical Two-Layer contract: Layer 1 Bot (`Main` + Custom Bots, `~/.canban/bots/<bot_id>/`, status-only Card embeds) & Layer 2 Card + Task Bot (`Task === Card`, 1 worktree + 1 ACP `thread:card:<id>`, Queue + `chat.steer`, built-in `canban-pty` for manual `>_ Shell`) |
 | [Vision and scope](product/vision.md) | Current user requirements and MVP boundary |
 | [Multi-host daemons and Diagnostics](multi-host.md) | Simultaneous local + remote `canband` connections, Tailscale/SSH discovery, offline snapshot cache, per-host Settings and Diagnostics |
 | [Unified client architecture](unified-client.md) | Accepted direction: single `canban-client` layer for Desktop, Mobile, and CLI with `HostConnector`, Cargo feature pruning, and runtime `ClientCapabilities` |

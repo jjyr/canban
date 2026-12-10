@@ -120,11 +120,15 @@ fn base(variant: Variant) -> nsh_base::ButtonElement {
 }
 
 /// Controlled toggle: the caller owns its value; pointer and keyboard share one action.
+/// Delegates to [`switch`] when `label` is empty and shares its exact pill visual spec.
 pub fn toggle(
     label: &'static str,
     value: impl Fn() -> bool + Copy + 'static,
     changed: impl Fn(bool) + 'static,
 ) -> nsh_base::ButtonElement {
+    if label.is_empty() {
+        return switch(label, value, changed);
+    }
     press_target()
         .flex_row()
         .items_center()
@@ -136,25 +140,29 @@ pub fn toggle(
         })
         .focus(|s| s.border_1().border_color(ACCENT))
         .child(text(label).text_size(px(12.)).text_color(TEXT))
+        .child(switch_pill(value))
+        .on_press(move |_: &()| changed(!value()))
+}
+
+fn switch_pill(value: impl Fn() -> bool + Copy + 'static) -> View {
+    view()
+        .app_class(super::motion::CONTROL_TRANSITION)
+        .w(px(34.))
+        .h(px(20.))
+        .rounded_full()
+        .p_0p5()
+        .bg(move || if value() { ACCENT_FILL } else { INSET })
+        .border_1()
+        .border_color(move || if value() { CLEAR } else { BORDER })
         .child(
             view()
                 .app_class(super::motion::CONTROL_TRANSITION)
-                .w(px(34.))
-                .h(px(20.))
+                .w(px(14.))
+                .h(px(14.))
                 .rounded_full()
-                .p_0p5()
-                .bg(move || if value() { ACCENT_FILL } else { INSET })
-                .child(
-                    view()
-                        .app_class(super::motion::CONTROL_TRANSITION)
-                        .w(px(16.))
-                        .h(px(16.))
-                        .rounded_full()
-                        .bg(TEXT)
-                        .translate_x(move || px(if value() { 14. } else { 0. })),
-                ),
+                .bg(TEXT)
+                .translate_x(move || px(if value() { 14. } else { 0. })),
         )
-        .on_press(move |_: &()| changed(!value()))
 }
 
 /// Compact pill switch without inline text label, for right-aligned settings rows.
@@ -165,26 +173,12 @@ pub fn switch(
 ) -> nsh_base::ButtonElement {
     press_target()
         .app_class(super::motion::CONTROL_TRANSITION)
-        .w(px(34.))
-        .h(px(20.))
         .rounded_full()
-        .p_0p5()
-        .bg(move || if value() { ACCENT_FILL } else { INSET })
-        .border_1()
-        .border_color(move || if value() { CLEAR } else { BORDER })
-        .focus(|s| s.border_color(ACCENT))
+        .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
         .accessibility_label(move || {
             Some(format!("{a11y_label}: {}", if value() { "on" } else { "off" }).into())
         })
-        .child(
-            view()
-                .app_class(super::motion::CONTROL_TRANSITION)
-                .w(px(14.))
-                .h(px(14.))
-                .rounded_full()
-                .bg(TEXT)
-                .translate_x(move || px(if value() { 14. } else { 0. })),
-        )
+        .child(switch_pill(value))
         .on_press(move |_: &()| changed(!value()))
 }
 

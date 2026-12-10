@@ -1,12 +1,12 @@
 # GitHub integration implementation and acceptance
 
-The current implementation contract is [GitHub workspace and disposable cache](github-workspace.md). It covers the GitHub rail page, repository configuration, Local/Issue/PR Cards, pagination, explicit remote actions and file-backed event-refreshed caches. The dated acceptance below records the earlier App integration; it is not fresh acceptance of the new workspace.
+The current implementation contract is [GitHub workspace and disposable cache](github-workspace.md). It covers `gh` CLI primary transport, `Settings → GitHub Account & access` (the earlier dedicated Left Rail GitHub page is retired), repository configuration, Local/Issue/PR Cards, pagination, explicit remote actions, and file-backed event-refreshed caches. The dated acceptance below records the earlier App integration; it is not fresh acceptance of the current UI.
 
 ## Provider and product boundaries
 
-`canban-github` owns API/gh transport, protocol models, App Device Flow, credentials and disposable responses. `canban-kanban::github` owns source bindings, intake, source uniqueness, exclusions/restoration and delivery policy. AppServer wires their lifetimes and operations to storage, workspaces and the existing scheduler. UI consumes AppServer data and never owns API credentials or polling.
+`canban-github` owns `gh` CLI / API transport, protocol models, optional App Device Flow fallback, credentials, and disposable responses. `canban-kanban::github` owns source bindings, intake, source uniqueness, exclusions/restoration and delivery policy. AppServer wires their lifetimes and operations to storage, workspaces and the existing scheduler. UI consumes AppServer data and never owns API credentials or polling.
 
-The registered `canban-app` identity remains App ID `5671006`, Client ID `Iv23li1ImpryrkMbQjKF`, with Device Flow, any-account installation and no webhook. App authorization and Git push credentials remain independent. GitHub CLI supplies notifications and repository operations when no App account is connected. The App's original Issues permission is read-only; publishing Issue comments with that authorization requires a permission upgrade. No new permission grant was performed for this branch.
+GitHub CLI (`gh`) is the primary transport and authentication source for notifications, browsing, intake, and explicit API actions (without extracting or copying `gh` credentials). The registered `canban-app` identity (App ID `5671006`, Client ID `Iv23li1ImpryrkMbQjKF`, Device Flow, any-account installation, no webhook) remains available as an optional fallback. Git push credentials remain independent. The App's original Issues permission is read-only; publishing Issue comments with App authorization requires a permission upgrade.
 
 ## Current operations
 

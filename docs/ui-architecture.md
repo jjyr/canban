@@ -2,13 +2,14 @@
 
 Status: user-approved architecture and development direction, 2026-11-06, now applied in the first native MVP. The approved UI Kit/product UI separation, suitable NSH reuse, component contracts, native gallery and component-level regression workflow guide implementation. Further components and visual refinements can extend the initial system.
 
-Current contract, reconciled 2026-11-17: the native UI, shared UI Kit and production-component Gallery exist. This document governs component ownership, interaction design and UI data/resource costs; [implementation](implementation.md), the [component inventory](ui-components.md) and feature documents identify actual behavior and acceptance. Feasibility/research examples below do not establish runtime coverage.
+Current contract, reconciled 2026-12-10: the native UI, shared UI Kit and production-component Gallery exist. This document governs component ownership, interaction design and UI data/resource costs; [implementation](implementation.md), the [component inventory](ui-components.md) and feature documents identify actual behavior and acceptance. Feasibility/research examples below do not establish runtime coverage.
 
 ## Architecture
 
 ```text
 canban-ui
-  Screens: Board / Card (+ side-by-side Terminal) / Terminals / Git / GitHub / Insights / Settings
+  Screens: Chats / Board / Card / Git / Schedules / Insights / Settings
+  Collapsible Right Workbench: [Board | Diff | Files | >_ Shell]
   Global overlays: Quick Open & Command Palette / Right-side Activity & Notifications popover
        |
   Product components: CardTile / StageColumn / TimelineItem / EmbeddedTerminal
@@ -38,31 +39,36 @@ Use package canban-ui-kit in crates/ui-kit, separate from canban-ui in crates/ui
 Unified 42-point Window Chrome (all pages)
   +-- Left: traffic-light clearance + stable Back/Forward (< >) + page context/breadcrumbs
   +-- Center: window drag region
-  +-- Right: page primary actions + global Activity & Notifications trigger [⚡ N · ● running]
+  +-- Right: page primary actions + Workbench toggle + Hosts pill + Activity & Notifications [⚡ N · ● running]
              |
              +--> Right-side Activity & Notifications Popover (Command+I, global across pages)
                     Needs you / Updates / Running & Queued -> inline read/merge or 1-step jump
 
+Chats (100% Robot ACP/Bot home & unified action surface)
+  +-- Main & Custom Bots (no auto-created per-project Bot), streaming ACP feed, status + jump Card embeds, inline action resolution
+
 Board (Project work and workflow)
-  +-- Card workspace: left-right side-by-side split
-  |     Left: task/context + scrolling Timeline + approval + composer
-  |     Right (toggleable): live native Terminal for the Card's Agent (or [Pop out ↗] to Terminals)
+  +-- Card workspace: task/context + scrolling Timeline + approval + @agent composer (100% Robot ACP)
   +-- Git: report, ad-hoc Git compare, Diff and explicit delivery/rework
 
-Terminals (direct interaction & standalone Git workspaces)
-  +-- managed Card/profile Agents + standalone Managed Branch Worktrees + independent manual Shells
+Schedules (Project & Bot scheduled runs)
+Insights (14D / 30D / 90D Projects / Machines / Agents cockpit)
+Settings (App & Host Settings, including GitHub Account & access, Hosts, Agents, Diagnostics)
+
+Collapsible Right Workbench ([Board | Diff | Files | >_ Shell], Command+J)
+  +-- Board preview, Diff inspection, File editor, and >_ Shell (strictly manual human terminal PTY)
 ```
 
-Board is the management center. Global cross-Project execution and human intervention live in the persistent top-right **Activity & Notifications** popover (`Command+I`) rather than a separate Left Rail page, eliminating two-hop "open Overview → inspect → jump again" detours. Card is a self-contained problem-solving workspace: users can read context, comment with `@agent`, and toggle a **left-right side-by-side Live Terminal** directly beside the Card without losing visual context, while `Terminals` remains available for full-screen multi-tab PTY management, manual Shells, and **Canban-managed standalone Git branch worktrees** (`New Branch Worktree…`, retained across tab closes until explicitly promoted to a Card or deleted). Project creation/selection and primary page actions belong in the unified 42-point window chrome; the 56-point rail stays compact (`Quick Open`, `Board`, `Terminals`, `Git`, `GitHub`, `Insights`, and bottom `Settings` + conditional `Update`). See [Card composition](card-conversation.md), [Global Activity & Notifications](product/overview.md), and [Terminal workspace](terminal-workspace.md) for exact layouts.
+`Chats` is the Robot (ACP/Bot) home and conversational workspace, while `Board` is the Kanban management center. All AI execution runs 100% through Robot (ACP/Bot) sessions; the dedicated Left Rail `Terminals` and `GitHub` pages are retired (`GitHub Account & access` lives in `Settings`, and manual human terminal operations live in the collapsible right-hand Workbench `>_` Shell tab). Global cross-Project execution and human intervention live in the persistent top-right **Activity & Notifications** popover (`Command+I`) alongside `Chats`. Project creation/selection and primary page actions belong in the unified 42-point window chrome; the 56-point rail stays compact (`Quick Open`, `Chats`, `Board`, `Git`, `Schedules`, `Insights`, and bottom `Settings` + conditional `Update`). See [Card composition](card-conversation.md) and [Global Activity & Notifications](product/overview.md) for exact layouts.
 
-- **Unified 42-point window chrome:** Every screen shares one 42-point top chrome bar. Native traffic-light clearance and `<` / `>` Back/Forward buttons occupy identical horizontal coordinates across all routes (including `Terminals`) so navigation controls never shift when switching pages. Page identity, breadcrumbs, sub-navigation tabs, and primary page actions render in the chrome bar rather than stacking duplicate large page headers inside content scroll regions, and the global Activity & Notifications pill anchors to the far right on every route.
+- **Unified 42-point window chrome:** Every screen shares one 42-point top chrome bar. Native traffic-light clearance and `<` / `>` Back/Forward buttons occupy identical horizontal coordinates across all routes so navigation controls never shift when switching pages. Page identity, breadcrumbs, sub-navigation tabs, and primary page actions render in the chrome bar rather than stacking duplicate large page headers inside content scroll regions, and the global Activity & Notifications pill anchors to the far right on every route.
 - **No explanatory UI copy:** Show data, state, and actions directly. Do not write instructional sentences, rule explanations, or meta-captions telling the user how a section, badge, filter, or interaction works.
 - **Flat hierarchy, no nested borders:** Keep lists, tables, and report sections directly on the canvas separated by 1px horizontal hairlines, spacing, and subtle accent bars rather than wrapping groups in bordered boxes that contain inner bordered tiles, rows, or sub-panels.
 - Put task identity and current actionable state first. Omit repeated drag instructions, empty execution labels, duplicate stage labels and permanent technical captions. Keep failure and human-action feedback discoverable; quiet presentation must not conceal a failed Agent.
-- Display frequently needed context inline and disclose secondary details on demand. Terminal list rows show title/stage, Provider/Profile, state and machine without metadata popovers or current-directory text. Branch full-value tooltips and secondary menus remain useful. This is not a blanket ban on hover: Theme intentionally previews on hover, then saves on confirmation.
+- Display frequently needed context inline and disclose secondary details on demand. Branch full-value tooltips and secondary menus remain useful. This is not a blanket ban on hover: Theme intentionally previews on hover, then saves on confirmation.
 - Reserve essential controls before allocating flexible title space. Test long names, mixed-language titles, narrow windows, overflow and empty/error/pending states. Truncate compact rows; offer full text through selection, expansion or an appropriate tooltip according to the component contract.
-- **Single active native PTY attachment:** A Herdr PTY stream may be mounted in at most one active `canban/terminal` viewer at any time (either inside the Card's side-by-side split on the Card workspace or inside `Terminals`, never double-mounted simultaneously). Hiding the Card Terminal pane or navigating away detaches only the UI viewer without terminating the underlying PTY; explicit focus ownership keeps Card Markdown editing (`composer` / `task`) separate from embedded PTY key capture.
-- Preserve drafts, selected context, scroll and focus across navigation and background refresh. Do not remount a native Terminal because unrelated metadata changed. Async results must remain fenced to the resource/binding and current generation.
+- **Single active native PTY attachment (Workbench `>_` Shell):** A Herdr manual shell PTY stream may be mounted in at most one active `canban/terminal` viewer at any time inside the right-hand Workbench `>_` Shell tab. Collapsing the Workbench or switching tabs detaches only the UI viewer without terminating the underlying shell PTY; explicit `Command+J` focus handoff keeps Chat/Card Markdown editing separate from embedded shell PTY key capture.
+- Preserve drafts, selected context, scroll and focus across navigation and background refresh. Do not remount a native Shell because unrelated metadata changed. Async results must remain fenced to the resource/binding and current generation.
 
 ## Desktop workspace panes
 
@@ -73,13 +79,12 @@ Quick Open picker for the other pane. The workspace divider is resizable.
 
 A compact workspace shows the focused pane and exposes a pane switch.
 
-The window's **Toggle Editor Sidebar** control opens a file-only sidebar.
-Card and Terminals file links open tabs there and leave the source workspace
-in place. File tabs and drafts survive navigation and hiding the sidebar.
-The editor takes space from the workspace inside the current window. Its initial
+The window's **Toggle Workbench** control (`Command+J`) opens a collapsible right-hand workbench (`[Board | Diff | Files | >_]`).
+Card and Chat file/diff/worktree links open directly in the corresponding Workbench tab (`Files`, `Diff`, or manual `>_` Shell) while leaving the primary workspace in place. File tabs and drafts survive navigation and hiding the workbench.
+The workbench takes space from the workspace inside the current window. Its initial
 width is one third of the window, subject to pane minimums. Dragging the divider
 trades width between adjacent panes. Closing returns the space to the workspace.
-Reopening or widening the window restores the preferred editor width when it fits.
+Reopening or widening the window restores the preferred workbench width when it fits.
 
 **Open File…** in Quick Open searches the selected machine and worktree. A query
 such as `>Open File src/main.rs:42:3` passes the path and position directly.
@@ -158,14 +163,14 @@ canban-ui (pure UI core: --no-default-features)
     canban-app-server / HostRegistry   LiveSession LRU pool + PtyTransport trait
     local socket & child processes          |                        |
                                             v                        v
-                                    [feature: herdr-local]    Renderer / View host
-                                      canban-herdr / hc         apple_render.m (CG/CT)
+                                    [feature: pty-local]      Renderer / View host
+                                      canban-pty (openpty)      apple_render.m (CG/CT)
                                                                 + macos_view.m (AppKit)
                                                                 / linux.rs (NSH canvas)
 ```
 
 - **`UiBackend` boundary in `canban-ui`:** All RPC routing (`routed_call`, `call_all_hosts`), merged snapshots, host summaries, host configs, event subscriptions, and draft persistence route through a single `UiBackend` trait instead of scattered `APP` / `HOSTS` globals or direct `std::fs` calls. Desktop-only process startup (`startup.rs`), local self-updates (`updates.rs`), `signal-hook`, `canban-exec`, `canban-updater`, and `canban-app-server` sit behind the `local-host` Cargo feature (enabled by default for desktop builds). `cargo check -p canban-ui --no-default-features` must remain free of local server, SQLite, and subprocess crates.
-- **`PtyTransport` boundary in `canban-terminal`:** `LiveSession`, the bounded LRU session pool (`MAX_POOLED_SESSIONS`), and `model.rs` communicate with PTYs through a transport-agnostic `PtyTransport` trait (`attach`, `write`, `resize`, `detach`). The local `hc` implementation (`HerdrLocalTransport`) sits behind the optional `herdr-local` Cargo feature so remote WebSocket/stream transports can plug into the same session pool and VT engine without pulling `canban-herdr` or `canban-exec`.
+- **`PtyTransport` boundary in `canban-terminal`:** `LiveSession`, the bounded LRU session pool (`MAX_POOLED_SESSIONS`), and `model.rs` communicate with PTYs through a transport-agnostic `PtyTransport` trait (`attach`, `write`, `resize`, `detach`). The local `openpty` implementation (`canban-pty`) sits behind the optional `pty-local` Cargo feature so remote WebSocket/stream transports can plug into the same session pool and VT engine without pulling `canban-pty` or `canban-exec` (external `canban-herdr` is retired).
 - **Layered terminal view and renderer:** Platform-independent terminal view state (dirty-row snapshot polling, cursor blink/animation timing, optimistic CJK IME commit cursor hold, and link hover state) belongs in pure Rust (`crates/terminal/src/view_state.rs`). On Apple platforms, CoreGraphics/CoreText rendering (`apple_render.m`: vector box/block/Powerline glyphs, font fallback, underlines, Kitty image layers, and grid draw loop using `CGRect`/`CGColorRef` with zero AppKit imports) stays separate from the thin platform view host (`macos_view.m` for AppKit `NSView`/`NSTextInputClient`/drag-and-drop; future `ios_view.m` for UIKit).
 
 ## State synchronization, ownership and memory cost
@@ -282,7 +287,7 @@ add no runtime acceptance and do not require repeating an unrelated test suite.
 - **Non-blocking screens and mutations:** Heavy reads (such as Settings probes) and slow operations (such as Review deliveries or new Terminal launches) run asynchronously with explicit loading/pending feedback rather than blocking the UI thread or waiting on full workspace refreshes. Interactive mutations apply optimistic projections and hydrate the complete write receipt on completion; gate controls on method-scoped `ui.is_method_pending(...)` rather than global `ui.pending`, and route card/update mutations through `submission::immediate()` or `config_only()`.
 - **Narrow reactive granularity and batched transitions:** Never read high-frequency signals (`ui.runtime_clock`, raw text-input signals, or full `ui.snapshot`) directly inside an outer `dynamic` that builds a whole screen, header, or list row — derive narrow `PartialEq` `Memo` view models instead (`ui.index` with workspace reuse across runtime-only refreshes, `ui.card_status` with volatile-free `RunningAgentBadge`, `ui.active_card`, `ui.card_view_card`, `ui.active_project`, `ui.github_account`), push clocks and input validation into leaf closures (`label(move || ...)`, `.disabled(move || ...)`), and strip volatile timestamps such as `observed_at` from `PartialEq` UI models (`CardTileModel`, Activity rows, Card headers). This keeps interactive `ButtonElement` press targets mounted across unrelated heartbeat/runtime refreshes (`PressDown → Press`). Wrap multi-signal navigation, tab-switch, and pane-toggle updates in `batch(|| { ... })` to avoid intermediate reactive flushes. Enforced by the static `dynamic(...)` granularity guardrail test (`dynamic_blocks_do_not_directly_track_full_snapshot_or_runtime_clock`) and mounted-`Core` press-stability tests.
 - **Cache-first and flicker-free loading:** Hydrate initial workspace mount from the bootstrap snapshot instead of mounting with `Snapshot::default()` and refetching. Check warm in-memory caches synchronously (`peek_fresh`) before clearing existing state or entering `Loading`, and during debounced filter/tab changes keep stale rows visible or enter `loading = true` immediately rather than clearing to an empty state before the debounce fires.
-- **In-page native PTY retention:** On `Terminals`, keep the single `native("canban/terminal")` host mounted while on-page (hiding it with `binding = Null` and an overlay placeholder during empty/connecting states, and keeping `binding_key` separate from `read_only`/`input_status`) to avoid cold re-init flicker; continue unmounting the native view off-page so memory remains bounded and single-active-PTY ownership with the Card split is preserved.
+- **In-page native PTY retention:** In the right-hand Workbench `>_` Shell tab, keep the single `native("canban/terminal")` host mounted while the Shell tab is active (hiding it with `binding = Null` and an overlay placeholder during empty/connecting states, and keeping `binding_key` separate from `read_only`/`input_status`) to avoid cold re-init flicker; unmount the native view when switching away so memory remains bounded and single-active-PTY ownership is preserved.
 - **Event-driven or backed-off background timers:** Avoid unconditional high-frequency `set_interval` polling on the UI thread. Use atomic change epochs or push invalidations when idle (for example, draft save errors), skip polling for disabled features, and back off utility/update polling when popovers are closed or idle.
 - **Scroll anchoring, restoration and dynamic expansion:** Surfaces whose content height changes above or inside the viewport — including foldable Terminals trees, progressive Diff context expansion, and expandable Card comment reports — must preserve scroll anchors (including in short scroll views) or pause tail-follow while expanding. Restore saved scroll positions synchronously via `.content_offset(pos)` on `scroll()` rather than deferring `scroll_to` to `next_frame().await` in `on_layout` (which flashes `y = 0` for one frame).
 - **Drag and motion consistency:** Keep dragged Board cards mounted/visible until the drag ghost mounts, and route both drag drops and non-drag Card moves/exits through one unified flight-motion path. All clickable targets use pointer cursors consistently. See [Native UI motion](ui-motion.md) for shared overlay, split-reveal, and control-transition patterns.

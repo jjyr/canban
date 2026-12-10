@@ -628,7 +628,7 @@ fn offline_sync_banner_inner(
     })
 }
 
-/// Platform-adaptive 4-tab bottom bar:
+/// Platform-adaptive 3-tab bottom bar:
 /// - iOS / Android: permanently mounted native `TabBar` (`UITabBar` / Material 3 navigation bar)
 ///   so `NavPage::hides_bottom_bar_when_pushed(true)` animates smoothly on push/pop transitions
 /// - Desktop Gallery: phone-frame styled tab bar.
@@ -639,15 +639,14 @@ pub(crate) fn mobile_tab_bar(
     on_select: impl Fn(super::MobileTab) + Clone + 'static,
 ) -> View {
     if is_mobile_os() {
-        let (chats_icon, board_icon, schedules_icon, settings_icon) = if is_ios() {
+        let (chats_icon, board_icon, settings_icon) = if is_ios() {
             (
                 "bubble.left.and.bubble.right.fill",
                 "rectangle.3.group.fill",
-                "clock.fill",
                 "gearshape.fill",
             )
         } else {
-            ("tab_chats", "tab_board", "tab_schedules", "tab_settings")
+            ("tab_chats", "tab_board", "tab_settings")
         };
         let items = move || {
             let count = chats_badge();
@@ -659,7 +658,6 @@ pub(crate) fn mobile_tab_bar(
             vec![
                 chats_item,
                 TabBarItem::new("Board").icon(board_icon),
-                TabBarItem::new("Schedules").icon(schedules_icon),
                 TabBarItem::new("Settings").icon(settings_icon),
             ]
         };
@@ -689,7 +687,6 @@ pub(crate) fn mobile_tab_bar(
             let tabs = [
                 (super::MobileTab::Chats, "Chats", Icon::MessageSquare),
                 (super::MobileTab::Board, "Board", Icon::Board),
-                (super::MobileTab::Schedules, "Schedules", Icon::Clock),
                 (super::MobileTab::Settings, "Settings", Icon::Settings),
             ];
             view()
@@ -821,13 +818,10 @@ pub(crate) fn mobile_switch(
     on_change: impl Fn(bool) + Clone + 'static,
 ) -> View {
     let cb = on_change;
-    view().child(
-        toggle("", checked, move |next| {
-            trigger_haptic(Haptic::Selection);
-            cb(next);
-        })
-        .accessibility_label(Some(SharedString::from(a11y_label))),
-    )
+    view().child(switch(a11y_label, checked, move |next| {
+        trigger_haptic(Haptic::Selection);
+        cb(next);
+    }))
 }
 
 /// Native mobile `PageSheet` (`UISheetPresentationController` on iOS, ModalBottomSheet on Android)

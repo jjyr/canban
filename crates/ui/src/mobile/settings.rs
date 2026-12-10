@@ -562,9 +562,57 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .child(hairline_list_inset(rt_rows, 44.0))
                 };
 
+                let schedule_count = ui.snapshot.with(|s| s.schedule_states.len());
+                let schedules_row = press_target()
+                    .w_full()
+                    .min_h(px(50.))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.72))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(icon_tinted(Icon::Clock, ACCENT).w(px(17.)).h(px(17.)))
+                            .child(
+                                text("Schedules")
+                                    .text_size(px(15.5))
+                                    .text_color(TEXT)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .children(
+                                (schedule_count > 0)
+                                    .then(|| mobile_footnote(schedule_count.to_string())),
+                            )
+                            .child(disclosure_chevron()),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        state.push_schedules();
+                    })
+                    .into_element();
+
                 #[allow(unused_mut)]
-                let mut pref_rows: Vec<AnyElement> =
-                    vec![primary_host_row.into_element(), theme_row.into_element()];
+                let mut pref_rows: Vec<AnyElement> = vec![
+                    primary_host_row.into_element(),
+                    theme_row.into_element(),
+                    schedules_row,
+                ];
                 #[cfg(target_arch = "wasm32")]
                 {
                     let sign_out_row = press_target()

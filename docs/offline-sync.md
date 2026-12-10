@@ -1,6 +1,6 @@
 # Offline editing and synchronization (all platforms)
 
-Status: Implemented for desktop (2026-11-22) and shared pure-remote `canban-client` / `RemoteBackend` (2026-11-23); mobile UI screens pending.
+Status: Implemented across desktop, shared pure-remote `canban-client` / `RemoteBackend`, and mobile UI (`crates/ui/src/mobile/`, reconciled 2026-12-10).
 
 ## Overview
 
@@ -14,13 +14,16 @@ When a desktop or mobile client loses connectivity to a remote `canband` daemon,
 | Operation | Offline behavior | Reconnect / sync behavior |
 | --- | --- | --- |
 | Create Card | Allowed; client chooses validated ID (`id`) and projects `number: 0` (`Local`) with `Not synced` badge | Replayed in order; client-chosen ID preserved and server assigns real Card `number` |
-| Edit Card `title` / `body` | Allowed; updates local projection and queues pre-edit `base` (`title`/`body`) | Replayed in order; field-level 3-way auto-merge if disjoint; conflict view if same field changed |
+| Edit Card `title` / `body` / `assignee` | Allowed; updates local projection and queues pre-edit `base` (`title`/`body`/`assignee`) | Replayed in order; field-level 3-way auto-merge if disjoint; conflict view if same field changed |
 | Add comment (`@agent` or plain) | Allowed; queued with validated client-chosen comment `id` (`pending: true`, synthetic seq `u64::MAX` excluded from timeline highwater) | Replayed in order against Card ID; server event replaces synthetic comment |
+| Send Chat message (`ChatSend`) | Allowed; queued in the outbox and projected optimistically into the active Chat thread | Replayed in order via `chat.send` on reconnect |
+| Resolve Chat / Inbox action (`ActionResolve`) | Allowed; queued in the outbox and projected optimistically | Replayed in order via `action.resolve` on reconnect; stale/rejected actions surface in Sync errors |
 | Move Card to target stage | Allowed; Card moves optimistically in local Board cache | **Automatically applied once toward the recorded target stage without extra confirmation** |
 | Resolve / Archive Card | Allowed; `card.resolve.preview` falls back to cached Card state, and Card resolves optimistically | **Automatically applied once on reconnect**; failed server rejection surfaces in Sync errors |
+| Sync Global Environment & Secrets (`SyncGlobalEnv`) | Allowed; enqueues pointer-only sync op (zero secrets written to `.outbox.json`) | Reads latest local DB rows inside Noise_XX transport and calls `env.global.sync` on reconnect |
 | Human approval / rejection gates | **Disabled online-only** (requires fresh gate/workflow state) | Available as soon as host transitions to `Connected` |
 | Delivery (`Deliver…` / Queue Merge / commit) | **Disabled online-only** | Available when `Connected` |
-| Interactive Terminal input | **Disabled online-only**; last screen snapshot stays visible read-only | Live PTY reattaches on `Connected` |
+| Interactive Workbench / Mobile `Shell` input | **Disabled online-only**; last screen snapshot stays visible read-only | Live PTY reattaches on `Connected` |
 | Live Git Diff | **Read-only cached patch** (`timeline.list`, `git.compare`, `review.preview`, `git.file_lines`); delivery stays online-only | Prefetches active Cards' first `timeline.list` page on `Connected` |
 
 ## Client outbox and server idempotency
@@ -32,16 +35,16 @@ A standalone shared synchronization crate — **`crates/sync` (`canban-sync`)** 
 - Each remote host entry owns an ordered durable outbox persisted atomically under `<local-home>/cache/hosts/<host_id>.outbox.json` (hard cap **500** queued operations, with crash-safe `InFlight` recovery on restart).
 - Every queued mutation records:
   - `id` (`request_key`): client-generated UUID / unique token for AppServer idempotency (`operations` table).
-  - `kind`: `CreateCard` (`card.create`), `UpdateCard` (`card.update` — `title`/`body` only), `AddComment` (`comment.add`), `MoveCard` (`card.move`), or `ResolveCard` (`card.resolve`).
-  - `card_id`: client-chosen ID for newly created Cards (`is_valid_client_id`, rendered as `Local` while `number == 0`) or the existing remote Card ID.
-  - `base` and `params`: pre-edit `title`/`body` snapshot and RPC parameters (with create+update coalescing and duplicate `id` deduplication).
+  - `kind`: `CreateCard` (`card.create`), `UpdateCard` (`card.update` — `title`/`body`/`assignee`), `AddComment` (`comment.add`), `MoveCard` (`card.move`), `ResolveCard` (`card.resolve`), `SyncGlobalEnv` (`env.global.sync`), `ChatSend` (`chat.send`), or `ActionResolve` (`action.resolve`).
+  - `card_id`: client-chosen ID for newly created Cards (`is_valid_client_id`, rendered as `Local` while `number == 0`), the existing remote Card ID, or empty/thread target for non-Card ops (`SyncGlobalEnv`, `ChatSend`, `ActionResolve`).
+  - `base` and `params`: pre-edit `title`/`body`/`assignee` snapshot and RPC parameters (with create+update coalescing and duplicate `id` deduplication).
 - **Optimistic projection and entity ownership:** `HostRegistry::merged_snapshot()` applies pending outbox projections onto a cloned snapshot (leaving persisted `<host_id>.json` clean), updates `pending_sync` marks (`Pending` / `Conflict` / `Failed`) and `HostSummary` counts (`pending_mutations`, `sync_conflicts`), and registers remote entities in `entity_hosts` during `HostRegistry::new`, `add_host`, `apply_established_slot`, `poll_remotes_once`, and `sync_host_now` so routed mutations target the remote host immediately even before a full snapshot merge.
 - **Replay order and receipts:** Mutations for a host replay sequentially (FIFO, while blocking only Cards with an unresolved `Conflict` or `Failed` item) using split lock-free `prepare_next_step`/`finish_step` draining on `Connected` transitions. Offline mutations return synthetic receipts (`"offline_queued": true`) so `Ui::dispatch_complete` surfaces `"Saved offline · will sync when <host> reconnects"` without fake failures.
 
 ### Server idempotency and compatibility
 
 - `AppServer` already persists RPC idempotency keys in SQLite `operations` (`request_key`); offline replay reuses `request_key` (setting `retry_same_params` when a connection drops mid-call) and accepts optional validated client-chosen `id` parameters on `card.create` (`kanban::create_with_id`) and `comment.add` so no ID translation map is needed across `outbox` replay or `HostRegistry`.
-- Updating Card/comment `id` and `DESKTOP_API` capabilities increments `DESKTOP_API` from `76` to **`77`** in `crates/updater/src/lib.rs`.
+- Client-chosen Card/comment IDs and offline sync capabilities were introduced at `DESKTOP_API = 77` and extended through subsequent protocol versions (currently `DESKTOP_API = 104` in `crates/updater/src/lib.rs`).
 
 ## UI states and conflict resolution
 

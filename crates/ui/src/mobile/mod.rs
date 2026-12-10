@@ -1,5 +1,5 @@
-//! Mobile UI (`Chats`, `Board`, `Schedules`, `Settings`, QR/URI pairing, pushed `Chat`, `Card`,
-//! `Terminal`, & `HostDetail` routes) shared across iOS, Android, and Desktop Gallery phone scenes.
+//! Mobile UI (`Chats`, `Board`, `Settings`, QR/URI pairing, pushed `Chat`, `Card`,
+//! `Terminal`, `Schedules`, & `HostDetail` routes) shared across iOS, Android, and Desktop Gallery phone scenes.
 pub mod board;
 pub mod card;
 pub mod chats;
@@ -34,7 +34,6 @@ pub enum MobileTab {
     #[default]
     Chats,
     Board,
-    Schedules,
     Settings,
 }
 
@@ -43,8 +42,7 @@ impl MobileTab {
         match self {
             Self::Chats => 0,
             Self::Board => 1,
-            Self::Schedules => 2,
-            Self::Settings => 3,
+            Self::Settings => 2,
         }
     }
 
@@ -52,8 +50,7 @@ impl MobileTab {
         match index {
             0 => Some(Self::Chats),
             1 => Some(Self::Board),
-            2 => Some(Self::Schedules),
-            3 => Some(Self::Settings),
+            2 => Some(Self::Settings),
             _ => None,
         }
     }
@@ -87,7 +84,7 @@ impl CardSegment {
     }
 }
 
-/// Pushed navigation routes above the root 4-tab view.
+/// Pushed navigation routes above the root 3-tab view.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MobileRoute {
     Chat {
@@ -103,6 +100,7 @@ pub enum MobileRoute {
     HostDetail {
         host_id: String,
     },
+    Schedules,
 }
 
 impl MobileRoute {
@@ -112,6 +110,7 @@ impl MobileRoute {
             Self::Card { card_id, .. } => format!("card:{card_id}"),
             Self::Terminal { terminal_id } => format!("term:{terminal_id}"),
             Self::HostDetail { host_id } => format!("host:{host_id}"),
+            Self::Schedules => "schedules".to_owned(),
         }
     }
 }
@@ -149,7 +148,7 @@ pub struct MobileState {
     /// Active tab's pushed routes (synchronized with `tab_stacks[tab.index()]`).
     pub stack: Signal<Vec<MobileRoute>>,
     /// Per-tab preserved navigation stacks for both iOS and Android/Gallery.
-    pub tab_stacks: Signal<[Vec<MobileRoute>; 4]>,
+    pub tab_stacks: Signal<[Vec<MobileRoute>; 3]>,
     pub sheet: Signal<Option<MobileSheet>>,
     pub board_stage: Signal<String>,
     pub terminal_fullscreen: Signal<bool>,
@@ -176,7 +175,7 @@ impl MobileState {
         Self {
             tab: signal(MobileTab::Chats),
             stack: signal(Vec::new()),
-            tab_stacks: signal([Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
+            tab_stacks: signal([Vec::new(), Vec::new(), Vec::new()]),
             sheet: signal(None),
             board_stage: signal(String::new()),
             terminal_fullscreen: signal(false),
@@ -257,6 +256,10 @@ impl MobileState {
 
     pub fn push_host_detail(self, host_id: String) {
         self.push_route(MobileRoute::HostDetail { host_id });
+    }
+
+    pub fn push_schedules(self) {
+        self.push_route(MobileRoute::Schedules);
     }
 
     pub fn pop(self) {
@@ -534,7 +537,6 @@ fn root_title(m: &RootNavModel) -> String {
     match m.tab {
         MobileTab::Chats => "Chats".to_owned(),
         MobileTab::Board => m.active_project_name.clone(),
-        MobileTab::Schedules => "Schedules".to_owned(),
         MobileTab::Settings => "Settings".to_owned(),
     }
 }
@@ -543,7 +545,6 @@ fn root_back_title(tab: MobileTab) -> &'static str {
     match tab {
         MobileTab::Chats => "Chats",
         MobileTab::Board => "Board",
-        MobileTab::Schedules => "Schedules",
         MobileTab::Settings => "Settings",
     }
 }
@@ -700,12 +701,6 @@ fn android_root_actions(
                     )
                     .into_element()
             }
-            MobileTab::Schedules => header_btn(
-                Icon::Refresh,
-                "Refresh Schedules",
-                Rc::new(move || crate::presenter::refresh(ui)),
-            )
-            .into_element(),
             MobileTab::Settings => header_btn(
                 Icon::Plus,
                 "Pair Machine",
@@ -716,11 +711,7 @@ fn android_root_actions(
     })
 }
 
-fn gallery_root_header(
-    ui: Ui,
-    state: MobileState,
-    nav_model: Memo<RootNavModel>,
-) -> impl IntoElement {
+fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> impl IntoElement {
     dynamic(move || {
         let m = nav_model.get();
         let right: AnyElement = match m.tab {
@@ -745,16 +736,6 @@ fn gallery_root_header(
                     })
                     .into_element()
             }
-            MobileTab::Schedules => press_target()
-                .w(px(34.))
-                .h(px(34.))
-                .rounded_full()
-                .bg(INSET)
-                .items_center()
-                .justify_center()
-                .child(icon_tinted(Icon::Refresh, ACCENT).w(px(16.)).h(px(16.)))
-                .on_press(move |_: &()| crate::presenter::refresh(ui))
-                .into_element(),
             #[cfg(not(target_arch = "wasm32"))]
             MobileTab::Settings => press_target()
                 .min_h(px(34.))
@@ -837,6 +818,7 @@ fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyEle
         MobileRoute::HostDetail { host_id } => {
             settings::host_detail_page(ui, state, host_id).into_element()
         }
+        MobileRoute::Schedules => schedules::pushed_page(ui, state).into_element(),
     }
 }
 
@@ -898,15 +880,6 @@ fn ios_tab_right_items(
                     .menu(menu_items),
             ]
         }
-        MobileTab::Schedules => vec![
-            HeaderItem::symbol("arrow.clockwise")
-                .key("schedules-refresh")
-                .label("Refresh")
-                .on_press(move || {
-                    chrome::trigger_haptic(Haptic::Selection);
-                    crate::presenter::refresh(ui);
-                }),
-        ],
         MobileTab::Settings => vec![
             HeaderItem::symbol("plus")
                 .key("settings-pair")
@@ -923,7 +896,6 @@ fn tab_root_content(ui: Ui, state: MobileState, tab: MobileTab) -> AnyElement {
     match tab {
         MobileTab::Chats => chats::screen(ui, state).into_element(),
         MobileTab::Board => board::screen(ui, state).into_element(),
-        MobileTab::Schedules => schedules::screen(ui, state).into_element(),
         MobileTab::Settings => settings::screen(ui, state).into_element(),
     }
 }
@@ -937,7 +909,6 @@ fn ios_retained_tab_stack(
     let key = match tab {
         MobileTab::Chats => "tab-chats",
         MobileTab::Board => "tab-board",
-        MobileTab::Schedules => "tab-schedules",
         MobileTab::Settings => "tab-settings",
     };
 
@@ -952,7 +923,6 @@ fn ios_retained_tab_stack(
         .title(move || match tab {
             MobileTab::Chats => "Chats".to_owned(),
             MobileTab::Board => root_nav_model.get().active_project_name,
-            MobileTab::Schedules => "Schedules".to_owned(),
             MobileTab::Settings => "Settings".to_owned(),
         })
         .header_back_title(root_back_title(tab))
@@ -1073,12 +1043,6 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 ui,
                 state,
                 root_nav_model,
-                MobileTab::Schedules,
-            ))
-            .child(ios_retained_tab_stack(
-                ui,
-                state,
-                root_nav_model,
                 MobileTab::Settings,
             ))
             .child(tab_bar_el)
@@ -1109,7 +1073,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         if chrome::is_android() {
             root_page = root_page.header_right(android_root_actions(ui, state, root_nav_model));
         } else {
-            root_page = root_page.header(gallery_root_header(ui, state, root_nav_model));
+            root_page = root_page.header(gallery_root_header(state, root_nav_model));
         }
 
         let stack = nav_stack().child(root_page).child(each(

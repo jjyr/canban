@@ -1,5 +1,5 @@
-//! Pushed mobile Card workspace: horizontally swipeable `Conversation | Diff | Shell`
-//! (`Carousel` synced with top `SegmentedControl`), flat hairline context & chat thread,
+//! Pushed mobile Card workspace: `Conversation | Diff | Shell` controlled by top
+//! `SegmentedControl`, flat hairline context & chat thread,
 //! Workflow Retry, Edit Card sheet, `@agent` quick-mention composer, and Rework sheet.
 #[cfg(not(target_arch = "wasm32"))]
 use super::terminals;
@@ -21,7 +21,7 @@ use crate::{
 use canban_terminal::TerminalView;
 use canban_types::{Card, Event};
 use canban_ui_kit::{tokens::*, *};
-use nsh_base::{MenuButtonItem, carousel, carousel_content, carousel_item, menu_button, nav_page};
+use nsh_base::{MenuButtonItem, menu_button, nav_page};
 use nsh_core::{
     Haptic,
     element::{desktop::MenuItem, header::HeaderItem},
@@ -992,7 +992,6 @@ pub(crate) fn pushed_page(
 
     let cid_model = card_id.clone();
     let model = computed(move || build_card_model(ui, &cid_model));
-    let pager_width = signal(390.0_f32);
 
     let cid_actions = card_id.clone();
     let cid_conv = card_id.clone();
@@ -1274,26 +1273,35 @@ pub(crate) fn pushed_page(
         page = page.header(desktop_header);
     }
 
-    let conv_slide = carousel_item()
-        .accessibility_label(Some(SharedString::from("Conversation")))
-        .w(move || px(pager_width.get()))
-        .h_full()
-        .flex_shrink_0()
+    let conv_pane = view()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .style_when(
+            move || segment_sig.get() != CardSegment::Conversation,
+            |s| s.hidden(),
+        )
         .child(conversation_view(ui, state, cid_conv, model));
 
-    let diff_slide = carousel_item()
-        .accessibility_label(Some(SharedString::from("Diff")))
-        .w(move || px(pager_width.get()))
-        .h_full()
-        .flex_shrink_0()
+    let diff_pane = view()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .style_when(
+            move || segment_sig.get() != CardSegment::Diff,
+            |s| s.hidden(),
+        )
         .child(diff::segment_view(ui, state, cid_diff));
 
     #[cfg(not(target_arch = "wasm32"))]
-    let shell_slide = carousel_item()
-        .accessibility_label(Some(SharedString::from("Shell")))
-        .w(move || px(pager_width.get()))
-        .h_full()
-        .flex_shrink_0()
+    let shell_pane = view()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .style_when(
+            move || segment_sig.get() != CardSegment::Shell,
+            |s| s.hidden(),
+        )
         .child(card_terminal_view(ui, state, cid_term, model, move || {
             segment_sig.get() == CardSegment::Shell
         }));
@@ -1347,44 +1355,18 @@ pub(crate) fn pushed_page(
                     .px_4()
                     .child(offline_sync_banner(ui, state, host_scope.get()))
             }))
-            .child(
-                view()
+            .child({
+                let pane_stack = view()
                     .flex_1()
                     .w_full()
                     .min_h(px(0.))
-                    .on_layout(move |bounds: &Bounds<Points>| {
-                        if bounds.size.width.0 > 50.0 {
-                            pager_width.set(bounds.size.width.0);
-                        }
-                    })
-                    .child(
-                        carousel()
-                            .size_full()
-                            .index(move || Some(segment_sig.get().index() as u32))
-                            .on_change(move |idx: &u32| {
-                                if let Some(next) = CardSegment::from_index(*idx as usize)
-                                    && segment_sig.get_untracked() != next
-                                {
-                                    #[cfg(target_arch = "wasm32")]
-                                    if next == CardSegment::Shell {
-                                        return;
-                                    }
-                                    trigger_haptic(Haptic::Selection);
-                                    segment_sig.set(next);
-                                }
-                            })
-                            .child({
-                                let content = carousel_content()
-                                    .size_full()
-                                    .flex_row()
-                                    .child(conv_slide)
-                                    .child(diff_slide);
-                                #[cfg(not(target_arch = "wasm32"))]
-                                let content = content.child(shell_slide);
-                                content
-                            }),
-                    ),
-            ),
+                    .relative()
+                    .child(conv_pane)
+                    .child(diff_pane);
+                #[cfg(not(target_arch = "wasm32"))]
+                let pane_stack = pane_stack.child(shell_pane);
+                pane_stack
+            }),
     )
 }
 

@@ -30,9 +30,7 @@ pub fn apply_scene(ui: Ui, state: MobileState, name: &str) {
     state.close_sheet();
     state.force_onboarding.set(false);
     state.stack.set(Vec::new());
-    state
-        .tab_stacks
-        .set([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+    state.tab_stacks.set([Vec::new(), Vec::new(), Vec::new()]);
     state.board_stage.set(String::new());
     state.terminal_fullscreen.set(false);
     ui.sync_preview.set(Vec::new());
@@ -84,7 +82,8 @@ pub fn apply_scene(ui: Ui, state: MobileState, name: &str) {
             ui.hosts.set(hosts);
             ui.snapshot.set(snap);
             ui.select_project("remote-linux-core".into());
-            state.tab.set(MobileTab::Schedules);
+            state.tab.set(MobileTab::Settings);
+            state.push_schedules();
         }
         "mobile-terminal" => {
             let (_, hosts) = fixtures::multi_host_workspace(false);
@@ -173,9 +172,7 @@ pub fn apply_website_showcase(ui: Ui, state: MobileState, name: &str) {
     state.close_sheet();
     state.force_onboarding.set(false);
     state.stack.set(Vec::new());
-    state
-        .tab_stacks
-        .set([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+    state.tab_stacks.set([Vec::new(), Vec::new(), Vec::new()]);
     state.board_stage.set(String::new());
     state.terminal_fullscreen.set(false);
     ui.sync_preview.set(Vec::new());

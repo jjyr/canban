@@ -923,8 +923,7 @@ fn schedule_triggers_banner(ctx: Ctx) -> impl IntoElement {
                                 .child(icon_tinted(Icon::Clock, ACCENT).w(px(15.)).h(px(15.)))
                                 .child(
                                     label("Scheduled Triggers").font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(muted("Click a schedule to configure or run it")),
+                                ),
                         )
                         .child(compact_action(
                             "Open Schedules →",
@@ -1006,9 +1005,11 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
             move |lane, _| stage_lane(ctx, lane),
         ));
 
-    panel()
+    view()
+        .w_full()
+        .pt_3()
         .gap_3()
-        .border_1()
+        .border_t_1()
         .border_color(BORDER)
         .child(
             view()
@@ -1018,43 +1019,37 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
                 .justify_between()
                 .gap_2()
                 .child(
-                    view()
-                        .gap_0p5()
-                        .min_w(px(0.))
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(icon_tinted(Icon::Trigger, ACCENT).w(px(15.)).h(px(15.)))
-                                .child(label("Stages").font_weight(FontWeight::SEMIBOLD))
-                                .child(muted("·"))
-                                .child(
-                                    label(move || graph.with(|g| g.workflow_name.clone()))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .truncate(),
-                                )
-                                .child(badge(move || {
-                                    graph.with(|g| short_workflow_id(&g.workflow_id))
-                                }))
-                                .child(when(
-                                    move || graph.with(|g| g.workflow_enabled),
-                                    move || status("Active", Tone::Success),
-                                ))
-                                .child(when(
-                                    move || graph.with(|g| !g.workflow_enabled),
-                                    move || status("Disabled", Tone::Neutral),
-                                ))
-                                .child(muted(move || {
-                                    graph.with(|g| {
-                                        format!("{} stages · {} steps", g.lanes.len(), g.step_count)
-                                    })
-                                })),
-                        )
-                        .child(muted(
-                            "Click a step to configure it · drag ⋮⋮ to reorder or move it to another stage · each stage ends with its exit.",
-                        )),
+                    view().gap_0p5().min_w(px(0.)).child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(icon_tinted(Icon::Trigger, ACCENT).w(px(15.)).h(px(15.)))
+                            .child(label("Stages").font_weight(FontWeight::SEMIBOLD))
+                            .child(muted("·"))
+                            .child(
+                                label(move || graph.with(|g| g.workflow_name.clone()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                            )
+                            .child(badge(move || {
+                                graph.with(|g| short_workflow_id(&g.workflow_id))
+                            }))
+                            .child(when(
+                                move || graph.with(|g| g.workflow_enabled),
+                                move || status("Active", Tone::Success),
+                            ))
+                            .child(when(
+                                move || graph.with(|g| !g.workflow_enabled),
+                                move || status("Disabled", Tone::Neutral),
+                            ))
+                            .child(muted(move || {
+                                graph.with(|g| {
+                                    format!("{} stages · {} steps", g.lanes.len(), g.step_count)
+                                })
+                            })),
+                    ),
                 )
                 .child(
                     view()

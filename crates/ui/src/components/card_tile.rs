@@ -617,8 +617,6 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
                     .gap_1()
                     .rounded(px(6.))
                     .bg(INSET)
-                    .border_1()
-                    .border_color(BORDER)
                     .tooltip(hint_tooltip(tip))
                     .child(
                         icon_tinted(provider_icon, MUTED)

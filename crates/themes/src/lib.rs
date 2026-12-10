@@ -226,10 +226,15 @@ impl Theme {
         }
         let bg = self.background;
         let fg = readable(self.foreground, bg);
-        let accent = readable(self.ansi[12], bg);
-        let danger = readable(self.ansi[9], bg);
-        let success = readable(self.ansi[10], bg);
-        let attention = readable(self.ansi[11], bg);
+        let accent = readable(chromatic_slot(self.ansi[12], self.ansi[4]), bg);
+        let danger_raw = if self.id == "solarized" {
+            self.ansi[1]
+        } else {
+            chromatic_slot(self.ansi[9], self.ansi[1])
+        };
+        let danger = readable(danger_raw, bg);
+        let success = readable(chromatic_slot(self.ansi[10], self.ansi[2]), bg);
+        let attention = readable(chromatic_slot(self.ansi[11], self.ansi[3]), bg);
         let fill = mix(bg, accent, 0.35);
         [
             mix(bg, 0, 0.2),
@@ -249,6 +254,21 @@ impl Theme {
             mix(bg, success, 0.1),
             mix(bg, danger, 0.1),
         ]
+    }
+}
+fn chroma(color: u32) -> u32 {
+    let r = (color >> 16) & 255;
+    let g = (color >> 8) & 255;
+    let b = color & 255;
+    r.max(g).max(b) - r.min(g).min(b)
+}
+/// Prefer the bright ANSI slot when chromatic; fall back to the normal slot for
+/// palettes like Solarized where bright ANSI 10/11/12 are grayscale base tones.
+fn chromatic_slot(bright: u32, normal: u32) -> u32 {
+    if chroma(bright) < 32 && chroma(normal) >= 64 {
+        normal
+    } else {
+        bright
     }
 }
 fn mix(a: u32, b: u32, weight: f64) -> u32 {

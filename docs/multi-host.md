@@ -1,6 +1,6 @@
 # Multi-host Canban daemons, Tailscale/SSH connections and Diagnostics
 
-Status: **User-confirmed design and active implementation (updated 2026-11-27)**.
+Status: **User-confirmed design and active implementation (reconciled 2026-12-10)**.
 
 This contract defines how one native `Canban.app` client connects simultaneously to its local `AppServer` (`canband`, invoked as `canban serve`) and one or more remote `canband` instances (such as an always-on home Linux server over Tailscale or an SSH-reachable host). See [Multi-machine execution](multi-machine.md) for the earlier single-server remote-Herdr layer.
 
@@ -8,7 +8,7 @@ This contract defines how one native `Canban.app` client connects simultaneously
 
 ## 1. Product goals and core mental model
 
-1. **Offline-resilient autonomous progression:** Each host runs a self-contained `canband` + local `herdr-core` (`hc`) pair owning its own SQLite WAL database, Projects, Cards, Workflow Engine, Scheduler, and Git worktrees. When the user's MacBook sleeps or goes offline, remote `canband` hosts continue advancing Cards, collecting Agent reports, running Queue Merge, and polling linked GitHub repositories without interruption.
+1. **Offline-resilient autonomous progression:** Each host runs a self-contained `canband` daemon with built-in `canban-pty` (`openpty` backend; external `canban-herdr` retired), owning its own SQLite WAL database, Projects, Cards, Workflow Engine, Scheduler, and Git worktrees. When the user's MacBook sleeps or goes offline, remote `canband` hosts continue advancing Cards, collecting Agent reports, running Queue Merge, and polling linked GitHub repositories without interruption.
 2. **Simultaneous multi-host client (zero context-switching friction):** `Canban.app` connects to `This Mac` (`local`) and configured remote hosts concurrently—mirroring Herdr's multi-Core mental model. Local Projects remain live when offline; remote Projects seamlessly stream updates and surface `Needs you` / `Updates` items in the global **Activity & Notifications** (`Command+I`) popover as soon as connectivity returns.
 3. **One machine concept in the UI:** A Project lives on the `canband` host where it was created. Users no longer need to juggle separate "AppServer host" versus "Herdr execution machine" concepts in normal workflows: adding a machine connects (and optionally bootstraps) `canband` + `hc` on that host.
 4. **Tailscale-first direct data plane with SSH discovery/bootstrap/fallback:**
@@ -28,7 +28,7 @@ This contract defines how one native `Canban.app` client connects simultaneously
      |  HostRegistry (~/.canban/config/hosts.json + disk caches)  |
      +-------+-----------------------------+----------------------+
              |                             |
-   Local Unix Socket             Direct Tailscale TCP (+ Auth Token)
+   Local Unix Socket           Direct Tailscale TCP (Noise_XX + PubKey)
   (~/.canban/app.sock)           or Managed SSH Socket Forward
              |                             |
              v                             v
@@ -36,7 +36,7 @@ This contract defines how one native `Canban.app` client connects simultaneously
   | This Mac: canband   |       | Remote Linux/macOS: canband     |
   | + SQLite WAL        |       | + SQLite WAL                    |
   | + Workflow/Scheduler|       | + Workflow/Scheduler (24/7)     |
-  | + local herdr-core  |       | + local herdr-core (PTYs)       |
+  | + built-in canban-pty|      | + built-in canban-pty (PTYs)    |
   +---------------------+       +---------------------------------+
 ```
 
@@ -87,7 +87,7 @@ Project and known worktree invalidation as described in [Git workbench](git-work
 - **Host entries:**
   - `local`: Built-in `This Mac` connection over `<local-home>/app.sock`.
   - Remote hosts (`id`, `name`, `transport`, `ssh_target`, `enabled`, `server_id`):
-    - `Transport::Tcp { addr, token }` — Direct Tailscale / private TCP connection pool and direct TCP `herdr.connect` Terminal byte relay.
+    - `Transport::Tcp { addr, server_pubkey }` — Direct Tailscale / private TCP connection encrypted with `Noise_XX_25519_ChaChaPoly_BLAKE2s`, authenticated by X25519 client public key (or Tailscale WhoIs), and multiplexed via `yamux/1` (`transport.mux`) for JSON-RPC, `app.subscribe`, and `herdr.connect` Shell relays.
     - `Transport::Ssh { target, remote_home }` — Client-managed background `ssh -L` Unix-socket forwarder into a mode-`0600` local runtime socket directory, giving both JSON-RPC and `herdr.connect` transparent stream access without requiring Tailscale on pure-SSH servers.
 - **Loopback / duplicate-authority guard:** Connecting a remote host checks `server_id` from `host.probe` / `app.ping` against `local` and all existing hosts, preventing accidental self-connections (e.g., selecting the current MacBook from the Tailscale peer list) or cloned-home identity collisions.
 - **Connection state machine & offline cache:**
@@ -99,7 +99,7 @@ Project and known worktree invalidation as described in [Git workbench](git-work
   - Presenter `dispatch` routes operations automatically by explicit `host_id` -> `card_id` / `project_id` / `terminal_id` / `worktree_id` ownership -> active Project's `host_id` -> `local`.
 - **Git & GitHub scope:**
   - **Git (`Diff & Review`):** Naturally follows the currently selected Project/Card and executes `git.*` / `review.*` RPCs on that Project's owning `canband` without cross-host aggregation complexity.
-  - **GitHub Workspace (`Icon::GitHub`):** Remains bound to `local` (single-account browsing without multi-host list duplication). When linking a remote Project to a GitHub repository, the client can optionally sync the local GitHub App credentials to that remote `canband` so 24/7 Issue/PR intake continues while the laptop is offline.
+  - **GitHub (`Settings → GitHub Account & access`):** Remains bound to `local` (with `gh` CLI primary and optional GitHub App fallback). When linking a remote Project to a GitHub repository, the remote `canband` can use its own `gh` CLI account or synced credentials so 24/7 Issue/PR intake continues while the laptop is offline.
 
 ---
 
@@ -122,17 +122,17 @@ Accessible from the `Hosts` popover, `Settings → Hosts`, `+ New Project` host 
 1. **Discovery tabs:**
    - **Tailscale (Recommended):** Queries local `tailscale status --json` and lists Tailnet peers with OS badge, Tailscale IP, MagicDNS name, and online status. Excludes `Self`.
    - **SSH Host:** Lists concrete aliases from `~/.ssh/config` plus free-form `user@host` input.
-   - **Manual URL / Pairing URI:** Accepts `canban://100.x.y.z:7680#<token>` or `host:port` + token directly.
+   - **Manual URL / Pairing URI:** Accepts `canban://<host:port>?pk=<server_pubkey>#pair_<code...>` or bare Tailscale `host:port` / `host.ts.net` addresses directly.
 2. **Probe & guided connection:**
    - Selecting a Tailscale peer checks `<tailscale-ip>:7680` reachability via `probe_tcp_reachable`:
-     - **Running & same personal Tailscale account (`trust_tailscale_self` enabled):** Attempts **`ts_auto` Tailscale WhoIs auto-auth** directly over `transport.mux` with zero SSH login or pairing code required (and omits storing `ssh_target` on automatic WhoIs connections). If WhoIs fails (cross-account peer, tagged server, or `trust_tailscale_self: false`), it falls back to **Pair automatically via SSH** (`canban pair --json`) or **Paste pairing token**.
-     - **Not running / not installed:** Offers **Install & Start via SSH** (detects remote OS/arch, installs `hc` + Linux/macOS `canban` binary under `~/.local/bin`, enables `systemd --user` / `launchd` with `--tailscale`, pairs token or authenticates via Tailscale WhoIs, and connects over Tailscale TCP) alongside a collapsible manual one-liner command. Interactive SSH password/host-key prompts open in a live `canban/terminal` setup session when non-interactive SSH cannot complete automatically.
+     - **Running & same personal Tailscale account (`trust_tailscale_self` enabled):** Attempts **`ts_auto` Tailscale WhoIs auto-auth** directly over Noise_XX + `transport.mux` with zero SSH login or pairing code required (and omits storing `ssh_target` on automatic WhoIs connections). If WhoIs fails (cross-account peer, tagged server, or `trust_tailscale_self: false`), it falls back to **Pair automatically via SSH** (`canban pair --client-pubkey <b64> --json`) or **Paste pairing URI / code**.
+     - **Not running / not installed:** Offers **Install & Start via SSH** (detects remote OS/arch, installs `hc` + Linux/macOS `canban` binary under `~/.local/bin`, enables `systemd --user` / `launchd` with `--tailscale`, authorizes the client's X25519 public key or authenticates via Tailscale WhoIs, and connects over Noise_XX Tailscale TCP) alongside a collapsible manual one-liner command. Interactive SSH password/host-key prompts open in a live Workbench `>_` Shell setup session when non-interactive SSH cannot complete automatically.
 
-### 3.3 Board, Activity & Notifications, Quick Open and Terminals
+### 3.3 Board, Activity & Notifications, Quick Open and Workbench Shell
 
-- **Board & Project Switcher:** Mixes Projects across all hosts. Remote Projects show a quiet host suffix/badge (`· home-linux` or offline badge when disconnected). When viewing an offline remote Project's Board, a calm top banner (`<host> is offline (...) · showing cached data · edits sync when it reconnects`, plus pending/conflict counts and a `Sync…` button) keeps Card creation, title/body editing, comments, stage moves, and resolves available via the client outbox while online-only actions (gates, delivery, live Terminals) stay disabled ([Offline editing and synchronization](offline-sync.md)). `+ New Project` includes a **Host** selector (`This Mac` vs connected remote hosts) and browses directories on that selected `canband`.
-- **Activity & Notifications (`Command+I`):** Aggregates `Needs you`, `Updates`, and `Running` across all connected hosts, displaying the host name alongside Project context on remote items and routing `Card & Terminal →` / `Review →` / `✓ Read` to the owning host.
-- **Terminals:** Lists Agent PTYs and manual Shells across all connected hosts, grouped/badged by host. `+` inherits the selected Terminal's host and live cwd; `+ ▾` creates a new shell on any connected host.
+- **Board & Project Switcher:** Mixes Projects across all hosts. Remote Projects show a quiet host suffix/badge (`· home-linux` or offline badge when disconnected). When viewing an offline remote Project's Board, a calm top banner (`<host> is offline (...) · showing cached data · edits sync when it reconnects`, plus pending/conflict counts and a `Sync…` button) keeps Card creation, title/body/assignee editing, comments, stage moves, resolves, Chat sends, and action resolutions available via the client outbox while online-only actions (gates, delivery, live Shells) stay disabled ([Offline editing and synchronization](offline-sync.md)). `+ New Project` includes a **Host** selector (`This Mac` vs connected remote hosts) and browses directories on that selected `canband`.
+- **Activity & Notifications (`Command+I`):** Aggregates `Needs you`, `Updates`, and `Running` across all connected hosts, displaying the host name alongside Project context on remote items and routing `Open Chats →` / `Card →` / `Review →` / `✓ Read` to the owning host.
+- **Workbench `>_` Shell:** Opens manual human shell PTYs scoped to the selected Project/worktree's owning host (`This Mac` or remote `canband`). All AI execution runs via Robot (ACP/Bot) sessions rather than interactive terminal tabs.
 
 ### 3.4 Split `Settings` (`App` vs `Host Settings`) and `Diagnostics`
 
@@ -169,19 +169,19 @@ Dedicated diagnostic workspace for verifying and repairing multi-host setups:
 
 ## 4. Implementation milestones
 
-1. **Milestone 1 — Daemon TCP/Tailscale transport, auth, Linux service & Diagnostics RPCs (`canban-app-server`, `canban-herdr`, `canban-cli`, `release`):**
+1. **Milestone 1 — Daemon TCP/Tailscale transport, Noise_XX E2EE, public-key auth, Linux service & Diagnostics RPCs (`canban-transport`, `canban-app-server`, `canban-herdr`, `canban-cli`, `release`):**
    - Bump `DESKTOP_API` in `crates/updater/src/lib.rs`.
-   - Add `config/server.json`, `server.token`, `host.probe`, authenticated TCP JSON-RPC + `herdr.connect` relay in `canban-app-server` and TCP relay support in `canban-herdr` / `AppClient`.
+   - Add `config/server.json`, `noise.key`, `authorized_devices.json`, `pairing_codes.json`, `host.probe`, Noise_XX-encrypted `transport.mux` JSON-RPC + `herdr.connect` relay in `canban-transport` / `canban-app-server`, and TCP relay support in `canban-herdr` / `AppClient`.
    - Add `diagnostics.status` and `diagnostics.logs` RPCs, plus Tailscale/SSH local discovery helpers.
-   - Add CLI `canban serve --tailscale / --listen`, `canban pair`, and `canban service install / status` (Linux `systemd --user` + macOS `launchd`), and extend `.github/workflows/release.yml` + `scripts/release.py` to publish headless Linux release archives (`canban-cli-linux-x86_64.tar.gz`, `canban-cli-linux-aarch64.tar.gz`).
+   - Add CLI `canban serve --tailscale / --listen`, `canban pair`, `canban device`, and `canban service install / status` (Linux `systemd --user` + macOS `launchd`), and extend `.github/workflows/release.yml` + `scripts/release.py` to publish headless Linux release archives (`canban-cli-linux-x86_64.tar.gz`, `canban-cli-linux-aarch64.tar.gz`).
 2. **Milestone 2 — Multi-Host client core (`HostRegistry`, merged snapshots, offline cache & routing):**
    - Introduce `host_id` / `host_name` metadata on snapshot entities (`canban-types`).
    - Implement `HostRegistry` (`config/hosts.json`, per-host connection state machine, SSH tunnel manager, disk snapshot cache, `server_id` duplicate guard, and multi-host event aggregation).
-   - Route UI presenter mutations, Project creation/directory browsing, Card views, Reminders, and `canban/terminal` bindings to their owning `AppClient`.
+   - Route UI presenter mutations, Project creation/directory browsing, Card views, Reminders, and Workbench `>_` Shell bindings to their owning `AppClient`.
 3. **Milestone 3 — Connection UX (`Hosts` chrome pill/popover & `Connect a Machine` wizard):**
    - Build the top-chrome `Hosts` status pill & popover.
-   - Build the `Connect a Machine` modal with Tailscale peer discovery, SSH config discovery, `host.probe` auto-detection, SSH auto-pairing / remote Linux bootstrap, and manual token pairing.
-   - Surface quiet host labels and offline read-only banners on Board, Activity & Notifications, Quick Open, and Terminals.
+   - Build the `Connect a Machine` modal with Tailscale peer discovery, SSH config discovery, `host.probe` auto-detection, SSH public-key auto-pairing / remote Linux bootstrap, and manual pairing URI (`?pk=...#pair_...`).
+   - Surface quiet host labels and offline banners on Board, Chats, Activity & Notifications, Quick Open, and Workbench `>_` Shell.
 4. **Milestone 4 — Per-Host `Settings`, `Diagnostics` workspace, Command Palette parity & Gallery/Integration verification:**
    - Split `Settings` into `APP` vs `HOST SETTINGS` (with host selector + `Copy profiles from This Mac`) and add `Diagnostics` (`SectionId::Hosts`, `SectionId::Diagnostics`).
    - Register all new host/diagnostic actions in `crates/ui/src/commands.rs`, add deterministic Gallery scenes in `examples/gallery`, and run multi-host automated & native acceptance checks.
@@ -198,5 +198,5 @@ Dedicated diagnostic workspace for verifying and repairing multi-host setups:
 3. **Explicit Pointer-Only Unified Outbox Replication (`MutationKind::SyncGlobalEnv`):**
    - Saving Global Env & Secrets on `local` or pairing a new remote host (`add_host`) does **not** automatically push entries to remotes. Instead, each remote host tracks a local `cache/hosts/<host_id>/global-env-sync.json` state fingerprint against the local DB's deterministic global-env fingerprint (covering active entries, secret vault ciphertexts, and `deleted=1` tombstones), and the **Cross-host sync** bar reports any newly paired or out-of-date hosts until you click **Sync to hosts**.
    - Clicking **Sync to hosts** enqueues a pointer-only `MutationKind::SyncGlobalEnv` into every enabled remote host's Outbox (clearing any prior failed entry, coalescing queued syncs to one op per host, staying excluded from Card pending counts), triggers background drain on connected hosts, and leaves offline hosts queued for reconnect.
-   - **Zero secrets hit `.outbox.json` or disk caches:** During Outbox drain, the sender reads active global rows, tombstones, and the matching state fingerprint in a single SQLite read transaction, seals secrets with the target host's TCP transport token, calls `env.global.sync`, and persists the synced fingerprint only on success. Recipients resolve conflicts via Last-Write-Wins (`updated_at`) and remove entries marked by newer tombstones.
+   - **Zero secrets hit `.outbox.json` or disk caches:** During Outbox drain, the sender reads active global rows, tombstones, and the matching state fingerprint in a single SQLite read transaction, transmits `env.global.sync` directly inside the Noise_XX AEAD-encrypted transport stream, and persists the synced fingerprint only on success. Recipients encrypt secrets at rest under their local `<CANBAN_HOME>/vault.key`, resolve conflicts via Last-Write-Wins (`updated_at`), and remove entries marked by newer tombstones.
 
