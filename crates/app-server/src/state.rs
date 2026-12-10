@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Debug)]
-pub(crate) enum PushEvent {
+pub enum PushEvent {
     StateChanged {
         seq: u64,
         topic: &'static str,
@@ -29,6 +29,10 @@ pub(crate) enum PushEvent {
         seq: u64,
         thread_id: String,
         message: Value,
+    },
+    WebSessionRevoked {
+        seq: u64,
+        session_id: String,
     },
 }
 

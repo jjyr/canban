@@ -187,40 +187,47 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
                     row
                 })
         };
-        let focus_req = move || canban_terminal::FocusRequest {
-            ticket: ui.terminal_focus.get(),
-            enabled: ui.pane_is_active()
-                && has_live_target.get()
-                && !ui.quick_open.get()
-                && ui.utility_popup.get().is_empty()
-                && !ui.native_modal.get()
-                && ui.terminal_rename.get().is_none()
-                && ui.terminal_close_confirm.get().is_none()
-                && ui.worktree_modal.get().is_none()
-                && ui.worktree_promote.get().is_none()
-                && ui.worktree_remove_confirm.get().is_none()
-                && ui.project_archive_confirm.get().is_none()
-                && ui.project_restore_modal.get().is_none(),
+        #[cfg(not(feature = "native-client"))]
+        let terminal_el = {
+            let _ = (&binding_key, &active_entry, &has_live_target, &target);
+            view().size_full()
         };
-        let status_fn = move || {
-            target.with(|t| {
-                t.as_ref()
-                    .map(|t| t.input_status.clone())
-                    .unwrap_or_default()
-            })
-        };
-        let notice_fn = move || {
-            target.with(|t| {
-                t.as_ref()
-                    .map(|t| t.notice_status.clone())
-                    .unwrap_or_default()
-            })
-        };
-        let terminal_el = if !crate::backend::is_connected() {
-            let is_showcase =
-                std::env::var("CANBAN_GALLERY_TERMINAL_PREVIEW").as_deref() == Ok("showcase");
-            let preview_content = if is_showcase {
-                concat!(
+        #[cfg(feature = "native-client")]
+        let terminal_el = {
+            let focus_req = move || canban_terminal::FocusRequest {
+                ticket: ui.terminal_focus.get(),
+                enabled: ui.pane_is_active()
+                    && has_live_target.get()
+                    && !ui.quick_open.get()
+                    && ui.utility_popup.get().is_empty()
+                    && !ui.native_modal.get()
+                    && ui.terminal_rename.get().is_none()
+                    && ui.terminal_close_confirm.get().is_none()
+                    && ui.worktree_modal.get().is_none()
+                    && ui.worktree_promote.get().is_none()
+                    && ui.worktree_remove_confirm.get().is_none()
+                    && ui.project_archive_confirm.get().is_none()
+                    && ui.project_restore_modal.get().is_none(),
+            };
+            let status_fn = move || {
+                target.with(|t| {
+                    t.as_ref()
+                        .map(|t| t.input_status.clone())
+                        .unwrap_or_default()
+                })
+            };
+            let notice_fn = move || {
+                target.with(|t| {
+                    t.as_ref()
+                        .map(|t| t.notice_status.clone())
+                        .unwrap_or_default()
+                })
+            };
+            if !crate::backend::is_connected() {
+                let is_showcase =
+                    std::env::var("CANBAN_GALLERY_TERMINAL_PREVIEW").as_deref() == Ok("showcase");
+                let preview_content = if is_showcase {
+                    concat!(
                     "\x1b[38;2;226;154;59m╭────────────────────────────────────────────────────────────────────╮\x1b[0m\r\n",
                     "\x1b[38;2;226;154;59m│\x1b[0m \x1b[1;38;2;242;240;233mClaude Code\x1b[0m \x1b[38;2;140;138;130mv2.1.42 · opus-4-6\x1b[0m   \x1b[38;2;152;195;121m●\x1b[0m \x1b[38;2;166;164;155mbranch: feat/search-context\x1b[0m   \x1b[38;2;226;154;59m│\x1b[0m\r\n",
                     "\x1b[38;2;226;154;59m╰────────────────────────────────────────────────────────────────────╯\x1b[0m\r\n",
@@ -254,66 +261,69 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
                     "\x1b[38;2;226;154;59m❯\x1b[0m \x1b[38;2;166;164;155mRunning final check before posting PR #148 summary…\x1b[0m\r\n",
                 )
                 .to_owned()
-            } else {
-                concat!(
+                } else {
+                    concat!(
                     "\x1b[1;36mCanban native Terminal\x1b[0m · Gallery preview (no Core connection)\r\n",
                     "Styles: \x1b[1mBold\x1b[0m · \x1b[3mItalic\x1b[0m · \x1b[4:3;58;2;255;105;97mCurly underline\x1b[0m · 世界 · ░▒▓█\r\n",
                     "Links : https://canban.dev · \x1b]8;;https://ghostty.org\x07libghostty-vt\x1b]8;;\x07\r\n",
                 )
                 .to_owned()
-            };
-            canban_terminal::TerminalView::preview(
-                preview_content,
-                crate::utilities::terminal_theme,
-                move || crate::utilities::terminal_font(ui),
-                focus_req,
-            )
-            .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
-            .read_only(move || !is_showcase)
-            .input_status(move || {
-                if is_showcase {
-                    String::new()
-                } else {
-                    status_fn()
-                }
-            })
-            .notice_status(notice_fn)
-            .hidden(move || !has_live_target.get())
-        } else {
-            canban_terminal::TerminalView::live(
-                move || {
-                    binding_key.with(|t| {
-                        t.as_ref().map(|(host_id, core_id, terminal)| {
-                            canban_terminal::LiveBinding {
-                                session_epoch: crate::terminals::host_connect_epoch(ui, host_id),
-                                host_id: host_id.clone(),
-                                config: crate::config_for_host(host_id),
-                                core_id: core_id.clone(),
-                                terminal: terminal.clone(),
-                                transport: crate::backend::terminal_transport(host_id),
-                            }
+                };
+                canban_terminal::TerminalView::preview(
+                    preview_content,
+                    crate::utilities::terminal_theme,
+                    move || crate::utilities::terminal_font(ui),
+                    focus_req,
+                )
+                .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+                .read_only(move || !is_showcase)
+                .input_status(move || {
+                    if is_showcase {
+                        String::new()
+                    } else {
+                        status_fn()
+                    }
+                })
+                .notice_status(notice_fn)
+                .hidden(move || !has_live_target.get())
+            } else {
+                canban_terminal::TerminalView::live(
+                    move || {
+                        binding_key.with(|t| {
+                            t.as_ref().map(|(host_id, core_id, terminal)| {
+                                canban_terminal::LiveBinding {
+                                    session_epoch: crate::terminals::host_connect_epoch(
+                                        ui, host_id,
+                                    ),
+                                    host_id: host_id.clone(),
+                                    config: crate::config_for_host(host_id),
+                                    core_id: core_id.clone(),
+                                    terminal: terminal.clone(),
+                                    transport: crate::backend::terminal_transport(host_id),
+                                }
+                            })
                         })
-                    })
-                },
-                crate::utilities::terminal_theme,
-                move || crate::utilities::terminal_font(ui),
-                focus_req,
-            )
-            .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
-            .on_focus(move || ui.focus_pane())
-            .on_file_link(move |link| {
-                if let Some(entry) = active_entry.get_untracked() {
-                    crate::files::open_terminal_link(
-                        ui,
-                        crate::files::entry_scope(&entry, true),
-                        link,
-                    );
-                }
-            })
-            .read_only(move || target.with(|t| t.as_ref().is_none_or(|t| t.read_only)))
-            .input_status(status_fn)
-            .notice_status(notice_fn)
-            .hidden(move || !has_live_target.get())
+                    },
+                    crate::utilities::terminal_theme,
+                    move || crate::utilities::terminal_font(ui),
+                    focus_req,
+                )
+                .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+                .on_focus(move || ui.focus_pane())
+                .on_file_link(move |link| {
+                    if let Some(entry) = active_entry.get_untracked() {
+                        crate::files::open_terminal_link(
+                            ui,
+                            crate::files::entry_scope(&entry, true),
+                            link,
+                        );
+                    }
+                })
+                .read_only(move || target.with(|t| t.as_ref().is_none_or(|t| t.read_only)))
+                .input_status(status_fn)
+                .notice_status(notice_fn)
+                .hidden(move || !has_live_target.get())
+            }
         };
         view()
             .relative()

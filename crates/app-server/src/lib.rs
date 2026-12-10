@@ -25,6 +25,8 @@ pub use delivery_gates::GateGuard;
 pub use env::ResolvedEnv;
 pub mod instance;
 mod updates;
+mod web;
+pub use state::PushEvent;
 
 /// Controls how Workflow `uses: script` steps execute inside [`AppServer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,6 +159,8 @@ pub struct AppServer {
     noise_rng: Arc<dyn canban_transport::NoiseRngFactory>,
     device_store: Arc<auth::AuthorizedDeviceStore>,
     pairing_codes: Arc<auth::PairingCodeStore>,
+    web_pairing: web::WebPairingStore,
+    web_presence: web::WebPresenceStore,
     device_revocations: canban_transport::RevocationBus,
     tailscale_devices: Arc<canban_transport::TailscaleSessionRegistry>,
     tailscale_verifier_override: Mutex<Option<Arc<dyn canban_transport::TailscalePeerVerifier>>>,
@@ -1013,6 +1017,8 @@ impl AppServer {
             noise_rng,
             device_store,
             pairing_codes,
+            web_pairing: web::WebPairingStore::default(),
+            web_presence: web::WebPresenceStore::default(),
             device_revocations,
             tailscale_devices,
             tailscale_verifier_override: Mutex::new(tailscale_verifier),
@@ -1344,7 +1350,7 @@ impl AppServer {
     pub fn stop_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
         self.stop_tx.subscribe()
     }
-    pub(crate) fn subscribe_push(&self) -> tokio::sync::broadcast::Receiver<state::PushEvent> {
+    pub fn subscribe_push(&self) -> tokio::sync::broadcast::Receiver<state::PushEvent> {
         self.push_tx.subscribe()
     }
     pub fn active_tcp_count(&self) -> usize {
@@ -1512,6 +1518,13 @@ impl AppServer {
                 message,
             });
         }
+    }
+    pub(crate) fn emit_web_session_revoked(&self, session_id: &str) {
+        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.push_tx.send(state::PushEvent::WebSessionRevoked {
+            seq,
+            session_id: session_id.to_owned(),
+        });
     }
     pub(crate) fn track_merging<'a>(&'a self, card_id: &str) -> MergingCard<'a> {
         let id = card_id.to_owned();

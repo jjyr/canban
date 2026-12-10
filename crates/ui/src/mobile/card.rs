@@ -1,6 +1,8 @@
 //! Pushed mobile Card workspace: horizontally swipeable `Conversation | Diff | Shell`
 //! (`Carousel` synced with top `SegmentedControl`), flat hairline context & chat thread,
 //! Workflow Retry, Edit Card sheet, `@agent` quick-mention composer, and Rework sheet.
+#[cfg(not(target_arch = "wasm32"))]
+use super::terminals;
 use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
@@ -9,12 +11,13 @@ use super::{
         mobile_segmented_control, mobile_subhead, mobile_title, offline_sync_banner,
         section_header, surface_block, trigger_haptic,
     },
-    diff, terminals,
+    diff,
 };
 use crate::{
     card::timeline::entries as timeline_entries, components::timeline_item::timeline_item,
     presenter::*,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use canban_terminal::TerminalView;
 use canban_types::{Card, Event};
 use canban_ui_kit::{tokens::*, *};
@@ -762,6 +765,7 @@ fn conversation_view(
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn card_terminal_view(
     ui: Ui,
     state: MobileState,
@@ -1278,6 +1282,7 @@ pub(crate) fn pushed_page(
         .flex_shrink_0()
         .child(diff::segment_view(ui, state, cid_diff));
 
+    #[cfg(not(target_arch = "wasm32"))]
     let shell_slide = carousel_item()
         .accessibility_label(Some(SharedString::from("Shell")))
         .w(move || px(pager_width.get()))
@@ -1286,6 +1291,19 @@ pub(crate) fn pushed_page(
         .child(card_terminal_view(ui, state, cid_term, model, move || {
             segment_sig.get() == CardSegment::Shell
         }));
+    #[cfg(target_arch = "wasm32")]
+    let _ = cid_term;
+
+    let segment_labels: &[&str] = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            &["Conversation", "Diff", "Shell"]
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            &["Conversation", "Diff"]
+        }
+    };
 
     page.child(
         view()
@@ -1303,7 +1321,7 @@ pub(crate) fn pushed_page(
                         .py_2()
                         .bg(BACKGROUND)
                         .child(mobile_segmented_control(
-                            &["Conversation", "Diff", "Shell"],
+                            segment_labels,
                             move || segment_sig.get().index(),
                             move |idx| {
                                 if let Some(next) = CardSegment::from_index(idx) {
@@ -1341,14 +1359,16 @@ pub(crate) fn pushed_page(
                                     segment_sig.set(next);
                                 }
                             })
-                            .child(
-                                carousel_content()
+                            .child({
+                                let content = carousel_content()
                                     .size_full()
                                     .flex_row()
                                     .child(conv_slide)
-                                    .child(diff_slide)
-                                    .child(shell_slide),
-                            ),
+                                    .child(diff_slide);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let content = content.child(shell_slide);
+                                content
+                            }),
                     ),
             ),
     )

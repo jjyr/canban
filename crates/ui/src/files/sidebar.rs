@@ -1067,6 +1067,7 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
     });
     let has_live_target = computed(move || binding_key.with(Option::is_some));
 
+    #[cfg(feature = "native-client")]
     let focus_req = move || canban_terminal::FocusRequest {
         ticket: ui.terminal_focus.get(),
         enabled: ui.files.sidebar_open.get()
@@ -1092,6 +1093,19 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
         })
     };
 
+    #[cfg(not(feature = "native-client"))]
+    let terminal_el = {
+        let _ = (
+            &binding_key,
+            &active_entry,
+            &has_live_target,
+            &target,
+            &status_fn,
+            &notice_fn,
+        );
+        view().size_full()
+    };
+    #[cfg(feature = "native-client")]
     let terminal_el = if !crate::backend::is_connected() {
         canban_terminal::TerminalView::preview(
             "Auxiliary shell preview\r\n".to_owned(),

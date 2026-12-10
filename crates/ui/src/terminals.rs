@@ -92,26 +92,46 @@ pub(crate) fn launch_terminal_size(ui: Ui, for_card_split: bool) -> Option<(u16,
         matches!(page.as_str(), "terminals" | "terminal")
             && !(ui.narrow.get_untracked() && ui.terminal_sidebar.get_untracked())
     };
+    #[cfg(feature = "native-client")]
     if exact_match && let Some(sz) = canban_terminal::last_viewport_size() {
         return Some(sz);
     }
+    #[cfg(not(feature = "native-client"))]
+    let _ = exact_match;
     let font_size = ui.utility.with_untracked(|v| {
         v["preferences"]["terminal_font_size"]
             .as_u64()
             .map(|n| n as u16)
             .unwrap_or(crate::utilities::DEFAULT_TERMINAL_FONT_SIZE)
     });
-    estimate_terminal_size_for_layout(
+    let cell_metrics = {
+        #[cfg(feature = "native-client")]
+        {
+            canban_terminal::last_cell_metrics_milli()
+        }
+        #[cfg(not(feature = "native-client"))]
+        {
+            None
+        }
+    };
+    let size = estimate_terminal_size_for_layout(
         ui.window_size.get_untracked(),
         ui.narrow.get_untracked(),
         ui.terminal_sidebar.get_untracked(),
         ui.terminal_width.get_untracked(),
         ui.card_terminal_width.get_untracked(),
         font_size,
-        canban_terminal::last_cell_metrics_milli(),
+        cell_metrics,
         for_card_split,
-    )
-    .or_else(canban_terminal::last_viewport_size)
+    );
+    #[cfg(feature = "native-client")]
+    {
+        size.or_else(canban_terminal::last_viewport_size)
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        size
+    }
 }
 
 pub(crate) fn attach_launch_size(params: &mut serde_json::Value, ui: Ui, for_card_split: bool) {
@@ -1199,6 +1219,7 @@ pub(crate) fn begin_optimistic_close(ui: Ui, id: &str) -> Option<OptimisticClose
         let core_id = b["core_id"].as_str().unwrap_or("");
         let terminal = b["terminal"].as_str().unwrap_or("");
         if !core_id.is_empty() && !terminal.is_empty() {
+            #[cfg(feature = "native-client")]
             canban_terminal::evict_session(core_id, terminal);
         }
     }

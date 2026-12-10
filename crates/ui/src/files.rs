@@ -590,6 +590,7 @@ fn same_hostname(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || normalize(a).eq_ignore_ascii_case(normalize(b))
 }
 
+#[cfg(feature = "native-client")]
 pub(crate) fn open_terminal_link(ui: Ui, scope: Scope, link: canban_terminal::FileLink) {
     if let Some(hostname) = link.authority.as_deref() {
         let authority = ui.hosts.with_untracked(|hosts| {

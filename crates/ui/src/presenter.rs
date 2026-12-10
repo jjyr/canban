@@ -13,6 +13,15 @@ use std::{
 };
 pub use submission::CommittedWrites;
 
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub(crate) async fn blocking<F, T>(f: F) -> Result<T, &'static str>
+where
+    F: FnOnce() -> T + 'static,
+{
+    Ok(f())
+}
+
 pub const REPORT_BODY_CACHE_CAP: usize = 128;
 pub const LINK_PREVIEW_CACHE_CAP: usize = 128;
 pub const PARSED_MARKDOWN_CACHE_CAP: usize = 192;
@@ -106,6 +115,13 @@ pub(crate) enum RefreshPending {
     None,
     Runtime,
     Full,
+}
+
+#[cfg(not(feature = "native-client"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstalledFonts {
+    pub monospaced: Vec<String>,
+    pub others: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -281,7 +297,10 @@ pub struct Ui {
     pub paired_devices_preview: Signal<Option<PairedDevicesPreview>>,
     pub sync_preview: Signal<Vec<SyncItemView>>,
     pub settings_host: Signal<String>,
+    #[cfg(feature = "native-client")]
     pub installed_fonts: Signal<Option<canban_terminal::InstalledFonts>>,
+    #[cfg(not(feature = "native-client"))]
+    pub installed_fonts: Signal<Option<InstalledFonts>>,
     pub installed_fonts_loading: Signal<bool>,
     pub diagnostics: Signal<Value>,
     pub diagnostics_logs: Signal<Value>,
@@ -616,7 +635,7 @@ impl Ui {
         if let Some(rpc) = dispatcher {
             (rpc.dispatch)(method, crate::with_ui_projection(method, params), project).await
         } else {
-            blocking(move || crate::routed_call(method, params, Some(&project))).await?
+            crate::backend::call_routed_async(method, params, Some(&project)).await
         }
     }
 
@@ -853,7 +872,16 @@ impl Ui {
             paired_devices_preview: signal(None),
             sync_preview: signal(Vec::new()),
             settings_host: signal("local".into()),
-            installed_fonts: signal(canban_terminal::try_installed_fonts()),
+            installed_fonts: {
+                #[cfg(feature = "native-client")]
+                {
+                    signal(canban_terminal::try_installed_fonts())
+                }
+                #[cfg(not(feature = "native-client"))]
+                {
+                    signal(None)
+                }
+            },
             installed_fonts_loading: signal(false),
             diagnostics: signal(Value::Null),
             diagnostics_logs: signal(Value::Null),
@@ -995,6 +1023,7 @@ impl Ui {
         let to_bump = apply_host_summaries(&prev, &summaries, &mut next_epochs);
         if !to_bump.is_empty() {
             self.host_connect_epochs.set(next_epochs);
+            #[cfg(feature = "native-client")]
             for hid in to_bump {
                 canban_terminal::evict_idle_host_sessions(&hid);
             }
@@ -1213,23 +1242,20 @@ impl Ui {
             return;
         }
         self.spawn(async move {
-            let loaded = blocking(move || {
-                let mut out = Vec::with_capacity(pending_keys.len());
-                for (cid, path, ver) in pending_keys {
-                    let res = crate::routed_call(
-                        "resource.read",
-                        json!({"card_id": cid, "path": path}),
-                        None,
-                    );
-                    let body = res
-                        .ok()
-                        .and_then(|v| v["body"].as_str().or(v["text"].as_str()).map(str::to_owned));
-                    out.push((cid, path, ver, body));
-                }
-                out
-            })
-            .await;
-            if let Ok(items) = loaded {
+            let mut items = Vec::with_capacity(pending_keys.len());
+            for (cid, path, ver) in pending_keys {
+                let res = crate::backend::call_routed_async(
+                    "resource.read",
+                    json!({"card_id": cid, "path": path}),
+                    None,
+                )
+                .await;
+                let body = res
+                    .ok()
+                    .and_then(|v| v["body"].as_str().or(v["text"].as_str()).map(str::to_owned));
+                items.push((cid, path, ver, body));
+            }
+            if true {
                 for (cid, path, ver, body) in items {
                     self.report_inflight.with(|set| {
                         set.remove(&(cid.clone(), path.clone()));
@@ -1348,16 +1374,14 @@ impl Ui {
             let cid = card_id.clone();
             self.spawn(async move {
                 let cid_call = cid.clone();
-                let res = blocking(move || {
-                    crate::routed_call(
-                        "timeline.list",
-                        json!({"card_id": cid_call, "tail": true, "limit": 200}),
-                        project_id.as_deref(),
-                    )
-                })
+                let res = crate::backend::call_routed_async(
+                    "timeline.list",
+                    json!({"card_id": cid_call, "tail": true, "limit": 200}),
+                    project_id.as_deref(),
+                )
                 .await;
                 match res {
-                    Ok(Ok(val)) => {
+                    Ok(val) => {
                         let parsed = parse_timeline_page(&val);
                         self.committed_writes.with(|writes| {
                             self.card_timelines.update(|m| {
@@ -1408,16 +1432,14 @@ impl Ui {
             let cid = card_id.clone();
             self.spawn(async move {
                 let cid_call = cid.clone();
-                let res = blocking(move || {
-                    crate::routed_call(
-                        "timeline.list",
-                        json!({"card_id": cid_call, "after_sequence": after_seq, "limit": 200}),
-                        project_id.as_deref(),
-                    )
-                })
+                let res = crate::backend::call_routed_async(
+                    "timeline.list",
+                    json!({"card_id": cid_call, "after_sequence": after_seq, "limit": 200}),
+                    project_id.as_deref(),
+                )
                 .await;
                 match res {
-                    Ok(Ok(val)) => {
+                    Ok(val) => {
                         let parsed = parse_timeline_page(&val);
                         self.committed_writes.with(|writes| {
                             self.card_timelines.update(|m| {
@@ -1476,16 +1498,14 @@ impl Ui {
         let cid = card_id.clone();
         self.spawn(async move {
             let cid_call = cid.clone();
-            let res = blocking(move || {
-                crate::routed_call(
-                    "timeline.list",
-                    json!({"card_id": cid_call, "before_sequence": before_seq, "limit": 200}),
-                    project_id.as_deref(),
-                )
-            })
+            let res = crate::backend::call_routed_async(
+                "timeline.list",
+                json!({"card_id": cid_call, "before_sequence": before_seq, "limit": 200}),
+                project_id.as_deref(),
+            )
             .await;
             match res {
-                Ok(Ok(val)) => {
+                Ok(val) => {
                     let parsed = parse_timeline_page(&val);
                     self.committed_writes.with(|writes| {
                         self.card_timelines.update(|m| {
@@ -1533,16 +1553,14 @@ impl Ui {
         let cid = card_id.clone();
         self.spawn(async move {
             let cid_call = cid.clone();
-            let res = blocking(move || {
-                crate::routed_call(
-                    "timeline.list",
-                    json!({"card_id": cid_call, "after_sequence": after_seq, "limit": 200}),
-                    project_id.as_deref(),
-                )
-            })
+            let res = crate::backend::call_routed_async(
+                "timeline.list",
+                json!({"card_id": cid_call, "after_sequence": after_seq, "limit": 200}),
+                project_id.as_deref(),
+            )
             .await;
             match res {
-                Ok(Ok(val)) => {
+                Ok(val) => {
                     let parsed = parse_timeline_page(&val);
                     self.committed_writes.with(|writes| {
                         self.card_timelines.update(|m| {
@@ -1753,24 +1771,24 @@ pub fn refresh(ui: Ui) {
         return;
     }
     let waiters = ui.pull_refresh_waiters.replace(Vec::new());
-    let Some(backend) = crate::backend::get() else {
+    if !crate::backend::is_connected() {
         ui.status
             .set("Gallery preview: no AppServer connected".into());
         finish_pull_refresh(waiters);
         return;
-    };
+    }
     ui.refreshing.set(true);
     ui.refresh_pending.set(RefreshPending::None);
     let epoch = ui.snapshot_epoch.get_untracked();
     let restore_project = ui.project.get_untracked().is_empty();
     let cfg_host = ui.effective_config_host();
     ui.spawn(async move {
-        let result = blocking(move || {
-            let snapshot = crate::merged_snapshot()?;
+        let result: Result<anyhow::Result<_>, &'static str> = Ok(async {
+            let snapshot = crate::backend::merged_snapshot_async().await?;
             let summaries = snapshot_summaries(&snapshot);
             let saved_project = if restore_project {
-                backend
-                    .call_local("utilities.state", json!({}))
+                crate::backend::call_local_async("utilities.state", json!({}))
+                    .await
                     .ok()
                     .and_then(|state| {
                         state["preferences"]["last_project"]
@@ -1786,8 +1804,8 @@ pub fn refresh(ui: Ui) {
                 summaries,
                 saved_project,
             ))
-        })
-        .await;
+        }
+        .await);
         if ui.snapshot_epoch.get_untracked() != epoch {
             ui.pull_refresh_waiters
                 .with(|pending| pending.extend(waiters));
@@ -1896,14 +1914,15 @@ pub fn refresh_runtime(ui: Ui) {
         });
         return;
     }
-    if crate::backend::get().is_none() {
+    if !crate::backend::is_connected() {
         return;
     }
     ui.refreshing.set(true);
     ui.refresh_pending.set(RefreshPending::None);
     let epoch = ui.snapshot_epoch.get_untracked();
     ui.spawn(async move {
-        let result = blocking(crate::merged_runtime_state).await;
+        let result: Result<anyhow::Result<Option<RuntimeState>>, &'static str> =
+            Ok(crate::backend::merged_runtime_state_async().await);
         if ui.snapshot_epoch.get_untracked() != epoch {
             ui.refresh_pending.update(|pending| {
                 if *pending == RefreshPending::None {
@@ -2020,21 +2039,33 @@ pub fn dispatch_complete(
     let terminal_launch = (method == "terminal.create").then(|| params.clone());
     let epoch = ui.snapshot_epoch.get_untracked();
     ui.spawn(async move {
-        let result = if let Some(rpc) = rpc_dispatcher {
-            let params = crate::with_ui_projection(method, params);
-            Ok((rpc.dispatch)(method, params, active_project).await.map(|value| (value, None)))
-        } else {
-            blocking(move || {
-                let value = crate::routed_call(method, params, Some(active_project.as_str()))?;
-                let refreshed = if skip_snapshot {
-                    None
-                } else {
-                    Some((crate::merged_snapshot()?, crate::config_for_host(&cfg_host)))
-                };
-                Ok::<_, anyhow::Error>((value, refreshed))
-            })
-            .await
-        };
+        type DispatchOutcome = Result<anyhow::Result<(Value, Option<(Snapshot, Config)>)>, &'static str>;
+        let result: DispatchOutcome =
+            if let Some(rpc) = rpc_dispatcher {
+                let params = crate::with_ui_projection(method, params);
+                Ok((rpc.dispatch)(method, params, active_project)
+                    .await
+                    .map(|value| (value, None)))
+            } else {
+                Ok(async {
+                    let value = crate::backend::call_routed_async(
+                        method,
+                        params,
+                        Some(active_project.as_str()),
+                    )
+                    .await?;
+                    let refreshed = if skip_snapshot {
+                        None
+                    } else {
+                        Some((
+                            crate::backend::merged_snapshot_async().await?,
+                            crate::config_for_host(&cfg_host),
+                        ))
+                    };
+                    Ok::<_, anyhow::Error>((value, refreshed))
+                }
+                .await)
+            };
         ui.pending_methods.update(|s| {
             s.remove(method);
         });
@@ -2537,9 +2568,9 @@ pub fn load_text(ui: Ui, method: &'static str, params: Value) {
     }
     let active_project = ui.project.get_untracked();
     ui.spawn(async move {
-        let result =
-            blocking(move || crate::routed_call(method, params, Some(active_project.as_str())))
-                .await;
+        let result: Result<anyhow::Result<Value>, &'static str> = Ok(
+            crate::backend::call_routed_async(method, params, Some(active_project.as_str())).await,
+        );
         if ui.output_request.get_untracked() != generation {
             return;
         }

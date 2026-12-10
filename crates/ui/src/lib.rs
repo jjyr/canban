@@ -4,6 +4,8 @@ pub mod activity;
 pub mod agents_setup;
 pub mod archive;
 pub mod backend;
+#[cfg(target_arch = "wasm32")]
+pub mod backend_web;
 pub mod board;
 pub(crate) mod cache;
 pub mod card;
@@ -93,6 +95,7 @@ pub(crate) fn merged_snapshot() -> Result<canban_types::Snapshot> {
     backend::merged_snapshot()
 }
 
+#[allow(dead_code)]
 pub(crate) fn merged_runtime_state() -> Result<Option<canban_types::RuntimeState>> {
     backend::merged_runtime_state()
 }
@@ -106,12 +109,20 @@ pub(crate) fn config_for_host(host_id: &str) -> canban_types::Config {
 }
 #[native_module("canban/native")]
 fn native(_: &mut Registry) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn web_root() -> nsh_core::element::Root {
+    nsh_core::element::Root::of::<mobile::web_pair::CanbanWeb>().app_id("dev.canban.web")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[component]
 pub fn Canban() -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     workspace_root()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn workspace_root() -> impl IntoElement {
     #[cfg(feature = "local-host")]
     startup::ready();
@@ -361,6 +372,7 @@ pub(crate) fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) 
         return;
     };
     let plan = plan_backend_events(events, snapshot_ready);
+    #[cfg(not(target_arch = "wasm32"))]
     for state in plan.local_update_pushes {
         updates::apply_push(ui, state);
     }
@@ -377,6 +389,7 @@ pub(crate) fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) 
         ui.notification_resync.replace(true);
     }
     if plan.refresh_local_side_channels {
+        #[cfg(not(target_arch = "wasm32"))]
         updates::refresh(ui);
         utilities::refresh(ui);
     }
@@ -386,6 +399,7 @@ pub(crate) fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) 
     if plan.bump_chat_epoch {
         ui.chats.epoch.update(|v| *v = v.wrapping_add(1));
     }
+    #[cfg(not(target_arch = "wasm32"))]
     review::handle_host_events(ui, &plan.host_events);
     if plan.bump_env_sync_epoch {
         ui.env_sync_epoch.update(|v| *v += 1);

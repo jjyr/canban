@@ -208,6 +208,42 @@ enum Cmd {
         #[command(subcommand)]
         command: ReviewCmd,
     },
+    /// Start the Canban WebUI HTTP/WebSocket gateway or generate a one-time pairing code.
+    Web {
+        #[command(subcommand)]
+        command: WebCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum WebCmd {
+    /// Start the Canban WebUI gateway (HTTP + WebSocket + PWA assets).
+    Start {
+        /// TCP port to listen on (default: 7421).
+        #[arg(long, default_value_t = canban_web::DEFAULT_PORT)]
+        port: u16,
+        /// Bind address (default: 127.0.0.1).
+        #[arg(long, default_value = canban_web::DEFAULT_BIND)]
+        bind: String,
+        /// Expose the local gateway over Tailscale HTTPS via `tailscale serve --bg`.
+        #[arg(long)]
+        tailscale_serve: bool,
+        /// Optional directory containing override PWA assets (index.html, nsh.js, canban_web.wasm).
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+    },
+    /// Generate a one-time WebUI pairing code and QR code for a running AppServer.
+    Pair {
+        /// Base WebUI URL (defaults to Tailscale Serve HTTPS URL if available, else http://127.0.0.1:7421).
+        #[arg(long)]
+        url: Option<String>,
+        /// Time-to-live in seconds for the single-use pairing code (default: 600).
+        #[arg(long, default_value_t = 600)]
+        ttl_secs: u64,
+        /// Print machine-readable JSON instead of human-readable text and QR code.
+        #[arg(long)]
+        json: bool,
+    },
 }
 #[derive(Subcommand)]
 enum ProjectCmd {
@@ -799,6 +835,107 @@ fn run() -> Result<()> {
         }
         app.wait_stopped();
         return Ok(());
+    }
+    if let Cmd::Web { command } = command {
+        match command {
+            WebCmd::Start {
+                port,
+                bind,
+                tailscale_serve,
+                assets_dir,
+            } => {
+                let exe = std::env::current_exe()?;
+                let sock = home.join("app.sock");
+                let (_in_process_guard, backend) =
+                    match canban_app_server::AppClient::connect_ssh_socket(sock) {
+                        Ok(client) => (None, canban_web::GatewayBackend::Remote(client)),
+                        Err(_) => {
+                            let app = canban_app_server::AppServer::open(home.clone(), exe)?;
+                            let running = app.start()?;
+                            (Some(running), canban_web::GatewayBackend::InProcess(app))
+                        }
+                    };
+                let config = canban_web::GatewayConfig {
+                    bind,
+                    port,
+                    assets_dir,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(async move {
+                    let (listener, local_addr, router) =
+                        canban_web::bind_gateway(&config, backend.clone()).await?;
+                    let base_url = if tailscale_serve {
+                        canban_web::tailscale::enable_tailscale_serve(
+                            &canban_exec::SystemRunner,
+                            local_addr.port(),
+                        )?
+                    } else {
+                        format!("http://{local_addr}")
+                    };
+                    let pair = backend
+                        .call("web.pair.create".to_owned(), json!({}))
+                        .await?;
+                    let code = pair["code"].as_str().unwrap_or_default();
+                    let pair_url = format!("{}/?pair={code}", base_url.trim_end_matches('/'));
+                    println!("Canban WebUI listening at http://{local_addr}");
+                    println!("WebUI URL:    {base_url}");
+                    println!("Pairing code: {code}");
+                    println!("Pairing URL:  {pair_url}");
+                    if let Ok(qr) = canban_web::qr::render_unicode_qr(&pair_url) {
+                        println!("\n{qr}");
+                    }
+                    canban_web::serve_until_shutdown(listener, router).await
+                })?;
+                return Ok(());
+            }
+            WebCmd::Pair {
+                url,
+                ttl_secs,
+                json: as_json,
+            } => {
+                let exe = std::env::current_exe()?;
+                let client = canban_app_server::AppClient::connect_home(home, &exe)?;
+                let pair = client.call("web.pair.create", json!({ "ttl_secs": ttl_secs }))?;
+                let code = pair["code"].as_str().unwrap_or_default();
+                let expires_at = pair["expires_at"].as_u64().unwrap_or(0);
+                let base_url = url
+                    .map(|u| u.trim().trim_end_matches('/').to_owned())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| {
+                        canban_web::tailscale::tailscale_https_url(&canban_exec::SystemRunner)
+                            .unwrap_or_else(|_| {
+                                format!(
+                                    "http://{}:{}",
+                                    canban_web::DEFAULT_BIND,
+                                    canban_web::DEFAULT_PORT
+                                )
+                            })
+                    });
+                let pair_url = format!("{base_url}/?pair={code}");
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "url": base_url,
+                            "code": code,
+                            "pair_url": pair_url,
+                            "expires_at": expires_at,
+                            "ttl_secs": ttl_secs,
+                        }))?
+                    );
+                } else {
+                    println!("WebUI URL:    {base_url}");
+                    println!("Pairing code: {code}");
+                    println!("Pairing URL:  {pair_url}");
+                    if let Ok(qr) = canban_web::qr::render_unicode_qr(&pair_url) {
+                        println!("\n{qr}");
+                    }
+                }
+                return Ok(());
+            }
+        }
     }
     if let Cmd::Pair {
         tailscale,
@@ -1637,6 +1774,7 @@ fn run() -> Result<()> {
         Cmd::Mcp
         | Cmd::Serve { .. }
         | Cmd::Pair { .. }
+        | Cmd::Web { .. }
         | Cmd::Service { .. }
         | Cmd::BuildInfo
         | Cmd::Skill

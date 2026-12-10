@@ -3508,9 +3508,17 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
 }
 
 fn parse_file_uris(uris: &[String]) -> Vec<std::path::PathBuf> {
-    uris.iter()
-        .filter_map(|uri| url::Url::parse(uri).ok()?.to_file_path().ok())
-        .collect()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        uris.iter()
+            .filter_map(|uri| url::Url::parse(uri).ok()?.to_file_path().ok())
+            .collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = uris;
+        Vec::new()
+    }
 }
 
 fn composer(ui: Ui) -> impl IntoElement {

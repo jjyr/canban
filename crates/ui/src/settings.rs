@@ -1322,6 +1322,7 @@ fn primary_host_section(ui: Ui) -> impl IntoElement {
         }
         busy.set(true);
         err.set(String::new());
+        #[cfg(feature = "native-client")]
         ui.spawn(async move {
             let to = to_host.clone();
             let from = from_host.clone();
@@ -1352,6 +1353,11 @@ fn primary_host_section(ui: Ui) -> impl IntoElement {
                 }
             }
         });
+        #[cfg(not(feature = "native-client"))]
+        {
+            let _ = (to_host, from_host, force);
+            busy.set(false);
+        }
     };
 
     settings_section("Primary Host (Main)", "")

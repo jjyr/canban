@@ -5,13 +5,19 @@ pub mod card;
 pub mod chats;
 pub mod chrome;
 pub mod diff;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pairing;
 pub mod schedules;
 pub mod settings;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod terminals;
+#[cfg(target_arch = "wasm32")]
+pub mod web_pair;
 
 use crate::presenter::Ui;
-use canban_types::{DiscoveredCanbanHost, HostSummary, HostTransport};
+#[cfg(not(target_arch = "wasm32"))]
+use canban_types::HostTransport;
+use canban_types::{DiscoveredCanbanHost, HostSummary};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::{MenuButtonItem, menu_button, nav_page, nav_stack};
 use nsh_core::{
@@ -148,6 +154,7 @@ pub struct MobileState {
     pub board_stage: Signal<String>,
     pub terminal_fullscreen: Signal<bool>,
     pub pairing_uri_input: Signal<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub pairing_probe: Signal<pairing::ProbeState>,
     pub pairing_busy: Signal<bool>,
     pub pairing_error: Signal<String>,
@@ -174,6 +181,7 @@ impl MobileState {
             board_stage: signal(String::new()),
             terminal_fullscreen: signal(false),
             pairing_uri_input: signal(String::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             pairing_probe: signal(pairing::ProbeState::Idle),
             pairing_busy: signal(false),
             pairing_error: signal(String::new()),
@@ -280,6 +288,7 @@ impl MobileState {
                 self.pairing_uri_input.set(uri);
             } else {
                 self.pairing_uri_input.set(String::new());
+                #[cfg(not(target_arch = "wasm32"))]
                 self.pairing_probe.set(pairing::ProbeState::Idle);
             }
             self.sheet.set(Some(MobileSheet::Pairing(prefill_uri)));
@@ -313,17 +322,25 @@ pub fn mobile_hosts(ui: Ui) -> Vec<HostSummary> {
 
 /// Returns `true` when `host_id` is configured to use automatic Tailscale `WhoIs` sign-in.
 pub(crate) fn is_tailscale_auto_host(host_id: &str) -> bool {
-    crate::backend::get()
-        .and_then(|b| b.saved_hosts().into_iter().find(|h| h.id == host_id))
-        .is_some_and(|saved| {
-            matches!(
-                &saved.transport,
-                HostTransport::Tcp {
-                    tailscale_auth: true,
-                    ..
-                }
-            )
-        })
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::backend::get()
+            .and_then(|b| b.saved_hosts().into_iter().find(|h| h.id == host_id))
+            .is_some_and(|saved| {
+                matches!(
+                    &saved.transport,
+                    HostTransport::Tcp {
+                        tailscale_auth: true,
+                        ..
+                    }
+                )
+            })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = host_id;
+        false
+    }
 }
 
 type NavProjectEntry = (String, String, usize);
@@ -424,14 +441,20 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
     let medium_default = active.is_medium_default();
     let close_cb: Rc<dyn Fn()> = Rc::new(move || state.close_sheet());
     let (title, body): (String, AnyElement) = match active {
+        #[cfg(not(target_arch = "wasm32"))]
         MobileSheet::Pairing(_) => (
             "Pair Machine".into(),
             pairing::pairing_panel(ui, state).into_element(),
         ),
+        #[cfg(target_arch = "wasm32")]
+        MobileSheet::Pairing(_) => ("Pair Machine".into(), view().into_element()),
+        #[cfg(not(target_arch = "wasm32"))]
         MobileSheet::DiscoverHosts => (
             "Tailnet Hosts".into(),
             pairing::discover_hosts_sheet_body(ui, state).into_element(),
         ),
+        #[cfg(target_arch = "wasm32")]
+        MobileSheet::DiscoverHosts => ("Tailnet Hosts".into(), view().into_element()),
         MobileSheet::CreateCard(pid) => (
             "New Card".into(),
             board::create_card_sheet_body(ui, state, pid).into_element(),
@@ -444,10 +467,13 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
             "Card Actions".into(),
             board::move_card_sheet_body(ui, state, cid).into_element(),
         ),
+        #[cfg(not(target_arch = "wasm32"))]
         MobileSheet::CreateTerminal => (
             "New Shell".into(),
             terminals::create_terminal_sheet_body(ui, state).into_element(),
         ),
+        #[cfg(target_arch = "wasm32")]
+        MobileSheet::CreateTerminal => ("New Shell".into(), view().into_element()),
         MobileSheet::SyncConflicts => (
             "Offline Sync Queue".into(),
             settings::sync_conflicts_sheet_body(ui).into_element(),
@@ -688,9 +714,12 @@ fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyEle
             card_id,
             initial_segment,
         } => card::pushed_page(ui, state, card_id, initial_segment).into_element(),
+        #[cfg(not(target_arch = "wasm32"))]
         MobileRoute::Terminal { terminal_id } => {
             terminals::pushed_page(ui, state, terminal_id).into_element()
         }
+        #[cfg(target_arch = "wasm32")]
+        MobileRoute::Terminal { .. } => view().into_element(),
         MobileRoute::HostDetail { host_id } => {
             settings::host_detail_page(ui, state, host_id).into_element()
         }
@@ -943,11 +972,13 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .overflow_hidden()
         .bg(BACKGROUND)
         .child(dynamic(move || {
+            #[cfg(not(target_arch = "wasm32"))]
             if show_onboarding.get() {
-                pairing::onboarding_screen(ui, state).into_element()
-            } else {
-                main_shell.clone().into_element()
+                return pairing::onboarding_screen(ui, state).into_element();
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = &show_onboarding;
+            main_shell.clone().into_element()
         }))
         .child(dynamic(move || {
             if let Some(active) = state.sheet.get() {
@@ -1076,6 +1107,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn has_configured_host(ui: Ui) -> bool {
     crate::backend::get().is_some_and(|backend| {
         backend.remote_client().is_none() || !backend.saved_hosts().is_empty()
@@ -1083,6 +1115,7 @@ fn has_configured_host(ui: Ui) -> bool {
 }
 
 /// Standalone mobile application root component hosted on `nsh-platform-ios` and `nsh-platform-android`.
+#[cfg(not(target_arch = "wasm32"))]
 #[component]
 pub fn CanbanMobile() -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();

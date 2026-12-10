@@ -2,6 +2,7 @@ pub mod bots;
 pub mod env;
 pub mod migrations;
 pub mod vault;
+pub mod web_sessions;
 use anyhow::{Context, Result};
 pub use bots::ResolvePendingActionOutcome;
 use canban_types::*;

@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="/manifest.webmanifest">
+<title>Canban</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; overflow: hidden; }
+  @media (prefers-color-scheme: dark) { html, body { background: #000; } }
+  #app { position: fixed; inset: 0; }
+  #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #8a8a8e; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="status">Loading…</div>
+<script type="module">
+  import { createPlayer } from "/nsh.js";
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  const status = document.getElementById("status");
+  const params = new URLSearchParams(location.search);
+
+  let activePlayer = null;
+  let activeSocket = null;
+
+  function closeSocket() {
+    if (activeSocket) {
+      const s = activeSocket;
+      activeSocket = null;
+      try { s.close(); } catch {}
+    }
+  }
+
+  function post(name, args) {
+    if (name === "canban:ws:connect") {
+      closeSocket();
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      const path = (args && typeof args.path === "string" && args.path) ? args.path : "/api/events";
+      const ws = new WebSocket(proto + location.host + path);
+      activeSocket = ws;
+      ws.onopen = () => {
+        if (activeSocket === ws && activePlayer) {
+          activePlayer.hostEvent("canban:ws:state", { state: "open" });
+        }
+      };
+      ws.onmessage = (e) => {
+        if (activeSocket === ws && activePlayer) {
+          try {
+            activePlayer.hostEvent("canban:ws:event", JSON.parse(e.data));
+          } catch {}
+        }
+      };
+      ws.onclose = (e) => {
+        if (activeSocket === ws) activeSocket = null;
+        if (activePlayer) {
+          activePlayer.hostEvent("canban:ws:state", { state: "closed", code: e.code });
+        }
+      };
+      ws.onerror = () => {
+        if (activePlayer) {
+          activePlayer.hostEvent("canban:ws:state", { state: "error" });
+        }
+      };
+      return { ok: true };
+    }
+    if (name === "canban:ws:send") {
+      if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+        activeSocket.send(JSON.stringify(args ?? {}));
+        return { ok: true };
+      }
+      return { ok: false };
+    }
+    if (name === "canban:ws:close") {
+      closeSocket();
+      return { ok: true };
+    }
+    if (name === "canban:location:clear_pair") {
+      const u = new URL(location.href);
+      u.searchParams.delete("pair");
+      history.replaceState(null, "", u.pathname + u.search + u.hash);
+      return { ok: true };
+    }
+    return null;
+  }
+
+  const options = {
+    dialogs: "viewport",
+    wasm: "/canban_web.wasm",
+    host: { post, call: post },
+  };
+  const theme = params.get("theme");
+  if (theme === "dark" || theme === "light") {
+    options.dark = theme === "dark";
+    document.documentElement.style.background = options.dark ? "#000" : "#fff";
+  }
+  const idiom = params.get("idiom");
+  if (idiom === "desktop" || idiom === "phone" || idiom === "pad") {
+    options.idiom = idiom;
+  }
+
+  createPlayer(document.getElementById("app"), options)
+    .then((player) => {
+      activePlayer = player;
+      window.player = player;
+      status.style.display = "none";
+      player.runRust();
+    })
+    .catch((err) => {
+      status.textContent = String(err?.message ?? err);
+      status.style.display = "";
+    });
+</script>
+</body>
+</html>

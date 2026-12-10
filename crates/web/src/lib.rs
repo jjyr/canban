@@ -1,0 +1,957 @@
+//! HTTP/WebSocket gateway and PWA asset server for Canban WebUI.
+
+pub mod qr;
+pub mod tailscale;
+
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{
+        ConnectInfo, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use canban_app_server::{AppClient, AppServer, ClientPushEvent, PushEvent};
+use canban_types::AppEvent;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+
+pub const DEFAULT_PORT: u16 = 7421;
+pub const DEFAULT_BIND: &str = "127.0.0.1";
+pub const SESSION_COOKIE_NAME: &str = "canban_web_session";
+pub const SESSION_COOKIE_MAX_AGE_SECS: u64 = 2_592_000; // 30 days
+
+const EMBEDDED_INDEX_HTML: &[u8] = include_bytes!("../assets/index.html");
+const EMBEDDED_NSH_JS: &[u8] = include_bytes!("../assets/nsh.js");
+const EMBEDDED_MANIFEST: &[u8] = include_bytes!("../assets/manifest.webmanifest");
+const EMBEDDED_SW_JS: &[u8] = include_bytes!("../assets/sw.js");
+
+/// Configuration for the HTTP/WebSocket WebUI gateway.
+#[derive(Clone, Debug)]
+pub struct GatewayConfig {
+    pub bind: String,
+    pub port: u16,
+    pub assets_dir: Option<PathBuf>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            bind: DEFAULT_BIND.to_owned(),
+            port: DEFAULT_PORT,
+            assets_dir: None,
+        }
+    }
+}
+
+/// Backend connection used by the gateway: either an in-process [`AppServer`] or
+/// an [`AppClient`] connected to a running local daemon (`app.sock`).
+#[derive(Clone)]
+pub enum GatewayBackend {
+    InProcess(Arc<AppServer>),
+    Remote(Arc<AppClient>),
+}
+
+/// Normalized event frame forwarded to connected WebSocket clients.
+#[derive(Clone, Debug, Serialize)]
+pub struct WebEventFrame {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub topic: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+/// Internal event stream item delivered to WebSocket connection tasks.
+#[derive(Clone, Debug)]
+enum GatewayStreamItem {
+    Frame(WebEventFrame),
+    SessionRevoked(String),
+}
+
+impl GatewayBackend {
+    pub async fn call(&self, method: String, params: Value) -> Result<Value> {
+        match self {
+            Self::InProcess(server) => {
+                let server = server.clone();
+                tokio::task::spawn_blocking(move || server.call(&method, params))
+                    .await
+                    .context("Gateway RPC worker panicked")?
+            }
+            Self::Remote(client) => {
+                let client = client.clone();
+                tokio::task::spawn_blocking(move || client.call(&method, params))
+                    .await
+                    .context("Gateway RPC worker panicked")?
+            }
+        }
+    }
+
+    fn subscribe_stream(&self) -> mpsc::UnboundedReceiver<GatewayStreamItem> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        match self {
+            Self::InProcess(server) => {
+                let mut push_rx = server.subscribe_push();
+                tokio::spawn(async move {
+                    loop {
+                        match push_rx.recv().await {
+                            Ok(ev) => {
+                                if tx.send(item_from_push_event(ev)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                let frame = WebEventFrame {
+                                    kind: "event",
+                                    topic: "resync".to_owned(),
+                                    id: None,
+                                    payload: Some(json!({ "lagged": skipped })),
+                                };
+                                if tx.send(GatewayStreamItem::Frame(frame)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
+            Self::Remote(client) => {
+                let mut client_rx =
+                    client.subscribe_topics(&["snapshot", "update", "utilities", "usage", "herdr"]);
+                tokio::spawn(async move {
+                    while let Some(ev) = client_rx.recv().await {
+                        if tx.send(item_from_client_event(ev)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+        rx
+    }
+}
+
+fn item_from_push_event(ev: PushEvent) -> GatewayStreamItem {
+    match ev {
+        PushEvent::StateChanged {
+            seq,
+            topic,
+            card_id,
+            github_revision,
+        } => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: topic.to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(json!({
+                "card_id": card_id,
+                "github_revision": github_revision,
+            })),
+        }),
+        PushEvent::UpdateChanged { seq, state } => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "update.changed".to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(state),
+        }),
+        PushEvent::UtilitiesChanged { seq, state } => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "utilities.changed".to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(state),
+        }),
+        PushEvent::UsageChanged { seq, state } => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "usage.changed".to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(state),
+        }),
+        PushEvent::HerdrInstall { seq, state } => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "herdr.install".to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(state),
+        }),
+        PushEvent::ChatDelta {
+            seq,
+            thread_id,
+            message,
+        } => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "chat.delta".to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(json!({
+                "thread_id": thread_id,
+                "message": message,
+            })),
+        }),
+        PushEvent::WebSessionRevoked { session_id, .. } => {
+            GatewayStreamItem::SessionRevoked(session_id)
+        }
+    }
+}
+
+fn item_from_client_event(ev: ClientPushEvent) -> GatewayStreamItem {
+    match ev {
+        ClientPushEvent::State(AppEvent::Changed { topic, card_id }) => {
+            GatewayStreamItem::Frame(WebEventFrame {
+                kind: "event",
+                topic: topic.to_owned(),
+                id: None,
+                payload: Some(json!({ "card_id": card_id })),
+            })
+        }
+        ClientPushEvent::UpdateChanged(state) => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "update.changed".to_owned(),
+            id: None,
+            payload: Some(state),
+        }),
+        ClientPushEvent::UtilitiesChanged(state) => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "utilities.changed".to_owned(),
+            id: None,
+            payload: Some(state),
+        }),
+        ClientPushEvent::UsageChanged(state) => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "usage.changed".to_owned(),
+            id: None,
+            payload: Some(state),
+        }),
+        ClientPushEvent::HerdrInstall(state) => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "herdr.install".to_owned(),
+            id: None,
+            payload: Some(state),
+        }),
+        ClientPushEvent::ChatDelta {
+            seq,
+            thread_id,
+            message,
+        } => GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "chat.delta".to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(json!({
+                "thread_id": thread_id,
+                "message": message,
+            })),
+        }),
+        ClientPushEvent::WebSessionRevoked { session_id, .. } => {
+            GatewayStreamItem::SessionRevoked(session_id)
+        }
+    }
+}
+
+/// Returns `true` if `method` is permitted to be invoked over `POST /api/rpc` by an
+/// authenticated WebUI session. Blocks admin, local-only, and auth-management RPCs.
+pub fn is_rpc_allowed(method: &str) -> bool {
+    const BLOCKED_EXACT: &[&str] = &["app.shutdown", "env.save", "host.set_primary"];
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "web.",
+        "device.",
+        "chief.",
+        "terminal.",
+        "directory.",
+        "workspace.file.",
+        "herdr.",
+        "updater.",
+        "update.",
+        "mcp.",
+        "shell.",
+    ];
+    if BLOCKED_EXACT.contains(&method) || BLOCKED_PREFIXES.iter().any(|p| method.starts_with(p)) {
+        return false;
+    }
+
+    const ALLOWED_EXACT: &[&str] = &[
+        "app.state",
+        "app.ping",
+        "runtime.state",
+        "config.get",
+        "profile.presets",
+        "diagnostics.status",
+        "utilities.state",
+        "usage.state",
+        "presence.update",
+    ];
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "bot.",
+        "chat.",
+        "action.",
+        "acp.",
+        "project.",
+        "card.",
+        "comment.",
+        "review.",
+        "schedule.",
+        "reminder.",
+        "github.",
+        "workflow.",
+        "diff.",
+        "git.",
+        "notification.",
+        "notifications.",
+        "overview.",
+        "timeline.",
+        "worktree.",
+        "note.",
+        "activity.",
+        "draft.",
+        "report.",
+    ];
+
+    ALLOWED_EXACT.contains(&method) || ALLOWED_PREFIXES.iter().any(|p| method.starts_with(p))
+}
+
+struct GatewayState {
+    backend: GatewayBackend,
+    assets_dir: Option<PathBuf>,
+}
+
+/// Builds the Axum router for the Canban WebUI gateway.
+pub fn router(backend: GatewayBackend, assets_dir: Option<PathBuf>) -> Router {
+    let state = Arc::new(GatewayState {
+        backend,
+        assets_dir,
+    });
+    Router::new()
+        .route("/api/auth/pair", post(auth_pair))
+        .route("/api/auth/session", get(auth_session))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/rpc", post(rpc_handler))
+        .route("/api/events", get(events_ws_handler))
+        .route("/", get(serve_index))
+        .route("/index.html", get(serve_index))
+        .route("/nsh.js", get(serve_nsh_js))
+        .route("/canban_web.wasm", get(serve_wasm))
+        .route("/manifest.webmanifest", get(serve_manifest))
+        .route("/sw.js", get(serve_sw_js))
+        .with_state(state)
+}
+
+/// Binds a TCP listener for the gateway and returns `(listener, local_addr, router)`.
+pub async fn bind_gateway(
+    config: &GatewayConfig,
+    backend: GatewayBackend,
+) -> Result<(tokio::net::TcpListener, SocketAddr, Router)> {
+    let addr = format!("{}:{}", config.bind, config.port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("Failed to bind Canban WebUI gateway on {addr}"))?;
+    let local_addr = listener.local_addr()?;
+    let app = router(backend, config.assets_dir.clone());
+    Ok((listener, local_addr, app))
+}
+
+/// Serves the bound gateway router until a Ctrl-C shutdown signal is received.
+pub async fn serve_until_shutdown(listener: tokio::net::TcpListener, app: Router) -> Result<()> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .context("Canban WebUI gateway terminated with error")
+}
+
+#[derive(Deserialize)]
+struct PairRequest {
+    code: String,
+    #[serde(default)]
+    device_label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    method: String,
+    #[serde(default)]
+    params: Option<Value>,
+}
+
+struct VerifiedSession {
+    session_id: String,
+    token: String,
+    device_label: String,
+    host_name: String,
+}
+
+fn normalize_authority(scheme: &str, authority: &str) -> String {
+    let lower = authority.trim().to_ascii_lowercase();
+    if scheme == "https" {
+        lower.strip_suffix(":443").unwrap_or(&lower).to_owned()
+    } else if scheme == "http" {
+        lower.strip_suffix(":80").unwrap_or(&lower).to_owned()
+    } else {
+        lower
+    }
+}
+
+fn is_https_request(headers: &HeaderMap, peer_is_loopback: bool) -> bool {
+    if !peer_is_loopback {
+        return false;
+    }
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        && proto.trim().eq_ignore_ascii_case("https")
+    {
+        return true;
+    }
+    if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok())
+        && forwarded.to_ascii_lowercase().contains("proto=https")
+    {
+        return true;
+    }
+    false
+}
+
+/// Strictly validates the `Origin` header on state-changing HTTP endpoints and WebSocket upgrades:
+/// - `Origin` MUST be present and must not be `"null"`.
+/// - `Origin` scheme must match the effective request scheme (`is_https_request`).
+/// - `X-Forwarded-Host` / `X-Forwarded-Proto` are ONLY trusted when the TCP peer is loopback.
+/// - `Origin` authority must match the expected host authority.
+pub fn validate_origin(
+    headers: &HeaderMap,
+    peer_is_loopback: bool,
+) -> std::result::Result<(), StatusCode> {
+    let origin_val = headers.get(header::ORIGIN).ok_or(StatusCode::FORBIDDEN)?;
+    let origin_str = origin_val
+        .to_str()
+        .map_err(|_| StatusCode::FORBIDDEN)?
+        .trim();
+    if origin_str.is_empty() || origin_str.eq_ignore_ascii_case("null") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let (scheme, rest) = if let Some(rest) = origin_str.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = origin_str.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let expected_https = is_https_request(headers, peer_is_loopback);
+    if (scheme == "https") != expected_https {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let origin_auth = rest.split('/').next().unwrap_or_default();
+    if origin_auth.is_empty() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let forwarded_host = if peer_is_loopback {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let expected_host = forwarded_host
+        .or_else(|| {
+            headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or(StatusCode::FORBIDDEN)?;
+
+    let norm_origin = normalize_authority(scheme, origin_auth);
+    let norm_expected = normalize_authority(scheme, expected_host);
+    if norm_origin != norm_expected {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+                let token = val.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_session_cookie(token: &str, secure: bool) -> String {
+    if secure {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}; Secure"
+        )
+    } else {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}"
+        )
+    }
+}
+
+fn build_clear_cookie(secure: bool) -> String {
+    if secure {
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0; Secure")
+    } else {
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0")
+    }
+}
+
+async fn verify_session(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> std::result::Result<Option<VerifiedSession>, (StatusCode, Json<Value>)> {
+    let Some(token) = extract_session_cookie(headers) else {
+        return Ok(None);
+    };
+    let resp = state
+        .backend
+        .call(
+            "web.session.verify".to_owned(),
+            json!({ "token": token, "touch": true }),
+        )
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": { "message": err.to_string() } })),
+            )
+        })?;
+    if resp["authenticated"].as_bool() == Some(true) {
+        let session = &resp["session"];
+        Ok(Some(VerifiedSession {
+            session_id: session["id"].as_str().unwrap_or_default().to_owned(),
+            token,
+            device_label: session["device_label"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            host_name: resp["host_name"].as_str().unwrap_or_default().to_owned(),
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn auth_pair(
+    State(state): State<Arc<GatewayState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<PairRequest>,
+) -> Response {
+    let peer_is_loopback = peer.ip().is_loopback();
+    if let Err(code) = validate_origin(&headers, peer_is_loopback) {
+        return (
+            code,
+            Json(json!({ "error": { "message": "Forbidden origin" } })),
+        )
+            .into_response();
+    }
+    let result = state
+        .backend
+        .call(
+            "web.pair.exchange".to_owned(),
+            json!({
+                "code": req.code,
+                "device_label": req.device_label.unwrap_or_else(|| "Mobile Web".to_owned()),
+            }),
+        )
+        .await;
+    match result {
+        Ok(val) => {
+            let token = val["token"].as_str().unwrap_or_default();
+            let session = &val["session"];
+            let cookie = build_session_cookie(token, is_https_request(&headers, peer_is_loopback));
+            let body = json!({
+                "authenticated": true,
+                "session_id": session["id"],
+                "device_label": session["device_label"],
+                "host_name": val["host_name"],
+            });
+            let mut resp = (StatusCode::OK, Json(body)).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, hv);
+            }
+            resp
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("Too many failed pairing attempts") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            (
+                status,
+                Json(json!({
+                    "authenticated": false,
+                    "error": { "message": msg },
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn auth_session(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+    let token = extract_session_cookie(&headers).unwrap_or_default();
+    let result = state
+        .backend
+        .call(
+            "web.session.verify".to_owned(),
+            json!({ "token": token, "touch": true }),
+        )
+        .await;
+    match result {
+        Ok(resp) => {
+            if resp["authenticated"].as_bool() == Some(true) {
+                let session = &resp["session"];
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "authenticated": true,
+                        "session_id": session["id"],
+                        "device_label": session["device_label"],
+                        "host_name": resp["host_name"],
+                    })),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "authenticated": false,
+                        "host_name": resp["host_name"],
+                    })),
+                )
+                    .into_response()
+            }
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "authenticated": false,
+                "error": { "message": err.to_string() },
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn auth_logout(
+    State(state): State<Arc<GatewayState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let peer_is_loopback = peer.ip().is_loopback();
+    if let Err(code) = validate_origin(&headers, peer_is_loopback) {
+        return (
+            code,
+            Json(json!({ "error": { "message": "Forbidden origin" } })),
+        )
+            .into_response();
+    }
+    if let Some(token) = extract_session_cookie(&headers) {
+        let _ = state
+            .backend
+            .call("web.session.revoke".to_owned(), json!({ "token": token }))
+            .await;
+    }
+    let clear = build_clear_cookie(is_https_request(&headers, peer_is_loopback));
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&clear) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn rpc_handler(
+    State(state): State<Arc<GatewayState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<RpcRequest>,
+) -> Response {
+    if let Err(code) = validate_origin(&headers, peer.ip().is_loopback()) {
+        return (
+            code,
+            Json(json!({ "error": { "message": "Forbidden origin" } })),
+        )
+            .into_response();
+    }
+    match verify_session(&state, &headers).await {
+        Ok(Some(_session)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": { "message": "Authentication required" } })),
+            )
+                .into_response();
+        }
+        Err(err_resp) => return err_resp.into_response(),
+    }
+    if !is_rpc_allowed(&req.method) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": { "message": format!("RPC method not permitted over WebUI: {}", req.method) }
+            })),
+        )
+            .into_response();
+    }
+
+    let params = req.params.unwrap_or_else(|| json!({}));
+    match state.backend.call(req.method, params).await {
+        Ok(result) => (StatusCode::OK, Json(json!({ "result": result }))).into_response(),
+        Err(err) => (
+            StatusCode::OK,
+            Json(json!({ "error": { "message": err.to_string() } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn events_ws_handler(
+    State(state): State<Arc<GatewayState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(code) = validate_origin(&headers, peer.ip().is_loopback()) {
+        return (
+            code,
+            Json(json!({ "error": { "message": "Forbidden origin" } })),
+        )
+            .into_response();
+    }
+    let session = match verify_session(&state, &headers).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": { "message": "Authentication required" } })),
+            )
+                .into_response();
+        }
+        Err(err_resp) => return err_resp.into_response(),
+    };
+    let backend = state.backend.clone();
+    let _ = (&session.device_label, &session.host_name);
+    let session_id = session.session_id;
+    let session_token = session.token;
+    ws.on_upgrade(move |socket| handle_events_socket(socket, backend, session_id, session_token))
+}
+
+async fn handle_events_socket(
+    socket: WebSocket,
+    backend: GatewayBackend,
+    session_id: String,
+    session_token: String,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut events_rx = backend.subscribe_stream();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                // Re-verify session on every keepalive tick so revoked sessions cannot linger.
+                let still_valid = backend
+                    .call(
+                        "web.session.verify".to_owned(),
+                        json!({ "token": session_token, "touch": false }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v["authenticated"].as_bool())
+                    .unwrap_or(false);
+                if !still_valid {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
+                if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            maybe_item = events_rx.recv() => {
+                let Some(item) = maybe_item else {
+                    break;
+                };
+                match item {
+                    GatewayStreamItem::SessionRevoked(revoked_id) => {
+                        if revoked_id == session_id {
+                            let _ = ws_tx.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                    GatewayStreamItem::Frame(frame) => {
+                        if let Ok(text) = serde_json::to_string(&frame)
+                            && ws_tx.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            maybe_msg = ws_rx.next() => {
+                match maybe_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(text.as_str())
+                            && v["type"].as_str() == Some("presence")
+                            && let Some(foreground) = v["foreground"].as_bool()
+                        {
+                            let _ = backend
+                                .call(
+                                    "web.presence.set".to_owned(),
+                                    json!({
+                                        "session_id": session_id,
+                                        "foreground": foreground,
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                }
+            }
+        }
+    }
+
+    let _ = backend
+        .call(
+            "web.presence.set".to_owned(),
+            json!({
+                "session_id": session_id,
+                "foreground": false,
+            }),
+        )
+        .await;
+}
+
+fn load_asset(
+    assets_dir: Option<&PathBuf>,
+    filename: &str,
+    embedded: &'static [u8],
+    content_type: &'static str,
+) -> Response {
+    let bytes = assets_dir
+        .and_then(|dir| std::fs::read(dir.join(filename)).ok())
+        .unwrap_or_else(|| embedded.to_vec());
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+fn find_wasm_bytes(assets_dir: Option<&PathBuf>) -> Option<Vec<u8>> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = assets_dir {
+        candidates.push(dir.join("canban_web.wasm"));
+    }
+    candidates.push(PathBuf::from("crates/web/assets/canban_web.wasm"));
+    candidates.push(PathBuf::from(
+        "target/wasm32-unknown-unknown/release/canban_web.wasm",
+    ));
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("canban_web.wasm"));
+    }
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+async fn serve_index(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "index.html",
+        EMBEDDED_INDEX_HTML,
+        "text/html; charset=utf-8",
+    )
+}
+
+async fn serve_nsh_js(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "nsh.js",
+        EMBEDDED_NSH_JS,
+        "application/javascript; charset=utf-8",
+    )
+}
+
+async fn serve_wasm(State(state): State<Arc<GatewayState>>) -> Response {
+    match find_wasm_bytes(state.assets_dir.as_ref()) {
+        Some(bytes) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/wasm"),
+            );
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            resp
+        }
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "canban_web.wasm is not available; build canban-web-app for wasm32-unknown-unknown or pass --assets-dir",
+        )
+            .into_response(),
+    }
+}
+
+async fn serve_manifest(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "manifest.webmanifest",
+        EMBEDDED_MANIFEST,
+        "application/manifest+json; charset=utf-8",
+    )
+}
+
+async fn serve_sw_js(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "sw.js",
+        EMBEDDED_SW_JS,
+        "application/javascript; charset=utf-8",
+    )
+}

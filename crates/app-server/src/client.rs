@@ -63,6 +63,15 @@ pub enum ClientPushEvent {
     UtilitiesChanged(Value),
     UsageChanged(Value),
     HerdrInstall(Value),
+    ChatDelta {
+        seq: u64,
+        thread_id: String,
+        message: Value,
+    },
+    WebSessionRevoked {
+        seq: u64,
+        session_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +695,21 @@ fn subscribe_session(
             }
             Some("usage.changed") => ClientPushEvent::UsageChanged(msg["params"]["state"].take()),
             Some("herdr.install") => ClientPushEvent::HerdrInstall(msg["params"]["state"].take()),
+            Some("chat.delta") => ClientPushEvent::ChatDelta {
+                seq: msg["params"]["seq"].as_u64().unwrap_or(0),
+                thread_id: msg["params"]["thread_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                message: msg["params"]["message"].take(),
+            },
+            Some("web.session.revoked") => ClientPushEvent::WebSessionRevoked {
+                seq: msg["params"]["seq"].as_u64().unwrap_or(0),
+                session_id: msg["params"]["session_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
             _ => continue,
         };
         if !emit(push_ev) {

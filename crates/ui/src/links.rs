@@ -303,7 +303,14 @@ fn load(ui: Ui, url: String, title: String, value: Signal<Preview>, loading: Sig
     let source_generation = source.generation.clone();
     let project_id = project.clone();
     ui.spawn(async move {
-        let result = blocking(move ||crate::routed_call("github.reference.search",json!({"project_id":project,"source_generation":source.generation,"query":number.to_string()}),None)).await;
+        let result: Result<anyhow::Result<serde_json::Value>, &'static str> = Ok(
+            crate::backend::call_routed_async(
+                "github.reference.search",
+                json!({"project_id":project,"source_generation":source.generation,"query":number.to_string()}),
+                None,
+            )
+            .await,
+        );
         loading.try_set(false);
         if value.try_get().is_none()
             || crate::github::active_login_untracked(ui).as_deref() != Some(login.as_str())

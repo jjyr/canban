@@ -1197,13 +1197,26 @@ pub(crate) async fn cached_read(
             })
             .await;
     }
-    blocking(move || {
-        cache.load(key, || {
-            crate::routed_call(method, params, Some(&project)).map_err(|e| format!("{e:#}"))
+    #[cfg(target_arch = "wasm32")]
+    {
+        cache
+            .load_async(key, async move || {
+                crate::backend::call_routed_async(method, params, Some(&project))
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        blocking(move || {
+            cache.load(key, || {
+                crate::routed_call(method, params, Some(&project)).map_err(|e| format!("{e:#}"))
+            })
         })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        .await
+        .map_err(|e| e.to_string())?
+    }
 }
 
 pub fn apply_compare(ui: Ui, value: &cache::ReadValue) {

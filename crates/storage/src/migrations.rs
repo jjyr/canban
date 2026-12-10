@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 27;
+pub const CURRENT: u32 = 28;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -108,6 +108,11 @@ const STEPS: &[Migration] = &[
         version: 27,
         up: bot_redesign_up,
         down: bot_redesign_down,
+    },
+    Migration {
+        version: 28,
+        up: web_sessions_up,
+        down: web_sessions_down,
     },
 ];
 
@@ -1040,6 +1045,26 @@ fn bot_redesign_down(tx: &Transaction<'_>) -> Result<()> {
     if has_column(tx, "bots", "acp_agent")? {
         tx.execute("ALTER TABLE bots DROP COLUMN acp_agent", [])?;
     }
+    Ok(())
+}
+
+fn web_sessions_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS web_sessions(\
+            id TEXT PRIMARY KEY,\
+            token_hash TEXT NOT NULL UNIQUE,\
+            device_label TEXT NOT NULL DEFAULT '',\
+            created_at INTEGER NOT NULL,\
+            last_seen_at INTEGER NOT NULL,\
+            revoked_at INTEGER\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_web_sessions_token_hash ON web_sessions(token_hash);",
+    )?;
+    Ok(())
+}
+
+fn web_sessions_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("DROP TABLE IF EXISTS web_sessions;")?;
     Ok(())
 }
 

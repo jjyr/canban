@@ -2090,6 +2090,12 @@ impl AppServer {
             "chief.export" => self.chief_export_rpc(p),
             "chief.import" => self.chief_import_rpc(p),
             "host.set_primary" => self.host_set_primary_rpc(p),
+            "web.pair.create" => self.web_pair_create_rpc(p),
+            "web.pair.exchange" => self.web_pair_exchange_rpc(p),
+            "web.session.list" => self.web_session_list_rpc(p),
+            "web.session.revoke" => self.web_session_revoke_rpc(p),
+            "web.session.verify" => self.web_session_verify_rpc(p),
+            "web.presence.set" => self.web_presence_set_rpc(p),
             "mcp.call" => bail!("mcp.call is only accepted on dedicated mcp.sock"),
             _ => bail!("Unknown operation: {method}"),
         }

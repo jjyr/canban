@@ -724,6 +724,16 @@ where
                             }
                         }))
                     }
+                    Ok(state::PushEvent::WebSessionRevoked { seq, session_id }) => {
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "method": "web.session.revoked",
+                            "params": {
+                                "seq": seq,
+                                "session_id": session_id,
+                            }
+                        }))
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         let seq = server.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
                         Some(json!({

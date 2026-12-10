@@ -11,8 +11,13 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["local-host"]
+default = ["native-client", "local-host"]
+native-client = [
+    "dep:canban-client",
+    "dep:canban-terminal",
+]
 local-host = [
+    "native-client",
     "dep:canban-app-server",
     "dep:canban-exec",
     "dep:canban-updater",
@@ -20,10 +25,11 @@ local-host = [
     "dep:signal-hook",
     "canban-terminal/herdr-local",
 ]
+web-client = ["dep:nsh-platform-web"]
 
 [dependencies]
 canban-profiler.workspace = true
-canban-client.workspace = true
+canban-client = { workspace = true, optional = true }
 canban-github = { workspace = true, default-features = false }
 canban-workflow-engine = { workspace = true, default-features = false }
 canban-updater = { workspace = true, optional = true }
@@ -44,7 +50,7 @@ canban-profiles = { workspace = true, default-features = false }
 canban-context.workspace = true
 canban-scheduler = { workspace = true, optional = true }
 canban-notifications.workspace = true
-canban-terminal = { workspace = true, default-features = false }
+canban-terminal = { workspace = true, default-features = false, optional = true }
 canban-ui-kit.workspace = true
 canban-app-server = { workspace = true, optional = true }
 tokio = { version = "1", default-features = false, features = ["sync"] }
@@ -54,6 +60,10 @@ nsh-platform-macos.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+nsh-platform-web = { workspace = true, optional = true }
+uuid = { version = "1", features = ["rng-getrandom"] }
 
 [[bin]]
 name = "canban-ui"

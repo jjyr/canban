@@ -11,10 +11,9 @@ use canban_types::{
     AppEvent, Config, HostSummary, RuntimeState, SavedHost, Snapshot, SyncAction, SyncItemView,
 };
 use serde_json::{Value, json};
-use std::{
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-};
+#[cfg(feature = "native-client")]
+use std::sync::OnceLock;
+use std::{path::PathBuf, sync::Arc};
 
 /// Host-scoped event or side-channel push payload delivered by a [`UiBackend`] subscription.
 #[derive(Clone, Debug)]
@@ -27,6 +26,7 @@ pub enum BackendEvent {
 }
 
 impl BackendEvent {
+    #[cfg(feature = "native-client")]
     pub fn from_client_event(ev: canban_client::ClientEvent) -> Self {
         match ev {
             canban_client::ClientEvent::Host { host_id, event } => Self::Host { host_id, event },
@@ -113,6 +113,7 @@ pub trait UiBackend: Send + Sync + 'static {
     fn config_for_host(&self, host_id: &str) -> Config;
 
     /// Optional explicit PTY transport override for `host_id` (used by pure-remote clients).
+    #[cfg(feature = "native-client")]
     fn terminal_transport(
         &self,
         _host_id: &str,
@@ -222,16 +223,19 @@ pub trait UiBackend: Send + Sync + 'static {
     }
 
     /// Returns runtime capabilities supported by this backend (local daemon, SSH, local discovery, updater).
+    #[cfg(feature = "native-client")]
     fn capabilities(&self) -> canban_client::ClientCapabilities {
         canban_client::ClientCapabilities::mobile()
     }
 
     /// Optional local discovery provider (`tailscale status` + `~/.ssh/config`) when supported.
+    #[cfg(feature = "native-client")]
     fn discovery_provider(&self) -> Option<Arc<dyn canban_client::LocalDiscoveryProvider>> {
         None
     }
 
     /// Optional SSH pairing/bootstrap capability provider when supported.
+    #[cfg(feature = "native-client")]
     fn ssh_provider(&self) -> Option<Arc<dyn canban_client::SshCapabilityProvider>> {
         None
     }
@@ -240,6 +244,7 @@ pub trait UiBackend: Send + Sync + 'static {
     fn on_foreground(&self) {}
 
     /// Returns the underlying [`canban_client::RemoteClient`] when running pure-remote.
+    #[cfg(feature = "native-client")]
     fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
         None
     }
@@ -250,6 +255,7 @@ pub trait UiBackend: Send + Sync + 'static {
     }
 
     /// Orchestrates live `* Chief` migration (`chief.export` -> `chief.import` -> `host.set_primary`).
+    #[cfg(feature = "native-client")]
     fn migrate_chief(
         &self,
         _from_host: &str,
@@ -260,78 +266,243 @@ pub trait UiBackend: Send + Sync + 'static {
     }
 }
 
+#[cfg(feature = "native-client")]
 static BACKEND: OnceLock<Arc<dyn UiBackend>> = OnceLock::new();
 
 /// Install the active [`UiBackend`] for this UI process.
+#[cfg(feature = "native-client")]
 pub fn set(backend: Arc<dyn UiBackend>) -> std::result::Result<(), Arc<dyn UiBackend>> {
     BACKEND.set(backend)
 }
 
 /// Return the currently registered [`UiBackend`], if any.
 pub fn get() -> Option<Arc<dyn UiBackend>> {
-    BACKEND.get().cloned()
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND.get().cloned()
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        None
+    }
 }
 
-/// Returns `true` when a live [`UiBackend`] is connected (as opposed to Gallery preview).
+/// Returns `true` when a live backend is connected (as opposed to Gallery preview).
 pub fn is_connected() -> bool {
-    BACKEND.get().is_some()
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND.get().is_some()
+    }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::is_connected()
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
+    {
+        false
+    }
+}
+
+pub async fn call_routed_async(
+    method: &str,
+    params: Value,
+    active_project_id: Option<&str>,
+) -> Result<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::call_routed(method, params, active_project_id).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let method = method.to_owned();
+        let project = active_project_id.map(str::to_owned);
+        nsh_core::prelude::blocking(move || call_routed(&method, params, project.as_deref()))
+            .await
+            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?
+    }
+}
+
+pub async fn call_local_async(method: &str, params: Value) -> Result<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::call_local(method, params).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let method = method.to_owned();
+        nsh_core::prelude::blocking(move || call_local(&method, params))
+            .await
+            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?
+    }
+}
+
+pub async fn call_all_hosts_async(method: &str, params: Value) -> Vec<(String, Result<Value>)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::call_all_hosts(method, params).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let method = method.to_owned();
+        nsh_core::prelude::blocking(move || call_all_hosts(&method, params))
+            .await
+            .unwrap_or_else(|err| {
+                vec![(
+                    "local".to_owned(),
+                    Err(anyhow::anyhow!("Background task cancelled: {err}")),
+                )]
+            })
+    }
+}
+
+pub async fn merged_snapshot_async() -> Result<Snapshot> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::merged_snapshot().await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        nsh_core::prelude::blocking(merged_snapshot)
+            .await
+            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?
+    }
+}
+
+pub async fn merged_runtime_state_async() -> Result<Option<RuntimeState>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::merged_runtime_state().await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        nsh_core::prelude::blocking(merged_runtime_state)
+            .await
+            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?
+    }
 }
 
 pub fn call_routed(method: &str, params: Value, active_project_id: Option<&str>) -> Result<Value> {
-    let params = crate::with_ui_projection(method, params);
-    let backend = BACKEND
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
-    backend.call_routed(method, params, active_project_id)
+    #[cfg(feature = "native-client")]
+    {
+        let params = crate::with_ui_projection(method, params);
+        let backend = BACKEND
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
+        backend.call_routed(method, params, active_project_id)
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        let _ = (method, params, active_project_id);
+        anyhow::bail!("Synchronous RPC is not supported on this target")
+    }
 }
 
 pub fn call_local(method: &str, params: Value) -> Result<Value> {
-    let params = crate::with_ui_projection(method, params);
-    let backend = BACKEND
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
-    backend.call_local(method, params)
+    #[cfg(feature = "native-client")]
+    {
+        let params = crate::with_ui_projection(method, params);
+        let backend = BACKEND
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
+        backend.call_local(method, params)
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        let _ = (method, params);
+        anyhow::bail!("Synchronous RPC is not supported on this target")
+    }
 }
 
 pub fn call_all_hosts(method: &str, params: Value) -> Vec<(String, Result<Value>)> {
-    let params = crate::with_ui_projection(method, params);
-    if let Some(backend) = BACKEND.get() {
-        return backend.call_all_hosts(method, params);
+    #[cfg(feature = "native-client")]
+    {
+        let params = crate::with_ui_projection(method, params);
+        if let Some(backend) = BACKEND.get() {
+            return backend.call_all_hosts(method, params);
+        }
+        vec![(
+            "local".to_string(),
+            Err(anyhow::anyhow!("Gallery preview: no AppServer connected")),
+        )]
     }
-    vec![(
-        "local".to_string(),
-        Err(anyhow::anyhow!("Gallery preview: no AppServer connected")),
-    )]
+    #[cfg(not(feature = "native-client"))]
+    {
+        let _ = (method, params);
+        vec![(
+            "local".to_string(),
+            Err(anyhow::anyhow!(
+                "Synchronous RPC is not supported on this target"
+            )),
+        )]
+    }
 }
 
 pub fn merged_snapshot() -> Result<Snapshot> {
-    let backend = BACKEND
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
-    backend.merged_snapshot()
+    #[cfg(feature = "native-client")]
+    {
+        let backend = BACKEND
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
+        backend.merged_snapshot()
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        anyhow::bail!("Synchronous snapshot is not supported on this target")
+    }
 }
 
 pub fn merged_runtime_state() -> Result<Option<RuntimeState>> {
-    let backend = BACKEND
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
-    backend.merged_runtime_state()
+    #[cfg(feature = "native-client")]
+    {
+        let backend = BACKEND
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
+        backend.merged_runtime_state()
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        Ok(None)
+    }
 }
 
 pub fn host_summaries() -> Vec<HostSummary> {
-    BACKEND
-        .get()
-        .map(|b| b.host_summaries())
-        .unwrap_or_default()
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND
+            .get()
+            .map(|b| b.host_summaries())
+            .unwrap_or_default()
+    }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::host_summaries()
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
+    {
+        Vec::new()
+    }
 }
 
 pub fn config_for_host(host_id: &str) -> Config {
-    BACKEND
-        .get()
-        .map(|b| b.config_for_host(host_id))
-        .unwrap_or_default()
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND
+            .get()
+            .map(|b| b.config_for_host(host_id))
+            .unwrap_or_default()
+    }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::config_for_host(host_id)
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
+    {
+        let _ = host_id;
+        Config::default()
+    }
 }
 
+#[cfg(feature = "native-client")]
 pub fn terminal_transport(
     host_id: &str,
 ) -> Option<std::sync::Arc<dyn canban_terminal::session::PtyTransport>> {
@@ -343,24 +514,64 @@ pub fn resolve_target_host(
     params: &Value,
     active_project_id: Option<&str>,
 ) -> String {
-    BACKEND
-        .get()
-        .map(|b| b.resolve_target_host(method, params, active_project_id))
-        .unwrap_or_else(|| "local".into())
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND
+            .get()
+            .map(|b| b.resolve_target_host(method, params, active_project_id))
+            .unwrap_or_else(|| "local".into())
+    }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::resolve_target_host(method, params, active_project_id)
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
+    {
+        let _ = (method, params, active_project_id);
+        "local".into()
+    }
 }
 
 pub fn server_notice() -> Option<String> {
-    BACKEND.get().and_then(|b| b.server_notice())
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND.get().and_then(|b| b.server_notice())
+    }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::server_notice()
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
+    {
+        None
+    }
 }
 
 pub fn subscribe() -> Option<tokio::sync::mpsc::UnboundedReceiver<BackendEvent>> {
-    BACKEND.get().map(|b| b.subscribe())
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND.get().map(|b| b.subscribe())
+    }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::subscribe()
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
+    {
+        None
+    }
 }
 
 pub fn home_for(host_id: &str) -> String {
+    #[cfg(feature = "native-client")]
     if let Some(backend) = BACKEND.get() {
         return backend.home_for(host_id);
     }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        return crate::backend_web::home_for(host_id);
+    }
+    #[allow(unreachable_code)]
     if host_id.is_empty() || host_id == "local" {
         "/preview/.canban".into()
     } else {
@@ -369,58 +580,115 @@ pub fn home_for(host_id: &str) -> String {
 }
 
 pub fn local_home() -> Option<PathBuf> {
-    BACKEND.get().and_then(|b| b.local_home())
-}
-
-pub fn sync_items() -> Vec<SyncItemView> {
-    BACKEND.get().map(|b| b.sync_items()).unwrap_or_default()
-}
-
-pub fn sync_action(host_id: &str, mutation_id: &str, action: SyncAction) -> Result<()> {
-    let backend = BACKEND
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
-    backend.sync_action(host_id, mutation_id, action)
-}
-
-pub fn global_env_sync_summary() -> canban_types::GlobalEnvSyncSummary {
-    BACKEND
-        .get()
-        .map(|b| b.global_env_sync_summary())
-        .unwrap_or_default()
-}
-
-pub fn global_env_sync_status() -> canban_types::GlobalEnvSyncStatus {
-    BACKEND
-        .get()
-        .map(|b| b.global_env_sync_status())
-        .unwrap_or_default()
-}
-
-pub fn trigger_global_env_sync() -> Result<()> {
-    let backend = BACKEND
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
-    backend.trigger_global_env_sync()
-}
-
-pub fn on_foreground() {
-    if let Some(backend) = BACKEND.get() {
-        backend.on_foreground();
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND.get().and_then(|b| b.local_home())
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        None
     }
 }
 
+pub fn sync_items() -> Vec<SyncItemView> {
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND.get().map(|b| b.sync_items()).unwrap_or_default()
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn sync_action(host_id: &str, mutation_id: &str, action: SyncAction) -> Result<()> {
+    #[cfg(feature = "native-client")]
+    {
+        let backend = BACKEND
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
+        backend.sync_action(host_id, mutation_id, action)
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        let _ = (host_id, mutation_id, action);
+        anyhow::bail!("Offline sync is not supported on this target")
+    }
+}
+
+pub fn global_env_sync_summary() -> canban_types::GlobalEnvSyncSummary {
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND
+            .get()
+            .map(|b| b.global_env_sync_summary())
+            .unwrap_or_default()
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        Default::default()
+    }
+}
+
+pub fn global_env_sync_status() -> canban_types::GlobalEnvSyncStatus {
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND
+            .get()
+            .map(|b| b.global_env_sync_status())
+            .unwrap_or_default()
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        Default::default()
+    }
+}
+
+pub fn trigger_global_env_sync() -> Result<()> {
+    #[cfg(feature = "native-client")]
+    {
+        let backend = BACKEND
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
+        backend.trigger_global_env_sync()
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        anyhow::bail!("Global environment sync is not supported on this target")
+    }
+}
+
+pub fn on_foreground() {
+    #[cfg(feature = "native-client")]
+    if let Some(backend) = BACKEND.get() {
+        backend.on_foreground();
+    }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::on_foreground();
+    }
+}
+
+#[cfg(feature = "native-client")]
 pub fn remote_client() -> Option<Arc<canban_client::RemoteClient>> {
     BACKEND.get().and_then(|b| b.remote_client())
 }
 
 pub fn active_chief_hosts() -> Vec<String> {
-    BACKEND
-        .get()
-        .map(|b| b.active_chief_hosts())
-        .unwrap_or_default()
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND
+            .get()
+            .map(|b| b.active_chief_hosts())
+            .unwrap_or_default()
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        Vec::new()
+    }
 }
 
+#[cfg(feature = "native-client")]
 pub fn migrate_chief(
     from_host: &str,
     to_host: &str,
@@ -433,6 +701,7 @@ pub fn migrate_chief(
 }
 
 /// Runtime capabilities of the active [`UiBackend`] (falls back to compile-time defaults in Gallery preview).
+#[cfg(feature = "native-client")]
 pub fn capabilities() -> canban_client::ClientCapabilities {
     if let Some(backend) = BACKEND.get() {
         return backend.capabilities();
@@ -448,11 +717,13 @@ pub fn capabilities() -> canban_client::ClientCapabilities {
 }
 
 /// Optional local host discovery provider (`tailscale status` + `~/.ssh/config`) from the active backend.
+#[cfg(feature = "native-client")]
 pub fn discovery_provider() -> Option<Arc<dyn canban_client::LocalDiscoveryProvider>> {
     BACKEND.get().and_then(|b| b.discovery_provider())
 }
 
 /// Optional SSH pairing & bootstrap provider from the active backend.
+#[cfg(feature = "native-client")]
 pub fn ssh_provider() -> Option<Arc<dyn canban_client::SshCapabilityProvider>> {
     BACKEND.get().and_then(|b| b.ssh_provider())
 }
@@ -575,6 +846,7 @@ pub(crate) fn active_agent_count(snapshot: &Snapshot) -> usize {
 /// Unified [`UiBackend`] backed by [`canban_client::MultiHostClient`] for both Desktop
 /// (with a built-in `"local"` host driver and optional SSH/discovery capability providers)
 /// and Mobile (pure-remote TCP + Tailscale `ts_auto`, zero local server/SQLite/subprocess deps).
+#[cfg(feature = "native-client")]
 pub struct ClientBackend {
     client: Arc<canban_client::MultiHostClient>,
     discovery_provider: Option<Arc<dyn canban_client::LocalDiscoveryProvider>>,
@@ -582,8 +854,10 @@ pub struct ClientBackend {
 }
 
 /// Backward-compatible alias for mobile callers (`canban-ios`, `canban-android`).
+#[cfg(feature = "native-client")]
 pub type RemoteBackend = ClientBackend;
 
+#[cfg(feature = "native-client")]
 impl ClientBackend {
     /// Constructs a pure-remote [`ClientBackend`] without desktop local-discovery or SSH providers.
     pub fn new(client: Arc<canban_client::MultiHostClient>) -> Self {
@@ -612,6 +886,7 @@ impl ClientBackend {
     }
 }
 
+#[cfg(feature = "native-client")]
 impl UiBackend for ClientBackend {
     fn call_routed(
         &self,

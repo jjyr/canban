@@ -28,6 +28,7 @@ fn sanitize_host_id(raw: &str) -> String {
 
 /// Parses either a `canban://<addr>?pk=<key>#pair_...` pairing URI or a bare Tailscale endpoint
 /// (`host.ts.net`, `100.x.y.z`, `fd7a:115c:a1e0::1`) for automatic Tailscale WhoIs sign-in.
+#[cfg(feature = "native-client")]
 fn parse_desktop_connect_input(raw: &str) -> Option<canban_client::PairingInvite> {
     canban_client::parse_pairing_invite(raw)
         .or_else(|| canban_client::parse_tailscale_host_input(raw))
@@ -134,20 +135,25 @@ pub fn close_overlays(ui: Ui) {
 }
 
 pub fn refresh_discovery(ui: Ui) {
-    if ui.discovery_loading.get_untracked() || !crate::backend::is_connected() {
-        return;
-    }
-    let Some(provider) = crate::backend::discovery_provider() else {
-        return;
-    };
-    ui.discovery_loading.set(true);
-    ui.spawn(async move {
-        let res = blocking(move || provider.discover_local()).await;
-        let _ = ui.discovery_loading.try_set(false);
-        if let Ok(cat) = res {
-            let _ = ui.discovery.try_set(cat);
+    #[cfg(feature = "native-client")]
+    {
+        if ui.discovery_loading.get_untracked() || !crate::backend::is_connected() {
+            return;
         }
-    });
+        let Some(provider) = crate::backend::discovery_provider() else {
+            return;
+        };
+        ui.discovery_loading.set(true);
+        ui.spawn(async move {
+            let res = blocking(move || provider.discover_local()).await;
+            let _ = ui.discovery_loading.try_set(false);
+            if let Ok(cat) = res {
+                let _ = ui.discovery.try_set(cat);
+            }
+        });
+    }
+    #[cfg(not(feature = "native-client"))]
+    let _ = ui;
 }
 
 pub fn reconnect_host(ui: Ui, host_id: Option<String>) {
@@ -274,6 +280,7 @@ pub fn update_host_daemon(ui: Ui, summary: HostSummary) {
                         ui.accept_snapshot(snap);
                     }
                     let msg = format!("{err:#}");
+                    #[cfg(feature = "native-client")]
                     if msg.contains("Unknown update operation: update.daemon")
                         && let Some(ssh_target) = ssh_fallback
                     {
@@ -284,6 +291,12 @@ pub fn update_host_daemon(ui: Ui, summary: HostSummary) {
                             DEFAULT_DAEMON_PORT,
                         );
                     } else {
+                        ui.operation_error
+                            .set(format!("Could not update daemon on {host_name}: {msg}"));
+                    }
+                    #[cfg(not(feature = "native-client"))]
+                    {
+                        let _ = (ssh_fallback, prefer_tailscale);
                         ui.operation_error
                             .set(format!("Could not update daemon on {host_name}: {msg}"));
                     }
@@ -342,6 +355,7 @@ pub fn open_host_settings(ui: Ui, host_id: String, section: &'static str) {
     ui.navigate("settings");
 }
 
+#[cfg(feature = "native-client")]
 fn spawn_ssh_bootstrap_terminal(ui: Ui, ssh_target: &str, prefer_tailscale: bool, port: u16) {
     let Some(ssh_provider) = crate::backend::ssh_provider() else {
         ui.operation_error
@@ -1347,6 +1361,13 @@ fn finish_host_registration(
 }
 
 /// Modal wizard for discovering, bootstrapping, and pairing a remote `canband` (`popup == "connect-host"`).
+#[cfg(not(feature = "native-client"))]
+pub fn connect_modal(_ui: Ui) -> impl IntoElement {
+    view()
+}
+
+/// Modal wizard for discovering, bootstrapping, and pairing a remote `canband` (`popup == "connect-host"`).
+#[cfg(feature = "native-client")]
 pub fn connect_modal(ui: Ui) -> impl IntoElement {
     let caps = crate::backend::capabilities();
     let initial_tab = if caps.local_tailscale_discovery {
@@ -1552,6 +1573,7 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "native-client")]
 fn connect_tailscale_tab(
     ui: Ui,
     busy: Signal<bool>,
@@ -1897,6 +1919,7 @@ fn connect_tailscale_tab(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "native-client")]
 fn connect_ssh_tab(
     ui: Ui,
     busy: Signal<bool>,
@@ -2109,6 +2132,7 @@ fn connect_ssh_tab(
     )
 }
 
+#[cfg(feature = "native-client")]
 fn connect_uri_tab(
     ui: Ui,
     busy: Signal<bool>,

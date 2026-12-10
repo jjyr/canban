@@ -21,6 +21,9 @@ canban-storage.workspace = true
 canban-client.workspace = true
 canban-transport.workspace = true
 canban-app-server.workspace = true
+canban-exec.workspace = true
+canban-web.workspace = true
+tokio.workspace = true
 
 [[bin]]
 name = "canban"

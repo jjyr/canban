@@ -1,5 +1,7 @@
 //! Content-derived Card tags for indexing, Search modal queries, and Board filtering.
 use crate::presenter::Ui;
+#[cfg(target_arch = "wasm32")]
+use crate::presenter::blocking;
 use canban_types::{Card, Snapshot, normalize_tag};
 use nsh_base::text_view::{Block, Inline, Parser};
 use nsh_core::prelude::*;

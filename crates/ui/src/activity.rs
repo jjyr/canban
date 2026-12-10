@@ -1,5 +1,7 @@
 //! Event-driven UI dwell tracking for Insights ("My time").
 use crate::presenter::Ui;
+#[cfg(target_arch = "wasm32")]
+use crate::presenter::blocking;
 use canban_types::{DwellLane, Snapshot};
 use nsh_core::{platform::Lifecycle, prelude::*};
 use std::sync::{Mutex, OnceLock};

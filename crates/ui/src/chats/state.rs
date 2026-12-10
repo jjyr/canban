@@ -2325,6 +2325,7 @@ pub fn resolve_chief_conflict(ui: Ui, keep_host_id: String) {
     }
     ui.chats.conflict_busy.set(true);
     let active_hosts = crate::backend::active_chief_hosts();
+    #[cfg(feature = "native-client")]
     ui.spawn(async move {
         let keep = keep_host_id.clone();
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -2351,6 +2352,11 @@ pub fn resolve_chief_conflict(ui: Ui, keep_host_id: String) {
             }
         }
     });
+    #[cfg(not(feature = "native-client"))]
+    {
+        let _ = (active_hosts, keep_host_id);
+        ui.chats.conflict_busy.set(false);
+    }
 }
 
 pub fn thread_is_briefing_message(msg: &ChatMessage) -> bool {

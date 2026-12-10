@@ -2,6 +2,8 @@
 //! Protects viewed Cards and managed Terminals from auto-reclaim without SQLite writes.
 
 use crate::presenter::Ui;
+#[cfg(target_arch = "wasm32")]
+use crate::presenter::blocking;
 use canban_types::Snapshot;
 use nsh_core::{platform::Lifecycle, prelude::*};
 use serde_json::json;
@@ -100,13 +102,17 @@ fn send_presence(pane: usize, host_id: &str, card_id: Option<&str>, terminal_id:
         "card_id": card_id,
         "terminal_id": terminal_id,
     });
-    if (card_id.is_some() || terminal_id.is_some())
-        && let Some((cols, rows)) = preferred_terminal_size_slot()
+    if card_id.is_some() || terminal_id.is_some() {
+        let size = preferred_terminal_size_slot()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .or_else(canban_terminal::last_viewport_size)
-    {
-        payload["terminal_size"] = json!({ "cols": cols, "rows": rows });
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "native-client")]
+        let size = size.or_else(canban_terminal::last_viewport_size);
+        #[cfg(not(feature = "native-client"))]
+        let size = *size;
+        if let Some((cols, rows)) = size {
+            payload["terminal_size"] = json!({ "cols": cols, "rows": rows });
+        }
     }
     let _ = crate::routed_call("viewer.presence", payload, None);
 }

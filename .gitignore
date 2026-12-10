@@ -7,3 +7,6 @@
 **/credentials/
 
 /dist/
+
+# Compiled WebUI WASM bundle (large build artifact; served via --assets-dir or target/).
+crates/web/assets/canban_web.wasm

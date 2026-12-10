@@ -135,9 +135,17 @@ pub fn add(
     }
 }
 pub fn paths(uris: &[String]) -> Vec<PathBuf> {
-    uris.iter()
-        .filter_map(|uri| url::Url::parse(uri).ok()?.to_file_path().ok())
-        .collect()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        uris.iter()
+            .filter_map(|uri| url::Url::parse(uri).ok()?.to_file_path().ok())
+            .collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = uris;
+        Vec::new()
+    }
 }
 pub fn controls(
     ui: Ui,

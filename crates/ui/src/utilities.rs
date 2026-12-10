@@ -112,21 +112,21 @@ pub(crate) fn apply_usage_push(ui: Ui, host_id: &str, mut v: Value) {
     }
 }
 pub(crate) fn refresh(ui: Ui) {
-    let Some(backend) = crate::backend::get() else {
+    if !crate::backend::is_connected() {
         return;
-    };
+    }
     if ui.utility_loading.get_untracked() {
         return;
     }
     ui.utility_loading.set(true);
     let epoch = ui.utility_epoch.get_untracked();
     ui.spawn(async move {
-        let r = blocking(move || backend.call_local("utilities.state", json!({}))).await;
+        let r = crate::backend::call_local_async("utilities.state", json!({})).await;
         let _ = ui.utility_loading.try_set(false);
         if ui.utility_epoch.try_get() != Some(epoch) {
             return;
         }
-        if let Ok(Ok(v)) = r {
+        if let Ok(v) = r {
             apply_push(ui, v);
         }
     });
@@ -194,21 +194,24 @@ pub fn ensure_fonts_loaded(ui: Ui) {
     if ui.installed_fonts.with_untracked(Option::is_some) {
         return;
     }
-    if let Some(cached) = canban_terminal::try_installed_fonts() {
-        ui.installed_fonts.set(Some(cached));
-        return;
-    }
-    if ui.installed_fonts_loading.get_untracked() {
-        return;
-    }
-    ui.installed_fonts_loading.set(true);
-    ui.spawn(async move {
-        let res = blocking(canban_terminal::installed_fonts).await;
-        let _ = ui.installed_fonts_loading.try_set(false);
-        if let Ok(catalog) = res {
-            let _ = ui.installed_fonts.try_set(Some(catalog));
+    #[cfg(feature = "native-client")]
+    {
+        if let Some(cached) = canban_terminal::try_installed_fonts() {
+            ui.installed_fonts.set(Some(cached));
+            return;
         }
-    });
+        if ui.installed_fonts_loading.get_untracked() {
+            return;
+        }
+        ui.installed_fonts_loading.set(true);
+        ui.spawn(async move {
+            let res = blocking(canban_terminal::installed_fonts).await;
+            let _ = ui.installed_fonts_loading.try_set(false);
+            if let Ok(catalog) = res {
+                let _ = ui.installed_fonts.try_set(Some(catalog));
+            }
+        });
+    }
 }
 
 pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
@@ -470,18 +473,16 @@ pub fn usage(ui: Ui, host_id: String, force: bool) {
     let epoch = ui.usage_epoch.get_untracked();
     let req_host = host_id.clone();
     ui.spawn(async move {
-        let r = blocking(move || {
-            crate::routed_call(
-                if force {
-                    "usage.refresh"
-                } else {
-                    "usage.status"
-                },
-                json!({"host_id":req_host}),
-                None,
-            )
-        })
-        .await;
+        let r: Result<anyhow::Result<Value>, &'static str> = Ok(crate::backend::call_routed_async(
+            if force {
+                "usage.refresh"
+            } else {
+                "usage.status"
+            },
+            json!({"host_id":req_host}),
+            None,
+        )
+        .await);
         if ui.usage_epoch.get_untracked() != epoch {
             return;
         }

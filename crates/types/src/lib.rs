@@ -2824,3 +2824,14 @@ pub struct GitHubSyncStatus {
     pub prs_added: usize,
     pub error: Option<String>,
 }
+
+/// Persisted browser/PWA web session metadata (secret token hash never leaves storage).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebSessionInfo {
+    pub id: String,
+    pub device_label: String,
+    pub created_at: u64,
+    pub last_seen_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<u64>,
+}

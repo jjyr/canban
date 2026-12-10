@@ -195,7 +195,8 @@ pub(crate) fn start(ui: Ui, card: Card) {
     let expected_rev = card.revision;
     let params = json!({"card_id": card_id});
     ui.spawn(async move {
-        let result = blocking(move || crate::routed_call(PREVIEW, params, None)).await;
+        let result: Result<anyhow::Result<serde_json::Value>, &'static str> =
+            Ok(crate::backend::call_routed_async(PREVIEW, params, None).await);
         ui.pending_methods.update(|s| {
             s.remove(PREVIEW);
         });

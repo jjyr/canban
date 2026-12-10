@@ -38,6 +38,7 @@ fn dispatch_sync(ui: Ui, host_id: String, mutation_id: String, action: SyncActio
         ui.notify("Sync queue updated");
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     ui.spawn(async move {
         let res =
             blocking(move || crate::backend::sync_action(&host_id, &mutation_id, action)).await;
@@ -54,9 +55,12 @@ fn dispatch_sync(ui: Ui, host_id: String, mutation_id: String, action: SyncActio
             }
         }
     });
+    #[cfg(target_arch = "wasm32")]
+    let _ = (host_id, mutation_id, action);
 }
 
 fn toggle_host_enabled(ui: Ui, host_id: String, next_enabled: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
         ui.spawn(async move {
             let res = blocking(move || {
@@ -71,16 +75,18 @@ fn toggle_host_enabled(ui: Ui, host_id: String, next_enabled: bool) {
                 ui.accept_snapshot(snap);
             }
         });
-    } else {
-        ui.notify(if next_enabled {
-            "Host enabled"
-        } else {
-            "Host paused"
-        });
+        return;
     }
+    let _ = host_id;
+    ui.notify(if next_enabled {
+        "Host enabled"
+    } else {
+        "Host paused"
+    });
 }
 
 fn remove_host_action(ui: Ui, host_id: String) {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
         ui.spawn(async move {
             let res = blocking(move || {
@@ -96,10 +102,10 @@ fn remove_host_action(ui: Ui, host_id: String) {
                 ui.notify("Host removed");
             }
         });
-    } else {
-        ui.hosts.update(|hs| hs.retain(|h| h.id != host_id));
-        ui.notify("Host removed");
+        return;
     }
+    ui.hosts.update(|hs| hs.retain(|h| h.id != host_id));
+    ui.notify("Host removed");
 }
 
 fn host_error_detail(host: &HostSummary) -> Option<(String, bool)> {
@@ -346,8 +352,11 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             )
                             .on_press(move |_: &()| {
                                 trigger_haptic(Haptic::Selection);
-                                state.open_sheet(MobileSheet::DiscoverHosts);
-                                super::pairing::run_tailnet_discovery(ui, state, None, false);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    state.open_sheet(MobileSheet::DiscoverHosts);
+                                    super::pairing::run_tailnet_discovery(ui, state, None, false);
+                                }
                             })
                             .into_element(),
                     );
@@ -542,10 +551,38 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .child(hairline_list_inset(rt_rows, 44.0))
                 };
 
+                #[allow(unused_mut)]
+                let mut pref_rows: Vec<AnyElement> =
+                    vec![primary_host_row.into_element(), theme_row.into_element()];
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let sign_out_row = press_target()
+                        .w_full()
+                        .min_h(px(50.))
+                        .px_4()
+                        .py_2p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .active(|s| s.bg(CARD_HOVER))
+                        .child(
+                            text("Sign Out")
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(DANGER),
+                        )
+                        .on_press(move |_: &()| {
+                            ui.spawn(async move {
+                                let _ = crate::backend_web::auth_logout().await;
+                            });
+                        })
+                        .into_element();
+                    pref_rows.push(sign_out_row);
+                }
                 let prefs_section = view()
                     .w_full()
                     .child(view().px_4().child(section_header("PREFERENCES", None)))
-                    .child(hairline_list_inset(vec![primary_host_row, theme_row], 44.0));
+                    .child(hairline_list_inset(pref_rows, 44.0));
 
                 let sync_tone = if conflicts > 0 || failed > 0 {
                     Tone::Attention
@@ -795,6 +832,7 @@ pub(crate) fn primary_host_picker_sheet_body(ui: Ui, state: MobileState) -> impl
                         }
                         trigger_haptic(Haptic::Selection);
                         let force = force_failover.get_untracked();
+                        #[cfg(not(target_arch = "wasm32"))]
                         if let Some(backend) = crate::backend::get()
                             && let Some(remote) = backend.remote_client()
                             && let Some(ref old_host) = from_id
@@ -814,6 +852,19 @@ pub(crate) fn primary_host_picker_sheet_body(ui: Ui, state: MobileState) -> impl
                                 }
                             });
                         } else {
+                            dispatch(
+                                ui,
+                                "host.set_primary",
+                                json!({
+                                    "primary_host_id": target_id,
+                                    "force": force,
+                                }),
+                            );
+                            ui.notify(format!("Primary Host: {target_name}"));
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let _ = &from_id;
                             dispatch(
                                 ui,
                                 "host.set_primary",

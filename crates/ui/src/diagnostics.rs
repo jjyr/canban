@@ -171,18 +171,17 @@ pub fn refresh_diagnostics(ui: Ui) {
         let h1 = host_id.clone();
         let h2 = host_id.clone();
         let src = log_src.clone();
-        let res = blocking(move || {
-            let st = crate::routed_call("diagnostics.status", json!({ "host_id": h1 }), None);
-            let lg = crate::routed_call(
-                "diagnostics.logs",
-                json!({ "host_id": h2, "source": src, "lines": 180 }),
-                None,
-            );
-            (st, lg)
-        })
+        let st_res =
+            crate::backend::call_routed_async("diagnostics.status", json!({ "host_id": h1 }), None)
+                .await;
+        let lg_res = crate::backend::call_routed_async(
+            "diagnostics.logs",
+            json!({ "host_id": h2, "source": src, "lines": 180 }),
+            None,
+        )
         .await;
         let _ = ui.diagnostics_loading.try_set(false);
-        if let Ok((st_res, lg_res)) = res {
+        if true {
             match st_res {
                 Ok(v) => {
                     let _ = ui.diagnostics.try_set(v);

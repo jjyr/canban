@@ -2075,20 +2075,18 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         }
         ui.spawn(async move {
             let tid_req = tid.clone();
-            let res = blocking(move || {
-                crate::backend::call_routed(
-                    "chat.messages.list",
-                    json!({ "thread_id": tid_req, "limit": 200 }),
-                    None,
-                )
-            })
+            let res = crate::backend::call_routed_async(
+                "chat.messages.list",
+                json!({ "thread_id": tid_req, "limit": 200 }),
+                None,
+            )
             .await;
             if fetch_epoch.get() != ticket {
                 return;
             }
             loading.set(false);
             match res {
-                Ok(Ok(val)) => {
+                Ok(val) => {
                     let parsed: Vec<ChatMessage> = val
                         .get("messages")
                         .cloned()
@@ -2099,24 +2097,19 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     load_error.set(String::new());
                     if last_seq > 0 {
                         let tid_read = tid.clone();
-                        let _ = blocking(move || {
-                            crate::backend::call_routed(
-                                "chat.mark_read",
-                                json!({ "thread_id": tid_read, "sequence": last_seq }),
-                                None,
-                            )
-                        })
+                        let _ = crate::backend::call_routed_async(
+                            "chat.mark_read",
+                            json!({ "thread_id": tid_read, "sequence": last_seq }),
+                            None,
+                        )
                         .await;
                     }
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     let msg = err.to_string();
                     if !msg.contains("Chat thread not found") {
                         load_error.set(msg);
                     }
-                }
-                Err(err) => {
-                    load_error.set(err.to_string());
                 }
             }
         });
@@ -2192,14 +2185,16 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         }
         ui.spawn(async move {
             let bid_req = bid.clone();
-            let res = blocking(move || {
-                crate::backend::call_routed("bot.commands.list", json!({ "bot_id": bid_req }), None)
-            })
+            let res = crate::backend::call_routed_async(
+                "bot.commands.list",
+                json!({ "bot_id": bid_req }),
+                None,
+            )
             .await;
             if commands_epoch.get() != ticket {
                 return;
             }
-            if let Ok(Ok(val)) = res {
+            if let Ok(val) = res {
                 let parsed = chat_commands::parse_bot_commands_response(&val);
                 let _ = bot_commands.try_set(parsed);
             }
