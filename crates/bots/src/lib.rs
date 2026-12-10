@@ -1034,6 +1034,23 @@ pub struct AcpSessionRecord {
     pub updated_at: u64,
 }
 
+/// Slash command or skill advertised by an ACP agent runtime (`available_commands_update`
+/// for `agy`/`pi-acp`/standard ACP agents, or `skills/list` + built-ins for `codex`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotCommandInfo {
+    /// Command or skill name without a leading `/` (e.g. `"plan"`, `"compact"`, `"dst"`).
+    pub name: String,
+    /// Short human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Optional argument placeholder hint (from ACP `input.hint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hint: Option<String>,
+    /// Optional category (`"command"` or `"skill"`) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
 /// Portable `* Chief` state bundle for live Primary Host machine migration (`chief.export` / `chief.import`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ChiefExportBundle {

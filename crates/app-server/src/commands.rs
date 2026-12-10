@@ -2064,6 +2064,7 @@ impl AppServer {
             "card.reopen" => self.reopen_card_action(&p),
             "bot.list" => self.bot_list_rpc(p),
             "bot.get" => self.bot_get_rpc(p),
+            "bot.commands.list" => self.bot_commands_list_rpc(p),
             "bot.create" => self.bot_create_rpc(p),
             "bot.update" => self.bot_update_rpc(p),
             "bot.delete" => self.bot_delete_rpc(p),

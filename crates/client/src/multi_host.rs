@@ -5944,6 +5944,16 @@ async fn host_supervisor_task(
                             }
                         }
                         Ok(Some(PushFrame::StateChanged { topic, card_id, marker })) => {
+                            if topic == "bot_commands" {
+                                rc.emit_host(
+                                    &host_id,
+                                    AppEvent::Changed {
+                                        topic: "bot_commands",
+                                        card_id,
+                                    },
+                                );
+                                continue;
+                            }
                             let rev = &marker["revision"];
                             let same_marker = {
                                 let guard = rc.hosts.read().unwrap();

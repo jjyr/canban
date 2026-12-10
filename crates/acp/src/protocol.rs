@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -469,10 +472,108 @@ fn parse_modes_value(val: &Value) -> (Vec<AcpModeOption>, Option<String>) {
     (modes, current)
 }
 
+/// Slash command or skill advertised by an ACP agent via `available_commands_update`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAvailableCommand {
+    /// Command or skill name without a leading `/` (e.g. `"plan"`, `"compact"`, `"dst"`).
+    pub name: String,
+    /// Short human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Optional argument placeholder hint (from ACP `input.hint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hint: Option<String>,
+    /// Optional category (`"command"` or `"skill"`) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+const MAX_AVAILABLE_COMMANDS: usize = 500;
+
+/// Parses an ACP `session/update` payload when `sessionUpdate == "available_commands_update"`.
+///
+/// Supports both camelCase (`availableCommands`) and snake_case (`available_commands`) arrays,
+/// strips leading `/` from command names, extracts optional `input.hint` / `input_hint` and
+/// `kind` (`"command"` / `"skill"`), deduplicates by name preserving order, and caps at 500 items.
+pub fn parse_available_commands_update(update: &Value) -> Option<Vec<AcpAvailableCommand>> {
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("session_update"))
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)?;
+    if kind != "available_commands_update" {
+        return None;
+    }
+
+    let items = update
+        .get("availableCommands")
+        .or_else(|| update.get("available_commands"))
+        .and_then(Value::as_array)?;
+
+    let mut seen = BTreeSet::new();
+    let mut commands = Vec::with_capacity(items.len().min(MAX_AVAILABLE_COMMANDS));
+
+    for item in items {
+        if commands.len() >= MAX_AVAILABLE_COMMANDS {
+            break;
+        }
+        let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = raw_name.trim().trim_start_matches('/').trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let name = name.to_owned();
+
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+
+        let input_hint = item
+            .get("input")
+            .and_then(|input| {
+                input
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .or_else(|| input.as_str())
+            })
+            .or_else(|| item.get("input_hint").and_then(Value::as_str))
+            .or_else(|| item.get("inputHint").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let kind = item
+            .get("kind")
+            .or_else(|| item.get("_meta").and_then(|m| m.get("kind")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        commands.push(AcpAvailableCommand {
+            name,
+            description,
+            input_hint,
+            kind,
+        });
+    }
+
+    Some(commands)
+}
+
 /// Parameters for incoming ACP `session/update` notification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpSessionUpdateParams {
+    #[serde(alias = "session_id")]
     pub session_id: String,
     #[serde(default)]
     pub update: Value,

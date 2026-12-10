@@ -452,6 +452,51 @@ async fn run_sim_acp_agent(
                     if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
                         break;
                     }
+                    let commands_note = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "available_commands_update",
+                                "availableCommands": [
+                                    {
+                                        "name": "plan",
+                                        "description": "Create a step-by-step plan before execution",
+                                        "input": { "hint": "optional goal" },
+                                        "kind": "command"
+                                    },
+                                    {
+                                        "name": "compact",
+                                        "description": "Compact conversation context",
+                                        "kind": "command"
+                                    },
+                                    {
+                                        "name": "goal",
+                                        "description": "Run autonomously until the goal is achieved",
+                                        "input": { "hint": "goal description" },
+                                        "kind": "command"
+                                    },
+                                    {
+                                        "name": "dst",
+                                        "description": "Orchestrate Deterministic Simulation Testing",
+                                        "kind": "skill"
+                                    },
+                                    {
+                                        "name": "canban",
+                                        "description": "Operate Canban cards, workflows, and reviews",
+                                        "kind": "skill"
+                                    }
+                                ]
+                            }
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &commands_note, chunk)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
             "session/load" => {
@@ -1093,6 +1138,82 @@ async fn run_sim_codex_app_server_agent(
                         "result": {}
                     });
                     if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "skills/list" => {
+                if let Some(req_id) = id {
+                    let cwd = params
+                        .get("cwds")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {
+                            "data": [{
+                                "cwd": cwd,
+                                "skills": [
+                                    {
+                                        "name": "dst",
+                                        "description": "Deterministic Simulation Testing workflow",
+                                        "path": "/sim/skills/dst/SKILL.md",
+                                        "scope": "user",
+                                        "enabled": true
+                                    },
+                                    {
+                                        "name": "disabled-skill",
+                                        "description": "Disabled skill must be filtered",
+                                        "path": "/sim/skills/disabled/SKILL.md",
+                                        "scope": "user",
+                                        "enabled": false
+                                    }
+                                ]
+                            }]
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "thread/compact/start" => {
+                if let Some(req_id) = id {
+                    let thread_id = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let compact_turn_id = format!("turn-compact-{}", id_gen.next_id());
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {
+                            "turn": { "id": compact_turn_id },
+                            "turnId": compact_turn_id,
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                    let done_notif = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": compact_turn_id,
+                            "turn": { "id": compact_turn_id, "status": "completed" },
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &done_notif, chunk)
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }

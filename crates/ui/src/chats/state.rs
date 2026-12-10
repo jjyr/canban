@@ -1,10 +1,10 @@
 use crate::presenter::{Ui, dispatch_complete};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
-    AcpSessionState, Bot, BotMemory, BotScope, ChatContentPart, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThread, ChatThreadSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
-    PendingActionStatus, PermissionPreset, Profile, ResourceRef, Snapshot, ThreadOwner,
-    bot_thread_id,
+    AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
+    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary, MAIN_BOT_ID,
+    MAIN_THREAD_ID, PendingActionStatus, PermissionPreset, Profile, ResourceRef, Snapshot,
+    ThreadOwner, bot_thread_id,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -270,6 +270,15 @@ pub struct NewBotDraft {
     pub error: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BotCommandsState {
+    pub bot_id: String,
+    pub acp_agent: String,
+    pub commands: Vec<BotCommandInfo>,
+    pub loading: bool,
+    pub generation: u64,
+}
+
 #[derive(Clone, Copy)]
 pub struct State {
     pub selected_thread: Signal<String>,
@@ -289,6 +298,8 @@ pub struct State {
     pub threads: Signal<BTreeMap<String, ThreadMessagesState>>,
     pub acp_runtimes: Signal<AcpRuntimesState>,
     pub acp_picker_open: Signal<bool>,
+    pub bot_commands: Signal<BotCommandsState>,
+    pub bot_commands_event: Signal<(u64, Option<String>)>,
     pub drawer_open: Signal<bool>,
     pub drawer_tab: Signal<DrawerTab>,
     pub bot_settings: Signal<BotSettingsDraft>,
@@ -321,6 +332,8 @@ impl State {
             threads: signal(BTreeMap::new()),
             acp_runtimes: signal(AcpRuntimesState::default()),
             acp_picker_open: signal(false),
+            bot_commands: signal(BotCommandsState::default()),
+            bot_commands_event: signal((0, None)),
             drawer_open: signal(false),
             drawer_tab: signal(DrawerTab::Settings),
             bot_settings: signal(BotSettingsDraft::default()),
@@ -343,6 +356,7 @@ impl State {
             draft: signal(String::new()),
             pending_send_key: signal(None),
             acp_picker_open: signal(false),
+            bot_commands: signal(BotCommandsState::default()),
             drawer_open: signal(false),
             drawer_tab: signal(DrawerTab::Settings),
             new_bot_open: signal(false),
@@ -995,6 +1009,102 @@ pub fn init(ui: Ui) {
         if !loaded {
             refresh_acp_runtimes(ui);
         }
+    });
+
+    // Listen for `bot_commands` push events so the active Bot's slash command list
+    // refreshes live whenever an ACP session advertises updated commands/skills.
+    if let Some(mut events_rx) = crate::backend::subscribe() {
+        ui.spawn(async move {
+            while let Some(first) = events_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = events_rx.try_recv() {
+                    batch.push(more);
+                }
+                let mut matched = false;
+                let mut last_bot_id: Option<String> = None;
+                let mut saw_wildcard = false;
+                for ev in batch {
+                    if let Some(AppEvent::Changed {
+                        topic: "bot_commands" | "resync",
+                        card_id,
+                    }) = ev.app_event()
+                    {
+                        matched = true;
+                        match card_id {
+                            Some(id) => last_bot_id = Some(id.clone()),
+                            None => saw_wildcard = true,
+                        }
+                    }
+                }
+                if matched {
+                    let Some((seq, _)) = ui.chats.bot_commands_event.try_get() else {
+                        break;
+                    };
+                    let target = if saw_wildcard { None } else { last_bot_id };
+                    let _ = ui
+                        .chats
+                        .bot_commands_event
+                        .try_set((seq.wrapping_add(1), target));
+                }
+            }
+        });
+    }
+}
+
+/// Fetch slash commands & skills for `bot_id` via `bot.commands.list`, fenced by
+/// `(generation, bot_id, acp_agent)` so stale async responses never overwrite a newly
+/// selected Bot or switched ACP runtime.
+pub fn load_bot_commands(ui: Ui, bot_id: String, acp_agent: String) {
+    if bot_id.is_empty() {
+        ui.chats.bot_commands.update(|s| {
+            s.generation = s.generation.wrapping_add(1);
+            s.bot_id.clear();
+            s.acp_agent.clear();
+            s.commands.clear();
+            s.loading = false;
+        });
+        return;
+    }
+    if !ui.has_rpc_dispatcher() {
+        return;
+    }
+    let next_gen = ui
+        .chats
+        .bot_commands
+        .with_untracked(|s| s.generation.wrapping_add(1));
+    let switching = ui
+        .chats
+        .bot_commands
+        .with_untracked(|s| s.bot_id != bot_id || s.acp_agent != acp_agent);
+    ui.chats.bot_commands.update(|s| {
+        s.bot_id = bot_id.clone();
+        s.acp_agent = acp_agent.clone();
+        s.loading = true;
+        s.generation = next_gen;
+        if switching {
+            s.commands.clear();
+        }
+    });
+    let expected_bot = bot_id.clone();
+    let expected_agent = acp_agent.clone();
+    ui.spawn(async move {
+        let res = ui
+            .call_pane_rpc("bot.commands.list", json!({ "bot_id": bot_id }))
+            .await;
+        let Some(mut current) = ui.chats.bot_commands.try_get() else {
+            return;
+        };
+        if current.generation != next_gen
+            || current.bot_id != expected_bot
+            || current.acp_agent != expected_agent
+        {
+            return;
+        }
+        current.loading = false;
+        if let Ok(val) = res {
+            current.commands = super::commands::parse_bot_commands_response(&val);
+        }
+        let _ = ui.chats.bot_commands.try_set(current);
     });
 }
 

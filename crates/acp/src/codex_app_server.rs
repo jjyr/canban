@@ -12,6 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicI64, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -41,9 +42,25 @@ const EVENT_CHANNEL_CAPACITY: usize = 512;
 const READ_CHUNK_SIZE: usize = 8192;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_STREAM_CLOSED: i64 = -32099;
+const SKILLS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CODEX_SKILLS: usize = 500;
 
 type PendingMap =
     BTreeMap<AcpJsonRpcId, oneshot::Sender<std::result::Result<Value, AcpJsonRpcError>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodexSkillEntry {
+    name: String,
+    description: String,
+    path: String,
+}
+
+#[derive(Default)]
+struct CodexSessionState {
+    selected_model: Option<String>,
+    selected_mode: Option<String>,
+    skills: Vec<CodexSkillEntry>,
+}
 
 struct ActiveTurn {
     thread_id: String,
@@ -61,8 +78,8 @@ where
     outbound_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
-    selected_model: Mutex<Option<String>>,
-    selected_mode: Mutex<Option<String>>,
+    state: Mutex<CodexSessionState>,
+    event_tx: mpsc::Sender<AcpEvent>,
     event_rx: Mutex<mpsc::Receiver<AcpEvent>>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
@@ -116,12 +133,13 @@ where
         let reader_pending = Arc::clone(&pending);
         let reader_active_turn = Arc::clone(&active_turn);
         let reader_outbound = outbound_tx.clone();
+        let reader_event_tx = event_tx.clone();
         let reader_task = tokio::spawn(run_reader(
             reader,
             reader_pending,
             reader_active_turn,
             reader_outbound,
-            event_tx,
+            reader_event_tx,
         ));
 
         Self {
@@ -129,8 +147,8 @@ where
             outbound_tx,
             pending,
             active_turn,
-            selected_model: Mutex::new(None),
-            selected_mode: Mutex::new(None),
+            state: Mutex::new(CodexSessionState::default()),
+            event_tx,
             event_rx: Mutex::new(event_rx),
             reader_task,
             writer_task,
@@ -203,9 +221,10 @@ where
     }
 
     pub async fn session_new(&self, params: AcpSessionNewParams) -> Result<AcpSessionNewResult> {
+        let cwd = params.cwd;
         let mut req = Map::new();
-        if !params.cwd.trim().is_empty() {
-            req.insert("cwd".to_owned(), Value::String(params.cwd));
+        if !cwd.trim().is_empty() {
+            req.insert("cwd".to_owned(), Value::String(cwd.clone()));
         }
         if let Some(mcp_map) = build_codex_mcp_servers_config(&params.mcp_servers) {
             req.insert("config".to_owned(), json!({ "mcp_servers": mcp_map }));
@@ -213,6 +232,7 @@ where
         let value = self.request("thread/start", Value::Object(req)).await?;
         let thread_id = extract_thread_id(&value)
             .context("codex app-server thread/start result missing thread.id")?;
+        self.refresh_available_commands(&thread_id, &cwd).await;
         Ok(AcpSessionNewResult {
             session_id: thread_id,
             modes: None,
@@ -222,19 +242,71 @@ where
 
     pub async fn session_load(&self, params: AcpSessionLoadParams) -> Result<AcpSessionLoadResult> {
         let requested_id = params.session_id.clone();
+        let cwd = params.cwd;
         let mut req = Map::new();
         req.insert("threadId".to_owned(), Value::String(params.session_id));
-        if !params.cwd.trim().is_empty() {
-            req.insert("cwd".to_owned(), Value::String(params.cwd));
+        if !cwd.trim().is_empty() {
+            req.insert("cwd".to_owned(), Value::String(cwd.clone()));
         }
         if let Some(mcp_map) = build_codex_mcp_servers_config(&params.mcp_servers) {
             req.insert("config".to_owned(), json!({ "mcp_servers": mcp_map }));
         }
         let value = self.request("thread/resume", Value::Object(req)).await?;
         let thread_id = extract_thread_id(&value).unwrap_or(requested_id);
+        self.refresh_available_commands(&thread_id, &cwd).await;
         Ok(AcpSessionLoadResult {
             session_id: thread_id,
         })
+    }
+
+    async fn refresh_available_commands(&self, thread_id: &str, cwd: &str) {
+        let trimmed_cwd = cwd.trim();
+        let req_params = if trimmed_cwd.is_empty() {
+            json!({ "cwds": [] })
+        } else {
+            json!({ "cwds": [trimmed_cwd] })
+        };
+
+        let discovered_skills = match tokio::time::timeout(
+            SKILLS_LIST_TIMEOUT,
+            self.request("skills/list", req_params),
+        )
+        .await
+        {
+            Ok(Ok(val)) => parse_codex_skills_list(&val),
+            Ok(Err(_)) | Err(_) => Vec::new(),
+        };
+
+        {
+            let mut guard = self.state.lock().await;
+            guard.skills = discovered_skills.clone();
+        }
+
+        let mut available_commands = Vec::with_capacity(1 + discovered_skills.len());
+        available_commands.push(json!({
+            "name": "compact",
+            "description": "Compact the conversation context.",
+            "kind": "command",
+        }));
+        for skill in &discovered_skills {
+            if skill.name.eq_ignore_ascii_case("compact") {
+                continue;
+            }
+            available_commands.push(json!({
+                "name": skill.name,
+                "description": skill.description,
+                "kind": "skill",
+            }));
+        }
+
+        let update = AcpSessionUpdateParams {
+            session_id: thread_id.to_owned(),
+            update: json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": available_commands,
+            }),
+        };
+        let _ = self.event_tx.send(AcpEvent::SessionUpdate(update)).await;
     }
 
     pub async fn session_prompt(
@@ -242,7 +314,93 @@ where
         params: AcpSessionPromptParams,
     ) -> Result<AcpSessionPromptResult> {
         let thread_id = params.session_id;
-        let input = build_codex_turn_inputs(&params.prompt);
+        let slash_cmd = extract_leading_slash_command(&params.prompt);
+
+        if slash_cmd.is_some_and(|cmd| cmd.eq_ignore_ascii_case("compact")) {
+            let (done_tx, done_rx) = oneshot::channel();
+            {
+                let mut active = self.active_turn.lock().await;
+                *active = Some(ActiveTurn {
+                    thread_id: thread_id.clone(),
+                    turn_id: None,
+                    done_tx,
+                });
+            }
+            match self
+                .request("thread/compact/start", json!({ "threadId": thread_id }))
+                .await
+            {
+                Ok(compact_res) => {
+                    let compact_turn_id = extract_turn_id(&compact_res);
+                    if let Some(tid) = compact_turn_id.clone() {
+                        let mut active = self.active_turn.lock().await;
+                        if let Some(current) = active.as_mut() {
+                            current.turn_id = Some(tid);
+                        }
+                    }
+                    // If Codex starts an async compaction turn (returns turnId or emits turn/completed),
+                    // await its completion so a delayed `turn/completed` never terminates the next turn.
+                    let result = if compact_turn_id.is_some() {
+                        done_rx.await.ok().and_then(Result::ok)
+                    } else {
+                        match tokio::time::timeout(Duration::from_millis(250), done_rx).await {
+                            Ok(Ok(Ok(res))) => Some(res),
+                            _ => {
+                                let mut active = self.active_turn.lock().await;
+                                active.take();
+                                None
+                            }
+                        }
+                    };
+                    let _ = self
+                        .event_tx
+                        .send(AcpEvent::SessionUpdate(AcpSessionUpdateParams {
+                            session_id: thread_id,
+                            update: json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Compacted conversation context." },
+                            }),
+                        }))
+                        .await;
+                    return Ok(result.unwrap_or(AcpSessionPromptResult {
+                        stop_reason: "end_turn".to_owned(),
+                        usage: None,
+                        meta: None,
+                    }));
+                }
+                Err(_) => {
+                    let mut active = self.active_turn.lock().await;
+                    active.take();
+                }
+            }
+        }
+
+        let mut input = build_codex_turn_inputs(&params.prompt);
+        if let Some(cmd) = slash_cmd {
+            let matched_skill = {
+                let guard = self.state.lock().await;
+                guard
+                    .skills
+                    .iter()
+                    .find(|s| s.name == cmd)
+                    .or_else(|| {
+                        guard
+                            .skills
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case(cmd))
+                    })
+                    .cloned()
+            };
+            if let Some(skill) = matched_skill
+                && !skill.path.is_empty()
+            {
+                input.push(json!({
+                    "type": "skill",
+                    "name": skill.name,
+                    "path": skill.path,
+                }));
+            }
+        }
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut active = self.active_turn.lock().await;
@@ -256,10 +414,14 @@ where
         let mut turn_req = Map::new();
         turn_req.insert("threadId".to_owned(), Value::String(thread_id.clone()));
         turn_req.insert("input".to_owned(), Value::Array(input));
-        if let Some(model) = self.selected_model.lock().await.clone() {
+        let (selected_model, selected_mode) = {
+            let guard = self.state.lock().await;
+            (guard.selected_model.clone(), guard.selected_mode.clone())
+        };
+        if let Some(model) = selected_model {
             turn_req.insert("model".to_owned(), Value::String(model));
         }
-        if let Some(mode) = self.selected_mode.lock().await.clone() {
+        if let Some(mode) = selected_mode {
             turn_req.insert("approvalPolicy".to_owned(), Value::String(mode));
         }
         let start_res = self.request("turn/start", Value::Object(turn_req)).await;
@@ -336,15 +498,15 @@ where
 
     pub async fn session_set_model(&self, params: AcpSessionSetModelParams) -> Result<()> {
         let trimmed = params.model_id.trim();
-        let mut guard = self.selected_model.lock().await;
-        *guard = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        let mut guard = self.state.lock().await;
+        guard.selected_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         Ok(())
     }
 
     pub async fn session_set_mode(&self, params: AcpSessionSetModeParams) -> Result<()> {
         let trimmed = params.mode_id.trim();
-        let mut guard = self.selected_mode.lock().await;
-        *guard = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        let mut guard = self.state.lock().await;
+        guard.selected_mode = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         Ok(())
     }
 
@@ -478,6 +640,72 @@ fn build_codex_turn_inputs(blocks: &[AcpContentBlock]) -> Vec<Value> {
             }),
         })
         .collect()
+}
+
+fn parse_codex_skills_list(val: &Value) -> Vec<CodexSkillEntry> {
+    let Some(data) = val.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut skills = Vec::new();
+    for entry in data {
+        let Some(items) = entry.get("skills").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            if skills.len() >= MAX_CODEX_SKILLS {
+                return skills;
+            }
+            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            if !enabled {
+                continue;
+            }
+            let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = raw_name.trim().trim_start_matches('/').trim();
+            if name.is_empty() {
+                continue;
+            }
+            let name = name.to_owned();
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            skills.push(CodexSkillEntry {
+                name,
+                description,
+                path,
+            });
+        }
+    }
+    skills
+}
+
+fn extract_leading_slash_command(blocks: &[AcpContentBlock]) -> Option<&str> {
+    for block in blocks {
+        if let AcpContentBlock::Text { text } = block {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with("[System Context]") {
+                continue;
+            }
+            let rest = trimmed.strip_prefix('/')?;
+            let cmd = rest.split_whitespace().next()?;
+            return (!cmd.is_empty()).then_some(cmd);
+        }
+    }
+    None
 }
 
 fn extract_thread_id(val: &Value) -> Option<String> {
@@ -700,11 +928,21 @@ async fn handle_raw_line(
         (Some(method), None) => {
             let params = obj.get("params").cloned().unwrap_or(Value::Null);
             if method == "turn/completed" {
-                streamed_text_items.clear();
-                let turn_result = build_turn_result(&params);
+                let completed_turn_id = extract_turn_id(&params);
                 let mut guard = active_turn.lock().await;
-                if let Some(current) = guard.take() {
-                    let _ = current.done_tx.send(turn_result);
+                let matches_active = match (guard.as_ref(), completed_turn_id.as_deref()) {
+                    (Some(current), Some(cid)) => {
+                        current.turn_id.as_deref().is_none_or(|tid| tid == cid)
+                    }
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if matches_active {
+                    streamed_text_items.clear();
+                    let turn_result = build_turn_result(&params);
+                    if let Some(current) = guard.take() {
+                        let _ = current.done_tx.send(turn_result);
+                    }
                 }
                 return;
             }

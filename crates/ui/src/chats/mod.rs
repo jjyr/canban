@@ -1,5 +1,6 @@
 //! Desktop Chats home (`Main`, Project & Custom Bots, streaming ACP feed,
 //! inline ActionCards, Bot Settings & Memory drawer, and Primary Host conflict resolution).
+pub(crate) mod commands;
 pub mod state;
 mod view;
 

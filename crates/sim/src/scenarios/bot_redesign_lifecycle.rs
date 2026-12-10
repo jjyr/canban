@@ -2040,6 +2040,263 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("bot_redesign.git_observe_milestone_dedup_and_global_skip");
 
+        // -------------------------------------------------------------------------
+        // Part 10: ACP `available_commands_update` caching, `bot.commands.list` RPC,
+        // runtime cache fallback for new bots, and cache invalidation on `acp_agent` switch
+        // -------------------------------------------------------------------------
+        let cmd_bot_a_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Command Bot A",
+                "slug": "cmd-bot-a",
+                "scope": "specialist",
+                "acp_agent": "agy",
+                "role_instruction": "Test ACP slash commands and skills",
+            }),
+        )?;
+        let cmd_bot_a_id = cmd_bot_a_res["bot"]["id"]
+            .as_str()
+            .context("cmd_bot_a_id")?
+            .to_owned();
+        let cmd_bot_a_thread = cmd_bot_a_res["thread"]["id"]
+            .as_str()
+            .context("cmd_bot_a_thread")?
+            .to_owned();
+
+        // Turn 1 on `cmd-bot-a` (`agy`): `SimAcpTransport` emits `available_commands_update` on `session/new`.
+        world
+            .acp("local-server")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn::default());
+        let cmd_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": cmd_bot_a_thread,
+                "client_request_key": format!("cmd-bot-a-t1-{seed}"),
+                "text": "Discover ACP commands",
+                "trigger_turn": true,
+            }),
+        )?;
+        let cmd_asst = cmd_send["assistant_message_id"]
+            .as_str()
+            .context("cmd_asst")?
+            .to_owned();
+        let cmd_msg = wait_for_msg_terminal(world, &cmd_bot_a_thread, &cmd_asst)?;
+        ensure!(cmd_msg.status == ChatMessageStatus::Completed);
+
+        let cmds_a = world.server_call(
+            "local-server",
+            "bot.commands.list",
+            json!({ "bot_id": cmd_bot_a_id }),
+        )?;
+        ensure!(
+            cmds_a["bot_id"].as_str() == Some(cmd_bot_a_id.as_str())
+                && cmds_a["acp_agent"].as_str() == Some("agy")
+                && cmds_a["source"].as_str() == Some("session"),
+            "expected session-backed commands for cmd-bot-a, got: {cmds_a}"
+        );
+        let cmds_a_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(cmds_a["commands"].clone())?;
+        for expected_name in ["plan", "compact", "goal", "dst", "canban"] {
+            ensure!(
+                cmds_a_list.iter().any(|c| c.name == expected_name),
+                "missing expected ACP command/skill '{expected_name}' in {cmds_a_list:?}"
+            );
+        }
+        ensure!(
+            cmds_a_list
+                .iter()
+                .find(|c| c.name == "plan")
+                .and_then(|c| c.input_hint.as_deref())
+                == Some("optional goal"),
+            "expected input.hint on 'plan' command: {cmds_a_list:?}"
+        );
+
+        // Brand-new Bot on the SAME `acp_agent` ("agy") with zero turns must hit `"runtime_cache"`.
+        let cmd_bot_b_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Command Bot B",
+                "slug": "cmd-bot-b",
+                "scope": "specialist",
+                "acp_agent": "agy",
+                "role_instruction": "Fresh bot exercising runtime command cache",
+            }),
+        )?;
+        let cmd_bot_b_id = cmd_bot_b_res["bot"]["id"]
+            .as_str()
+            .context("cmd_bot_b_id")?
+            .to_owned();
+        let cmds_b = world.server_call(
+            "local-server",
+            "bot.commands.list",
+            json!({ "bot_id": cmd_bot_b_id }),
+        )?;
+        ensure!(
+            cmds_b["bot_id"].as_str() == Some(cmd_bot_b_id.as_str())
+                && cmds_b["acp_agent"].as_str() == Some("agy")
+                && cmds_b["source"].as_str() == Some("runtime_cache"),
+            "expected runtime_cache fallback for brand-new agy bot, got: {cmds_b}"
+        );
+        let cmds_b_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(cmds_b["commands"].clone())?;
+        ensure!(
+            cmds_b_list == cmds_a_list,
+            "runtime_cache commands must match discovered agy commands: {cmds_b_list:?}"
+        );
+
+        // Switching `cmd-bot-a` to an uncached runtime ("pi") must clear stale per-bot "agy" commands!
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": cmd_bot_a_id,
+                "acp_agent": "pi",
+            }),
+        )?;
+        let cmds_after_switch = world.server_call(
+            "local-server",
+            "bot.commands.list",
+            json!({ "bot_id": cmd_bot_a_id }),
+        )?;
+        ensure!(
+            cmds_after_switch["acp_agent"].as_str() == Some("pi")
+                && cmds_after_switch["source"].as_str() == Some("empty")
+                && cmds_after_switch["commands"]
+                    .as_array()
+                    .is_some_and(|a| a.is_empty()),
+            "switching acp_agent to uncached 'pi' must clear stale per-bot commands, got: {cmds_after_switch}"
+        );
+
+        // In-turn `available_commands_update` (with leading `/` and duplicates) updates & deduplicates cleanly.
+        world
+            .acp("local-server")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "available_commands_update",
+                        "available_commands": [
+                            { "name": "/review", "description": "Review current diff", "input_hint": "branch", "kind": "command" },
+                            { "name": "review", "description": "Duplicate should be ignored", "kind": "command" },
+                            { "name": "/pi-skill", "description": "Pi specific skill", "kind": "skill" }
+                        ]
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Pi commands updated." }
+                    }),
+                ],
+                ..SimAcpScriptedTurn::default()
+            });
+        let pi_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": cmd_bot_a_thread,
+                "client_request_key": format!("cmd-bot-a-pi-{seed}"),
+                "text": "Run on pi runtime",
+                "trigger_turn": true,
+            }),
+        )?;
+        let pi_asst = pi_send["assistant_message_id"]
+            .as_str()
+            .context("pi_asst")?
+            .to_owned();
+        let pi_msg = wait_for_msg_terminal(world, &cmd_bot_a_thread, &pi_asst)?;
+        ensure!(pi_msg.status == ChatMessageStatus::Completed);
+
+        let cmds_pi = world.server_call(
+            "local-server",
+            "bot.commands.list",
+            json!({ "bot_id": cmd_bot_a_id }),
+        )?;
+        let cmds_pi_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(cmds_pi["commands"].clone())?;
+        ensure!(
+            cmds_pi["source"].as_str() == Some("session")
+                && cmds_pi_list.len() == 2
+                && cmds_pi_list[0].name == "review"
+                && cmds_pi_list[0].input_hint.as_deref() == Some("branch")
+                && cmds_pi_list[1].name == "pi-skill",
+            "in-turn available_commands_update must strip leading '/', dedupe, and cache: {cmds_pi}"
+        );
+
+        // Omitting `bot_id` defaults to `main`.
+        let cmds_default = world.server_call("local-server", "bot.commands.list", json!({}))?;
+        ensure!(
+            cmds_default["bot_id"].as_str() == Some(MAIN_BOT_ID)
+                && cmds_default["commands"].is_array(),
+            "omitted bot_id must default to main: {cmds_default}"
+        );
+        // Codex runtime: verify `skills/list` discovery (filtering `enabled: false`), plus `/compact`
+        // working even on Turn 1 when `[System Context]` preamble is prepended!
+        let codex_cmd_bot = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Codex Cmd Bot",
+                "slug": "codex-cmd-bot",
+                "scope": "specialist",
+                "acp_agent": "codex",
+                "role_instruction": "Codex slash command probe",
+            }),
+        )?;
+        let codex_bot_id = codex_cmd_bot["bot"]["id"]
+            .as_str()
+            .context("codex_bot_id")?
+            .to_owned();
+        let codex_thread_id = canban_bots::bot_thread_id(&codex_bot_id);
+        let codex_compact_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": codex_thread_id,
+                "client_request_key": format!("codex-compact-{seed}"),
+                "text": "/compact",
+                "trigger_turn": true,
+            }),
+        )?;
+        let codex_compact_asst = codex_compact_send["assistant_message_id"]
+            .as_str()
+            .context("codex_compact_asst")?
+            .to_owned();
+        let codex_compact_msg =
+            wait_for_msg_terminal(world, &codex_thread_id, &codex_compact_asst)?;
+        ensure!(
+            codex_compact_msg.status == ChatMessageStatus::Completed
+                && codex_compact_msg.parts.iter().any(|p| matches!(
+                    p,
+                    ChatContentPart::Text { text } if text.contains("Compacted conversation context")
+                )),
+            "Codex /compact on turn 1 (with [System Context] preamble) must invoke thread/compact/start cleanly, got: {:?}",
+            codex_compact_msg.parts
+        );
+        let codex_cmds = world.server_call(
+            "local-server",
+            "bot.commands.list",
+            json!({ "bot_id": codex_bot_id }),
+        )?;
+        let codex_cmds_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(codex_cmds["commands"].clone())?;
+        ensure!(
+            codex_cmds["acp_agent"].as_str() == Some("codex")
+                && codex_cmds["source"].as_str() == Some("session")
+                && codex_cmds_list
+                    .iter()
+                    .any(|c| c.name == "compact" && c.kind.as_deref() == Some("command"))
+                && codex_cmds_list
+                    .iter()
+                    .any(|c| c.name == "dst" && c.kind.as_deref() == Some("skill"))
+                && !codex_cmds_list.iter().any(|c| c.name == "disabled-skill"),
+            "Codex skills/list discovery mismatch: {codex_cmds_list:?}"
+        );
+
+        world.hit("bot_redesign.acp_available_commands_and_cache");
+
         // Final quiescence & universal invariants.
         world.heal_and_quiesce(10_000)?;
         oracle.check_step_invariants(world)?;

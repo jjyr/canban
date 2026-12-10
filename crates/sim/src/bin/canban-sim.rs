@@ -1028,6 +1028,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.workflow_fallback_and_acp_runtimes",
     "bot_redesign.worktree_mcp_and_rich_embed",
     "bot_redesign.git_observe_milestone_dedup_and_global_skip",
+    "bot_redesign.acp_available_commands_and_cache",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1163,6 +1164,7 @@ const BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.workflow_fallback_and_acp_runtimes",
     "bot_redesign.worktree_mcp_and_rich_embed",
     "bot_redesign.git_observe_milestone_dedup_and_global_skip",
+    "bot_redesign.acp_available_commands_and_cache",
 ];
 
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
@@ -1209,6 +1211,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.git_observe_milestone",
     "chaos.bots.git_observe_dedup",
     "chaos.bots.global_observe_skipped",
+    "chaos.bots.commands_listed",
     "chaos.app_focus",
     "transport.local_framed_rpc",
     "world.quiesce_natural",
@@ -2571,8 +2574,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            215,
-            "full suite coverage gate must require 215 properties"
+            216,
+            "full suite coverage gate must require 216 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2624,8 +2627,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            59,
-            "chaos random coverage gate must require 59 properties"
+            60,
+            "chaos random coverage gate must require 60 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -2641,8 +2644,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            65,
-            "chaos 24-seed coverage gate must require 65 properties"
+            66,
+            "chaos 24-seed coverage gate must require 66 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

@@ -16,16 +16,20 @@ use super::{
         tab_scroll_bottom_pad, trigger_haptic,
     },
 };
-use crate::chats::state::{
-    self as chat_state, AcpRuntimesState, bot_acp_pill_label, bot_effective_acp_agent,
-    has_available_acp_runtime, is_main_bot, is_main_bot_id, is_main_thread_id, strip_host_prefix,
+use crate::chats::{
+    commands as chat_commands,
+    state::{
+        self as chat_state, AcpRuntimesState, bot_acp_pill_label, bot_effective_acp_agent,
+        has_available_acp_runtime, is_main_bot, is_main_bot_id, is_main_thread_id,
+        strip_host_prefix,
+    },
 };
 use crate::presenter::*;
 use canban_types::{
-    AcpSessionState, ActionCard, ActionCardOption, Bot, BotSchedule, BotScope, ChatContentPart,
-    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
-    PendingAction, PendingActionStatus, PermissionPolicy, PermissionPreset, ThreadOwner,
-    bot_thread_id,
+    AcpSessionState, ActionCard, ActionCardOption, AppEvent, Bot, BotCommandInfo, BotSchedule,
+    BotScope, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary,
+    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus, PermissionPolicy,
+    PermissionPreset, ThreadOwner, bot_thread_id,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::{MenuButtonItem, menu_button, nav_page};
@@ -2007,6 +2011,11 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     let bot_settings_open = signal(ui.chats.drawer_open.get_untracked());
     let pulse_tick = signal(0u8);
     let fetch_epoch = stored(0u64);
+    let bot_commands: Signal<Vec<BotCommandInfo>> = signal(Vec::new());
+    let commands_epoch = stored(0u64);
+    let commands_key = stored(Option::<(String, String)>::None);
+    let commands_event_tick = signal(0u64);
+    let last_commands_event_tick = stored(0u64);
     let send_seq = stored(0u64);
     let queue_seq = stored(0u64);
 
@@ -2109,6 +2118,90 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 Err(err) => {
                     load_error.set(err.to_string());
                 }
+            }
+        });
+    });
+
+    // Listen for `bot_commands` events for the active Bot so mobile slash suggestions update live.
+    if let Some(mut events_rx) = crate::backend::subscribe() {
+        ui.spawn(async move {
+            while let Some(first) = events_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = events_rx.try_recv() {
+                    batch.push(more);
+                }
+                let Some(cur_tick) = commands_event_tick.try_get() else {
+                    break;
+                };
+                let active_bot_id = commands_key.with(|k| k.as_ref().map(|(id, _)| id.clone()));
+                let matched = batch.iter().any(|ev| {
+                    matches!(
+                        ev.app_event(),
+                        Some(AppEvent::Changed {
+                            topic: "bot_commands" | "resync",
+                            card_id,
+                        }) if match (card_id, &active_bot_id) {
+                            (None, _) => true,
+                            (Some(target), Some(bid)) => {
+                                target == bid
+                                    || strip_host_prefix(target) == strip_host_prefix(bid)
+                            }
+                            (Some(_), None) => false,
+                        }
+                    )
+                });
+                if matched {
+                    let _ = commands_event_tick.try_set(cur_tick.wrapping_add(1));
+                }
+            }
+        });
+    }
+
+    // Fetch `bot.commands.list` whenever the active Bot or its ACP runtime changes, or on event.
+    effect(move || {
+        let m = model.get();
+        let next_key = m.bot_id.map(|bid| (bid, m.bot_acp_agent));
+        let ev_tick = commands_event_tick.get();
+        let prev_key = commands_key.with(|k| k.clone());
+        let prev_tick = last_commands_event_tick.get();
+        let key_changed = prev_key != next_key;
+        let event_bumped = ev_tick != prev_tick;
+
+        if key_changed {
+            commands_key.replace(next_key.clone());
+        }
+        if event_bumped {
+            last_commands_event_tick.replace(ev_tick);
+        }
+        if !key_changed && !event_bumped {
+            return;
+        }
+
+        let ticket = commands_epoch.get().wrapping_add(1);
+        commands_epoch.replace(ticket);
+
+        let Some((bid, _agent)) = next_key else {
+            bot_commands.set(Vec::new());
+            return;
+        };
+        if key_changed {
+            bot_commands.set(Vec::new());
+        }
+        if !crate::backend::is_connected() {
+            return;
+        }
+        ui.spawn(async move {
+            let bid_req = bid.clone();
+            let res = blocking(move || {
+                crate::backend::call_routed("bot.commands.list", json!({ "bot_id": bid_req }), None)
+            })
+            .await;
+            if commands_epoch.get() != ticket {
+                return;
+            }
+            if let Ok(Ok(val)) = res {
+                let parsed = chat_commands::parse_bot_commands_response(&val);
+                let _ = bot_commands.try_set(parsed);
             }
         });
     });
@@ -2634,6 +2727,117 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 );
             }
             row.into_element()
+        }))
+        .child(dynamic(move || {
+            let m = model.get();
+            if !m.bot_enabled || !m.has_acp_runtime {
+                return view().into_element();
+            }
+            let text_val = draft.get();
+            let Some(trigger) = chat_commands::detect_slash_trigger(&text_val, None) else {
+                return view().into_element();
+            };
+            let matches: Vec<BotCommandInfo> = bot_commands.with(|cmds| {
+                chat_commands::filter_commands(
+                    cmds,
+                    &trigger.query,
+                    chat_commands::MOBILE_MAX_VISIBLE_COMMANDS,
+                )
+                .into_iter()
+                .cloned()
+                .collect()
+            });
+            if matches.is_empty() {
+                return view().into_element();
+            }
+            let mut list = view().w_full().gap_0();
+            for (idx, cmd) in matches.into_iter().enumerate() {
+                let cmd_name = cmd.name.clone();
+                let is_skill = cmd.kind.as_deref() == Some("skill");
+                let hint = cmd
+                    .input_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let mut row = press_target()
+                    .w_full()
+                    .min_h(px(40.))
+                    .px_3()
+                    .py_2()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .active(|s| s.bg(INSET))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        let cur = draft.get_untracked();
+                        if let Some(active_trigger) =
+                            chat_commands::detect_slash_trigger(&cur, None)
+                        {
+                            let updated = chat_commands::apply_slash_completion(
+                                &cur,
+                                &active_trigger,
+                                &cmd_name,
+                            );
+                            draft.set(updated);
+                        }
+                    });
+                if idx > 0 {
+                    row = row.border_t_1().border_color(BORDER);
+                }
+                row = row.child(
+                    text(format!("/{}", cmd.name))
+                        .font_family(MONO_FONT)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .flex_shrink_0(),
+                );
+                if let Some(h) = hint {
+                    row = row.child(
+                        text(h)
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.))
+                            .text_color(MUTED)
+                            .flex_shrink_0(),
+                    );
+                }
+                if is_skill {
+                    row = row.child(
+                        view()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(INSET)
+                            .flex_shrink_0()
+                            .child(
+                                text("skill")
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(MUTED),
+                            ),
+                    );
+                }
+                if !cmd.description.trim().is_empty() {
+                    row = row.child(
+                        text(cmd.description)
+                            .text_size(px(12.5))
+                            .text_color(MUTED)
+                            .truncate()
+                            .min_w(px(0.))
+                            .flex_1(),
+                    );
+                }
+                list = list.child(row);
+            }
+            view()
+                .w_full()
+                .border_t_1()
+                .border_color(BORDER)
+                .bg(SURFACE)
+                .child(scroll().w_full().max_h(px(220.)).child(list))
+                .into_element()
         }))
         .child(dynamic({
             let send_submit = send_or_queue.clone();

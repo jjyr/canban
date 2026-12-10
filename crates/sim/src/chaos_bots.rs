@@ -75,11 +75,14 @@ pub enum BotChaosOp {
         op_pick: u8,
         tag: u32,
     },
+    ListBotCommands {
+        bot_pick: usize,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
-    match rng.random_range(0..16) {
+    match rng.random_range(0..17) {
         0 => BotChaosOp::CreateSpecialistBot { tag },
         1 => BotChaosOp::UpdateBotMemory {
             bot_pick: rng.random_range(0..16),
@@ -123,6 +126,9 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             bot_pick: rng.random_range(0..16),
             op_pick: rng.random_range(0..3),
             tag,
+        },
+        13 => BotChaosOp::ListBotCommands {
+            bot_pick: rng.random_range(0..16),
         },
         _ => BotChaosOp::ProjectBotGitObserve {
             op_pick: rng.random_range(0..2),
@@ -972,6 +978,33 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     );
                     world.hit("chaos.bots.global_observe_skipped");
                 }
+            }
+        }
+        BotChaosOp::ListBotCommands { bot_pick } => {
+            if snap.bots.is_empty() {
+                return Ok(());
+            }
+            let bot = &snap.bots[*bot_pick % snap.bots.len()];
+            match world.server_call(&host, "bot.commands.list", json!({ "bot_id": bot.id })) {
+                Ok(res) => {
+                    ensure!(
+                        res["bot_id"].as_str() == Some(bot.id.as_str()),
+                        "bot.commands.list bot_id mismatch: expected {}, got {res}",
+                        bot.id
+                    );
+                    let source = res["source"].as_str().unwrap_or("");
+                    ensure!(
+                        matches!(source, "session" | "runtime_cache" | "empty"),
+                        "bot.commands.list unexpected source '{source}': {res}"
+                    );
+                    ensure!(
+                        res["commands"].is_array(),
+                        "bot.commands.list commands must be an array: {res}"
+                    );
+                    world.hit("chaos.bots.commands_listed");
+                }
+                Err(err) if is_transient_chaos_err(&err) => {}
+                Err(err) => return Err(err),
             }
         }
     }

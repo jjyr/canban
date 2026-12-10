@@ -55,6 +55,7 @@ fn static_event_topic(raw: Option<&str>, previous: &Value, params: &Value) -> &'
         Some("worktrees") => "worktrees",
         Some("execution") => "execution",
         Some("host") => "host",
+        Some("bot_commands") => "bot_commands",
         Some("application") => "application",
         _ => change_topic(true, previous, params),
     }

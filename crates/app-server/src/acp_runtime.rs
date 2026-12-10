@@ -14,10 +14,10 @@ use canban_acp::{
     StructuredSession,
 };
 use canban_bots::{
-    AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, ChatContentPart,
-    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ContextCompactionBuilder,
-    DiffFileStat, PendingAction, PendingActionStatus, PlanStep, ResourceRef, SourceTrust,
-    SubagentStep,
+    AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, BotCommandInfo,
+    ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread,
+    ContextCompactionBuilder, DiffFileStat, PendingAction, PendingActionStatus, PlanStep,
+    ResourceRef, SourceTrust, SubagentStep,
 };
 use canban_mcp::{McpActorKind, McpResourceRef, McpSourceTrust, McpTokenClaims};
 use std::collections::BTreeMap;
@@ -124,6 +124,8 @@ pub struct AcpRuntime {
     live_sessions: Mutex<BTreeMap<String, LiveAcpSession>>,
     pending_permissions: Mutex<BTreeMap<String, Arc<PendingPermissionEntry>>>,
     capabilities: Mutex<BTreeMap<String, AcpAgentCapabilities>>,
+    bot_commands: Mutex<BTreeMap<String, Vec<BotCommandInfo>>>,
+    runtime_commands: Mutex<BTreeMap<String, Vec<BotCommandInfo>>>,
     delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
     active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
 }
@@ -135,6 +137,8 @@ impl AcpRuntime {
             live_sessions: Mutex::new(BTreeMap::new()),
             pending_permissions: Mutex::new(BTreeMap::new()),
             capabilities: Mutex::new(BTreeMap::new()),
+            bot_commands: Mutex::new(BTreeMap::new()),
+            runtime_commands: Mutex::new(BTreeMap::new()),
             delegation_writebacks: Mutex::new(BTreeMap::new()),
             active_turns: Mutex::new(BTreeMap::new()),
         }
@@ -259,6 +263,8 @@ impl AcpRuntime {
     pub fn clear_in_memory(&self) {
         self.live_sessions.lock().unwrap().clear();
         self.pending_permissions.lock().unwrap().clear();
+        self.bot_commands.lock().unwrap().clear();
+        self.runtime_commands.lock().unwrap().clear();
         self.delegation_writebacks.lock().unwrap().clear();
         self.active_turns.lock().unwrap().clear();
     }
@@ -450,6 +456,19 @@ fn upsert_subagent_part(
             target_thread_id,
         });
     }
+}
+
+fn parse_available_commands_update(update: &Value) -> Option<Vec<BotCommandInfo>> {
+    canban_acp::parse_available_commands_update(update).map(|cmds| {
+        cmds.into_iter()
+            .map(|c| BotCommandInfo {
+                name: c.name,
+                description: c.description,
+                input_hint: c.input_hint,
+                kind: c.kind,
+            })
+            .collect()
+    })
 }
 
 /// Apply an incoming ACP `session/update` JSON payload onto `parts`, returning `true` if modified.
@@ -851,6 +870,144 @@ impl AppServer {
         self.acp_runtime.all_cached_capabilities()
     }
 
+    /// Returns cached slash commands & skills for `bot_id` and their source:
+    /// 1. `"session"` if the bot has a per-bot `available_commands_update` cache entry,
+    /// 2. `"runtime_cache"` if another bot on the same `acp_agent` populated the runtime cache,
+    /// 3. `"empty"` otherwise.
+    pub fn bot_available_commands(&self, bot_id: &str) -> (Vec<BotCommandInfo>, &'static str) {
+        let canonical = bots::canonical_bot_id(bot_id);
+        let (resolved_bot_id, acp_agent) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let bot = db
+                .get_bot(canonical)
+                .ok()
+                .flatten()
+                .or_else(|| db.get_bot_by_slug(canonical).ok().flatten());
+            match bot {
+                Some(b) => {
+                    let agent = if !b.acp_agent.trim().is_empty() {
+                        b.acp_agent.trim().to_ascii_lowercase()
+                    } else {
+                        b.profile_id.trim().to_ascii_lowercase()
+                    };
+                    (b.id, agent)
+                }
+                None => (canonical.to_owned(), String::new()),
+            }
+        };
+        if let Some(cmds) = self
+            .acp_runtime
+            .bot_commands
+            .lock()
+            .unwrap()
+            .get(&resolved_bot_id)
+            .cloned()
+        {
+            return (cmds, "session");
+        }
+        if !acp_agent.is_empty() {
+            let norm_agent = canban_profiles::AcpBackendKind::parse(&acp_agent)
+                .map(|k| k.as_str().to_owned())
+                .unwrap_or(acp_agent);
+            if let Some(cmds) = self
+                .acp_runtime
+                .runtime_commands
+                .lock()
+                .unwrap()
+                .get(&norm_agent)
+                .cloned()
+            {
+                return (cmds, "runtime_cache");
+            }
+        }
+        (Vec::new(), "empty")
+    }
+
+    pub(super) fn bot_commands_list_rpc(&self, p: Value) -> Result<Value> {
+        let raw_id = p
+            .get("bot_id")
+            .or_else(|| p.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(canban_bots::MAIN_BOT_ID);
+        let canonical = bots::canonical_bot_id(raw_id);
+        let (bot_id, acp_agent) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let bot = db
+                .get_bot(canonical)?
+                .or(db.get_bot_by_slug(canonical)?)
+                .with_context(|| format!("Bot not found: {raw_id}"))?;
+            let agent = if !bot.acp_agent.trim().is_empty() {
+                bot.acp_agent.clone()
+            } else {
+                bot.profile_id.clone()
+            };
+            (bot.id, agent)
+        };
+        let (commands, source) = self.bot_available_commands(&bot_id);
+        Ok(json!({
+            "bot_id": bot_id,
+            "acp_agent": acp_agent,
+            "source": source,
+            "commands": commands,
+        }))
+    }
+
+    fn maybe_record_available_commands(
+        &self,
+        bot_id: Option<&str>,
+        backend_kind: AcpBackendKind,
+        update: &Value,
+    ) -> bool {
+        let Some(commands) = parse_available_commands_update(update) else {
+            return false;
+        };
+        let canonical_bot = bot_id.map(|b| bots::canonical_bot_id(b).to_owned());
+        let mut updated_bot = false;
+        if let Some(ref cid) = canonical_bot {
+            // Do not let an in-flight invalidated turn from an old runtime re-poison `bot_commands`
+            // after `bot.update` switched the bot to a different `acp_agent`.
+            let still_matches_backend = {
+                let store = self.store.lock().unwrap();
+                store
+                    .db()
+                    .get_bot(cid)
+                    .ok()
+                    .flatten()
+                    .map(|b| {
+                        b.acp_agent
+                            .trim()
+                            .eq_ignore_ascii_case(backend_kind.as_str())
+                    })
+                    .unwrap_or(true)
+            };
+            if still_matches_backend {
+                let mut bot_cache = self.acp_runtime.bot_commands.lock().unwrap();
+                if commands.is_empty() {
+                    bot_cache.remove(cid);
+                } else {
+                    bot_cache.insert(cid.clone(), commands.clone());
+                }
+                updated_bot = true;
+            }
+        }
+        if !commands.is_empty() {
+            let runtime_key = backend_kind.as_str().to_owned();
+            self.acp_runtime
+                .runtime_commands
+                .lock()
+                .unwrap()
+                .insert(runtime_key, commands);
+        }
+        if updated_bot || canonical_bot.is_none() {
+            self.emit("bot_commands", canonical_bot);
+        }
+        true
+    }
+
     /// Cancels all active ACP turns for `bot_id` across all threads and invalidates its sessions.
     pub fn cancel_bot_turns(&self, bot_id: &str) {
         let canonical = bots::canonical_bot_id(bot_id);
@@ -876,6 +1033,16 @@ impl AppServer {
     /// Any currently active turn is flagged `invalidated = true` and evicted on completion.
     pub fn invalidate_bot_sessions(&self, bot_id: &str) {
         let canonical = bots::canonical_bot_id(bot_id);
+        let removed_cmds = self
+            .acp_runtime
+            .bot_commands
+            .lock()
+            .unwrap()
+            .remove(canonical)
+            .is_some();
+        if removed_cmds {
+            self.emit("bot_commands", Some(canonical.to_owned()));
+        }
         let primary_thread = canban_bots::bot_thread_id(canonical);
         let mut invalidated_threads = std::collections::BTreeSet::from([primary_thread.clone()]);
         let removed_sessions: Vec<LiveAcpSession> = {
@@ -1636,9 +1803,16 @@ impl AppServer {
                                         "ACP session closed during session/load"
                                     ));
                                 }
-                                // Discard historical `session/update` replay notifications emitted
-                                // during `session/load` so they neither fill the bounded event
-                                // channel nor leak into the upcoming turn's assistant message.
+                                // Capture `available_commands_update` if advertised during load;
+                                // discard historical chat replay notifications so they neither
+                                // fill the bounded event channel nor leak into the upcoming turn.
+                                if let Some(AcpEvent::SessionUpdate(update)) = ev {
+                                    self.maybe_record_available_commands(
+                                        turn_bot_id.as_deref(),
+                                        backend_kind,
+                                        &update.update,
+                                    );
+                                }
                             }
                         }
                     };
@@ -1647,13 +1821,23 @@ impl AppServer {
                             // Drain any replay notifications already buffered ahead of the
                             // `session/load` response before starting the new turn.
                             while let Some(ev) = sess.try_next_event() {
-                                if let AcpEvent::Closed { reason } = ev {
-                                    anyhow::bail!(
-                                        "{}",
-                                        reason.unwrap_or_else(|| {
-                                            "ACP session closed after session/load".to_owned()
-                                        })
-                                    );
+                                match ev {
+                                    AcpEvent::Closed { reason } => {
+                                        anyhow::bail!(
+                                            "{}",
+                                            reason.unwrap_or_else(|| {
+                                                "ACP session closed after session/load".to_owned()
+                                            })
+                                        );
+                                    }
+                                    AcpEvent::SessionUpdate(update) => {
+                                        self.maybe_record_available_commands(
+                                            turn_bot_id.as_deref(),
+                                            backend_kind,
+                                            &update.update,
+                                        );
+                                    }
+                                    _ => {}
                                 }
                             }
                             if self
@@ -1767,28 +1951,39 @@ impl AppServer {
             meta: None,
         };
 
-        // Discard any stale out-of-band notifications buffered between warm turns or after
-        // `session/new` / `session/load` before starting `session/prompt`.
+        // Drain any out-of-band notifications buffered between warm turns or right after
+        // `session/new` / `session/load` before starting `session/prompt`, recording any
+        // `available_commands_update` so commands are populated immediately.
         while let Some(ev) = session.try_next_event() {
-            if let AcpEvent::Closed { reason } = ev {
-                let err_msg =
-                    reason.unwrap_or_else(|| "ACP session closed before session/prompt".to_owned());
-                let removed = {
-                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                    if live_map
-                        .get(&thread.id)
-                        .is_some_and(|e| e.acp_session_id == active_mcp_session_id)
-                    {
-                        live_map.remove(&thread.id)
-                    } else {
-                        None
+            match ev {
+                AcpEvent::Closed { reason } => {
+                    let err_msg = reason
+                        .unwrap_or_else(|| "ACP session closed before session/prompt".to_owned());
+                    let removed = {
+                        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                        if live_map
+                            .get(&thread.id)
+                            .is_some_and(|e| e.acp_session_id == active_mcp_session_id)
+                        {
+                            live_map.remove(&thread.id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = removed {
+                        self.mcp_registry.revoke_session(&old.acp_session_id);
                     }
-                };
-                if let Some(old) = removed {
-                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                    self.mcp_registry.revoke_session(&active_mcp_session_id);
+                    anyhow::bail!(err_msg);
                 }
-                self.mcp_registry.revoke_session(&active_mcp_session_id);
-                anyhow::bail!(err_msg);
+                AcpEvent::SessionUpdate(update) => {
+                    self.maybe_record_available_commands(
+                        turn_bot_id.as_deref(),
+                        backend_kind,
+                        &update.update,
+                    );
+                }
+                _ => {}
             }
         }
 
@@ -1807,7 +2002,17 @@ impl AppServer {
                 ev = session.next_event() => {
                     match ev {
                         Some(AcpEvent::SessionUpdate(update)) => {
-                            self.handle_acp_session_update(&assistant_msg_id, &thread.id, &update.update);
+                            if !self.maybe_record_available_commands(
+                                turn_bot_id.as_deref(),
+                                backend_kind,
+                                &update.update,
+                            ) {
+                                self.handle_acp_session_update(
+                                    &assistant_msg_id,
+                                    &thread.id,
+                                    &update.update,
+                                );
+                            }
                         }
                         Some(AcpEvent::PermissionRequest(perm_req)) => {
                             self.handle_acp_permission_request(
@@ -1840,7 +2045,17 @@ impl AppServer {
         while let Some(ev) = session.try_next_event() {
             match ev {
                 AcpEvent::SessionUpdate(update) => {
-                    self.handle_acp_session_update(&assistant_msg_id, &thread.id, &update.update);
+                    if !self.maybe_record_available_commands(
+                        turn_bot_id.as_deref(),
+                        backend_kind,
+                        &update.update,
+                    ) {
+                        self.handle_acp_session_update(
+                            &assistant_msg_id,
+                            &thread.id,
+                            &update.update,
+                        );
+                    }
                 }
                 AcpEvent::ProtocolError { message, .. } => {
                     self.append_system_note_to_message(&assistant_msg_id, &thread.id, &message);
