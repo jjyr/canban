@@ -108,7 +108,9 @@ impl AppServer {
     ) -> Result<(Value, bool)> {
         representation::validate(method, &p)?;
         let mut business = p.clone();
-        business.as_object_mut().unwrap().remove("view");
+        if method != "app.state" {
+            business.as_object_mut().unwrap().remove("view");
+        }
         business.as_object_mut().unwrap().remove("fields");
         let result = self.call_business(method, business, defer_stop)?;
         let pending_stop = defer_stop && method == "app.shutdown";

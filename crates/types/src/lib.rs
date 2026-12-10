@@ -1439,7 +1439,7 @@ pub enum SyncAction {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct Snapshot {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub github_sync: BTreeMap<String, GitHubSyncStatus>,
     /// Client-side host ownership (`entity_id -> host_id`) populated when merging remote hosts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1447,41 +1447,43 @@ pub struct Snapshot {
     /// Client-side host connection summaries (`host_id -> HostSummary`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_summaries: BTreeMap<String, HostSummary>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRun>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_sources: Vec<WorkflowSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_templates: Vec<WorkflowTemplate>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub event_subscriptions: Vec<EventSubscription>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub configuration_sessions: Vec<ConfigurationSession>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merge_batches: Vec<MergeBatch>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedule_states: Vec<ScheduleState>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scheduled_runs: Vec<ScheduledRun>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_revisions: Vec<WorkflowRevision>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub card_reads: Vec<CardRead>,
     #[serde(default)]
     pub github: GitHubAccount,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub github_issues: Vec<GitHubIssueSnapshot>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worktrees: Vec<ManagedWorktree>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminals: Vec<TerminalEntry>,
     /// Ephemeral Herdr observations, never persisted as Terminal ownership.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_contexts: Vec<TerminalContext>,
     /// Cards currently executing a merge or delivery step in AppServer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merging_cards: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<Project>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<Card>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub card_summaries: BTreeMap<String, CardEventSummary>,
@@ -1489,15 +1491,19 @@ pub struct Snapshot {
     pub reminders: Vec<Reminder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sound_event_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<Report>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<Notice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<Artifact>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conversations: Vec<Conversation>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<Question>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub note_events: Vec<NoteEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_drafts: Vec<ReviewDraft>,
@@ -1537,6 +1543,9 @@ pub struct Snapshot {
     /// Set by multi-host aggregation when more than one connected host reports an active `Main`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub chief_conflict: bool,
+    /// Deterministic SHA-256 hex digest of this snapshot view for `if_none_match` short-circuiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_hash: Option<String>,
 }
 
 /// Bounded runtime-only projection returned by `runtime.state` for lightweight
@@ -1557,6 +1566,34 @@ pub struct RuntimeState {
     pub host_active_agents: BTreeMap<String, usize>,
 }
 impl Snapshot {
+    /// Strip desktop-only and legacy history fields verified unused by `crates/ui/src/mobile/*`
+    /// so WebUI/Mobile `app.state` payloads stay lean.
+    pub fn strip_for_mobile(&mut self) {
+        self.terminals.clear();
+        self.terminal_contexts.clear();
+        self.reclaim_status.clear();
+        self.workflow_sources.clear();
+        self.workflow_templates.clear();
+        self.workflow_revisions.clear();
+        self.configuration_sessions.clear();
+        self.event_subscriptions.clear();
+        self.merge_batches.clear();
+        self.github_issues.clear();
+        self.worktrees.clear();
+        self.reports.clear();
+        self.notes.clear();
+        self.notices.clear();
+        self.artifacts.clear();
+        self.conversations.clear();
+        self.questions.clear();
+        self.note_events.clear();
+        self.review_drafts.clear();
+        self.card_reads.clear();
+        self.github_sync.clear();
+        self.global_env.clear();
+        self.scoped_env.clear();
+    }
+
     pub fn reclaim_status_for(&self, terminal_id: &str) -> Option<&TerminalReclaimStatus> {
         self.reclaim_status
             .iter()

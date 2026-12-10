@@ -3,6 +3,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use canban_sim::{
     scenarios::{self, Scenario},
     trace::{self, CoverageTracker},
+    wire_telemetry::{self, WirePayloadTracker},
 };
 use clap::{Parser, Subcommand};
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -703,8 +704,13 @@ fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-fn execute_seed_caught(sc: Scenario, seed: u64, ops: usize) -> (Result<u64>, CoverageTracker) {
+fn execute_seed_caught(
+    sc: Scenario,
+    seed: u64,
+    ops: usize,
+) -> (Result<u64>, CoverageTracker, WirePayloadTracker) {
     trace::reset_thread_coverage();
+    wire_telemetry::reset_thread_wire_telemetry();
     trace::record_coverage_hit("sim.scenario.started");
     trace::record_coverage_hit(&format!("sim.scenario.{}", sc.name()));
     let outcome = match catch_unwind(AssertUnwindSafe(|| scenarios::run_scenario(sc, seed, ops))) {
@@ -716,7 +722,8 @@ fn execute_seed_caught(sc: Scenario, seed: u64, ops: usize) -> (Result<u64>, Cov
         Err(payload) => Err(anyhow!("PANIC: {}", format_panic_payload(payload.as_ref()))),
     };
     let cov = trace::take_thread_coverage();
-    (outcome, cov)
+    let wire = wire_telemetry::take_thread_wire_telemetry();
+    (outcome, cov, wire)
 }
 
 fn strip_inline_comment(line: &str) -> &str {
@@ -1035,6 +1042,10 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_gateway.push_foreground_suppression",
     "web_gateway.push_gone_and_failure_pruning",
     "web_gateway.bounce_recovery",
+    "multi_host_web_payload.mobile_strip_verified",
+    "multi_host_web_payload.if_none_match_verified",
+    "multi_host_web_payload.gzip_compression_verified",
+    "multi_host_web_payload.bounce_resync_verified",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1182,6 +1193,13 @@ const WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "web_gateway.bounce_recovery",
 ];
 
+const MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE: &[&str] = &[
+    "multi_host_web_payload.mobile_strip_verified",
+    "multi_host_web_payload.if_none_match_verified",
+    "multi_host_web_payload.gzip_compression_verified",
+    "multi_host_web_payload.bounce_resync_verified",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
@@ -1194,6 +1212,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::BotRedesignLifecycle => BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::ChatToKanbanDelivery => CHAT_DELIVERY_REQUIRED_COVERAGE,
         Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
+        Scenario::MultiHostWebPayload => MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE,
         Scenario::WebGatewayLifecycle => WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE,
         _ => &[],
     }
@@ -1229,6 +1248,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.global_observe_skipped",
     "chaos.bots.commands_listed",
     "chaos.web.pair_and_push",
+    "chaos.web.mobile_payload_budget",
     "chaos.app_focus",
     "transport.local_framed_rpc",
     "world.quiesce_natural",
@@ -1463,6 +1483,7 @@ fn auto_shrink_chaos_bounded(
                 return None;
             }
             trace::reset_thread_coverage();
+            wire_telemetry::reset_thread_wire_telemetry();
             let outcome = match catch_unwind(AssertUnwindSafe(|| {
                 scenarios::chaos::run_ops(seed, &profile, candidate)
             })) {
@@ -1471,6 +1492,7 @@ fn auto_shrink_chaos_bounded(
                 Err(payload) => Some(format!("PANIC: {}", format_panic_payload(payload.as_ref()))),
             };
             let _ = trace::take_thread_coverage();
+            let _ = wire_telemetry::take_thread_wire_telemetry();
             outcome
         });
     (
@@ -1530,6 +1552,8 @@ fn run_corpus(
     let failed_count = Arc::new(AtomicU64::new(0));
     let failures: Arc<Mutex<Vec<CorpusFailure>>> = Arc::new(Mutex::new(Vec::new()));
     let total_coverage: Arc<Mutex<CoverageTracker>> = Arc::new(Mutex::new(CoverageTracker::new()));
+    let total_wire: Arc<Mutex<WirePayloadTracker>> =
+        Arc::new(Mutex::new(WirePayloadTracker::new()));
     let entries_ref = Arc::new(entries);
     let started = Instant::now();
 
@@ -1595,6 +1619,7 @@ fn run_corpus(
             let failed_count = Arc::clone(&failed_count);
             let failures = Arc::clone(&failures);
             let total_coverage = Arc::clone(&total_coverage);
+            let total_wire = Arc::clone(&total_wire);
             let watchdog = Arc::clone(&watchdog);
             let trace_dir = trace_dir.clone();
             scope.spawn(move || {
@@ -1614,9 +1639,11 @@ fn run_corpus(
 
                     watchdog.begin_seed(worker_id, entry.scenario, entry.seed, entry.ops);
                     let t0 = Instant::now();
-                    let (res, cov) = execute_seed_caught(entry.scenario, entry.seed, entry.ops);
+                    let (res, cov, wire) =
+                        execute_seed_caught(entry.scenario, entry.seed, entry.ops);
                     watchdog.end_seed(worker_id);
                     total_coverage.lock().unwrap().merge(&cov);
+                    total_wire.lock().unwrap().merge(&wire);
 
                     match res {
                         Ok(digest) => {
@@ -1702,6 +1729,12 @@ fn run_corpus(
         "\nCorpus summary ({}): {passed} passed, {failed} failed ({total} total) in {elapsed:.2}s.",
         resolved.display(),
     );
+    {
+        let wire = total_wire.lock().unwrap();
+        if !wire.is_empty() {
+            print!("{}", wire.format_report());
+        }
+    }
     if !recorded.is_empty() {
         eprintln!("Failed corpus seed(s):");
         for item in recorded.iter() {
@@ -1806,6 +1839,8 @@ fn run_suite(
     let passed_count = Arc::new(AtomicU64::new(0));
     let failures: Arc<Mutex<Vec<SuiteFailure>>> = Arc::new(Mutex::new(Vec::new()));
     let total_coverage: Arc<Mutex<CoverageTracker>> = Arc::new(Mutex::new(CoverageTracker::new()));
+    let total_wire: Arc<Mutex<WirePayloadTracker>> =
+        Arc::new(Mutex::new(WirePayloadTracker::new()));
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
         let digests = digests.clone();
@@ -1877,9 +1912,10 @@ fn run_suite(
 
         watchdog.begin_seed(0, entry.scenario, entry.seed, entry.ops);
         let t0 = Instant::now();
-        let (res, cov) = execute_seed_caught(entry.scenario, entry.seed, entry.ops);
+        let (res, cov, wire) = execute_seed_caught(entry.scenario, entry.seed, entry.ops);
         watchdog.end_seed(0);
         total_coverage.lock().unwrap().merge(&cov);
+        total_wire.lock().unwrap().merge(&wire);
 
         match res {
             Ok(digest) => {
@@ -2004,6 +2040,12 @@ fn run_suite(
         "\nAll {passed} deterministic simulation run(s) passed in {:.2}s.",
         started.elapsed().as_secs_f64()
     );
+    {
+        let wire = total_wire.lock().unwrap();
+        if !wire.is_empty() && single_scenario != Some(Scenario::MultiHostWebPayload) {
+            print!("{}", wire.format_report());
+        }
+    }
     if !assert_coverage && let Err(violations) = cov.assert_never_zero(NEVER_COVERAGE_PROPERTIES) {
         eprintln!("\nWARNING: NEVER-PROPERTY VIOLATION(S) DETECTED:");
         for (prop, count) in &violations {
@@ -2151,6 +2193,8 @@ fn run_random(
     let stop = Arc::new(AtomicBool::new(false));
     let failures: Arc<Mutex<Vec<RandomFailure>>> = Arc::new(Mutex::new(Vec::new()));
     let total_coverage: Arc<Mutex<CoverageTracker>> = Arc::new(Mutex::new(CoverageTracker::new()));
+    let total_wire: Arc<Mutex<WirePayloadTracker>> =
+        Arc::new(Mutex::new(WirePayloadTracker::new()));
     let shrink_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
@@ -2246,6 +2290,7 @@ fn run_random(
             let stop = Arc::clone(&stop);
             let failures = Arc::clone(&failures);
             let total_coverage = Arc::clone(&total_coverage);
+            let total_wire = Arc::clone(&total_wire);
             let shrink_lock = Arc::clone(&shrink_lock);
             let watchdog = Arc::clone(&watchdog);
             let trace_dir = trace_dir.clone();
@@ -2281,9 +2326,10 @@ fn run_random(
 
                     watchdog.begin_seed(worker_id, sc, seed, ops);
                     let t0 = Instant::now();
-                    let (res, cov) = execute_seed_caught(sc, seed, ops);
+                    let (res, cov, wire) = execute_seed_caught(sc, seed, ops);
                     watchdog.end_seed(worker_id);
                     total_coverage.lock().unwrap().merge(&cov);
+                    total_wire.lock().unwrap().merge(&wire);
 
                     match res {
                         Ok(digest) => {
@@ -2382,6 +2428,12 @@ fn run_random(
     print_fault_telemetry_table(&cov);
     print_cold_properties_table(&cov, COLD_PROPERTIES_TOP_N);
     print!("{}", format_random_coverage_overview(&cov));
+    {
+        let wire = total_wire.lock().unwrap();
+        if !wire.is_empty() {
+            print!("{}", wire.format_report());
+        }
+    }
     if (!assert_coverage || !recorded.is_empty())
         && let Err(violations) = cov.assert_never_zero(NEVER_COVERAGE_PROPERTIES)
     {
@@ -2591,8 +2643,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            222,
-            "full suite coverage gate must require 222 properties"
+            226,
+            "full suite coverage gate must require 226 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2618,6 +2670,7 @@ mod tests {
             Scenario::TransportAuth,
             Scenario::UiHoverStability,
             Scenario::UiPerfAsync,
+            Scenario::MultiHostWebPayload,
             Scenario::WebGatewayLifecycle,
         ] {
             let per_sc = required_coverage_for_scenario(sc);
@@ -2645,8 +2698,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            61,
-            "chaos random coverage gate must require 61 properties"
+            62,
+            "chaos random coverage gate must require 62 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -2662,8 +2715,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            67,
-            "chaos 24-seed coverage gate must require 67 properties"
+            68,
+            "chaos 24-seed coverage gate must require 68 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

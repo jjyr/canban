@@ -73,9 +73,12 @@ struct WebPushTestResult {
 struct WebState {
     origin: Option<String>,
     authenticated: bool,
+    session_id: Option<String>,
     host_name: Option<String>,
     cached_config: Config,
     cached_hosts: Vec<HostSummary>,
+    last_state_hash: Option<String>,
+    cached_snapshot: Option<Snapshot>,
     subscribers: Vec<UnboundedSender<BackendEvent>>,
     ws_installed: bool,
     ws_connected: bool,
@@ -101,9 +104,12 @@ impl Default for WebState {
         Self {
             origin: None,
             authenticated: false,
+            session_id: None,
             host_name: None,
             cached_config: Config::default(),
             cached_hosts: Vec::new(),
+            last_state_hash: None,
+            cached_snapshot: None,
             subscribers: Vec::new(),
             ws_installed: false,
             ws_connected: false,
@@ -137,11 +143,20 @@ pub fn set_on_unauthorized(cb: impl Fn() + 'static) {
     });
 }
 
+fn clear_cached_state(st: &mut WebState) {
+    st.last_state_hash = None;
+    st.cached_snapshot = None;
+    st.cached_config = Config::default();
+    st.cached_hosts.clear();
+}
+
 fn notify_unauthorized() {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.authenticated = false;
+        st.session_id = None;
         st.ws_wanted = false;
+        clear_cached_state(&mut st);
     });
     disconnect_events();
     STATE.with(|s| {
@@ -154,10 +169,35 @@ fn notify_unauthorized() {
 pub fn set_authenticated(status: &WebSessionStatus) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
+        let auth_changed = !status.authenticated
+            || st.authenticated != status.authenticated
+            || st.session_id != status.session_id;
         st.authenticated = status.authenticated;
+        st.session_id = if status.authenticated {
+            status.session_id.clone()
+        } else {
+            None
+        };
+        if auth_changed {
+            clear_cached_state(&mut st);
+        }
         if let Some(name) = status.host_name.clone().filter(|n| !n.trim().is_empty()) {
             st.host_name = Some(name);
         }
+    });
+}
+
+pub fn commit_snapshot_hash(hash: Option<String>) {
+    STATE.with(|s| {
+        s.borrow_mut().last_state_hash = hash;
+    });
+}
+
+pub fn clear_snapshot_hash() {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.last_state_hash = None;
+        st.cached_snapshot = None;
     });
 }
 
@@ -394,11 +434,42 @@ pub async fn call_all_hosts(method: &str, params: Value) -> Vec<(String, Result<
     vec![("local".to_owned(), call_routed(method, params, None).await)]
 }
 
-pub async fn merged_snapshot() -> Result<Snapshot> {
-    let val = call_routed("app.state", json!({}), None).await?;
-    let snapshot: Snapshot = serde_json::from_value(val).context("decode app.state snapshot")?;
+pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
+    let last_hash = STATE.with(|s| s.borrow().last_state_hash.clone());
+    let mut params = json!({ "view": "mobile" });
+    if let Some(hash) = last_hash {
+        params["if_none_match"] = json!(hash);
+    }
+    let val = call_routed("app.state", params, None).await?;
+    if val.get("unchanged").and_then(Value::as_bool) == Some(true) {
+        if let Some(hash) = val.get("state_hash").and_then(Value::as_str) {
+            STATE.with(|s| {
+                s.borrow_mut().last_state_hash = Some(hash.to_owned());
+            });
+        }
+        return Ok(None);
+    }
+    let config = val
+        .get("config")
+        .and_then(|c| serde_json::from_value::<Config>(c.clone()).ok());
+    let envelope_hash = val
+        .get("state_hash")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let snap_val = val.get("snapshot").cloned().unwrap_or(val);
+    let mut snapshot: Snapshot =
+        serde_json::from_value(snap_val).context("decode app.state snapshot")?;
+    if snapshot.state_hash.is_none() {
+        snapshot.state_hash = envelope_hash;
+    }
     STATE.with(|s| {
         let mut st = s.borrow_mut();
+        if let Some(cfg) = config {
+            st.cached_config = cfg;
+        }
+        // Do NOT commit `last_state_hash` here: `presenter` commits it only after
+        // verifying `snapshot_epoch` so stale-epoch discards never poison `if_none_match`.
+        st.cached_snapshot = Some(snapshot.clone());
         if !snapshot.host_summaries.is_empty() {
             let mut hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
             hosts.sort_by(|a, b| {
@@ -409,14 +480,32 @@ pub async fn merged_snapshot() -> Result<Snapshot> {
             st.cached_hosts = hosts;
         }
     });
+    Ok(Some(snapshot))
+}
+
+pub async fn merged_snapshot() -> Result<Snapshot> {
+    if let Some(snapshot) = merged_snapshot_if_changed().await? {
+        commit_snapshot_hash(snapshot.state_hash.clone());
+        return Ok(snapshot);
+    }
+    if let Some(cached) = STATE.with(|s| s.borrow().cached_snapshot.clone()) {
+        return Ok(cached);
+    }
+    // Cache was cleared while unchanged was returned; force an unconditional fetch.
+    clear_snapshot_hash();
+    let snapshot = merged_snapshot_if_changed()
+        .await?
+        .ok_or_else(|| anyhow!("app.state returned unchanged without cached snapshot"))?;
+    commit_snapshot_hash(snapshot.state_hash.clone());
     Ok(snapshot)
 }
 
 pub async fn merged_runtime_state() -> Result<Option<RuntimeState>> {
     match call_routed("runtime.state", json!({}), None).await {
         Ok(val) => {
+            let rt_val = val.get("runtime").cloned().unwrap_or(val);
             let state: RuntimeState =
-                serde_json::from_value(val).context("decode runtime.state")?;
+                serde_json::from_value(rt_val).context("decode runtime.state")?;
             Ok(Some(state))
         }
         Err(_) => Ok(None),

@@ -19,7 +19,11 @@ use serde_json::{Value, json};
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
     exec::SimGitRepo,
+    scenarios::multi_host_web_payload::{
+        MOBILE_FORBIDDEN_SNAPSHOT_FIELDS, assert_mobile_snapshot_stripped,
+    },
     web_push_fake::{TEST_AUTH_B64, TEST_P256DH_B64},
+    wire_telemetry::WireChannel,
     world::SimWorld,
 };
 use canban_app_server::WebPushSendOutcome;
@@ -84,11 +88,15 @@ pub enum BotChaosOp {
         op_pick: u8,
         tag: u32,
     },
+    WebMobilePayloadProbe {
+        host_pick: usize,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
-    match rng.random_range(0..19) {
+    match rng.random_range(0..22) {
         0 => BotChaosOp::CreateSpecialistBot { tag },
         1 => BotChaosOp::UpdateBotMemory {
             bot_pick: rng.random_range(0..16),
@@ -138,6 +146,10 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
         },
         14 | 15 => BotChaosOp::WebGatewayOp {
             op_pick: rng.random_range(0..4),
+            tag,
+        },
+        16 | 17 => BotChaosOp::WebMobilePayloadProbe {
+            host_pick: rng.random_range(0..8),
             tag,
         },
         _ => BotChaosOp::ProjectBotGitObserve {
@@ -1110,6 +1122,139 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 }
             }
             world.hit("chaos.web.pair_and_push");
+        }
+        BotChaosOp::WebMobilePayloadProbe { host_pick, tag } => {
+            let live_hosts: Vec<String> = world
+                .servers
+                .iter()
+                .filter(|(_, h)| h.server().is_some())
+                .map(|(name, _)| name.clone())
+                .collect();
+            if live_hosts.is_empty() {
+                return Ok(());
+            }
+            let target_host = live_hosts[*host_pick % live_hosts.len()].clone();
+            let full_req = json!({});
+            let full_resp = match world.server_call(&target_host, "app.state", full_req.clone()) {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let full_channel = if target_host == "local-server" {
+                WireChannel::WebMobile
+            } else {
+                WireChannel::NodeSync
+            };
+            let full_sample =
+                world.record_wire_rpc(full_channel, "app.state", &full_req, &full_resp);
+
+            let mobile_req = json!({ "view": "mobile" });
+            let mobile_resp = match world.server_call(&target_host, "app.state", mobile_req.clone())
+            {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let mobile_sample = world.record_wire_rpc(
+                WireChannel::WebMobile,
+                "app.state",
+                &mobile_req,
+                &mobile_resp,
+            );
+
+            assert_mobile_snapshot_stripped(
+                &mobile_resp,
+                &format!("chaos {target_host} tag={tag}"),
+            )?;
+            ensure!(
+                mobile_sample.resp_raw_bytes < 512 * 1024,
+                "CHAOS WEB PAYLOAD: mobile app.state exceeded 512KB bound on {target_host}: {}B",
+                mobile_sample.resp_raw_bytes,
+            );
+            if mobile_sample.resp_raw_bytes >= 512 {
+                ensure!(
+                    mobile_sample.resp_gzip_bytes < mobile_sample.resp_raw_bytes,
+                    "CHAOS WEB PAYLOAD: gzip failed to compress mobile app.state on {target_host} (raw={}B, gzip={}B)",
+                    mobile_sample.resp_raw_bytes,
+                    mobile_sample.resp_gzip_bytes,
+                );
+            }
+
+            // Compute bytes removed by mobile stripping; when desktop-only fields exceed the
+            // ~180B `state_hash` metadata overhead, mobile MUST be strictly smaller than full.
+            let stripped_bytes: usize = full_resp
+                .get("snapshot")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    MOBILE_FORBIDDEN_SNAPSHOT_FIELDS
+                        .iter()
+                        .filter_map(|&k| m.get(k))
+                        .map(|v| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0))
+                        .sum()
+                })
+                .unwrap_or(0);
+            if stripped_bytes > 200 {
+                ensure!(
+                    mobile_sample.resp_raw_bytes < full_sample.resp_raw_bytes,
+                    "CHAOS WEB PAYLOAD: mobile ({}B) not smaller than full ({}B) despite {stripped_bytes}B stripped on {target_host}",
+                    mobile_sample.resp_raw_bytes,
+                    full_sample.resp_raw_bytes,
+                );
+            } else {
+                ensure!(
+                    mobile_sample.resp_raw_bytes <= full_sample.resp_raw_bytes + 220,
+                    "CHAOS WEB PAYLOAD: mobile ({}B) unexpectedly inflated over full ({}B) on {target_host}",
+                    mobile_sample.resp_raw_bytes,
+                    full_sample.resp_raw_bytes,
+                );
+            }
+
+            let state_hash = mobile_resp["state_hash"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            ensure!(
+                !state_hash.is_empty(),
+                "CHAOS WEB PAYLOAD: mobile app.state missing state_hash on {target_host}"
+            );
+
+            // Immediate `if_none_match` unchanged check (zero virtual time elapsed).
+            let inm_req = json!({ "view": "mobile", "if_none_match": state_hash });
+            let inm_resp = match world.server_call(&target_host, "app.state", inm_req.clone()) {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let inm_sample =
+                world.record_wire_rpc(WireChannel::WebMobile, "app.state", &inm_req, &inm_resp);
+            ensure!(
+                inm_resp["unchanged"].as_bool() == Some(true),
+                "CHAOS WEB PAYLOAD: if_none_match did not return unchanged=true on {target_host}: {inm_resp}"
+            );
+            ensure!(
+                inm_sample.resp_raw_bytes <= 160,
+                "CHAOS WEB PAYLOAD: if_none_match unchanged response exceeded 160B on {target_host}: {}B",
+                inm_sample.resp_raw_bytes,
+            );
+
+            // Paginated chat history fetch.
+            let chat_req = json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 });
+            if let Ok(chat_resp) =
+                world.server_call(&target_host, "chat.messages.list", chat_req.clone())
+            {
+                let _ = world.record_wire_rpc(
+                    WireChannel::WebMobile,
+                    "chat.messages.list",
+                    &chat_req,
+                    &chat_resp,
+                );
+                ensure!(
+                    chat_resp["messages"].is_array(),
+                    "CHAOS WEB PAYLOAD: chat.messages.list missing messages array on {target_host}"
+                );
+            }
+
+            world.hit("chaos.web.mobile_payload_budget");
         }
     }
 

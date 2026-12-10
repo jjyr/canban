@@ -368,6 +368,27 @@ pub async fn merged_snapshot_async() -> Result<Snapshot> {
     }
 }
 
+pub async fn merged_snapshot_if_changed_async() -> Result<Option<Snapshot>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::merged_snapshot_if_changed().await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        merged_snapshot_async().await.map(Some)
+    }
+}
+
+pub fn commit_snapshot_hash(_hash: Option<String>) {
+    #[cfg(target_arch = "wasm32")]
+    crate::backend_web::commit_snapshot_hash(_hash);
+}
+
+pub fn clear_snapshot_hash() {
+    #[cfg(target_arch = "wasm32")]
+    crate::backend_web::clear_snapshot_hash();
+}
+
 pub async fn merged_runtime_state_async() -> Result<Option<RuntimeState>> {
     #[cfg(target_arch = "wasm32")]
     {

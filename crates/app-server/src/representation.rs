@@ -82,7 +82,14 @@ pub fn card_response(method: &str) -> bool {
 pub fn validate(method: &str, p: &Value) -> Result<()> {
     ensure!(p.is_object(), "Parameters must be an object");
     if let Some(view) = p.get("view") {
-        ensure!(view == "full", "invalid_view: use view=full or omit view");
+        if method == "app.state" {
+            ensure!(
+                view == "full" || view == "mobile",
+                "invalid_view: use view=full, view=mobile, or omit view"
+            );
+        } else {
+            ensure!(view == "full", "invalid_view: use view=full or omit view");
+        }
     }
     if let Some(fields) = p.get("fields") {
         ensure!(

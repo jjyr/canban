@@ -67,6 +67,13 @@ impl AppServer {
         self.app_state_calls.fetch_add(1, Ordering::SeqCst);
         let revision = self.state_cursor();
         let changed = p["after"] != revision;
+        let mobile_view = p["view"].as_str() == Some("mobile");
+        let if_none_match = p["if_none_match"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let want_hash = mobile_view || if_none_match.is_some();
+
         let mut response = json!({
             "revision": revision,
             "changed": changed,
@@ -76,11 +83,29 @@ impl AppServer {
         if changed {
             // The cursor precedes the read. A concurrent write can cause one extra
             // refresh, but an old snapshot can never acknowledge a newer commit.
-            let snapshot = self.snapshot()?;
+            let mut snapshot = self.snapshot()?;
+            let config = self.config();
+            if mobile_view {
+                snapshot.strip_for_mobile();
+            }
+            if want_hash {
+                snapshot.state_hash = None;
+                let snap_bytes = serde_json::to_vec(&snapshot)?;
+                let cfg_bytes = serde_json::to_vec(&config)?;
+                let hash = sha256_hex_parts(&[&snap_bytes, b"\0", &cfg_bytes]);
+                if if_none_match == Some(hash.as_str()) {
+                    return Ok(json!({
+                        "unchanged": true,
+                        "state_hash": hash,
+                    }));
+                }
+                snapshot.state_hash = Some(hash.clone());
+                response["state_hash"] = json!(hash);
+            }
             let mut span = canban_profiler::Span::new("state.encode");
             span.counts(snapshot.cards.len(), 0);
             response["snapshot"] = serde_json::to_value(snapshot)?;
-            response["config"] = serde_json::to_value(self.config())?;
+            response["config"] = serde_json::to_value(config)?;
             response["home"] = json!(self.home);
             response["hostname"] = json!(network::hostname_with(self.exec_runner.as_ref()));
         }
@@ -94,6 +119,21 @@ impl AppServer {
             "runtime": self.runtime_state()?,
         }))
     }
+}
+
+fn sha256_hex_parts(parts: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Retain only small synchronization metadata, never a second JSON history tree.

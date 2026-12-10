@@ -13,6 +13,7 @@ use crate::{
     net::{FaultyTurmoilConnector, StreamFaultPolicy, serve_turmoil_listener_with_faults},
     trace::{CoverageTracker, EventTrace},
     web_push_fake::SimWebPushTransport,
+    wire_telemetry::{RpcPayloadSample, WireChannel, WirePayloadTracker},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use canban_app_server::{AppServer, ServerRuntimeEnv, hosts::DesktopGlobalEnvProvider};
@@ -978,6 +979,7 @@ pub struct SimWorld {
     pub clients: BTreeMap<String, SimClientHandle>,
     stream_fault_policy: StreamFaultPolicy,
     coverage: Mutex<CoverageTracker>,
+    wire_telemetry: Mutex<WirePayloadTracker>,
     sim: turmoil::Sim<'static>,
     shared_elapsed_ms: Arc<AtomicU64>,
     partitioned_pairs: BTreeSet<(String, String)>,
@@ -1295,6 +1297,7 @@ impl SimWorld {
             clients: BTreeMap::new(),
             stream_fault_policy,
             coverage: Mutex::new(CoverageTracker::new()),
+            wire_telemetry: Mutex::new(WirePayloadTracker::new()),
             sim,
             shared_elapsed_ms,
             partitioned_pairs: BTreeSet::new(),
@@ -1650,6 +1653,34 @@ impl SimWorld {
         if !cov.is_empty() {
             let drained = std::mem::take(&mut *cov);
             crate::trace::merge_into_thread_coverage(&drained);
+        }
+    }
+
+    /// Records an RPC request/response wire payload sample on this world's per-world tracker.
+    pub fn record_wire_rpc(
+        &self,
+        channel: WireChannel,
+        method: &str,
+        req: &Value,
+        resp: &Value,
+    ) -> RpcPayloadSample {
+        self.wire_telemetry
+            .lock()
+            .unwrap()
+            .record_rpc(channel, method, req, resp)
+    }
+
+    /// Returns a formatted ASCII report of this world's recorded wire payload telemetry.
+    pub fn wire_telemetry_report(&self) -> String {
+        self.wire_telemetry.lock().unwrap().format_report()
+    }
+
+    /// Flushes this world's wire payload telemetry into the worker-thread-local accumulator.
+    pub fn flush_wire_telemetry(&self) {
+        let mut wt = self.wire_telemetry.lock().unwrap();
+        if !wt.is_empty() {
+            let drained = std::mem::take(&mut *wt);
+            crate::wire_telemetry::merge_into_thread_wire_telemetry(&drained);
         }
     }
 
@@ -3262,6 +3293,7 @@ impl SimWorld {
 impl Drop for SimWorld {
     fn drop(&mut self) {
         self.flush_coverage();
+        self.flush_wire_telemetry();
     }
 }
 
@@ -3274,6 +3306,7 @@ where
     let mut world = SimWorld::new(config)?;
     let res = f(&mut world);
     world.flush_coverage();
+    world.flush_wire_telemetry();
     match res {
         Ok(v) => Ok(v),
         Err(err) => Err(world.annotate_err(err)),

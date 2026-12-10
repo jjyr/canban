@@ -1,0 +1,604 @@
+//! Named DST scenario: `multi_host_web_payload`.
+//!
+//! Exercises realistic multi-machine (`local-server` + `remote-a` + `remote-b`) + WebUI/Mobile
+//! workloads and measures exact wire payload budgets via per-world [`WirePayloadTracker`]:
+//! 1. Multi-host topology with projects, cards, comments, terminals, workflow sources/templates,
+//!    bot chat turns, and pending actions across multiple hosts.
+//! 2. WebUI/Mobile `app.state` full vs `view: "mobile"` slimming (strictly smaller and zero
+//!    leaked desktop-only fields: `terminals`, `terminal_contexts`, `reclaim_status`,
+//!    `workflow_sources`, `workflow_templates`, etc.).
+//! 3. `if_none_match` ETag/hash unchanged resync (`unchanged == true`, `<= 160` raw bytes)
+//!    plus cache invalidation after state mutation.
+//! 4. Gzip wire compression (`flate2`) and on-demand paginated RPCs (`chat.messages.list`,
+//!    `timeline.list`, `web.presence.set`, `web.push.status`).
+//! 5. Multi-host server crash + bounce + reconnect resync under `InvariantOracle`.
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use canban_bots::{MAIN_BOT_ID, MAIN_THREAD_ID};
+use canban_mcp::{
+    JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
+};
+use serde_json::{Value, json};
+
+use crate::{
+    acp_fake::SimAcpScriptedTurn,
+    oracle::InvariantOracle,
+    scenarios::finalize_digest,
+    web_push_fake::{TEST_AUTH_B64, TEST_P256DH_B64},
+    wire_telemetry::{RpcPayloadSample, WireChannel},
+    world::{SimWorld, SimWorldConfig, run_with_world},
+};
+
+const PAYLOAD_WORKFLOW_YAML: &str = r#"schema: 12
+id: payload-flow
+name: Payload Flow
+workspace:
+  create_worktree: false
+  sync_base: false
+on:
+  start:
+    event: manual
+    start_at: plan
+steps:
+  - id: plan
+    uses: agent
+    with:
+      profile: codex
+      instruction: Plan multi-host payload task with detailed checklist and acceptance criteria.
+    next: review
+  - id: review
+    uses: approval
+    with:
+      title: Payload Review Gate
+    next: finish
+  - id: finish
+    uses: complete
+"#;
+
+/// Desktop-only `Snapshot` fields that `Snapshot::strip_for_mobile()` MUST omit.
+pub(crate) const MOBILE_FORBIDDEN_SNAPSHOT_FIELDS: &[&str] = &[
+    "terminals",
+    "terminal_contexts",
+    "reclaim_status",
+    "workflow_sources",
+    "workflow_templates",
+    "workflow_revisions",
+    "configuration_sessions",
+    "event_subscriptions",
+    "merge_batches",
+    "github_issues",
+    "worktrees",
+    "reports",
+    "notes",
+    "notices",
+    "artifacts",
+    "conversations",
+    "questions",
+    "note_events",
+    "review_drafts",
+    "card_reads",
+    "github_sync",
+    "global_env",
+    "scoped_env",
+];
+
+/// Verifies that no stripped desktop-only field is non-empty/present in a `view: "mobile"` snapshot.
+pub(crate) fn assert_mobile_snapshot_stripped(
+    mobile_resp: &Value,
+    context_label: &str,
+) -> Result<()> {
+    let snap = mobile_resp
+        .get("snapshot")
+        .and_then(Value::as_object)
+        .with_context(|| format!("[{context_label}] mobile app.state missing snapshot object"))?;
+    for &field in MOBILE_FORBIDDEN_SNAPSHOT_FIELDS {
+        if let Some(val) = snap.get(field) {
+            let is_empty = match val {
+                Value::Null => true,
+                Value::Array(a) => a.is_empty(),
+                Value::Object(m) => m.is_empty(),
+                _ => false,
+            };
+            ensure!(
+                is_empty,
+                "[{context_label}] mobile app.state leaked stripped field '{field}': {val}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn tracked_server_call(
+    world: &mut SimWorld,
+    channel: WireChannel,
+    host: &str,
+    method: &str,
+    params: Value,
+) -> Result<(Value, RpcPayloadSample)> {
+    let resp = world.server_call(host, method, params.clone())?;
+    let sample = world.record_wire_rpc(channel, method, &params, &resp);
+    Ok((resp, sample))
+}
+
+fn tracked_client_call(
+    world: &mut SimWorld,
+    channel: WireChannel,
+    method: &str,
+    params: Value,
+    project_scope: Option<&str>,
+) -> Result<(Value, RpcPayloadSample)> {
+    let resp = world.client_call(method, params.clone(), project_scope)?;
+    let sample = world.record_wire_rpc(channel, method, &params, &resp);
+    Ok((resp, sample))
+}
+
+pub fn run(seed: u64) -> Result<u64> {
+    let mut cfg = SimWorldConfig::desktop_default(seed, "multi_host_web_payload");
+    cfg.remote_hosts = vec!["remote-a".into(), "remote-b".into()];
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+        world.heal_and_quiesce(15_000)?;
+
+        // Designate local-server as sole Primary Host across the 3-machine topology.
+        for remote in ["remote-a", "remote-b"] {
+            let _ = tracked_server_call(
+                world,
+                WireChannel::NodeSync,
+                remote,
+                "host.set_primary",
+                json!({ "host_id": "local-server", "force": true }),
+            )?;
+        }
+        world.wait_until(10_000, |w| {
+            let merged = w.client_merged_snapshot()?;
+            Ok(!merged.chief_conflict)
+        })?;
+
+        // 1. Pair a WebUI/Mobile session on local-server and configure Web Push + presence.
+        let (pair_res, _) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "web.pair.create",
+            json!({ "ttl_secs": 300 }),
+        )?;
+        let code = pair_res["code"]
+            .as_str()
+            .context("web.pair.create missing code")?
+            .to_owned();
+        let (exch_res, _) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "web.pair.exchange",
+            json!({ "code": code, "device_label": "Mobile Safari Payload Probe" }),
+        )?;
+        let session_id = exch_res["session"]["id"]
+            .as_str()
+            .context("web.pair.exchange missing session.id")?
+            .to_owned();
+        let _ = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "web.push.subscribe",
+            json!({
+                "session_id": session_id,
+                "endpoint": "https://fcm.googleapis.com/fcm/send/payload-probe-1",
+                "p256dh": TEST_P256DH_B64,
+                "auth": TEST_AUTH_B64,
+                "user_agent": "CanbanMobileSim/1.0",
+            }),
+        )?;
+        let _ = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "web.presence.set",
+            json!({ "session_id": session_id, "foreground": true }),
+        )?;
+        let (push_status, _) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "web.push.status",
+            json!({ "session_id": session_id }),
+        )?;
+        ensure!(
+            push_status["subscribed_count"].as_u64() == Some(1),
+            "expected 1 web push subscription: {push_status}"
+        );
+
+        // 2. Populate realistic multi-machine state: projects, workflows, cards, comments, terminals.
+        let mut local_card_id = String::new();
+        let mut local_pid = String::new();
+        for (idx, (client_host, server_host, proj_name)) in [
+            ("local", "local-server", "Primary Mobile App"),
+            ("remote-a", "remote-a", "Remote Build Cluster A"),
+            ("remote-b", "remote-b", "Remote GPU Worker B"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = world.project_dir(&format!("payload-proj-{idx}"))?;
+            let (proj, _) = tracked_client_call(
+                world,
+                WireChannel::NodeSync,
+                "project.create",
+                json!({ "host_id": client_host, "name": proj_name, "directory": dir }),
+                None,
+            )?;
+            let pid_qual = proj["id"].as_str().context("project id")?.to_owned();
+            let pid_raw = canban_types::unqualified_entity_id(&pid_qual).to_owned();
+            if server_host == "local-server" {
+                local_pid = pid_raw.clone();
+            }
+
+            // Apply workflow so `workflow_sources` and `workflow_templates` are populated on server.
+            let (wf_sources, _) = tracked_server_call(
+                world,
+                WireChannel::NodeSync,
+                server_host,
+                "workflow.sources",
+                json!({ "project_id": pid_raw }),
+            )?;
+            let _ = tracked_server_call(
+                world,
+                WireChannel::NodeSync,
+                server_host,
+                "workflow.apply",
+                json!({
+                    "project_id": pid_raw,
+                    "revision": wf_sources["revision"],
+                    "sources": [{ "filename": "payload.yaml", "source": PAYLOAD_WORKFLOW_YAML }],
+                }),
+            )?;
+
+            // Create cards + comments on each host.
+            for c_idx in 0..4 {
+                let (card, _) = tracked_client_call(
+                    world,
+                    WireChannel::NodeSync,
+                    "card.create",
+                    json!({
+                        "project_id": pid_qual,
+                        "title": format!("{proj_name} Task #{c_idx}"),
+                        "body": format!(
+                            "Detailed multi-host engineering specification for {proj_name} card #{c_idx} (seed={seed})."
+                        ),
+                    }),
+                    Some(&pid_qual),
+                )?;
+                let cid_qual = card["id"].as_str().context("card id")?.to_owned();
+                let cid_raw = canban_types::unqualified_entity_id(&cid_qual).to_owned();
+                if server_host == "local-server" && c_idx == 0 {
+                    local_card_id = cid_raw.clone();
+                }
+                for m_idx in 0..2 {
+                    let _ = tracked_client_call(
+                        world,
+                        WireChannel::NodeSync,
+                        "comment.add",
+                        json!({
+                            "card_id": cid_qual,
+                            "body": format!("Progress update {m_idx} on {proj_name} card #{c_idx}."),
+                        }),
+                        Some(&pid_qual),
+                    )?;
+                }
+            }
+
+            // Create terminals on local-server & remote-a so `terminals` / `terminal_contexts`
+            // are populated in full `app.state` and stripped in `view: "mobile"`.
+            if server_host != "remote-b" {
+                let _ = tracked_server_call(
+                    world,
+                    WireChannel::NodeSync,
+                    server_host,
+                    "terminal.create",
+                    json!({
+                        "project_id": pid_raw,
+                        "title": format!("{proj_name} Dev Shell"),
+                    }),
+                )?;
+            }
+        }
+
+        // 3. Populate bot chat turns + a PendingAction on local-server.
+        if let Some(acp) = world.acp("local-server") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "Multi-host status summary: all 3 hosts healthy, 12 cards synced."
+                    }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let _ = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("payload-chat-{seed}"),
+                "text": "Summarize multi-host build status for mobile dashboard.",
+                "trigger_turn": true,
+            }),
+        )?;
+        world.advance(Duration::from_millis(400))?;
+
+        let srv_local = world.server("local-server").context("local-server")?;
+        let mcp_tok = srv_local.mcp_registry().issue_token(
+            "sess-payload-probe",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
+                scope_id: None,
+                resource_ref: None,
+                source_trust: McpSourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into()],
+                issued_at: srv_local.now_ms() as i64,
+                expires_at: srv_local.now_ms() as i64 + 600_000,
+            },
+        )?;
+        let ask_resp = srv_local
+            .mcp_call_in_process(
+                &mcp_tok,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_owned(),
+                    id: Some(JsonRpcId::Number(1)),
+                    method: "tools/call".to_owned(),
+                    params: json!({
+                        "name": "canban_ask_user",
+                        "arguments": {
+                            "title": "Approve Mobile Release Payload Budget?",
+                            "body": "Confirm mobile app.state stays lean across multi-host sync.",
+                        }
+                    }),
+                },
+            )
+            .context("canban_ask_user returned None")?;
+        ensure!(
+            ask_resp.error.is_none(),
+            "canban_ask_user failed: {ask_resp:?}"
+        );
+
+        world.heal_and_quiesce(15_000)?;
+
+        // Measure node_sync `app.state` + `runtime.state` across remote hosts.
+        for remote in ["remote-a", "remote-b"] {
+            let _ =
+                tracked_server_call(world, WireChannel::NodeSync, remote, "app.state", json!({}))?;
+            let _ = tracked_server_call(
+                world,
+                WireChannel::NodeSync,
+                remote,
+                "runtime.state",
+                json!({}),
+            )?;
+        }
+
+        // 4. WebUI/Mobile `app.state` full vs `view: "mobile"` + `if_none_match` + gzip invariants.
+        let (full_resp, full_sample) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "app.state",
+            json!({}),
+        )?;
+        let (mobile_resp, mobile_sample) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "app.state",
+            json!({ "view": "mobile" }),
+        )?;
+
+        assert_mobile_snapshot_stripped(&mobile_resp, "local-server initial")?;
+        ensure!(
+            mobile_sample.resp_raw_bytes < full_sample.resp_raw_bytes,
+            "view=mobile ({}B) must be strictly smaller than full app.state ({}B)",
+            mobile_sample.resp_raw_bytes,
+            full_sample.resp_raw_bytes,
+        );
+        ensure!(
+            mobile_sample.resp_raw_bytes < 512 * 1024,
+            "mobile app.state raw payload exceeded 512KB bound: {}B",
+            mobile_sample.resp_raw_bytes,
+        );
+        ensure!(
+            mobile_sample.resp_gzip_bytes < mobile_sample.resp_raw_bytes,
+            "gzip must compress mobile app.state (raw={}B, gzip={}B)",
+            mobile_sample.resp_raw_bytes,
+            mobile_sample.resp_gzip_bytes,
+        );
+        // Verify full snapshot actually had desktop-only fields that mobile stripped!
+        let full_snap = full_resp["snapshot"]
+            .as_object()
+            .context("full app.state missing snapshot")?;
+        ensure!(
+            !full_snap
+                .get("workflow_sources")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+                || !full_snap
+                    .get("terminals")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty),
+            "expected full snapshot to contain non-empty desktop-only fields to prove stripping"
+        );
+        // Verify mobile snapshot kept mobile-essential fields.
+        let mobile_snap = mobile_resp["snapshot"]
+            .as_object()
+            .context("mobile app.state missing snapshot")?;
+        ensure!(
+            mobile_snap
+                .get("cards")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+                >= 4,
+            "mobile snapshot must retain cards"
+        );
+        ensure!(
+            mobile_snap
+                .get("pending_actions")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+                >= 1,
+            "mobile snapshot must retain pending_actions"
+        );
+        world.hit("multi_host_web_payload.mobile_strip_verified");
+        world.hit("multi_host_web_payload.gzip_compression_verified");
+
+        let state_hash = mobile_resp["state_hash"]
+            .as_str()
+            .context("mobile app.state missing state_hash")?
+            .to_owned();
+        ensure!(
+            mobile_resp["snapshot"]["state_hash"].as_str() == Some(state_hash.as_str()),
+            "snapshot.state_hash must match response state_hash"
+        );
+
+        // Unchanged resync via `if_none_match`.
+        let (unchanged_resp, unchanged_sample) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "app.state",
+            json!({ "view": "mobile", "if_none_match": state_hash }),
+        )?;
+        ensure!(
+            unchanged_resp["unchanged"].as_bool() == Some(true),
+            "expected unchanged=true on matching if_none_match, got: {unchanged_resp}"
+        );
+        ensure!(
+            unchanged_resp["state_hash"].as_str() == Some(state_hash.as_str()),
+            "unchanged response state_hash mismatch"
+        );
+        ensure!(
+            unchanged_sample.resp_raw_bytes <= 160,
+            "if_none_match unchanged response exceeded 160B budget: {}B ({unchanged_resp})",
+            unchanged_sample.resp_raw_bytes,
+        );
+        world.hit("multi_host_web_payload.if_none_match_verified");
+
+        // On-demand paginated WebUI/Mobile RPCs (`chat.messages.list`, `timeline.list`).
+        let (chat_list, _) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "chat.messages.list",
+            json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
+        )?;
+        ensure!(
+            chat_list["messages"].is_array(),
+            "chat.messages.list must return messages array"
+        );
+        let (timeline, _) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "timeline.list",
+            json!({ "card_id": local_card_id, "limit": 50 }),
+        )?;
+        ensure!(
+            timeline["events"].is_array(),
+            "timeline.list must return events array"
+        );
+
+        // Mutate state and confirm stale `if_none_match` returns fresh snapshot with new hash.
+        let _ = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "card.create",
+            json!({
+                "project_id": local_pid,
+                "title": "Post-Hash Churn Card",
+                "body": "Invalidates previous state_hash cleanly.",
+            }),
+        )?;
+        let (refreshed_resp, refreshed_sample) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "app.state",
+            json!({ "view": "mobile", "if_none_match": state_hash }),
+        )?;
+        ensure!(
+            refreshed_resp["unchanged"].as_bool() != Some(true),
+            "stale if_none_match must not return unchanged=true after mutation"
+        );
+        assert_mobile_snapshot_stripped(&refreshed_resp, "local-server post-mutation")?;
+        let new_hash = refreshed_resp["state_hash"]
+            .as_str()
+            .context("refreshed mobile app.state missing state_hash")?
+            .to_owned();
+        ensure!(
+            new_hash != state_hash,
+            "state_hash must change after card.create mutation"
+        );
+        ensure!(
+            refreshed_sample.resp_gzip_bytes < refreshed_sample.resp_raw_bytes,
+            "gzip must compress refreshed mobile app.state"
+        );
+
+        // 5. Server crash + bounce + reconnect resync across hosts.
+        world.crash_server("remote-a")?;
+        world.advance(Duration::from_millis(200))?;
+        world.bounce_server("remote-a")?;
+        InvariantOracle::check_post_bounce_recovery(world, "remote-a")?;
+
+        world.crash_server("local-server")?;
+        world.advance(Duration::from_millis(200))?;
+        world.bounce_server("local-server")?;
+        InvariantOracle::check_post_bounce_recovery(world, "local-server")?;
+
+        world.heal_and_quiesce(20_000)?;
+
+        // Post-bounce WebUI/Mobile resync + unchanged check.
+        let (post_bounce_mobile, post_bounce_sample) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "app.state",
+            json!({ "view": "mobile" }),
+        )?;
+        assert_mobile_snapshot_stripped(&post_bounce_mobile, "local-server post-bounce")?;
+        let post_bounce_hash = post_bounce_mobile["state_hash"]
+            .as_str()
+            .context("post-bounce mobile app.state missing state_hash")?
+            .to_owned();
+        let (post_bounce_304, post_bounce_304_sample) = tracked_server_call(
+            world,
+            WireChannel::WebMobile,
+            "local-server",
+            "app.state",
+            json!({ "view": "mobile", "if_none_match": post_bounce_hash }),
+        )?;
+        ensure!(
+            post_bounce_304["unchanged"].as_bool() == Some(true)
+                && post_bounce_304_sample.resp_raw_bytes <= 160,
+            "post-bounce if_none_match failed: {}B ({post_bounce_304})",
+            post_bounce_304_sample.resp_raw_bytes,
+        );
+        ensure!(
+            post_bounce_sample.resp_raw_bytes < 512 * 1024,
+            "post-bounce mobile app.state exceeded 512KB bound: {}B",
+            post_bounce_sample.resp_raw_bytes,
+        );
+        world.hit("multi_host_web_payload.bounce_resync_verified");
+
+        oracle.check_quiescent_invariants(world)?;
+
+        // Print structured WirePayloadTracker ASCII report to stdout for operator inspection.
+        print!("{}", world.wire_telemetry_report());
+
+        Ok(finalize_digest(world))
+    })
+}

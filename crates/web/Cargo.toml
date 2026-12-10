@@ -17,6 +17,7 @@ canban-app-server.workspace = true
 canban-exec.workspace = true
 canban-types.workspace = true
 canban-updater.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 qrcode.workspace = true
 serde.workspace = true

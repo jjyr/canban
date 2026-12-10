@@ -740,6 +740,16 @@ async fn rpc_handler(
     }
 
     let mut params = req.params.unwrap_or_else(|| json!({}));
+    if req.method == "app.state" {
+        if !params.is_object() {
+            params = json!({});
+        }
+        if let Some(obj) = params.as_object_mut()
+            && !obj.contains_key("view")
+        {
+            obj.insert("view".to_owned(), json!("mobile"));
+        }
+    }
     if req.method.starts_with("web.push.") {
         if !params.is_object() {
             params = json!({});
@@ -762,14 +772,19 @@ async fn rpc_handler(
             }
         }
     }
-    match state.backend.call(req.method, params).await {
-        Ok(result) => (StatusCode::OK, Json(json!({ "result": result }))).into_response(),
-        Err(err) => (
-            StatusCode::OK,
-            Json(json!({ "error": { "message": err.to_string() } })),
-        )
-            .into_response(),
-    }
+    let body = match state.backend.call(req.method, params).await {
+        Ok(result) => json!({ "result": result }),
+        Err(err) => json!({ "error": { "message": err.to_string() } }),
+    };
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    build_compressible_response(
+        &headers,
+        StatusCode::OK,
+        "application/json",
+        None,
+        bytes,
+        GZIP_RPC_THRESHOLD_BYTES,
+    )
 }
 
 async fn events_ws_handler(
@@ -897,6 +912,78 @@ async fn handle_events_socket(
         .await;
 }
 
+const GZIP_RPC_THRESHOLD_BYTES: usize = 1024;
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|token| {
+            let mut parts = token.split(';');
+            let encoding = parts.next().unwrap_or_default().trim();
+            if !encoding.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            for param in parts {
+                let mut kv = param.splitn(2, '=');
+                if kv
+                    .next()
+                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("q"))
+                {
+                    let Some(q) = kv.next().and_then(|v| v.trim().parse::<f32>().ok()) else {
+                        return false;
+                    };
+                    if !q.is_finite() || q <= 0.0 {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+}
+
+fn gzip_compress(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    encoder.finish().ok()
+}
+
+fn build_compressible_response(
+    headers: &HeaderMap,
+    status: StatusCode,
+    content_type: &'static str,
+    cache_control: Option<&'static str>,
+    bytes: Vec<u8>,
+    min_compress_bytes: usize,
+) -> Response {
+    let should_compress = bytes.len() > min_compress_bytes && accepts_gzip(headers);
+    let (body, compressed) = if should_compress {
+        match gzip_compress(&bytes) {
+            Some(gz) if gz.len() < bytes.len() => (gz, true),
+            _ => (bytes, false),
+        }
+    } else {
+        (bytes, false)
+    };
+    let mut resp = (status, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Some(cc) = cache_control {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+    }
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if compressed {
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    resp
+}
+
 fn load_asset(
     assets_dir: Option<&PathBuf>,
     filename: &str,
@@ -947,27 +1034,32 @@ async fn serve_index(State(state): State<Arc<GatewayState>>) -> Response {
     )
 }
 
-async fn serve_nsh_js(State(state): State<Arc<GatewayState>>) -> Response {
-    load_asset(
-        state.assets_dir.as_ref(),
-        "nsh.js",
-        EMBEDDED_NSH_JS,
+async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+    let bytes = state
+        .assets_dir
+        .as_ref()
+        .and_then(|dir| std::fs::read(dir.join("nsh.js")).ok())
+        .unwrap_or_else(|| EMBEDDED_NSH_JS.to_vec());
+    build_compressible_response(
+        &headers,
+        StatusCode::OK,
         "application/javascript; charset=utf-8",
+        Some("no-cache"),
+        bytes,
+        0,
     )
 }
 
-async fn serve_wasm(State(state): State<Arc<GatewayState>>) -> Response {
+async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
     match find_wasm_bytes(state.assets_dir.as_ref()) {
-        Some(bytes) => {
-            let mut resp = (StatusCode::OK, bytes).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/wasm"),
-            );
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            resp
-        }
+        Some(bytes) => build_compressible_response(
+            &headers,
+            StatusCode::OK,
+            "application/wasm",
+            Some("no-cache"),
+            bytes,
+            0,
+        ),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             "canban_web.wasm is not available; build canban-web-app for wasm32-unknown-unknown or pass --assets-dir",

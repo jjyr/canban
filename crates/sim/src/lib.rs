@@ -12,6 +12,7 @@ pub mod oracle_bots;
 pub mod scenarios;
 pub mod trace;
 pub mod web_push_fake;
+pub mod wire_telemetry;
 pub mod world;
 
 pub use scenarios::{Scenario, run_scenario};

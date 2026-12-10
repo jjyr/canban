@@ -1784,7 +1784,9 @@ pub fn refresh(ui: Ui) {
     let cfg_host = ui.effective_config_host();
     ui.spawn(async move {
         let result: Result<anyhow::Result<_>, &'static str> = Ok(async {
-            let snapshot = crate::backend::merged_snapshot_async().await?;
+            let Some(snapshot) = crate::backend::merged_snapshot_if_changed_async().await? else {
+                return Ok::<_, anyhow::Error>(None);
+            };
             let summaries = snapshot_summaries(&snapshot);
             let saved_project = if restore_project {
                 crate::backend::call_local_async("utilities.state", json!({}))
@@ -1798,15 +1800,16 @@ pub fn refresh(ui: Ui) {
             } else {
                 None
             };
-            Ok::<_, anyhow::Error>((
+            Ok::<_, anyhow::Error>(Some((
                 snapshot,
                 crate::config_for_host(&cfg_host),
                 summaries,
                 saved_project,
-            ))
+            )))
         }
         .await);
         if ui.snapshot_epoch.get_untracked() != epoch {
+            crate::backend::clear_snapshot_hash();
             ui.pull_refresh_waiters
                 .with(|pending| pending.extend(waiters));
             ui.refreshing.set(false);
@@ -1814,7 +1817,9 @@ pub fn refresh(ui: Ui) {
             return;
         }
         match result {
-            Ok(Ok((mut snapshot, config, summaries, saved_project))) => {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some((mut snapshot, config, summaries, saved_project)))) => {
+                crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
                 let _span = canban_profiler::Span::new("ui.apply");
                 ui.committed_writes
                     .with(|writes| writes.reconcile(&mut snapshot));
@@ -2057,10 +2062,9 @@ pub fn dispatch_complete(
                     let refreshed = if skip_snapshot {
                         None
                     } else {
-                        Some((
-                            crate::backend::merged_snapshot_async().await?,
-                            crate::config_for_host(&cfg_host),
-                        ))
+                        crate::backend::merged_snapshot_if_changed_async()
+                            .await?
+                            .map(|snapshot| (snapshot, crate::config_for_host(&cfg_host)))
                     };
                     Ok::<_, anyhow::Error>((value, refreshed))
                 }
@@ -2079,6 +2083,9 @@ pub fn dispatch_complete(
         match result {
             Ok(Ok((value, refreshed))) => {
                 let stale = ui.snapshot_epoch.get_untracked() != epoch;
+                if stale {
+                    crate::backend::clear_snapshot_hash();
+                }
                 batch(|| {
                     if !config_only {
                         ui.snapshot_epoch.update(|v| *v += 1);
@@ -2124,6 +2131,7 @@ pub fn dispatch_complete(
                             _ => {}
                         }
                     } else if let Some((mut snapshot, config)) = refreshed.filter(|_| !stale) {
+                        crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
                         ui.committed_writes
                             .with(|writes| writes.reconcile(&mut snapshot));
                         let summaries = snapshot_summaries(&snapshot);
