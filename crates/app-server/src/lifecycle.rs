@@ -699,6 +699,7 @@ impl AppServer {
                     })?;
                 }
                 CloseAttempt::Failed(e) => {
+                    let mut failed_push: Option<(String, String)> = None;
                     self.store.lock().unwrap().write(|db| {
                         let mut current_entry: TerminalEntry = db.get(&entry.id)?;
                         if let Some(a) = &mut current_entry.agent {
@@ -713,6 +714,7 @@ impl AppServer {
                             db.save(&canban_notifications::attention_at(
                                 &proj_id, &card_id, &err_msg, now_ms,
                             ))?;
+                            failed_push = Some((card_id.clone(), err_msg.clone()));
                             log(
                                 db,
                                 &card,
@@ -726,6 +728,14 @@ impl AppServer {
                         }
                         db.save(&current_entry)
                     })?;
+                    if let Some((card_id, err_msg)) = failed_push {
+                        self.dispatch_web_push(WebPushMessage {
+                            title: "Reminder: attention needed".to_owned(),
+                            body: err_msg.chars().take(160).collect(),
+                            url: crate::web_push::build_deep_link(&[("card", &card_id)]),
+                            tag: Some(format!("card:{card_id}")),
+                        });
+                    }
                 }
             }
             self.emit("runtime", Some(run.card_id.clone()));

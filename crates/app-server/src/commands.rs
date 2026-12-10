@@ -2096,6 +2096,11 @@ impl AppServer {
             "web.session.revoke" => self.web_session_revoke_rpc(p),
             "web.session.verify" => self.web_session_verify_rpc(p),
             "web.presence.set" => self.web_presence_set_rpc(p),
+            "web.push.vapid_public_key" => self.web_push_vapid_public_key_rpc(),
+            "web.push.subscribe" => self.web_push_subscribe_rpc(p),
+            "web.push.unsubscribe" => self.web_push_unsubscribe_rpc(p),
+            "web.push.status" => self.web_push_status_rpc(p),
+            "web.push.test" => self.web_push_test_rpc(p),
             "mcp.call" => bail!("mcp.call is only accepted on dedicated mcp.sock"),
             _ => bail!("Unknown operation: {method}"),
         }

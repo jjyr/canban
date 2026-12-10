@@ -3,7 +3,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use super::{
-    MobileState,
+    DeepLinkTarget, MobileState,
     chrome::{mobile_button, mobile_field},
 };
 use crate::{backend_web, presenter::Ui};
@@ -25,17 +25,53 @@ pub fn CanbanWeb() -> impl IntoElement {
     let code_input = signal(String::new());
     let busy = signal(false);
     let error = signal(String::new());
+    let pending_deep_link: Signal<Option<DeepLinkTarget>> = signal(None);
 
     let ui = Ui::new();
     let state = MobileState::new();
     crate::links::install(ui);
     crate::utilities::init(ui);
     crate::github::init(ui);
+    backend_web::install_push_bridge();
 
     // Return to Pairing screen if any RPC reports 401 Unauthorized.
     backend_web::set_on_unauthorized(move || {
         let _ = phase.try_set(AuthPhase::Unauthenticated);
         let _ = busy.try_set(false);
+    });
+
+    // Live ServiceWorker push notification deep-link navigation (`canban:navigate`).
+    backend_web::set_on_navigate(move |url| {
+        if let Some(target) = DeepLinkTarget::parse_url(&url) {
+            if phase.get_untracked() == AuthPhase::Authenticated {
+                state.navigate_deep_link(ui, target);
+                crate::presenter::refresh(ui);
+            } else {
+                let _ = pending_deep_link.try_set(Some(target));
+            }
+        }
+    });
+
+    // Apply any queued deep-link once authenticated (waiting for snapshot only for action-only links).
+    effect(move || {
+        if phase.get() != AuthPhase::Authenticated {
+            return;
+        }
+        let Some(target) = pending_deep_link.get() else {
+            return;
+        };
+        let needs_snapshot =
+            target.thread_id.is_none() && target.card_id.is_none() && target.action_id.is_some();
+        if needs_snapshot {
+            let ready = ui.snapshot.with(|s| {
+                !s.pending_actions.is_empty() || !s.bots.is_empty() || !s.projects.is_empty()
+            });
+            if !ready {
+                return;
+            }
+        }
+        pending_deep_link.set(None);
+        state.navigate_deep_link(ui, target);
     });
 
     // Seed project selection once snapshots arrive.
@@ -105,11 +141,17 @@ pub fn CanbanWeb() -> impl IntoElement {
     let enter_authenticated = move || {
         phase.set(AuthPhase::Authenticated);
         backend_web::connect_events();
+        backend_web::request_push_status();
         crate::presenter::refresh(ui);
     };
 
-    // Startup auth check + optional `?pair=<code>` auto-submit.
+    // Startup auth check + optional `?pair=<code>` auto-submit + initial deep-link parsing.
     ui.spawn(async move {
+        if let Some(initial_url) = backend_web::current_app_url().await
+            && let Some(target) = DeepLinkTarget::parse_url(&initial_url)
+        {
+            pending_deep_link.set(Some(target));
+        }
         let pair_code = backend_web::current_pair_query_param().await;
         match backend_web::auth_session().await {
             Ok(session) if session.authenticated => {

@@ -1029,6 +1029,12 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.worktree_mcp_and_rich_embed",
     "bot_redesign.git_observe_milestone_dedup_and_global_skip",
     "bot_redesign.acp_available_commands_and_cache",
+    "web_gateway.pairing_rate_limit_and_single_use",
+    "web_gateway.session_lifecycle_and_revocation",
+    "web_gateway.push_ssrf_and_vapid_persisted",
+    "web_gateway.push_foreground_suppression",
+    "web_gateway.push_gone_and_failure_pruning",
+    "web_gateway.bounce_recovery",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1167,6 +1173,15 @@ const BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.acp_available_commands_and_cache",
 ];
 
+const WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
+    "web_gateway.pairing_rate_limit_and_single_use",
+    "web_gateway.session_lifecycle_and_revocation",
+    "web_gateway.push_ssrf_and_vapid_persisted",
+    "web_gateway.push_foreground_suppression",
+    "web_gateway.push_gone_and_failure_pruning",
+    "web_gateway.bounce_recovery",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
@@ -1179,6 +1194,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::BotRedesignLifecycle => BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::ChatToKanbanDelivery => CHAT_DELIVERY_REQUIRED_COVERAGE,
         Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
+        Scenario::WebGatewayLifecycle => WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE,
         _ => &[],
     }
 }
@@ -1212,6 +1228,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.git_observe_dedup",
     "chaos.bots.global_observe_skipped",
     "chaos.bots.commands_listed",
+    "chaos.web.pair_and_push",
     "chaos.app_focus",
     "transport.local_framed_rpc",
     "world.quiesce_natural",
@@ -2574,8 +2591,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            216,
-            "full suite coverage gate must require 216 properties"
+            222,
+            "full suite coverage gate must require 222 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2601,6 +2618,7 @@ mod tests {
             Scenario::TransportAuth,
             Scenario::UiHoverStability,
             Scenario::UiPerfAsync,
+            Scenario::WebGatewayLifecycle,
         ] {
             let per_sc = required_coverage_for_scenario(sc);
             assert!(
@@ -2627,8 +2645,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            60,
-            "chaos random coverage gate must require 60 properties"
+            61,
+            "chaos random coverage gate must require 61 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -2644,8 +2662,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            66,
-            "chaos 24-seed coverage gate must require 66 properties"
+            67,
+            "chaos 24-seed coverage gate must require 67 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

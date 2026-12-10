@@ -19,8 +19,10 @@ use serde_json::{Value, json};
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
     exec::SimGitRepo,
+    web_push_fake::{TEST_AUTH_B64, TEST_P256DH_B64},
     world::SimWorld,
 };
+use canban_app_server::WebPushSendOutcome;
 
 /// Materialized deterministic Bot/Chat/ACP/MCP operation for Chaos DST replay & shrinking.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,11 +80,15 @@ pub enum BotChaosOp {
     ListBotCommands {
         bot_pick: usize,
     },
+    WebGatewayOp {
+        op_pick: u8,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
-    match rng.random_range(0..17) {
+    match rng.random_range(0..19) {
         0 => BotChaosOp::CreateSpecialistBot { tag },
         1 => BotChaosOp::UpdateBotMemory {
             bot_pick: rng.random_range(0..16),
@@ -129,6 +135,10 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
         },
         13 => BotChaosOp::ListBotCommands {
             bot_pick: rng.random_range(0..16),
+        },
+        14 | 15 => BotChaosOp::WebGatewayOp {
+            op_pick: rng.random_range(0..4),
+            tag,
         },
         _ => BotChaosOp::ProjectBotGitObserve {
             op_pick: rng.random_range(0..2),
@@ -1006,6 +1016,100 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 Err(err) if is_transient_chaos_err(&err) => {}
                 Err(err) => return Err(err),
             }
+        }
+        BotChaosOp::WebGatewayOp { op_pick, tag } => {
+            let created =
+                match world.server_call(&host, "web.pair.create", json!({ "ttl_secs": 300 })) {
+                    Ok(v) => v,
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+            let Some(code) = created["code"].as_str().map(str::to_owned) else {
+                return Ok(());
+            };
+            let exchanged = match world.server_call(
+                &host,
+                "web.pair.exchange",
+                json!({
+                    "code": code,
+                    "device_label": format!("Chaos Web {tag}"),
+                }),
+            ) {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let Some(session_id) = exchanged["session"]["id"].as_str().map(str::to_owned) else {
+                return Ok(());
+            };
+            let Some(token) = exchanged["token"].as_str().map(str::to_owned) else {
+                return Ok(());
+            };
+            let endpoint = format!("https://fcm.googleapis.com/fcm/send/chaos-{tag}");
+            match world.server_call(
+                &host,
+                "web.push.subscribe",
+                json!({
+                    "session_id": session_id,
+                    "endpoint": endpoint,
+                    "p256dh": TEST_P256DH_B64,
+                    "auth": TEST_AUTH_B64,
+                    "user_agent": format!("ChaosSim/{tag}"),
+                }),
+            ) {
+                Ok(_) => {}
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            let inject_gone = (*op_pick % 4) == 0;
+            if inject_gone && let Some(wp) = world.web_push(&host) {
+                wp.queue_outcome_for(&endpoint, WebPushSendOutcome::Gone);
+            }
+            match world.server_call(&host, "web.push.test", json!({ "session_id": session_id })) {
+                Ok(stats) => {
+                    if inject_gone {
+                        ensure!(
+                            stats["pruned"].as_u64().unwrap_or(0) >= 1,
+                            "CHAOS WEB GATEWAY: Gone outcome did not prune subscription: {stats}"
+                        );
+                    } else {
+                        ensure!(
+                            stats["delivered"].as_u64().unwrap_or(0) >= 1,
+                            "CHAOS WEB GATEWAY: web.push.test did not deliver: {stats}"
+                        );
+                    }
+                }
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            let _ = world.server_call(
+                &host,
+                "web.presence.set",
+                json!({ "session_id": session_id, "foreground": (*op_pick % 2) == 0 }),
+            );
+            if (*op_pick % 2) == 1 {
+                match world.server_call(&host, "web.session.revoke", json!({ "id": session_id })) {
+                    Ok(rev) => {
+                        ensure!(
+                            rev["revoked"].as_bool() == Some(true),
+                            "CHAOS WEB GATEWAY: revoke returned false for active session: {rev}"
+                        );
+                        if let Ok(ver) = world.server_call(
+                            &host,
+                            "web.session.verify",
+                            json!({ "token": token }),
+                        ) {
+                            ensure!(
+                                ver["authenticated"].as_bool() == Some(false),
+                                "CHAOS WEB GATEWAY: revoked session still verified: {ver}"
+                            );
+                        }
+                    }
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                }
+            }
+            world.hit("chaos.web.pair_and_push");
         }
     }
 

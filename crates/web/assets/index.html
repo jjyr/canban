@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#101318">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Canban</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #fff; overflow: hidden; }
-  @media (prefers-color-scheme: dark) { html, body { background: #000; } }
+  html, body { margin: 0; height: 100%; background: #101318; overflow: hidden; }
   #app { position: fixed; inset: 0; }
   #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
     font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #8a8a8e; }
@@ -23,21 +23,176 @@
 <script type="module">
   import { createPlayer } from "/nsh.js";
 
+  let activePlayer = null;
+  let activeSocket = null;
+  let pendingNavigateUrl = null;
+
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (msg && msg.type === "canban:navigate") {
+        const url = typeof msg.url === "string" && msg.url ? msg.url : "/";
+        if (activePlayer) {
+          activePlayer.hostEvent("canban:navigate", { url });
+        } else {
+          pendingNavigateUrl = url;
+        }
+      }
+    });
   }
 
   const status = document.getElementById("status");
   const params = new URLSearchParams(location.search);
-
-  let activePlayer = null;
-  let activeSocket = null;
 
   function closeSocket() {
     if (activeSocket) {
       const s = activeSocket;
       activeSocket = null;
       try { s.close(); } catch {}
+    }
+  }
+
+  function isStandalone() {
+    try {
+      return (
+        window.matchMedia("(display-mode: standalone)").matches ||
+        window.navigator.standalone === true
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function urlBase64ToUint8Array(base64String) {
+    const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+    const rawData = atob(base64);
+    const output = new Uint8Array(rawData.length);
+    for (let i = 0; i < rawData.length; i++) {
+      output[i] = rawData.charCodeAt(i);
+    }
+    return output;
+  }
+
+  function arrayBufferToBase64Url(buf) {
+    if (!buf) return "";
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    for (let i = 0; i < bytes.byteLength; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  async function queryPushStatus() {
+    const supported =
+      "serviceWorker" in navigator &&
+      "PushManager" in window &&
+      "Notification" in window;
+    const permission = "Notification" in window ? Notification.permission : "unsupported";
+    const standalone = isStandalone();
+    let subscribed = false;
+    let endpoint = null;
+    if (supported) {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.getSubscription();
+        if (sub) {
+          subscribed = true;
+          endpoint = sub.endpoint;
+        }
+      } catch {}
+    }
+    if (activePlayer) {
+      activePlayer.hostEvent("canban:push:status", {
+        supported,
+        permission,
+        subscribed,
+        endpoint,
+        standalone,
+      });
+    }
+  }
+
+  async function subscribePush(args) {
+    const emit = (payload) => {
+      if (activePlayer) {
+        activePlayer.hostEvent("canban:push:subscribed", payload);
+      }
+    };
+    const supported =
+      "serviceWorker" in navigator &&
+      "PushManager" in window &&
+      "Notification" in window;
+    if (!supported) {
+      emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "Web Push is not supported in this browser" });
+      return;
+    }
+    const vapidKey = args && typeof args.vapid_public_key === "string" ? args.vapid_public_key.trim() : "";
+    if (!vapidKey) {
+      emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "vapid_public_key is required" });
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "Notification permission " + perm });
+        return;
+      }
+      const reg = await navigator.serviceWorker.ready;
+      const expectedKey = urlBase64ToUint8Array(vapidKey);
+      let sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        const existingKeyBuf = sub.options && sub.options.applicationServerKey;
+        let matches = false;
+        if (existingKeyBuf) {
+          const existingKey = new Uint8Array(existingKeyBuf);
+          if (existingKey.length === expectedKey.length) {
+            matches = existingKey.every((b, i) => b === expectedKey[i]);
+          }
+        }
+        if (!matches) {
+          await sub.unsubscribe().catch(() => {});
+          sub = null;
+        }
+      }
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: expectedKey,
+        });
+      }
+      const p256dh = arrayBufferToBase64Url(sub.getKey("p256dh"));
+      const auth = arrayBufferToBase64Url(sub.getKey("auth"));
+      emit({ ok: true, endpoint: sub.endpoint, p256dh, auth, error: null });
+    } catch (err) {
+      emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: String(err?.message ?? err) });
+    }
+  }
+
+  async function unsubscribePush() {
+    const emit = (payload) => {
+      if (activePlayer) {
+        activePlayer.hostEvent("canban:push:unsubscribed", payload);
+      }
+    };
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+      emit({ ok: false, endpoint: null });
+      return;
+    }
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        emit({ ok: true, endpoint: null });
+        return;
+      }
+      const endpoint = sub.endpoint;
+      const ok = await sub.unsubscribe();
+      emit({ ok: Boolean(ok), endpoint });
+    } catch {
+      emit({ ok: false, endpoint: null });
     }
   }
 
@@ -90,6 +245,18 @@
       history.replaceState(null, "", u.pathname + u.search + u.hash);
       return { ok: true };
     }
+    if (name === "canban:push:status") {
+      queryPushStatus();
+      return { ok: true };
+    }
+    if (name === "canban:push:subscribe") {
+      subscribePush(args);
+      return { ok: true };
+    }
+    if (name === "canban:push:unsubscribe") {
+      unsubscribePush();
+      return { ok: true };
+    }
     return null;
   }
 
@@ -101,7 +268,7 @@
   const theme = params.get("theme");
   if (theme === "dark" || theme === "light") {
     options.dark = theme === "dark";
-    document.documentElement.style.background = options.dark ? "#000" : "#fff";
+    document.documentElement.style.background = options.dark ? "#101318" : "#fff";
   }
   const idiom = params.get("idiom");
   if (idiom === "desktop" || idiom === "phone" || idiom === "pad") {
@@ -114,6 +281,11 @@
       window.player = player;
       status.style.display = "none";
       player.runRust();
+      if (pendingNavigateUrl) {
+        const url = pendingNavigateUrl;
+        pendingNavigateUrl = null;
+        player.hostEvent("canban:navigate", { url });
+      }
     })
     .catch((err) => {
       status.textContent = String(err?.message ?? err);

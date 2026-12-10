@@ -2543,6 +2543,15 @@ impl AppServer {
             self.emit_chat_delta(&thread.id, &msg);
         }
         self.emit("chat", None);
+        self.dispatch_web_push(WebPushMessage {
+            title: "Action required".to_owned(),
+            body: pending.title.clone(),
+            url: crate::web_push::build_deep_link(&[
+                ("thread", &thread.id),
+                ("action", &pending.id),
+            ]),
+            tag: Some(format!("action:{}", pending.id)),
+        });
     }
 
     /// Responds to a live ACP `session/request_permission` after `action.resolve` CAS wins.
@@ -2780,6 +2789,18 @@ impl AppServer {
         };
         if let Some(ref msg) = final_msg {
             self.emit_chat_delta(thread_id, msg);
+            if msg_status == ChatMessageStatus::Completed {
+                let preview = msg
+                    .preview_text(160)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Bot turn completed".to_owned());
+                self.dispatch_web_push(WebPushMessage {
+                    title: "Bot reply".to_owned(),
+                    body: preview,
+                    url: crate::web_push::build_deep_link(&[("thread", thread_id)]),
+                    tag: Some(format!("thread:{thread_id}")),
+                });
+            }
         }
         if let Some(hook) = self.acp_runtime.take_delegation_writeback(msg_id) {
             let (status, summary, error) = match msg_status {

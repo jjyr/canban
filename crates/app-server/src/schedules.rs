@@ -843,6 +843,17 @@ impl AppServer {
 
         for (sched_id, thread_id, saved_msg, bot_id, prompt_text) in fired {
             self.emit_chat_delta(&thread_id, &saved_msg);
+            let push_body: String = prompt_text.trim().chars().take(160).collect();
+            self.dispatch_web_push(WebPushMessage {
+                title: "Scheduled reminder".to_owned(),
+                body: if push_body.is_empty() {
+                    "Scheduled bot run fired".to_owned()
+                } else {
+                    push_body
+                },
+                url: crate::web_push::build_deep_link(&[("thread", &thread_id)]),
+                tag: Some(format!("schedule:{sched_id}")),
+            });
             if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
                 && let Err(err) = server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
                     thread_id,

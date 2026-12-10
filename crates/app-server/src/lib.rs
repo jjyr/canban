@@ -26,7 +26,12 @@ pub use env::ResolvedEnv;
 pub mod instance;
 mod updates;
 mod web;
+pub mod web_push;
 pub use state::PushEvent;
+pub use web_push::{
+    UreqWebPushTransport, WebPushDeliveryStats, WebPushHttpRequest, WebPushSendOutcome,
+    WebPushTransport,
+};
 
 /// Controls how Workflow `uses: script` steps execute inside [`AppServer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,6 +166,8 @@ pub struct AppServer {
     pairing_codes: Arc<auth::PairingCodeStore>,
     web_pairing: web::WebPairingStore,
     web_presence: web::WebPresenceStore,
+    web_push_transport: Mutex<Arc<dyn web_push::WebPushTransport>>,
+    vapid_keys: Mutex<Option<Arc<web_push::VapidKeys>>>,
     device_revocations: canban_transport::RevocationBus,
     tailscale_devices: Arc<canban_transport::TailscaleSessionRegistry>,
     tailscale_verifier_override: Mutex<Option<Arc<dyn canban_transport::TailscalePeerVerifier>>>,
@@ -1019,6 +1026,8 @@ impl AppServer {
             pairing_codes,
             web_pairing: web::WebPairingStore::default(),
             web_presence: web::WebPresenceStore::default(),
+            web_push_transport: Mutex::new(Arc::new(web_push::UreqWebPushTransport::default())),
+            vapid_keys: Mutex::new(None),
             device_revocations,
             tailscale_devices,
             tailscale_verifier_override: Mutex::new(tailscale_verifier),

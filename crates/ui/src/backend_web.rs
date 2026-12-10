@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
+    rc::Rc,
     time::Duration,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -37,6 +38,30 @@ pub struct WebSessionStatus {
     pub host_name: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPushStatus {
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default)]
+    pub permission: String,
+    #[serde(default)]
+    pub subscribed: bool,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub standalone: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct WebPushTestResult {
+    #[serde(default)]
+    delivered: u64,
+    #[serde(default)]
+    pruned: u64,
+    #[serde(default)]
+    failed: u64,
+}
+
 struct WebState {
     origin: Option<String>,
     authenticated: bool,
@@ -52,6 +77,13 @@ struct WebState {
     reconnect_scheduled: bool,
     auth_checking: bool,
     auth_listener: Option<Box<dyn Fn()>>,
+    push_installed: bool,
+    push_status: Option<Signal<WebPushStatus>>,
+    push_busy: Option<Signal<bool>>,
+    push_error: Option<Signal<String>>,
+    push_test_status: Option<Signal<String>>,
+    navigate_listener: Option<Rc<dyn Fn(String)>>,
+    pending_navigate_url: Option<String>,
 }
 
 impl Default for WebState {
@@ -71,6 +103,13 @@ impl Default for WebState {
             reconnect_scheduled: false,
             auth_checking: false,
             auth_listener: None,
+            push_installed: false,
+            push_status: None,
+            push_busy: None,
+            push_error: None,
+            push_test_status: None,
+            navigate_listener: None,
+            pending_navigate_url: None,
         }
     }
 }
@@ -196,6 +235,10 @@ async fn resolve_origin() -> String {
     };
     STATE.with(|s| s.borrow_mut().origin = Some(resolved.clone()));
     resolved
+}
+
+pub async fn current_app_url() -> Option<String> {
+    app_url().await
 }
 
 pub async fn current_pair_query_param() -> Option<String> {
@@ -577,4 +620,338 @@ pub fn on_foreground() {
     if should_reconnect {
         host_post("canban:ws:connect", json!({ "path": "/api/events" }));
     }
+}
+
+fn set_push_status_val(status: WebPushStatus) {
+    STATE.with(|s| {
+        if let Some(sig) = s.borrow().push_status {
+            let _ = sig.try_set(status);
+        }
+    });
+}
+
+fn set_push_busy_val(busy: bool) {
+    STATE.with(|s| {
+        if let Some(sig) = s.borrow().push_busy {
+            let _ = sig.try_set(busy);
+        }
+    });
+}
+
+fn set_push_error_val(err: impl Into<String>) {
+    let msg = err.into();
+    STATE.with(|s| {
+        if let Some(sig) = s.borrow().push_error {
+            let _ = sig.try_set(msg);
+        }
+    });
+}
+
+fn set_push_test_status_val(msg: impl Into<String>) {
+    let text = msg.into();
+    STATE.with(|s| {
+        if let Some(sig) = s.borrow().push_test_status {
+            let _ = sig.try_set(text);
+        }
+    });
+}
+
+pub fn install_push_bridge() {
+    let already = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.push_status.is_none() {
+            st.push_status = Some(signal(WebPushStatus::default()));
+        }
+        if st.push_busy.is_none() {
+            st.push_busy = Some(signal(false));
+        }
+        if st.push_error.is_none() {
+            st.push_error = Some(signal(String::new()));
+        }
+        if st.push_test_status.is_none() {
+            st.push_test_status = Some(signal(String::new()));
+        }
+        if st.push_installed {
+            true
+        } else {
+            st.push_installed = true;
+            false
+        }
+    });
+    if already {
+        return;
+    }
+
+    on_host_event("canban:push:status", |payload| {
+        let parsed: WebPushStatus = serde_json::from_value(payload.clone()).unwrap_or_default();
+        set_push_status_val(parsed);
+    });
+
+    on_host_event("canban:push:subscribed", |payload| {
+        let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok {
+            let err = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Failed to enable notifications")
+                .to_owned();
+            set_push_busy_val(false);
+            set_push_error_val(err);
+            request_push_status();
+            return;
+        }
+        let endpoint = payload
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let p256dh = payload
+            .get("p256dh")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let auth = payload
+            .get("auth")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let (Some(endpoint), Some(p256dh), Some(auth)) = (endpoint, p256dh, auth) else {
+            set_push_busy_val(false);
+            set_push_error_val("Invalid push subscription");
+            request_push_status();
+            return;
+        };
+        spawn(async move {
+            let res = call_local(
+                "web.push.subscribe",
+                json!({
+                    "endpoint": endpoint,
+                    "p256dh": p256dh,
+                    "auth": auth,
+                }),
+            )
+            .await;
+            set_push_busy_val(false);
+            match res {
+                Ok(_) => {
+                    set_push_error_val("");
+                    set_push_test_status_val("");
+                }
+                Err(err) => {
+                    set_push_error_val(err.to_string());
+                }
+            }
+            request_push_status();
+        });
+    });
+
+    on_host_event("canban:push:unsubscribed", |payload| {
+        let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let endpoint = payload
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(endpoint) = endpoint {
+            spawn(async move {
+                let res = call_local(
+                    "web.push.unsubscribe",
+                    json!({
+                        "endpoint": endpoint,
+                    }),
+                )
+                .await;
+                set_push_busy_val(false);
+                set_push_test_status_val("");
+                match res {
+                    Ok(_) => set_push_error_val(""),
+                    Err(err) => set_push_error_val(err.to_string()),
+                }
+                request_push_status();
+            });
+        } else {
+            set_push_busy_val(false);
+            set_push_test_status_val("");
+            if !ok {
+                let err = payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Failed to disable notifications")
+                    .to_owned();
+                set_push_error_val(err);
+            } else {
+                set_push_error_val("");
+            }
+            request_push_status();
+        }
+    });
+
+    on_host_event("canban:navigate", |payload| {
+        let Some(url) = payload
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let listener = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if let Some(cb) = st.navigate_listener.clone() {
+                Some(cb)
+            } else {
+                st.pending_navigate_url = Some(url.clone());
+                None
+            }
+        });
+        if let Some(cb) = listener {
+            cb(url);
+        }
+    });
+}
+
+pub fn set_on_navigate(cb: impl Fn(String) + 'static) {
+    install_push_bridge();
+    let cb: Rc<dyn Fn(String)> = Rc::new(cb);
+    let pending = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.navigate_listener = Some(cb.clone());
+        st.pending_navigate_url.take()
+    });
+    if let Some(url) = pending {
+        cb(url);
+    }
+}
+
+pub fn push_status() -> WebPushStatus {
+    install_push_bridge();
+    STATE
+        .with(|s| s.borrow().push_status)
+        .map(|sig| sig.get())
+        .unwrap_or_default()
+}
+
+pub fn push_busy() -> bool {
+    install_push_bridge();
+    STATE
+        .with(|s| s.borrow().push_busy)
+        .map(|sig| sig.get())
+        .unwrap_or(false)
+}
+
+pub fn push_error() -> String {
+    install_push_bridge();
+    STATE
+        .with(|s| s.borrow().push_error)
+        .map(|sig| sig.get())
+        .unwrap_or_default()
+}
+
+pub fn push_test_status() -> String {
+    install_push_bridge();
+    STATE
+        .with(|s| s.borrow().push_test_status)
+        .map(|sig| sig.get())
+        .unwrap_or_default()
+}
+
+pub fn request_push_status() {
+    install_push_bridge();
+    host_post("canban:push:status", json!({}));
+}
+
+pub fn enable_web_push() {
+    install_push_bridge();
+    let already_busy = STATE
+        .with(|s| s.borrow().push_busy)
+        .is_some_and(|sig| sig.get_untracked());
+    if already_busy {
+        return;
+    }
+    set_push_busy_val(true);
+    set_push_error_val("");
+    set_push_test_status_val("");
+    spawn(async move {
+        match call_local("web.push.vapid_public_key", json!({})).await {
+            Ok(val) => {
+                let public_key = val
+                    .get("public_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(vapid_public_key) = public_key {
+                    host_post(
+                        "canban:push:subscribe",
+                        json!({ "vapid_public_key": vapid_public_key }),
+                    );
+                } else {
+                    set_push_busy_val(false);
+                    set_push_error_val("Missing VAPID public key");
+                }
+            }
+            Err(err) => {
+                set_push_busy_val(false);
+                set_push_error_val(err.to_string());
+            }
+        }
+    });
+}
+
+pub fn disable_web_push() {
+    install_push_bridge();
+    let already_busy = STATE
+        .with(|s| s.borrow().push_busy)
+        .is_some_and(|sig| sig.get_untracked());
+    if already_busy {
+        return;
+    }
+    set_push_busy_val(true);
+    set_push_error_val("");
+    set_push_test_status_val("");
+    host_post("canban:push:unsubscribe", json!({}));
+}
+
+pub fn send_test_web_push() {
+    install_push_bridge();
+    let already_busy = STATE
+        .with(|s| s.borrow().push_busy)
+        .is_some_and(|sig| sig.get_untracked());
+    if already_busy {
+        return;
+    }
+    set_push_busy_val(true);
+    set_push_error_val("");
+    set_push_test_status_val("");
+    spawn(async move {
+        match call_local("web.push.test", json!({})).await {
+            Ok(val) => {
+                let result: WebPushTestResult = serde_json::from_value(val).unwrap_or_default();
+                set_push_busy_val(false);
+                if result.delivered > 0 {
+                    set_push_test_status_val("Sent");
+                } else if result.failed > 0 {
+                    set_push_error_val(format!("Delivery failed ({})", result.failed));
+                } else {
+                    set_push_error_val("No active subscription");
+                }
+                if result.pruned > 0 {
+                    request_push_status();
+                }
+            }
+            Err(err) => {
+                set_push_busy_val(false);
+                set_push_error_val(err.to_string());
+            }
+        }
+    });
 }

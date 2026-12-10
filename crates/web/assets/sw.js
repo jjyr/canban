@@ -1,7 +1,136 @@
-self.addEventListener("install", () => {
-  self.skipWaiting();
+const SHELL_CACHE = "canban-shell-v1";
+const SHELL_ASSETS = [
+  "/nsh.js",
+  "/canban_web.wasm",
+  "/manifest.webmanifest",
+  "/icon.svg",
+];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(SHELL_CACHE)
+      .then((cache) =>
+        Promise.all(
+          SHELL_ASSETS.map((asset) =>
+            cache.add(asset).catch(() => {})
+          )
+        )
+      )
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key !== SHELL_CACHE)
+            .map((key) => caches.delete(key))
+        )
+      )
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/")) return;
+
+  if (SHELL_ASSETS.includes(url.pathname)) {
+    event.respondWith(
+      caches.open(SHELL_CACHE).then((cache) =>
+        cache.match(req).then((cached) => {
+          const networkFetch = fetch(req)
+            .then((resp) => {
+              if (resp && resp.ok) {
+                cache.put(req, resp.clone()).catch(() => {});
+              }
+              return resp;
+            })
+            .catch(() => cached);
+          return cached || networkFetch;
+        })
+      )
+    );
+  }
+});
+
+function sanitizeUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "/";
+  try {
+    const resolved = new URL(raw, self.location.origin);
+    if (resolved.origin !== self.location.origin) return "/";
+    return resolved.pathname + resolved.search + resolved.hash;
+  } catch {
+    return "/";
+  }
+}
+
+self.addEventListener("push", (event) => {
+  let payload = {
+    title: "Canban",
+    body: "",
+    url: "/",
+    tag: undefined,
+  };
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === "object") {
+        payload = {
+          title: typeof parsed.title === "string" && parsed.title ? parsed.title : "Canban",
+          body: typeof parsed.body === "string" ? parsed.body : "",
+          url: sanitizeUrl(parsed.url),
+          tag: typeof parsed.tag === "string" && parsed.tag ? parsed.tag : undefined,
+        };
+      }
+    } catch {
+      try {
+        const text = event.data.text();
+        if (text) payload.body = text;
+      } catch {}
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      tag: payload.tag,
+      data: { url: sanitizeUrl(payload.url) },
+      icon: "/icon.svg",
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetUrl = sanitizeUrl(
+    event.notification && event.notification.data && event.notification.data.url
+  );
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: "window", includeUncontrolled: true })
+      .then((clients) => {
+        for (const client of clients) {
+          if ("focus" in client) {
+            return client.focus().then((focused) => {
+              const target = focused || client;
+              try {
+                target.postMessage({ type: "canban:navigate", url: targetUrl });
+              } catch {}
+              return target;
+            });
+          }
+        }
+        return self.clients.openWindow(targetUrl);
+      })
+  );
 });

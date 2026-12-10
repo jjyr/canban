@@ -184,6 +184,14 @@ impl WebPresenceStore {
     pub(crate) fn has_foreground(&self) -> bool {
         self.sessions.lock().unwrap().values().any(|p| p.foreground)
     }
+
+    pub(crate) fn has_foreground_session(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|p| p.foreground)
+    }
 }
 
 impl AppServer {
@@ -193,6 +201,10 @@ impl AppServer {
 
     pub fn has_foreground_web_session(&self) -> bool {
         self.web_presence.has_foreground()
+    }
+
+    pub fn has_foreground_web_session_id(&self, session_id: &str) -> bool {
+        self.web_presence.has_foreground_session(session_id)
     }
 
     pub(super) fn web_pair_create_rpc(&self, p: Value) -> Result<Value> {
@@ -237,16 +249,15 @@ impl AppServer {
         let session_id = format!("ws_{}", self.id_gen.next_id());
         let token = format!("{}{}", self.id_gen.next_token(), self.id_gen.next_token());
         let token_hash = sha256_hex(token.as_bytes());
-        let session = {
-            let store = self.store.lock().unwrap();
+        let session = self.store.lock().unwrap().write(|db| {
             canban_storage::web_sessions::insert(
-                store.db().conn,
+                db.conn,
                 &session_id,
                 &token_hash,
                 &device_label,
                 now_ms,
-            )?
-        };
+            )
+        })?;
         Ok(json!({
             "session": session,
             "token": token,
@@ -265,19 +276,20 @@ impl AppServer {
         let touch = p["touch"].as_bool().unwrap_or(true);
         let token_hash = sha256_hex(token.as_bytes());
         let now_ms = self.now_ms();
-        let session = {
-            let store = self.store.lock().unwrap();
-            let conn = store.db().conn;
-            match canban_storage::web_sessions::find_active_by_hash(conn, &token_hash)? {
-                Some(mut info) => {
-                    if touch {
-                        canban_storage::web_sessions::touch(conn, &info.id, now_ms)?;
+        let session = if touch {
+            self.store.lock().unwrap().write(|db| {
+                match canban_storage::web_sessions::find_active_by_hash(db.conn, &token_hash)? {
+                    Some(mut info) => {
+                        canban_storage::web_sessions::touch(db.conn, &info.id, now_ms)?;
                         info.last_seen_at = now_ms;
+                        Ok(Some(info))
                     }
-                    Some(info)
+                    None => Ok(None),
                 }
-                None => None,
-            }
+            })?
+        } else {
+            let store = self.store.lock().unwrap();
+            canban_storage::web_sessions::find_active_by_hash(store.db().conn, &token_hash)?
         };
         match session {
             Some(info) => Ok(json!({
@@ -309,20 +321,22 @@ impl AppServer {
             id.is_some() || token.is_some(),
             "Either id or token is required"
         );
-        let (revoked, revoked_id) = {
-            let store = self.store.lock().unwrap();
-            let conn = store.db().conn;
-            if let Some(session_id) = id {
-                let ok = canban_storage::web_sessions::revoke_by_id(conn, session_id, now_ms)?;
+        let (revoked, revoked_id) = self.store.lock().unwrap().write(|db| {
+            let (ok, sid) = if let Some(session_id) = id {
+                let ok = canban_storage::web_sessions::revoke_by_id(db.conn, session_id, now_ms)?;
                 (ok, Some(session_id.to_owned()))
             } else {
                 let hash = sha256_hex(token.unwrap().as_bytes());
-                let found_id =
-                    canban_storage::web_sessions::find_active_by_hash(conn, &hash)?.map(|s| s.id);
-                let ok = canban_storage::web_sessions::revoke_by_hash(conn, &hash, now_ms)?;
+                let found_id = canban_storage::web_sessions::find_active_by_hash(db.conn, &hash)?
+                    .map(|s| s.id);
+                let ok = canban_storage::web_sessions::revoke_by_hash(db.conn, &hash, now_ms)?;
                 (ok, found_id)
+            };
+            if let Some(ref sid) = sid {
+                canban_storage::web_push::delete_by_session(db.conn, sid)?;
             }
-        };
+            Ok((ok, sid))
+        })?;
         if let Some(sid) = revoked_id {
             self.web_presence.remove(&sid);
             if revoked {

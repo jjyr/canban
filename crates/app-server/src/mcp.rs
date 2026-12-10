@@ -1385,6 +1385,15 @@ impl AppMcpExecutor<'_> {
                         })?;
                 self.server.emit_chat_delta(&thread_id, &saved_msg);
                 self.server.emit("chat", None);
+                self.server.dispatch_web_push(WebPushMessage {
+                    title: "Needs your input".to_owned(),
+                    body: saved_action.title.clone(),
+                    url: crate::web_push::build_deep_link(&[
+                        ("thread", &thread_id),
+                        ("action", &saved_action.id),
+                    ]),
+                    tag: Some(format!("action:{}", saved_action.id)),
+                });
                 Ok(McpToolCallResult::json(json!({
                     "action": saved_action,
                     "message_id": saved_msg.id,
@@ -1463,6 +1472,15 @@ impl AppMcpExecutor<'_> {
                         .unwrap()
                         .write_topic("chat", |db| db.save_pending_action(&pending))?;
                     self.server.emit("chat", None);
+                    self.server.dispatch_web_push(WebPushMessage {
+                        title: "Approval required".to_owned(),
+                        body: pending.title.clone(),
+                        url: crate::web_push::build_deep_link(&[
+                            ("thread", &thread_id),
+                            ("action", &action_id),
+                        ]),
+                        tag: Some(format!("action:{action_id}")),
+                    });
                     return Ok(McpToolCallResult::json(json!({
                         "status": "pending_approval",
                         "action_id": action_id,
@@ -1758,6 +1776,15 @@ impl AppMcpExecutor<'_> {
                         })?;
                 self.server.emit_chat_delta(&thread_id, &saved_msg);
                 self.server.emit("chat", None);
+                self.server.dispatch_web_push(WebPushMessage {
+                    title: "Proposal awaiting review".to_owned(),
+                    body: saved_action.title.clone(),
+                    url: crate::web_push::build_deep_link(&[
+                        ("thread", &thread_id),
+                        ("action", &saved_action.id),
+                    ]),
+                    tag: Some(format!("action:{}", saved_action.id)),
+                });
                 Ok(McpToolCallResult::json(json!({
                     "action": saved_action,
                     "message_id": saved_msg.id,
@@ -1967,7 +1994,17 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
                 }
                 Ok(())
             })?;
+        let push_title = format!("Approve tool '{}'", tool.name);
         self.server.emit("chat", None);
+        self.server.dispatch_web_push(WebPushMessage {
+            title: "Approval required".to_owned(),
+            body: push_title,
+            url: crate::web_push::build_deep_link(&[
+                ("thread", &thread_id),
+                ("action", &action_id),
+            ]),
+            tag: Some(format!("action:{action_id}")),
+        });
         Ok(Some(McpToolCallResult::json(json!({
             "status": "pending_approval",
             "action_id": action_id,

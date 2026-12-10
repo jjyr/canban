@@ -301,6 +301,117 @@ impl MobileState {
             self.sheet.set(None);
         });
     }
+
+    fn open_tab_route(self, target_tab: MobileTab, route: MobileRoute) {
+        let prev_tab = self.tab.get_untracked();
+        let prev_routes = self.stack.get_untracked();
+        let next_routes = vec![route];
+        batch(move || {
+            self.terminal_fullscreen.set(false);
+            self.sheet.set(None);
+            if prev_tab != target_tab {
+                self.tab_stacks.update(|all| {
+                    all[prev_tab.index() as usize] = prev_routes;
+                });
+            }
+            self.tab_stacks.update(|all| {
+                all[target_tab.index() as usize] = next_routes.clone();
+            });
+            self.tab.set(target_tab);
+            self.stack.set(next_routes);
+        });
+    }
+
+    pub fn navigate_deep_link(self, ui: Ui, target: DeepLinkTarget) {
+        if let Some(thread_id) = target.thread_id {
+            self.open_tab_route(MobileTab::Chats, MobileRoute::Chat { thread_id });
+            return;
+        }
+        if let Some(card_id) = target.card_id {
+            if let Some(project_id) = ui.snapshot.with_untracked(|s| {
+                s.cards
+                    .iter()
+                    .find(|c| c.id == card_id)
+                    .map(|c| c.project_id.clone())
+            }) {
+                ui.project.set(project_id);
+            }
+            self.open_tab_route(
+                MobileTab::Board,
+                MobileRoute::Card {
+                    card_id,
+                    initial_segment: CardSegment::Conversation,
+                },
+            );
+            return;
+        }
+        if let Some(action_id) = target.action_id {
+            let thread_id = ui
+                .snapshot
+                .with_untracked(|s| {
+                    s.pending_actions
+                        .iter()
+                        .find(|a| a.id == action_id)
+                        .map(|a| a.thread_id.clone())
+                })
+                .filter(|tid| !tid.trim().is_empty())
+                .unwrap_or_else(|| canban_types::MAIN_THREAD_ID.to_owned());
+            self.open_tab_route(MobileTab::Chats, MobileRoute::Chat { thread_id });
+        }
+    }
+}
+
+/// Parsed deep-link navigation target (`/?thread=...&card=...&action=...`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeepLinkTarget {
+    pub thread_id: Option<String>,
+    pub card_id: Option<String>,
+    pub action_id: Option<String>,
+}
+
+impl DeepLinkTarget {
+    pub fn parse_url(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parsed = if trimmed.starts_with('/') {
+            if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
+                return None;
+            }
+            let base = url::Url::parse("https://canban.local").ok()?;
+            let joined = base.join(trimmed).ok()?;
+            if joined.scheme() != "https" || joined.host_str() != Some("canban.local") {
+                return None;
+            }
+            joined
+        } else {
+            let abs = url::Url::parse(trimmed).ok()?;
+            if !matches!(abs.scheme(), "http" | "https") {
+                return None;
+            }
+            abs
+        };
+        let query = parsed.query()?;
+        let mut target = Self::default();
+        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match k.as_ref() {
+                "thread" if target.thread_id.is_none() => target.thread_id = Some(val.to_owned()),
+                "card" if target.card_id.is_none() => target.card_id = Some(val.to_owned()),
+                "action" if target.action_id.is_none() => target.action_id = Some(val.to_owned()),
+                _ => {}
+            }
+        }
+        if target.thread_id.is_some() || target.card_id.is_some() || target.action_id.is_some() {
+            Some(target)
+        } else {
+            None
+        }
+    }
 }
 
 /// Returns known hosts on mobile without synthesizing a fake local host when none are paired.

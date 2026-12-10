@@ -168,6 +168,9 @@ fn current_theme_name(ui: Ui) -> String {
 }
 
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
+    #[cfg(target_arch = "wasm32")]
+    crate::backend_web::request_push_status();
+
     effect(move || {
         let loaded = ui
             .chats
@@ -584,6 +587,153 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .child(view().px_4().child(section_header("PREFERENCES", None)))
                     .child(hairline_list_inset(pref_rows, 44.0));
 
+                #[cfg(target_arch = "wasm32")]
+                let notifications_section = {
+                    let push = crate::backend_web::push_status();
+                    let push_busy = crate::backend_web::push_busy();
+                    let push_err = crate::backend_web::push_error();
+                    let push_test = crate::backend_web::push_test_status();
+
+                    let is_denied = push.permission.eq_ignore_ascii_case("denied");
+                    let is_enabled = push.supported
+                        && push.subscribed
+                        && push.permission.eq_ignore_ascii_case("granted");
+                    let can_toggle = push.supported && !is_denied;
+
+                    let (status_label, status_tone) = if !push.supported {
+                        ("Unavailable", Tone::Neutral)
+                    } else if is_denied {
+                        ("Denied", Tone::Danger)
+                    } else if is_enabled {
+                        ("Enabled", Tone::Success)
+                    } else {
+                        ("Off", Tone::Neutral)
+                    };
+                    let (_, status_fg) = tone_colors(status_tone);
+
+                    let mut status_trailing =
+                        view().flex_row().items_center().gap_2().flex_shrink_0();
+                    status_trailing = status_trailing.child(status(status_label, status_tone));
+                    if can_toggle {
+                        status_trailing = status_trailing.child(
+                            mobile_inline_button(
+                                if is_enabled { "Disable" } else { "Enable" },
+                                if is_enabled {
+                                    Variant::Secondary
+                                } else {
+                                    Variant::Primary
+                                },
+                                move |_| {
+                                    trigger_haptic(Haptic::Selection);
+                                    if is_enabled {
+                                        crate::backend_web::disable_web_push();
+                                    } else {
+                                        crate::backend_web::enable_web_push();
+                                    }
+                                },
+                            )
+                            .disabled(move || push_busy),
+                        );
+                    }
+
+                    let mut notif_rows: Vec<AnyElement> = vec![
+                        view()
+                            .w_full()
+                            .min_h(px(50.))
+                            .px_4()
+                            .py_2p5()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        icon_tinted(Icon::Inbox, status_fg)
+                                            .w(px(17.))
+                                            .h(px(17.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text("Push Notifications")
+                                            .text_size(px(15.5))
+                                            .text_color(TEXT)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(status_trailing)
+                            .into_element(),
+                    ];
+
+                    if is_enabled {
+                        let mut test_trailing =
+                            view().flex_row().items_center().gap_2().flex_shrink_0();
+                        if !push_test.is_empty() {
+                            test_trailing = test_trailing.child(status(push_test, Tone::Success));
+                        }
+                        test_trailing = test_trailing.child(
+                            mobile_inline_button("Send Test", Variant::Secondary, move |_| {
+                                trigger_haptic(Haptic::Selection);
+                                crate::backend_web::send_test_web_push();
+                            })
+                            .disabled(move || push_busy),
+                        );
+                        notif_rows.push(
+                            view()
+                                .w_full()
+                                .min_h(px(50.))
+                                .px_4()
+                                .py_2p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    text("Test Notification")
+                                        .text_size(px(15.5))
+                                        .text_color(TEXT)
+                                        .truncate(),
+                                )
+                                .child(test_trailing)
+                                .into_element(),
+                        );
+                    }
+
+                    if !push_err.is_empty() {
+                        notif_rows.push(
+                            view()
+                                .w_full()
+                                .min_h(px(40.))
+                                .px_4()
+                                .py_2()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(push_err)
+                                        .text_size(px(13.))
+                                        .text_color(DANGER)
+                                        .w_full()
+                                        .min_w(px(0.)),
+                                )
+                                .into_element(),
+                        );
+                    }
+
+                    Some(
+                        view()
+                            .w_full()
+                            .child(view().px_4().child(section_header("NOTIFICATIONS", None)))
+                            .child(hairline_list_inset(notif_rows, 44.0)),
+                    )
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let notifications_section: Option<View> = None;
+
                 let sync_tone = if conflicts > 0 || failed > 0 {
                     Tone::Attention
                 } else if total_sync > 0 {
@@ -652,6 +802,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .child(hosts_section)
                     .child(acp_runtimes_section)
                     .child(prefs_section)
+                    .children(notifications_section)
                     .child(sync_section)
                     .into_element()
             })),

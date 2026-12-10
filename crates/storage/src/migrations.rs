@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 28;
+pub const CURRENT: u32 = 29;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -113,6 +113,11 @@ const STEPS: &[Migration] = &[
         version: 28,
         up: web_sessions_up,
         down: web_sessions_down,
+    },
+    Migration {
+        version: 29,
+        up: web_push_subscriptions_up,
+        down: web_push_subscriptions_down,
     },
 ];
 
@@ -1065,6 +1070,30 @@ fn web_sessions_up(tx: &Transaction<'_>) -> Result<()> {
 
 fn web_sessions_down(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("DROP TABLE IF EXISTS web_sessions;")?;
+    Ok(())
+}
+
+fn web_push_subscriptions_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS web_push_subscriptions(\
+            id TEXT PRIMARY KEY,\
+            session_id TEXT NOT NULL,\
+            endpoint TEXT NOT NULL UNIQUE,\
+            p256dh TEXT NOT NULL,\
+            auth TEXT NOT NULL,\
+            user_agent TEXT NOT NULL DEFAULT '',\
+            created_at INTEGER NOT NULL,\
+            last_success_at INTEGER,\
+            failure_count INTEGER NOT NULL DEFAULT 0\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_web_push_subscriptions_session_id \
+            ON web_push_subscriptions(session_id);",
+    )?;
+    Ok(())
+}
+
+fn web_push_subscriptions_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("DROP TABLE IF EXISTS web_push_subscriptions;")?;
     Ok(())
 }
 

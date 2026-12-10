@@ -26,6 +26,7 @@ mod terminal_reading;
 pub mod transport_auth;
 mod ui_hover_stability;
 pub mod ui_perf_async;
+pub mod web_gateway_lifecycle;
 pub mod workflow_faults;
 pub mod workspaces_delivery;
 
@@ -70,6 +71,7 @@ pub enum Scenario {
     BotRedesignLifecycle,
     ChatToKanbanDelivery,
     MultihostChiefAggregation,
+    WebGatewayLifecycle,
     Chaos,
 }
 
@@ -100,6 +102,7 @@ impl Scenario {
         Scenario::BotRedesignLifecycle,
         Scenario::ChatToKanbanDelivery,
         Scenario::MultihostChiefAggregation,
+        Scenario::WebGatewayLifecycle,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -129,6 +132,7 @@ impl Scenario {
             Scenario::BotRedesignLifecycle => "bot_redesign_lifecycle",
             Scenario::ChatToKanbanDelivery => "chat_to_kanban_delivery",
             Scenario::MultihostChiefAggregation => "multihost_chief_aggregation",
+            Scenario::WebGatewayLifecycle => "web_gateway_lifecycle",
             Scenario::Chaos => "chaos",
         }
     }
@@ -170,9 +174,12 @@ impl Scenario {
             "multihost_chief_aggregation" | "multihost_chief" => {
                 Ok(Scenario::MultihostChiefAggregation)
             }
+            "web_gateway_lifecycle" | "web_gateway" | "web_push" => {
+                Ok(Scenario::WebGatewayLifecycle)
+            }
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => bail!(
-                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, chaos"
+                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, web_gateway_lifecycle, chaos"
             ),
         }
     }
@@ -205,6 +212,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::BotRedesignLifecycle => bot_redesign_lifecycle::run(seed),
         Scenario::ChatToKanbanDelivery => chat_to_kanban_delivery::run(seed),
         Scenario::MultihostChiefAggregation => multihost_chief_aggregation::run(seed),
+        Scenario::WebGatewayLifecycle => web_gateway_lifecycle::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

@@ -32,6 +32,7 @@ const EMBEDDED_INDEX_HTML: &[u8] = include_bytes!("../assets/index.html");
 const EMBEDDED_NSH_JS: &[u8] = include_bytes!("../assets/nsh.js");
 const EMBEDDED_MANIFEST: &[u8] = include_bytes!("../assets/manifest.webmanifest");
 const EMBEDDED_SW_JS: &[u8] = include_bytes!("../assets/sw.js");
+const EMBEDDED_ICON_SVG: &[u8] = include_bytes!("../assets/icon.svg");
 
 /// Configuration for the HTTP/WebSocket WebUI gateway.
 #[derive(Clone, Debug)]
@@ -256,6 +257,17 @@ fn item_from_client_event(ev: ClientPushEvent) -> GatewayStreamItem {
 /// Returns `true` if `method` is permitted to be invoked over `POST /api/rpc` by an
 /// authenticated WebUI session. Blocks admin, local-only, and auth-management RPCs.
 pub fn is_rpc_allowed(method: &str) -> bool {
+    const ALLOWED_WEB_PUSH: &[&str] = &[
+        "web.push.vapid_public_key",
+        "web.push.subscribe",
+        "web.push.unsubscribe",
+        "web.push.status",
+        "web.push.test",
+    ];
+    if ALLOWED_WEB_PUSH.contains(&method) {
+        return true;
+    }
+
     const BLOCKED_EXACT: &[&str] = &["app.shutdown", "env.save", "host.set_primary"];
     const BLOCKED_PREFIXES: &[&str] = &[
         "web.",
@@ -337,6 +349,7 @@ pub fn router(backend: GatewayBackend, assets_dir: Option<PathBuf>) -> Router {
         .route("/canban_web.wasm", get(serve_wasm))
         .route("/manifest.webmanifest", get(serve_manifest))
         .route("/sw.js", get(serve_sw_js))
+        .route("/icon.svg", get(serve_icon_svg))
         .with_state(state)
 }
 
@@ -702,8 +715,8 @@ async fn rpc_handler(
         )
             .into_response();
     }
-    match verify_session(&state, &headers).await {
-        Ok(Some(_session)) => {}
+    let session = match verify_session(&state, &headers).await {
+        Ok(Some(session)) => session,
         Ok(None) => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -712,7 +725,7 @@ async fn rpc_handler(
                 .into_response();
         }
         Err(err_resp) => return err_resp.into_response(),
-    }
+    };
     if !is_rpc_allowed(&req.method) {
         return (
             StatusCode::FORBIDDEN,
@@ -723,7 +736,29 @@ async fn rpc_handler(
             .into_response();
     }
 
-    let params = req.params.unwrap_or_else(|| json!({}));
+    let mut params = req.params.unwrap_or_else(|| json!({}));
+    if req.method.starts_with("web.push.") {
+        if !params.is_object() {
+            params = json!({});
+        }
+        if let Some(obj) = params.as_object_mut() {
+            // Strictly scope all Web Push RPCs to the authenticated cookie's session_id.
+            obj.insert("session_id".to_owned(), json!(session.session_id));
+            if req.method == "web.push.subscribe"
+                && obj
+                    .get("user_agent")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                && let Some(ua) = headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                obj.insert("user_agent".to_owned(), json!(ua));
+            }
+        }
+    }
     match state.backend.call(req.method, params).await {
         Ok(result) => (StatusCode::OK, Json(json!({ "result": result }))).into_response(),
         Err(err) => (
@@ -953,5 +988,14 @@ async fn serve_sw_js(State(state): State<Arc<GatewayState>>) -> Response {
         "sw.js",
         EMBEDDED_SW_JS,
         "application/javascript; charset=utf-8",
+    )
+}
+
+async fn serve_icon_svg(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "icon.svg",
+        EMBEDDED_ICON_SVG,
+        "image/svg+xml",
     )
 }

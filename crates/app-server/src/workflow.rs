@@ -583,8 +583,9 @@ impl AppServer {
     /// `canban-workflow-engine` onto Bot `ChatThread`s and open `PendingAction`s.
     pub(super) fn pump_workflow_bot_outputs(&self) -> Result<bool> {
         let now_ms = self.now_ms();
-        let changed = self.store.lock().unwrap().write(|db| {
+        let (changed, push_messages) = self.store.lock().unwrap().write(|db| {
             let mut any = false;
+            let mut pushes = Vec::new();
             for mut run in db.list::<WorkflowRun>()? {
                 let has_posts = run.inputs["pending_bot_posts"]
                     .as_array()
@@ -601,14 +602,35 @@ impl AppServer {
                         now_ms,
                     )?
                 {
+                    if has_unmaterialized_ask
+                        && let Some(action_id) = run
+                            .inputs
+                            .get("pending_bot_ask")
+                            .and_then(|v| v.get("action_id"))
+                            .and_then(Value::as_str)
+                        && let Ok(Some(act)) = db.get_pending_action(action_id)
+                    {
+                        pushes.push(WebPushMessage {
+                            title: "Workflow needs your input".to_owned(),
+                            body: act.title,
+                            url: crate::web_push::build_deep_link(&[
+                                ("thread", &act.thread_id),
+                                ("action", &act.id),
+                            ]),
+                            tag: Some(format!("action:{}", act.id)),
+                        });
+                    }
                     any = true;
                 }
             }
-            Ok(any)
+            Ok((any, pushes))
         })?;
         if changed {
             self.emit("chat", None);
             self.emit("actions", None);
+        }
+        for msg in push_messages {
+            self.dispatch_web_push(msg);
         }
         Ok(changed)
     }

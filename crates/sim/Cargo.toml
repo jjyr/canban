@@ -24,7 +24,7 @@ canban-sync.workspace = true
 canban-terminal = { workspace = true, default-features = false }
 canban-transport.workspace = true
 canban-types.workspace = true
-canban-ui = { path = "../ui", default-features = false }
+canban-ui = { path = "../ui", default-features = false, features = ["native-client"] }
 canban-ui-kit.workspace = true
 clap.workspace = true
 nsh-base.workspace = true

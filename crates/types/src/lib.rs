@@ -2835,3 +2835,30 @@ pub struct WebSessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<u64>,
 }
+
+/// Persisted Web Push subscription metadata associated with a paired web session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushSubscriptionInfo {
+    pub id: String,
+    pub session_id: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    #[serde(default)]
+    pub user_agent: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<u64>,
+    #[serde(default)]
+    pub failure_count: u32,
+}
+
+/// Notification payload encrypted and sent to subscribed Web Push endpoints.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushMessage {
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
