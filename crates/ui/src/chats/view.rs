@@ -1,12 +1,11 @@
-use super::commands;
 use super::state::{
     self, AcpRuntimeEntry, AcpRuntimesState, ChatImageAttachment, DrawerTab, QueuedChatMessage,
 };
 use crate::files::sidebar::WorkbenchTab;
 use crate::presenter::Ui;
 use canban_types::{
-    AcpSessionState, ActionCard, ActionCardOption, Bot, BotCommandInfo, BotSchedule, BotScope,
-    ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, MAIN_THREAD_ID, PendingAction,
+    AcpSessionState, ActionCard, ActionCardOption, Bot, BotSchedule, BotScope, ChatContentPart,
+    ChatMessage, ChatMessageStatus, ChatSenderKind, MAIN_THREAD_ID, PendingAction,
     PendingActionStatus, PermissionPreset, RichEmbed, bot_thread_id,
 };
 use canban_ui_kit::{markdown::MarkdownInput, tokens::*, *};
@@ -3463,14 +3462,19 @@ fn composer(ui: Ui) -> impl IntoElement {
             .unwrap_or_default()
     });
 
-    let (source, reference_error) = crate::references::attach(
+    let (source, reference_error) = crate::references::attach_with_commands(
         ui,
         editor,
-        editor.source(ui.chats.draft, "Message", "Message @bot, #Card, or #file…"),
+        editor.source(
+            ui.chats.draft,
+            "Message",
+            "Message @bot, #Card, #file, or /command…",
+        ),
         ui.chats.draft,
         scope_project,
         crate::references::ReferenceFormat::Markdown,
         None,
+        Some(ui.chats.bot_commands),
     );
 
     // Fetch `bot.commands.list` whenever the active Bot or its effective ACP runtime
@@ -3519,176 +3523,6 @@ fn composer(ui: Ui) -> impl IntoElement {
                 None => state::load_bot_commands(ui, String::new(), String::new()),
             }
         }
-    });
-
-    // Slash command & skill autocomplete state.
-    let selection_tick = signal(0u64);
-    let source = source.on_selection_change(move |_: &Vec<nsh_base::editor::EditorSelection>| {
-        selection_tick.update(|n| *n = n.wrapping_add(1));
-    });
-    let slash_selected = signal(0usize);
-    let slash_dismissed: Signal<Option<(usize, String)>> = signal(None);
-
-    let last_slash_query = stored(String::new());
-    let last_slash_thread = stored(ui.chats.selected_thread.get_untracked());
-    effect(move || {
-        let tid = ui.chats.selected_thread.get();
-        if last_slash_thread.replace(tid.clone()) != tid {
-            slash_selected.set(0);
-            slash_dismissed.set(None);
-            last_slash_query.replace(String::new());
-        }
-    });
-
-    let slash_state: Memo<Option<(commands::SlashTrigger, Vec<BotCommandInfo>)>> =
-        computed(move || {
-            let _ = selection_tick.get();
-            let text = ui.chats.draft.get();
-            let dismissed = slash_dismissed.get();
-            if !editor.active.get() || editor.held.get() || !shortcut_allowed() {
-                return None;
-            }
-            let caret = editor.editor.api::<nsh_base::EditorApi>().and_then(|api| {
-                api.selections()
-                    .first()
-                    .map(|sel| api.position_to_offset(sel.head))
-            });
-            let trigger = commands::detect_slash_trigger(&text, caret)?;
-            if dismissed
-                .as_ref()
-                .is_some_and(|(pos, q)| *pos == trigger.start_byte && *q == trigger.query)
-            {
-                return None;
-            }
-            let matches: Vec<BotCommandInfo> = ui.chats.bot_commands.with(|st| {
-                commands::filter_commands(
-                    &st.commands,
-                    &trigger.query,
-                    commands::DESKTOP_MAX_VISIBLE_COMMANDS,
-                )
-                .into_iter()
-                .cloned()
-                .collect()
-            });
-            if matches.is_empty() {
-                return None;
-            }
-            Some((trigger, matches))
-        });
-
-    effect(move || {
-        let state = slash_state.get();
-        if let Some((trigger, items)) = state {
-            if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
-                api.hide_completions();
-            }
-            if last_slash_query.replace(trigger.query.clone()) != trigger.query {
-                slash_selected.set(0);
-            } else {
-                let len = items.len();
-                let cur = slash_selected.get_untracked();
-                if cur >= len {
-                    slash_selected.set(len.saturating_sub(1));
-                }
-            }
-        } else {
-            last_slash_query.replace(String::new());
-        }
-    });
-
-    let accept_slash_command = move |command_name: String| {
-        let text = ui.chats.draft.get_untracked();
-        let caret = editor.editor.api::<nsh_base::EditorApi>().and_then(|api| {
-            api.selections()
-                .first()
-                .map(|sel| api.position_to_offset(sel.head))
-        });
-        let Some(trigger) = commands::detect_slash_trigger(&text, caret) else {
-            return;
-        };
-        let insertion = format!("/{command_name} ");
-        if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
-            api.hide_completions();
-            let range = nsh_base::editor::EditorRange::new(
-                api.offset_to_position(trigger.start_utf16),
-                api.offset_to_position(trigger.end_utf16),
-            );
-            api.edit(vec![nsh_base::editor::EditorEdit::new(
-                range,
-                insertion.clone(),
-            )]);
-            let new_offset = trigger.start_utf16 + insertion.encode_utf16().count() as u32;
-            let new_pos = api.offset_to_position(new_offset);
-            api.set_selections(vec![nsh_base::editor::EditorSelection::caret(new_pos)]);
-            api.focus();
-        } else {
-            let updated = commands::apply_slash_completion(&text, &trigger, &command_name);
-            ui.chats.draft.set(updated);
-        }
-        slash_selected.set(0);
-        slash_dismissed.set(None);
-    };
-
-    // Keyboard navigation while the slash command popup is open:
-    // ArrowUp/ArrowDown move selection, Enter/Tab insert `/<name> ` without submitting,
-    // and Escape dismisses the popup.
-    effect(move || {
-        let is_open = slash_state.with(|s| s.is_some());
-        if !is_open || !editor.active.get() || editor.held.get() || !shortcut_allowed() {
-            return;
-        }
-        let keys = KeyOptions {
-            when: nsh_core::keymap::When::Always,
-            over_focused: nsh_core::keymap::OverFocused::Always,
-            ..Default::default()
-        };
-        on_key_with("up", keys, move |_| {
-            let len =
-                slash_state.with_untracked(|s| s.as_ref().map_or(0, |(_, items)| items.len()));
-            if len > 0 {
-                slash_selected.update(|idx| {
-                    *idx = if *idx == 0 { len - 1 } else { *idx - 1 };
-                });
-            }
-        });
-        on_key_with("down", keys, move |_| {
-            let len =
-                slash_state.with_untracked(|s| s.as_ref().map_or(0, |(_, items)| items.len()));
-            if len > 0 {
-                slash_selected.update(|idx| {
-                    *idx = (*idx + 1) % len;
-                });
-            }
-        });
-        on_key_with("enter", keys, move |_| {
-            let picked = slash_state.with_untracked(|s| {
-                let (_, items) = s.as_ref()?;
-                let idx = slash_selected
-                    .get_untracked()
-                    .min(items.len().saturating_sub(1));
-                items.get(idx).map(|cmd| cmd.name.clone())
-            });
-            if let Some(name) = picked {
-                accept_slash_command(name);
-            }
-        });
-        on_key_with("tab", keys, move |_| {
-            let picked = slash_state.with_untracked(|s| {
-                let (_, items) = s.as_ref()?;
-                let idx = slash_selected
-                    .get_untracked()
-                    .min(items.len().saturating_sub(1));
-                items.get(idx).map(|cmd| cmd.name.clone())
-            });
-            if let Some(name) = picked {
-                accept_slash_command(name);
-            }
-        });
-        on_key_with("escape", keys, move |_| {
-            if let Some((trigger, _)) = slash_state.get_untracked() {
-                slash_dismissed.set(Some((trigger.start_byte, trigger.query)));
-            }
-        });
     });
 
     let picker_requested = signal(false);
@@ -3791,94 +3625,6 @@ fn composer(ui: Ui) -> impl IntoElement {
                 ui.files.sidebar_focused.set(false);
             }
         })
-        .child(dynamic(move || {
-            let Some((_, items)) = slash_state.get() else {
-                return view().into_element();
-            };
-            let selected_idx = slash_selected.get().min(items.len().saturating_sub(1));
-            let mut list = view().w_full().gap_0();
-            for (idx, cmd) in items.into_iter().enumerate() {
-                let is_sel = idx == selected_idx;
-                let cmd_name = cmd.name.clone();
-                let is_skill = cmd.kind.as_deref() == Some("skill");
-                let hint = cmd
-                    .input_hint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                let mut row = press_target()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .bg(if is_sel { INSET } else { CLEAR })
-                    .hover(|s| s.bg(INSET))
-                    .on_press(move |_: &()| {
-                        accept_slash_command(cmd_name.clone());
-                    });
-                if idx > 0 {
-                    row = row.border_t_1().border_color(BORDER);
-                }
-                row = row.child(
-                    text(format!("/{}", cmd.name))
-                        .font_family(MONO_FONT)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_sel { ACCENT } else { TEXT })
-                        .flex_shrink_0(),
-                );
-                if let Some(h) = hint {
-                    row = row.child(
-                        text(h)
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.5))
-                            .text_color(MUTED)
-                            .flex_shrink_0(),
-                    );
-                }
-                if is_skill {
-                    row = row.child(
-                        view()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .bg(if is_sel { SURFACE } else { INSET })
-                            .flex_shrink_0()
-                            .child(
-                                text("skill")
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(MUTED),
-                            ),
-                    );
-                }
-                if !cmd.description.trim().is_empty() {
-                    row = row.child(
-                        text(cmd.description)
-                            .text_size(px(12.))
-                            .text_color(MUTED)
-                            .truncate()
-                            .min_w(px(0.))
-                            .flex_1(),
-                    );
-                }
-                list = list.child(row);
-            }
-            view()
-                .w_full()
-                .max_w(px(FEED_MAX_WIDTH))
-                .mb_1p5()
-                .rounded(px(8.))
-                .bg(SURFACE)
-                .border_1()
-                .border_color(BORDER)
-                .overflow_hidden()
-                .child(scroll().w_full().max_h(px(280.)).child(list))
-                .into_element()
-        }))
         .child(
             view()
                 .w_full()

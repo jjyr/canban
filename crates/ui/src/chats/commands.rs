@@ -4,9 +4,6 @@
 use canban_types::BotCommandInfo;
 use serde_json::Value;
 
-/// Maximum number of slash commands displayed in the desktop autocomplete popup.
-pub const DESKTOP_MAX_VISIBLE_COMMANDS: usize = 12;
-
 /// Maximum number of slash commands displayed in the mobile autocomplete picker.
 pub const MOBILE_MAX_VISIBLE_COMMANDS: usize = 8;
 

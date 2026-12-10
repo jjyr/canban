@@ -126,6 +126,9 @@ pub struct AcpRuntime {
     capabilities: Mutex<BTreeMap<String, AcpAgentCapabilities>>,
     bot_commands: Mutex<BTreeMap<String, Vec<BotCommandInfo>>>,
     runtime_commands: Mutex<BTreeMap<String, Vec<BotCommandInfo>>>,
+    runtime_last_probed_ms: Mutex<BTreeMap<String, u64>>,
+    custom_transport: std::sync::atomic::AtomicBool,
+    runtime_cache_loaded: std::sync::atomic::AtomicBool,
     delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
     active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
 }
@@ -139,6 +142,9 @@ impl AcpRuntime {
             capabilities: Mutex::new(BTreeMap::new()),
             bot_commands: Mutex::new(BTreeMap::new()),
             runtime_commands: Mutex::new(BTreeMap::new()),
+            runtime_last_probed_ms: Mutex::new(BTreeMap::new()),
+            custom_transport: std::sync::atomic::AtomicBool::new(false),
+            runtime_cache_loaded: std::sync::atomic::AtomicBool::new(false),
             delegation_writebacks: Mutex::new(BTreeMap::new()),
             active_turns: Mutex::new(BTreeMap::new()),
         }
@@ -247,6 +253,8 @@ impl AcpRuntime {
 
     pub fn set_transport(&self, transport: Arc<dyn AgentTransport>) {
         *self.transport.write().unwrap() = transport;
+        self.custom_transport
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn has_live_session(&self, thread_id: &str) -> bool {
@@ -947,13 +955,140 @@ impl AppServer {
             };
             (bot.id, agent)
         };
-        let (commands, source) = self.bot_available_commands(&bot_id);
+        let (commands, source) = if !self
+            .acp_runtime
+            .custom_transport
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.load_runtime_commands_cache_once();
+            let refreshed = self.bot_available_commands(&bot_id);
+            // Stale-while-revalidate: return cached commands immediately in 0ms, and refresh
+            // in the background if this runtime hasn't been probed in the last 10 minutes.
+            self.maybe_spawn_background_commands_probe(&acp_agent);
+            refreshed
+        } else {
+            self.bot_available_commands(&bot_id)
+        };
         Ok(json!({
             "bot_id": bot_id,
             "acp_agent": acp_agent,
             "source": source,
             "commands": commands,
         }))
+    }
+
+    fn runtime_commands_cache_path(&self) -> PathBuf {
+        self.home.join("acp_commands_cache.json")
+    }
+
+    fn load_runtime_commands_cache_once(&self) {
+        if self
+            .acp_runtime
+            .runtime_cache_loaded
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let path = self.runtime_commands_cache_path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(map) = serde_json::from_str::<BTreeMap<String, Vec<BotCommandInfo>>>(&raw) else {
+            return;
+        };
+        let mut cache = self.acp_runtime.runtime_commands.lock().unwrap();
+        for (k, v) in map {
+            if !v.is_empty() {
+                cache.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    fn persist_runtime_commands_cache(&self) {
+        if self
+            .acp_runtime
+            .custom_transport
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let snapshot = self.acp_runtime.runtime_commands.lock().unwrap().clone();
+        if snapshot.is_empty() {
+            return;
+        }
+        let path = self.runtime_commands_cache_path();
+        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    fn maybe_spawn_background_commands_probe(&self, raw_agent: &str) {
+        const COMMANDS_REFRESH_TTL_MS: u64 = 10 * 60 * 1000;
+        let Some(profile_kind) = canban_profiles::AcpBackendKind::parse(raw_agent) else {
+            return;
+        };
+        let backend_kind = map_profile_backend(profile_kind);
+        let key = backend_kind.as_str().to_owned();
+        let now_ms = self.now_ms();
+        {
+            let mut probed = self.acp_runtime.runtime_last_probed_ms.lock().unwrap();
+            if let Some(&last_ms) = probed.get(&key)
+                && now_ms.saturating_sub(last_ms) < COMMANDS_REFRESH_TTL_MS
+            {
+                return;
+            }
+            probed.insert(key, now_ms);
+        }
+        let Some(handle) = self.runtime_handle.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(server) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        handle.spawn(async move {
+            let cwd = server.home.clone();
+            let launch_cfg = AcpLaunchConfig::new(backend_kind, cwd);
+            let transport = server.acp_runtime.transport();
+            let Ok(sess) = transport.connect(&launch_cfg).await else {
+                return;
+            };
+            let init_params = AcpInitializeParams::default();
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sess.initialize(init_params),
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                sess.session_new(launch_cfg.session_new_params()),
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+            // Wait briefly for `available_commands_update` (e.g. agy / pi-acp / codex skills/list).
+            for _ in 0..8 {
+                match tokio::time::timeout(std::time::Duration::from_millis(400), sess.next_event())
+                    .await
+                {
+                    Ok(Some(AcpEvent::SessionUpdate(upd))) => {
+                        if server.maybe_record_available_commands(None, backend_kind, &upd.update) {
+                            break;
+                        }
+                    }
+                    Ok(Some(_)) => continue,
+                    _ => break,
+                }
+            }
+        });
     }
 
     fn maybe_record_available_commands(
@@ -994,15 +1129,27 @@ impl AppServer {
                 updated_bot = true;
             }
         }
+        let mut updated_runtime = false;
         if !commands.is_empty() {
             let runtime_key = backend_kind.as_str().to_owned();
             self.acp_runtime
-                .runtime_commands
+                .runtime_last_probed_ms
                 .lock()
                 .unwrap()
-                .insert(runtime_key, commands);
+                .insert(runtime_key.clone(), self.now_ms());
+            let mut rt_cache = self.acp_runtime.runtime_commands.lock().unwrap();
+            let changed = rt_cache.get(&runtime_key) != Some(&commands);
+            rt_cache.insert(runtime_key, commands);
+            drop(rt_cache);
+            if changed {
+                updated_runtime = true;
+                self.persist_runtime_commands_cache();
+            }
         }
-        if updated_bot || canonical_bot.is_none() {
+        if updated_runtime {
+            // Wildcard notify so any other Bot sharing this ACP runtime picks up the fresh list.
+            self.emit("bot_commands", None);
+        } else if updated_bot || canonical_bot.is_none() {
             self.emit("bot_commands", canonical_bot);
         }
         true

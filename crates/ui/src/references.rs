@@ -124,13 +124,31 @@ pub fn attach(
     format: ReferenceFormat,
     on_mention: Option<std::rc::Rc<dyn Fn(String)>>,
 ) -> (nsh_base::EditorElement, Signal<String>) {
+    attach_with_commands(ui, editor, element, text, project, format, on_mention, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attach_with_commands(
+    ui: Ui,
+    editor: MarkdownInput,
+    element: nsh_base::EditorElement,
+    text: Signal<String>,
+    project: Memo<String>,
+    format: ReferenceFormat,
+    on_mention: Option<std::rc::Rc<dyn Fn(String)>>,
+    slash_commands: Option<Signal<crate::chats::state::BotCommandsState>>,
+) -> (nsh_base::EditorElement, Signal<String>) {
     let epoch = signal(0u64);
     let remote_error = signal(String::new());
     let cache = stored(std::collections::BTreeMap::<String, Vec<Value>>::new());
     let accept_project = project;
+    let mut triggers = vec!["@".into(), "#".into()];
+    if slash_commands.is_some() {
+        triggers.push("/".into());
+    }
     let source = element
         .completion(true)
-        .completion_trigger_characters(vec!["@".into(), "#".into()])
+        .completion_trigger_characters(triggers)
         .on_completion_accept(move |event: &EditorCompletionAcceptEvent| {
             let project_id = accept_project.get_untracked();
             if accept_tag(ui, &project_id, event).is_some() {
@@ -152,8 +170,54 @@ pub fn attach(
         .on_completion_request(move |request: &EditorCompletionRequest| {
             epoch.update(|n| *n += 1);
             let generation = epoch.get_untracked();
-            let Some((start, trigger, query)) = context(&text.get_untracked(), request.offset)
-            else {
+            let body = text.get_untracked();
+            if let Some(cmd_signal) = slash_commands
+                && let Some(slash) =
+                    crate::chats::commands::detect_slash_trigger(&body, Some(request.offset))
+            {
+                let Some(api) = editor.editor.api::<EditorApi>() else {
+                    return;
+                };
+                let range =
+                    EditorRange::new(api.offset_to_position(slash.start_utf16), request.position);
+                let items: Vec<EditorCompletionItem> = cmd_signal.with_untracked(|st| {
+                    crate::chats::commands::filter_commands(&st.commands, &slash.query, 50)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(order, cmd)| {
+                            let mut detail_parts: Vec<&str> = Vec::new();
+                            if cmd.kind.as_deref() == Some("skill") {
+                                detail_parts.push("Skill");
+                            }
+                            if let Some(h) = cmd
+                                .input_hint
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                detail_parts.push(h);
+                            }
+                            let desc = cmd.description.trim();
+                            if !desc.is_empty() {
+                                detail_parts.push(desc);
+                            }
+                            let detail = detail_parts.join(" · ");
+                            let mut entry = item(
+                                format!("/{}", cmd.name),
+                                detail,
+                                format!("/{} ", cmd.name),
+                                range,
+                                order,
+                            );
+                            entry.filter_text = Some(cmd.name.clone().into());
+                            entry
+                        })
+                        .collect()
+                });
+                editor.completions(request.id, items, true);
+                return;
+            }
+            let Some((start, trigger, query)) = context(&body, request.offset) else {
                 editor.completions(request.id, Vec::new(), false);
                 return;
             };

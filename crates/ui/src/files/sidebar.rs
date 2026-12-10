@@ -1205,17 +1205,65 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
                             let mut row = view().flex_row().items_center().gap_1();
                             for item in list {
                                 let id = item.id.clone();
+                                let close_id = item.id.clone();
                                 let is_sel = active == item.id;
-                                row = row.child(compact_segment(
-                                    item.title,
-                                    None,
-                                    move || is_sel,
-                                    move |_| {
-                                        ui.files.shell_terminal_id.set(id.clone());
-                                        ui.files.sidebar_focused.set(true);
-                                        ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
-                                    },
-                                ));
+                                row = row.child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .rounded(px(6.))
+                                        .bg(if is_sel { INSET } else { CLEAR })
+                                        .hover(|s| s.bg(INSET))
+                                        .child(
+                                            press_target()
+                                                .pl_2()
+                                                .pr_1()
+                                                .py_1()
+                                                .on_press(move |_: &()| {
+                                                    ui.files.shell_terminal_id.set(id.clone());
+                                                    ui.files.sidebar_focused.set(true);
+                                                    ui.terminal_focus
+                                                        .update(|n| *n = n.wrapping_add(1));
+                                                })
+                                                .child(
+                                                    label(item.title)
+                                                        .text_size(px(12.))
+                                                        .font_weight(if is_sel {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_sel {
+                                                            TEXT
+                                                        } else {
+                                                            MUTED
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            press_target()
+                                                .px_1()
+                                                .py_1()
+                                                .rounded(px(4.))
+                                                .on_press(move |_: &()| {
+                                                    if ui.files.shell_terminal_id.get_untracked()
+                                                        == close_id
+                                                    {
+                                                        ui.files
+                                                            .shell_terminal_id
+                                                            .set(String::new());
+                                                    }
+                                                    crate::terminals::close_entry_confirmed(
+                                                        ui, &close_id,
+                                                    );
+                                                })
+                                                .child(
+                                                    icon(Icon::Close)
+                                                        .size(px(11.))
+                                                        .text_color(MUTED),
+                                                ),
+                                        ),
+                                );
                             }
                             row.into_element()
                         })),
