@@ -129,6 +129,7 @@ pub struct AcpRuntime {
     runtime_last_probed_ms: Mutex<BTreeMap<String, u64>>,
     custom_transport: std::sync::atomic::AtomicBool,
     runtime_cache_loaded: std::sync::atomic::AtomicBool,
+    capabilities_cache_loaded: std::sync::atomic::AtomicBool,
     delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
     active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
 }
@@ -145,6 +146,7 @@ impl AcpRuntime {
             runtime_last_probed_ms: Mutex::new(BTreeMap::new()),
             custom_transport: std::sync::atomic::AtomicBool::new(false),
             runtime_cache_loaded: std::sync::atomic::AtomicBool::new(false),
+            capabilities_cache_loaded: std::sync::atomic::AtomicBool::new(false),
             delegation_writebacks: Mutex::new(BTreeMap::new()),
             active_turns: Mutex::new(BTreeMap::new()),
         }
@@ -240,11 +242,29 @@ impl AcpRuntime {
         self.capabilities.lock().unwrap().clone()
     }
 
-    pub fn update_capabilities(&self, backend: &str, caps: AcpAgentCapabilities) {
-        self.capabilities
-            .lock()
-            .unwrap()
-            .insert(backend.to_owned(), caps);
+    pub fn update_capabilities(&self, backend: &str, mut caps: AcpAgentCapabilities) {
+        let mut map = self.capabilities.lock().unwrap();
+        // Preserve previously discovered models/modes if a `session/load` handshake omits them.
+        if let Some(prev) = map.get(backend) {
+            if caps.models.is_empty() && !prev.models.is_empty() {
+                caps.models = prev.models.clone();
+                if caps.current_model_id.is_none() {
+                    caps.current_model_id = prev.current_model_id.clone();
+                }
+            }
+            if caps.modes.is_empty() && !prev.modes.is_empty() {
+                caps.modes = prev.modes.clone();
+                if caps.current_mode_id.is_none() {
+                    caps.current_mode_id = prev.current_mode_id.clone();
+                }
+            }
+        }
+        map.insert(backend.to_owned(), caps);
+    }
+
+    pub(crate) fn is_custom_transport(&self) -> bool {
+        self.custom_transport
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn transport(&self) -> Arc<dyn AgentTransport> {
@@ -875,7 +895,56 @@ impl AppServer {
 
     /// Returns cached ACP capabilities discovered from `initialize` and `session/new` per backend.
     pub fn acp_agent_capabilities(&self) -> BTreeMap<String, AcpAgentCapabilities> {
+        if !self.acp_runtime.is_custom_transport() {
+            self.load_capabilities_cache_once();
+        }
         self.acp_runtime.all_cached_capabilities()
+    }
+
+    fn capabilities_cache_path(&self) -> PathBuf {
+        self.home.join("acp_capabilities_cache.json")
+    }
+
+    fn load_capabilities_cache_once(&self) {
+        if self
+            .acp_runtime
+            .capabilities_cache_loaded
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let path = self.capabilities_cache_path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(map) = serde_json::from_str::<BTreeMap<String, AcpAgentCapabilities>>(&raw) else {
+            return;
+        };
+        for (k, v) in map {
+            self.acp_runtime.update_capabilities(&k, v);
+        }
+    }
+
+    fn persist_capabilities_cache(&self) {
+        if self.acp_runtime.is_custom_transport() {
+            return;
+        }
+        let snapshot = self.acp_runtime.all_cached_capabilities();
+        if snapshot.is_empty() {
+            return;
+        }
+        let path = self.capabilities_cache_path();
+        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub(crate) fn record_acp_capabilities(&self, backend: &str, caps: AcpAgentCapabilities) {
+        self.acp_runtime.update_capabilities(backend, caps);
+        self.persist_capabilities_cache();
     }
 
     /// Returns cached slash commands & skills for `bot_id` and their source:
@@ -1025,7 +1094,7 @@ impl AppServer {
         }
     }
 
-    fn maybe_spawn_background_commands_probe(&self, raw_agent: &str) {
+    pub(crate) fn maybe_spawn_background_commands_probe(&self, raw_agent: &str) {
         const COMMANDS_REFRESH_TTL_MS: u64 = 10 * 60 * 1000;
         let Some(profile_kind) = canban_profiles::AcpBackendKind::parse(raw_agent) else {
             return;
@@ -1056,24 +1125,24 @@ impl AppServer {
                 return;
             };
             let init_params = AcpInitializeParams::default();
-            if tokio::time::timeout(
+            let Ok(Ok(init)) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 sess.initialize(init_params),
             )
             .await
-            .is_err()
-            {
+            else {
                 return;
-            }
-            if tokio::time::timeout(
+            };
+            let Ok(Ok(created)) = tokio::time::timeout(
                 std::time::Duration::from_secs(8),
                 sess.session_new(launch_cfg.session_new_params()),
             )
             .await
-            .is_err()
-            {
+            else {
                 return;
-            }
+            };
+            let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
+            server.record_acp_capabilities(backend_kind.as_str(), caps);
             // Wait briefly for `available_commands_update` (e.g. agy / pi-acp / codex skills/list).
             for _ in 0..8 {
                 match tokio::time::timeout(std::time::Duration::from_millis(400), sess.next_event())
@@ -1993,8 +2062,7 @@ impl AppServer {
                                 .is_none()
                             {
                                 let caps = AcpAgentCapabilities::from_handshake(&init, None);
-                                self.acp_runtime
-                                    .update_capabilities(backend_kind.as_str(), caps);
+                                self.record_acp_capabilities(backend_kind.as_str(), caps);
                             }
                             let resolved = if loaded.session_id.trim().is_empty() {
                                 prev_pid
@@ -2006,16 +2074,14 @@ impl AppServer {
                         Err(_) => {
                             let created = sess.session_new(launch_cfg.session_new_params()).await?;
                             let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
-                            self.acp_runtime
-                                .update_capabilities(backend_kind.as_str(), caps);
+                            self.record_acp_capabilities(backend_kind.as_str(), caps);
                             (created.session_id, true)
                         }
                     }
                 } else {
                     let created = sess.session_new(launch_cfg.session_new_params()).await?;
                     let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
-                    self.acp_runtime
-                        .update_capabilities(backend_kind.as_str(), caps);
+                    self.record_acp_capabilities(backend_kind.as_str(), caps);
                     (created.session_id, true)
                 };
 

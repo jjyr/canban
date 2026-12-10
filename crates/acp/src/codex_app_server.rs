@@ -422,7 +422,11 @@ where
             turn_req.insert("model".to_owned(), Value::String(model));
         }
         if let Some(mode) = selected_mode {
-            turn_req.insert("approvalPolicy".to_owned(), Value::String(mode));
+            if matches!(mode.as_str(), "low" | "medium" | "high" | "xhigh") {
+                turn_req.insert("effort".to_owned(), Value::String(mode));
+            } else {
+                turn_req.insert("approvalPolicy".to_owned(), Value::String(mode));
+            }
         }
         let start_res = self.request("turn/start", Value::Object(turn_req)).await;
 

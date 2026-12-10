@@ -1008,6 +1008,7 @@ impl AppServer {
         let empty_env = std::collections::BTreeMap::new();
         let default_agent = self.default_acp_agent();
         let cached_caps = self.acp_agent_capabilities();
+        let catalog = canban_profiles::builtin_catalog();
         let specs = [
             (canban_profiles::AcpBackendKind::Agy, "Antigravity (agy)"),
             (canban_profiles::AcpBackendKind::Codex, "Codex (codex)"),
@@ -1023,12 +1024,49 @@ impl AppServer {
                     &empty_env,
                     self.exec_runner.as_ref(),
                 );
-                let caps = cached_caps.get(id);
+                let installed = found_path.is_some();
+                let mut caps = cached_caps.get(id).cloned();
+                if installed
+                    && caps.as_ref().is_none_or(|c| c.models.is_empty())
+                    && !self.acp_runtime.is_custom_transport()
+                {
+                    self.maybe_spawn_background_commands_probe(id);
+                }
+                // Populate catalog fallback models/efforts for Codex when `thread/start` does not
+                // return a dynamic model list.
+                if kind == canban_profiles::AcpBackendKind::Codex
+                    && installed
+                    && caps.as_ref().is_none_or(|c| c.models.is_empty())
+                {
+                    let mut fallback = caps.unwrap_or_default();
+                    if let Some(meta) = catalog.iter().find(|m| m.id == "codex") {
+                        fallback.models = meta
+                            .default_models
+                            .iter()
+                            .map(|m| canban_acp::AcpModelOption {
+                                id: m.id.clone(),
+                                name: m.label.clone(),
+                                description: None,
+                            })
+                            .collect();
+                    }
+                    if fallback.modes.is_empty() {
+                        fallback.modes = ["low", "medium", "high", "xhigh"]
+                            .into_iter()
+                            .map(|lvl| canban_acp::AcpModeOption {
+                                id: lvl.to_owned(),
+                                name: format!("Effort: {lvl}"),
+                                description: None,
+                            })
+                            .collect();
+                    }
+                    caps = Some(fallback);
+                }
                 json!({
                     "id": id,
                     "name": label,
                     "binary": bin,
-                    "installed": found_path.is_some(),
+                    "installed": installed,
                     "path": found_path.map(|p| p.to_string_lossy().into_owned()),
                     "is_default": default_agent == id,
                     "capabilities": caps,
