@@ -373,6 +373,12 @@ impl FramedLocalConn {
     }
 }
 
+/// Compares `[identity, state_instance, db_changes, state_revision]` while ignoring element `[4]`
+/// (`observed_at`), which can advance on Herdr heartbeats without a workspace DB change.
+fn revision_state_prefix(rev: &Value) -> Option<&[Value]> {
+    rev.as_array().map(|arr| &arr[..arr.len().min(4)])
+}
+
 #[derive(Clone, Default)]
 struct FramedLocalCache {
     server_id: Option<String>,
@@ -503,20 +509,35 @@ impl SimLocalHostDriver {
         } else {
             None
         };
-        let mut state = self.call_framed_async("app.state", json!({})).await?;
-        let revision = state["revision"].take();
-        let config: Config = serde_json::from_value(state["config"].take())?;
-        let snapshot: Snapshot = serde_json::from_value(state["snapshot"].take())?;
-        let mut rt_val = self.call_framed_async("runtime.state", json!({})).await?;
-        let runtime_state: RuntimeState = serde_json::from_value(rt_val["runtime"].take())?;
-        let mut cache = framed.cache.lock().unwrap();
-        if let Some(sid) = ping_sid {
-            cache.server_id = Some(sid);
+        for attempt in 0..8 {
+            let mut state = self.call_framed_async("app.state", json!({})).await?;
+            let revision = state["revision"].take();
+            let config: Config = serde_json::from_value(state["config"].take())?;
+            let mut snapshot: Snapshot = serde_json::from_value(state["snapshot"].take())?;
+            let mut rt_val = self.call_framed_async("runtime.state", json!({})).await?;
+            let rt_revision = rt_val["revision"].take();
+            let runtime_state: RuntimeState = serde_json::from_value(rt_val["runtime"].take())?;
+            let state_prefix_matches = revision_state_prefix(&rt_revision).is_some()
+                && revision_state_prefix(&rt_revision) == revision_state_prefix(&revision);
+            if state_prefix_matches || attempt == 7 {
+                // Keep snapshot terminals/runtime aligned even if Herdr `observed_at` (`rev[4]`)
+                // advanced between `app.state` and `runtime.state`.
+                snapshot.apply_runtime_state(runtime_state.clone());
+                let mut cache = framed.cache.lock().unwrap();
+                if let Some(sid) = ping_sid {
+                    cache.server_id = Some(sid);
+                }
+                cache.revision = if rt_revision.is_null() {
+                    revision
+                } else {
+                    rt_revision
+                };
+                cache.config = config;
+                cache.snapshot = snapshot;
+                cache.runtime_state = runtime_state;
+                return Ok(());
+            }
         }
-        cache.revision = revision;
-        cache.config = config;
-        cache.snapshot = snapshot;
-        cache.runtime_state = runtime_state;
         Ok(())
     }
 
@@ -525,9 +546,24 @@ impl SimLocalHostDriver {
             return Ok(());
         };
         let mut rt_val = self.call_framed_async("runtime.state", json!({})).await?;
+        let rt_revision = rt_val["revision"].take();
         let runtime_state: RuntimeState = serde_json::from_value(rt_val["runtime"].take())?;
-        framed.cache.lock().unwrap().runtime_state = runtime_state;
-        Ok(())
+        let state_prefix_matches = {
+            let cache = framed.cache.lock().unwrap();
+            revision_state_prefix(&rt_revision).is_some()
+                && revision_state_prefix(&cache.revision) == revision_state_prefix(&rt_revision)
+        };
+        if state_prefix_matches {
+            let mut cache = framed.cache.lock().unwrap();
+            cache.snapshot.apply_runtime_state(runtime_state.clone());
+            cache.runtime_state = runtime_state;
+            if !rt_revision.is_null() {
+                cache.revision = rt_revision;
+            }
+            Ok(())
+        } else {
+            self.refresh_framed_cache_async().await
+        }
     }
 
     async fn reconnect_framed_async(&self) -> Result<()> {
@@ -2877,11 +2913,6 @@ impl SimWorld {
         let Ok(state) = local_srv.call("app.state", json!({})) else {
             return false;
         };
-        // Compare `[identity, state_instance, db_changes, state_revision]` while ignoring element
-        // `[4]` (`observed_at`), which can advance on Herdr heartbeats without a workspace change.
-        fn revision_state_prefix(rev: &Value) -> Option<&[Value]> {
-            rev.as_array().map(|arr| &arr[..arr.len().min(4)])
-        }
         let Some(expected_prefix) = revision_state_prefix(&state["revision"]) else {
             return false;
         };

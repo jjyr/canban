@@ -114,8 +114,10 @@ impl AppServer {
 
     pub(super) fn runtime_state_response(&self, _p: &Value) -> Result<Value> {
         self.runtime_state_calls.fetch_add(1, Ordering::SeqCst);
+        let revision = self.state_cursor();
         Ok(json!({
             "server_id": self.identity,
+            "revision": revision,
             "runtime": self.runtime_state()?,
         }))
     }
