@@ -23,12 +23,12 @@ pub fn fetch(client: &Client, project: &Project, cards: &[Card], login: &str) ->
                 .is_some_and(|p| p["merged"] == true || p["state"].as_str() != Some("open"))
         })
         .collect();
+    let collaborators = if source.pr_intake == GitHubPrIntake::Collaborators {
+        Some(client.collaborators(&source.repository)?)
+    } else {
+        None
+    };
     if source.pr_intake != GitHubPrIntake::Off {
-        let collaborators = if source.pr_intake == GitHubPrIntake::Collaborators {
-            Some(client.collaborators(&source.repository)?)
-        } else {
-            None
-        };
         let prs: Vec<Value> = client.pages(&format!(
             "/repos/{}/pulls?state=open&sort=updated&direction=desc",
             source.repository
@@ -90,10 +90,24 @@ pub fn fetch(client: &Client, project: &Project, cards: &[Card], login: &str) ->
     let mut changes = Vec::new();
     for number in numbers {
         let issue = client.item(&source.repository, number)?;
-        let _: Value = client.get(&format!("/repos/{}/pulls/{number}", source.repository))?;
+        let pr: Value = client.get(&format!("/repos/{}/pulls/{number}", source.repository))?;
+        let same_repo = pr["head"]["repo"]["id"].as_u64() == Some(source.repository_id);
+        let trusted_author = match source.pr_intake {
+            GitHubPrIntake::Collaborators => collaborators
+                .as_ref()
+                .is_some_and(|us| us.iter().any(|u| u.id == issue.user.id)),
+            GitHubPrIntake::Authored => issue.user.login.eq_ignore_ascii_case(login),
+            _ => false,
+        };
+        let source_trust = if same_repo && trusted_author {
+            Some("collaborator".into())
+        } else {
+            Some("external_pr".into())
+        };
         changes.push(Change {
             issue,
             comments: Vec::new(),
+            source_trust,
         });
     }
     Ok(Sync { changes })

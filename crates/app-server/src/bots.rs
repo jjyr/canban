@@ -141,7 +141,8 @@ pub(crate) fn ensure_main_bot_in_tx(
 /// Deterministically provisions a deduplicated Project Bot, its initial `BotMemory`,
 /// and its primary `ChatThread` inside an active write transaction.
 ///
-/// Used by `project.create` and backward-compatible `project.import` (pre-v26 bundles).
+/// Retained for explicit opt-in provisioning; `project.create` no longer auto-creates project bots.
+#[allow(dead_code)]
 pub(crate) fn provision_project_bot_in_tx(
     db: Db<'_>,
     project: &Project,

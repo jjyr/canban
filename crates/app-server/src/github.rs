@@ -14,10 +14,10 @@ impl AppServer {
                 .with_rate_limit(self.github.rate_limit().clone())
                 .with_clock(self.clock.clone()));
         }
-        if self.github.status().state == "connected" {
-            Ok(self.github.client()?.with_clock(self.clock.clone()))
-        } else if let Ok(client) = canban_github::Client::from_cli(self.github_cli.clone(), false) {
+        if let Ok(client) = canban_github::Client::from_cli(self.github_cli.clone(), false) {
             Ok(client.with_clock(self.clock.clone()))
+        } else if self.github.status().state == "connected" {
+            Ok(self.github.client()?.with_clock(self.clock.clone()))
         } else {
             Ok(
                 canban_github::Client::from_cli(self.github_cli.clone(), true)?
@@ -33,7 +33,9 @@ impl AppServer {
                 .with_rate_limit(self.github.rate_limit().clone())
                 .with_clock(self.clock.clone()));
         }
-        if self.github.status().state == "connected" {
+        if let Ok(client) = canban_github::Client::from_cli(self.github_cli.clone(), false) {
+            Ok(client.with_clock(self.clock.clone()))
+        } else if self.github.status().state == "connected" {
             Ok(self.github.cached_client()?.with_clock(self.clock.clone()))
         } else {
             Ok(
@@ -41,6 +43,18 @@ impl AppServer {
                     .with_clock(self.clock.clone()),
             )
         }
+    }
+    pub(crate) fn active_github_login(&self) -> Option<String> {
+        if self.github_transport.is_some() {
+            return self
+                .github
+                .status()
+                .login
+                .or_else(|| self.github_cli.login());
+        }
+        self.github_cli
+            .login()
+            .or_else(|| self.github.status().login)
     }
     pub fn has_active_clients(&self) -> bool {
         self.push_tx.receiver_count() > 0
@@ -319,7 +333,7 @@ impl AppServer {
                 self.emit("github", None);
                 Ok(json!({"disconnected":true}))
             }
-            "github.installations" => self.github_client()?.get("/user/installations"),
+            "github.installations" => self.github.client()?.get("/user/installations"),
             "project.detect_github" => {
                 let directory = p["directory"].as_str().unwrap_or("");
                 let remote = p["remote"].as_str().unwrap_or("origin");
@@ -516,7 +530,11 @@ impl AppServer {
                     let mut card = integration::upsert_at(
                         db,
                         &current,
-                        Change { issue, comments },
+                        Change {
+                            issue,
+                            comments,
+                            source_trust: None,
+                        },
                         true,
                         instructions,
                         now_ms,
@@ -813,7 +831,7 @@ impl AppServer {
         if !enabled {
             return Ok(());
         }
-        let current_login = self.github.status().login;
+        let current_login = self.active_github_login();
 
         // Repo-level polling for Issues and Issue comments (works even when `intake: off`).
         if let Some(source) = &project.github {
@@ -1032,6 +1050,46 @@ impl AppServer {
             }
         }
 
+        let mut pulls = Vec::new();
+        let pulls_watermark = existing_watermark
+            .as_ref()
+            .map(|wm| wm.pulls_since.as_str())
+            .filter(|s| !s.is_empty());
+        let pulls_root =
+            format!("/repos/{repository}/pulls?state=all&sort=updated&direction=desc&per_page=100");
+        let pulls_max_pages = if pulls_watermark.is_some() { 10 } else { 1 };
+        for page in 1..=pulls_max_pages {
+            let response = self.github_read(&format!("{pulls_root}&page={page}"), true, false)?;
+            let values = response
+                .data
+                .as_array()
+                .context("Expected GitHub pulls array")?;
+            let mut reached_watermark = false;
+            for item in values {
+                if let Some(since) = pulls_watermark
+                    && item["updated_at"].as_str().is_some_and(|u| u < since)
+                {
+                    reached_watermark = true;
+                    break;
+                }
+                pulls.push(item.clone());
+            }
+            if reached_watermark
+                || !response
+                    .link
+                    .as_ref()
+                    .is_some_and(|l| l.contains("rel=\"next\""))
+            {
+                break;
+            }
+            if pulls_watermark.is_some() {
+                ensure!(
+                    page < pulls_max_pages,
+                    "GitHub repo pulls scan hit page bound; watermark not advanced"
+                );
+            }
+        }
+
         let max_issue_updated = issues
             .iter()
             .filter_map(|i| i["updated_at"].as_str())
@@ -1042,6 +1100,25 @@ impl AppServer {
             .filter_map(|c| c["updated_at"].as_str())
             .max()
             .map(str::to_owned);
+        let max_pr_updated = pulls
+            .iter()
+            .filter_map(|p| p["updated_at"].as_str())
+            .max()
+            .map(str::to_owned);
+        let next_pulls_since = match pulls_watermark {
+            Some(prev) => max_pr_updated
+                .filter(|u| u.as_str() > prev)
+                .unwrap_or_else(|| {
+                    if scan_started_iso.as_str() > prev {
+                        scan_started_iso.clone()
+                    } else {
+                        prev.to_owned()
+                    }
+                }),
+            None => max_pr_updated
+                .filter(|u| u.as_str() > scan_started_iso.as_str())
+                .unwrap_or_else(|| scan_started_iso.clone()),
+        };
 
         let next_watermark = match &existing_watermark {
             Some(wm) => events::github::RepoWatermark {
@@ -1064,6 +1141,12 @@ impl AppServer {
                             wm.comments_since.clone()
                         }
                     }),
+                pulls_since: next_pulls_since,
+                pulls_baseline_at: if wm.pulls_baseline_at.is_empty() {
+                    scan_started_iso.clone()
+                } else {
+                    wm.pulls_baseline_at.clone()
+                },
             },
             None => events::github::RepoWatermark {
                 baseline_at: scan_started_iso.clone(),
@@ -1073,6 +1156,8 @@ impl AppServer {
                 comments_since: max_comment_updated
                     .filter(|u| u.as_str() > scan_started_iso.as_str())
                     .unwrap_or_else(|| scan_started_iso.clone()),
+                pulls_since: next_pulls_since,
+                pulls_baseline_at: scan_started_iso.clone(),
             },
         };
 
@@ -1084,6 +1169,25 @@ impl AppServer {
                 &issues,
                 Some("issue"),
                 existing_watermark.as_ref().map(|w| w.baseline_at.as_str()),
+                current_login,
+                now_ms,
+            )?;
+            let pulls_baseline = existing_watermark
+                .as_ref()
+                .filter(|w| !w.pulls_since.is_empty())
+                .map(|w| {
+                    if !w.pulls_baseline_at.is_empty() {
+                        w.pulls_baseline_at.as_str()
+                    } else {
+                        w.pulls_since.as_str()
+                    }
+                });
+            events::github::observe_batch_with_context(
+                db,
+                repository,
+                &pulls,
+                Some("pr"),
+                pulls_baseline,
                 current_login,
                 now_ms,
             )?;

@@ -38,8 +38,9 @@ impl AppServer {
                     } else {
                         None
                     };
-                    let state = if pr.as_ref().is_some_and(|p| p["merged"] == true)
-                        || card.delivery.is_some()
+                    let state = if card.is_github_pr()
+                        && (pr.as_ref().is_some_and(|p| p["merged"] == true)
+                            || card.delivery.is_some())
                     {
                         "merged"
                     } else if pr.as_ref().is_some_and(|p| p["draft"] == true) {

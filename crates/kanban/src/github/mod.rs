@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 pub struct Change {
     pub issue: Issue,
     pub comments: Vec<Comment>,
+    pub source_trust: Option<String>,
 }
 pub struct Sync {
     pub changes: Vec<Change>,
@@ -102,9 +103,15 @@ pub fn fetch(
         {
             continue;
         }
+        let source_trust = if authors.as_ref().is_some_and(|a| a.contains(&issue.user.id)) {
+            Some("collaborator".into())
+        } else {
+            Some("external".into())
+        };
         changes.push(Change {
             issue,
             comments: Vec::new(),
+            source_trust,
         });
     }
     Ok(Sync { changes })
@@ -301,18 +308,13 @@ impl Intake {
                     source: source.clone(),
                 }
             };
-            c.source_trust = Some(if is_pr {
-                if matches!(
-                    config.pr_intake,
-                    GitHubPrIntake::Collaborators | GitHubPrIntake::Authored
-                ) {
-                    "collaborator".into()
-                } else {
+            c.source_trust = Some(change.source_trust.unwrap_or_else(|| {
+                if is_pr {
                     "external_pr".into()
+                } else {
+                    "external".into()
                 }
-            } else {
-                "collaborator".into()
-            });
+            }));
             c
         };
         // Finalize only this transaction's creation, never rewrite committed history on refresh.

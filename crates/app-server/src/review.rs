@@ -1,9 +1,20 @@
 use super::*;
 
-const UTC_DAY_MS: u64 = 86_400_000;
+const DAY_MS: i128 = 86_400_000;
 
-fn same_or_later_utc_day(ts_ms: u64, now_ms: u64) -> bool {
-    ts_ms / UTC_DAY_MS >= now_ms / UTC_DAY_MS
+/// Compares calendar days for auto-archiving resolved Cards.
+/// When `utc_offset_secs` is `Some(offset)` (e.g. `Some(0)` in deterministic DST/sim),
+/// uses a fixed offset from UTC; when `None` (production), uses the host's local timezone.
+fn same_or_later_day(ts_ms: u64, now_ms: u64, utc_offset_secs: Option<i64>) -> bool {
+    if let Some(offset_secs) = utc_offset_secs {
+        let offset_ms = i128::from(offset_secs) * 1_000;
+        let ts_day = (i128::from(ts_ms) + offset_ms).div_euclid(DAY_MS);
+        let now_day = (i128::from(now_ms) + offset_ms).div_euclid(DAY_MS);
+        return ts_day >= now_day;
+    }
+    let (ts_date, _) = canban_types::cron::CronTimeZone::Local.format_timestamp(ts_ms);
+    let (now_date, _) = canban_types::cron::CronTimeZone::Local.format_timestamp(now_ms);
+    ts_date >= now_date
 }
 
 pub(super) fn activity_warning(db: Db<'_>, card: &Card) -> Result<Option<String>> {
@@ -264,11 +275,20 @@ impl AppServer {
         self.emit("review", Some(card.id));
         Ok(value)
     }
+    fn auto_archive_utc_offset_secs(&self) -> Option<i64> {
+        if self.exec_runner.is_system() {
+            None
+        } else {
+            Some(0)
+        }
+    }
+
     pub(crate) fn try_auto_archive_resolved(&self, card_id: &str) -> Result<bool> {
         self.try_auto_archive_resolved_at(card_id, self.now_ms())
     }
 
     pub(crate) fn try_auto_archive_resolved_at(&self, card_id: &str, now_ms: u64) -> Result<bool> {
+        let utc_offset_secs = self.auto_archive_utc_offset_secs();
         let (card, project) = {
             let store = self.store.lock().unwrap();
             let db = store.db();
@@ -282,10 +302,10 @@ impl AppServer {
             {
                 return Ok(false);
             }
-            // Fast path: keep Cards resolved today visible on the Board until the next UTC calendar day
+            // Fast path: keep Cards resolved today visible on the Board until the next local calendar day
             // before scanning terminals and events.
             if let Some(ts) = card.resolved_at()
-                && same_or_later_utc_day(ts, now_ms)
+                && same_or_later_day(ts, now_ms, utc_offset_secs)
             {
                 return Ok(false);
             }
@@ -317,12 +337,12 @@ impl AppServer {
             }) {
                 return Ok(false);
             }
-            // Keep Cards resolved today visible on the Board until the next UTC calendar day.
+            // Keep Cards resolved today visible on the Board until the next local calendar day.
             let resolved_at = card
                 .resolved_at()
                 .or_else(|| last_lifecycle.as_ref().map(|e| e.created_at))
                 .unwrap_or(card.created_at);
-            if same_or_later_utc_day(resolved_at, now_ms) {
+            if same_or_later_day(resolved_at, now_ms, utc_offset_secs) {
                 return Ok(false);
             }
             let project: Project = db.get(&card.project_id)?;
@@ -348,6 +368,7 @@ impl AppServer {
 
     pub(crate) fn pump_resolved_archives(&self) -> Result<()> {
         let now_ms = self.now_ms();
+        let utc_offset_secs = self.auto_archive_utc_offset_secs();
         let candidates: Vec<String> = {
             let store = self.store.lock().unwrap();
             let db = store.db();
@@ -357,7 +378,7 @@ impl AppServer {
                     continue;
                 }
                 if let Some(ts) = c.resolved_at()
-                    && same_or_later_utc_day(ts, now_ms)
+                    && same_or_later_day(ts, now_ms, utc_offset_secs)
                 {
                     continue;
                 }

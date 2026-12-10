@@ -1257,7 +1257,7 @@ impl AppServer {
                 self.check_failpoint(canban_types::FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB)?;
                 receipt
             } else {
-                let trust = card.as_ref().map(Card::trust_level);
+                let trust = card.as_ref().map(Card::trust_level).or(Some("local"));
                 self.launch_herdr_with_env(crate::env::HerdrLaunchRequest {
                     profile: agent_profile.as_ref(),
                     project: project.as_ref(),

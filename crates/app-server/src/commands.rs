@@ -775,17 +775,6 @@ impl AppServer {
                         explicit_workspace.as_ref(),
                         self.now_ms(),
                     )?;
-                    let default_acp = crate::bots::resolve_default_acp_agent(
-                        &config,
-                        self.exec_runner.as_ref(),
-                    );
-                    crate::bots::provision_project_bot_in_tx(
-                        db,
-                        &project,
-                        &default_acp,
-                        self.now_ms(),
-                        self.id_gen.as_ref(),
-                    )?;
                     let saved: Project = db.get(&project.id)?;
                     Ok(serde_json::to_value(saved)?)
                 })?;
@@ -876,15 +865,9 @@ impl AppServer {
                         explicit_id.or(generated_id.as_deref()),
                         now_ms,
                     )?;
-                    c.created_by = if self.github_transport.is_some() {
-                        self.github.status().login
-                    } else {
-                        self.github
-                            .status()
-                            .login
-                            .or_else(|| self.github_cli.login())
-                    }
-                    .unwrap_or_else(|| "Local".into());
+                    c.created_by = self
+                        .active_github_login()
+                        .unwrap_or_else(|| "Local".into());
                     if let Some(assignee) =
                         crate::sessions::parse_assignee_param(&config, Some(&project), &p)?
                     {
@@ -1300,6 +1283,11 @@ impl AppServer {
                         db.save(&c)?;
                     }
                     return Ok(serde_json::to_value(c)?);
+                }
+                // Moving a resolved Card to another stage automatically reopens it so it
+                // cannot sit in an active column with a stale Resolved badge and skipped automation.
+                if c.resolved() {
+                    c.resolution = None;
                 }
                 // Ordinary queued work from a stage the user has left must not
                 // start later. Already-running executions are deliberately not drained.

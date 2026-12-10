@@ -28,6 +28,26 @@ const DEFAULT_MCP_TOKEN_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 /// Maximum nested cross-bot delegation depth allowed before rejecting potential loops.
 pub(crate) const MAX_DELEGATION_DEPTH: usize = 4;
 
+fn sanitize_bot_dir_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "bot".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Summary of startup crash reconciliation performed on ACP/Chat/Action state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReconcileReport {
@@ -1615,7 +1635,14 @@ impl AppServer {
         Ok((backend, launch))
     }
 
-    /// Resolves the workspace directory for a thread (project directory if scoped, else `self.home`).
+    /// Resolves the workspace directory for a thread:
+    /// - Explicit `cwd` override wins when non-empty.
+    /// - Card threads (`thread:card:<card_id>` or `ThreadOwner::Resource("card")`) resolve to
+    ///   the Card's managed worktree (`card.workspace.path` / `card.worktree`), falling back to
+    ///   the Card's `project.directory`.
+    /// - Layer-1 Bot threads (`thread:bot:<bot_id>` or `ThreadOwner::Bot { bot_id }`) resolve
+    ///   to `<home>/bots/<sanitized_bot_id>/` (auto-created), NEVER defaulting to `project.directory`.
+    /// - Other threads fall back to `project.directory` (if scoped) or `self.home`.
     fn resolve_thread_cwd(
         &self,
         db: Db<'_>,
@@ -1624,6 +1651,55 @@ impl AppServer {
     ) -> String {
         if let Some(cwd) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return cwd.to_owned();
+        }
+        let card_id = thread
+            .id
+            .strip_prefix("thread:card:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(match &thread.owner {
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => Some(r.id.as_str()),
+                _ => None,
+            });
+        if let Some(card_id) = card_id
+            && let Ok(card) = db.get::<Card>(card_id)
+        {
+            if let Some(path) = card
+                .workspace
+                .as_ref()
+                .map(|w| w.path.trim())
+                .filter(|s| !s.is_empty())
+            {
+                return path.to_owned();
+            }
+            if let Some(wt) = card
+                .worktree
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return wt.to_owned();
+            }
+            if let Ok(project) = db.get::<Project>(&card.project_id)
+                && !project.directory.trim().is_empty()
+            {
+                return project.directory;
+            }
+        }
+        let bot_id = match &thread.owner {
+            canban_bots::ThreadOwner::Bot { bot_id } => Some(bot_id.as_str()),
+            _ => thread
+                .id
+                .strip_prefix("thread:bot:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        if let Some(bot_id) = bot_id {
+            let canonical = bots::canonical_bot_id(bot_id);
+            let dir_name = sanitize_bot_dir_name(canonical);
+            let bot_dir = self.home.join("bots").join(dir_name);
+            let _ = std::fs::create_dir_all(&bot_dir);
+            return bot_dir.to_string_lossy().into_owned();
         }
         if let Some(scope_id) = thread.scope_id.as_deref()
             && let Ok(project) = db.get::<Project>(scope_id)
@@ -1843,9 +1919,37 @@ impl AppServer {
     )> {
         let config = self.config();
         let now_ms = self.now_ms();
+        let canonical_tid = bots::canonical_thread_id(&req.thread_id);
+        if req
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            let card_id_for_worktree = canonical_tid
+                .strip_prefix("thread:card:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let store = self.store.lock().unwrap();
+                    store
+                        .db()
+                        .get_chat_thread(canonical_tid)
+                        .ok()
+                        .flatten()
+                        .and_then(|th| match th.owner {
+                            canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => Some(r.id),
+                            _ => None,
+                        })
+                });
+            if let Some(card_id) = card_id_for_worktree {
+                let _ = self.ensure_card_worktree(&card_id, None);
+            }
+        }
         let prepared = {
             let mut store = self.store.lock().unwrap();
-            let canonical_tid = bots::canonical_thread_id(&req.thread_id);
             store.write_topic("chat", |db| {
             let thread = db
                 .get_chat_thread(canonical_tid)?
@@ -1977,6 +2081,19 @@ impl AppServer {
                 .with_memory(memory)
                 .with_recent_messages(recent_messages)
                 .build();
+            if matches!(thread.owner, canban_bots::ThreadOwner::Bot { .. })
+                || thread.id.starts_with("thread:bot:")
+            {
+                let bot_workspace_guidance = format!(
+                    "Workspace Policy:\n\
+                     - Your working directory is your dedicated bot directory (`{cwd}`), not a project repository worktree.\n\
+                     - Never edit project repository files directly from this Bot thread. Any project repository code change MUST be performed by creating a Card (`card.create`): move the Card to `develop` for automated Workflow delivery, or keep it in `backlog` for interactive Task Bot work in the Card's isolated worktree."
+                );
+                if !compacted.is_empty() {
+                    compacted.push_str("\n\n");
+                }
+                compacted.push_str(&bot_workspace_guidance);
+            }
             if let Some(extra) = req.extra_system_prompt.as_deref().map(str::trim)
                 && !extra.is_empty()
             {

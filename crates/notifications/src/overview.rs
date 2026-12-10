@@ -150,8 +150,8 @@ pub fn overview_at(snapshot: &Snapshot, at: u64) -> Vec<OverviewRow> {
             .human_gate
             .as_ref()
             .filter(|g| g.terminal_id.as_deref() == Some(entry.id.as_str()));
-        let review = gate.is_some() && run.state == "completed" && card.archived_at.is_none();
-        if card.archived_at.is_none()
+        let review = gate.is_some() && run.state == "completed" && card.active();
+        if card.active()
             && let Some(g) = gate
         {
             reasons.push(OverviewReason {
@@ -278,7 +278,7 @@ pub fn overview_at(snapshot: &Snapshot, at: u64) -> Vec<OverviewRow> {
     for card in snapshot
         .cards
         .iter()
-        .filter(|c| c.archived_at.is_none() && (c.human_gate.is_some() || c.attention.is_some()))
+        .filter(|c| c.active() && (c.human_gate.is_some() || c.attention.is_some()))
     {
         if rows.iter().any(|r| {
             r.card.id == card.id

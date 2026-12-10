@@ -1435,12 +1435,16 @@ pub fn run(seed: u64) -> Result<u64> {
             None,
         )?;
         let pid = proj["id"].as_str().context("pid")?.to_owned();
-        let proj_bots = world.server_call(
+        let created_proj_bot = world.server_call(
             "local-server",
-            "bot.list",
-            json!({ "scope": "project", "scope_id": pid }),
+            "bot.create",
+            json!({
+                "name": "Fallback Project Bot",
+                "scope": "project",
+                "scope_id": pid,
+            }),
         )?;
-        let proj_bot_id = proj_bots["bots"][0]["id"]
+        let proj_bot_id = created_proj_bot["bot"]["id"]
             .as_str()
             .context("proj_bot_id")?
             .to_owned();
