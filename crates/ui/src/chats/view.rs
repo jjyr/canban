@@ -220,7 +220,7 @@ fn streaming_pulse_dots() -> impl IntoElement {
     row
 }
 
-fn streaming_indicator_pill(ui: Ui, phase: String, started_at: u64) -> impl IntoElement {
+fn streaming_indicator_inline(ui: Ui, phase: String, started_at: u64) -> impl IntoElement {
     let elapsed_text = signal(state::format_elapsed_streaming(started_at, ui.now_ms()));
     if started_at > 0 {
         let timer = set_interval(Duration::from_millis(200), move || {
@@ -229,27 +229,25 @@ fn streaming_indicator_pill(ui: Ui, phase: String, started_at: u64) -> impl Into
         cleanup(move || drop(timer));
     }
 
-    let (bg, fg) = tone_colors(Tone::Info);
     view()
         .self_start()
         .flex_row()
         .items_center()
         .gap_1p5()
-        .px_2()
         .py_0p5()
-        .rounded(px(5.))
-        .bg(bg)
         .child(streaming_pulse_dots())
         .child(
             text(phase)
-                .text_size(px(CAPTION_SIZE))
+                .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(fg),
+                .text_color(MUTED),
         )
         .children((started_at > 0).then(|| {
             text(move || elapsed_text.get())
+                .font_family(MONO_FONT)
                 .text_size(px(11.))
                 .text_color(MUTED)
+                .opacity(0.75)
         }))
 }
 
@@ -1810,23 +1808,35 @@ fn render_message(
     let last_text_idx = msg
         .parts
         .iter()
-        .rposition(|p| matches!(p, ChatContentPart::Text { .. }));
+        .rposition(|p| matches!(p, ChatContentPart::Text { text } if !text.trim().is_empty()));
     let mut body_parts = view().gap_2().min_w(px(0.));
+    let mut has_body_children = false;
     let mut idx = 0usize;
     while idx < msg.parts.len() {
-        if matches!(msg.parts[idx], ChatContentPart::ToolCall { .. }) {
+        if is_activity_part(&msg.parts[idx]) {
             let start = idx;
-            while idx < msg.parts.len()
-                && matches!(msg.parts[idx], ChatContentPart::ToolCall { .. })
-            {
+            while idx < msg.parts.len() && is_activity_part(&msg.parts[idx]) {
                 idx += 1;
             }
-            body_parts = body_parts.child(render_tool_call_group(
-                ui,
-                &msg.id,
-                start,
-                &msg.parts[start..idx],
-            ));
+            let slice = &msg.parts[start..idx];
+            if slice
+                .iter()
+                .any(|p| matches!(p, ChatContentPart::ToolCall { .. }))
+            {
+                body_parts = body_parts.child(render_tool_call_group(ui, &msg.id, start, slice));
+                has_body_children = true;
+            } else {
+                for (offset, part) in slice.iter().enumerate() {
+                    if matches!(part, ChatContentPart::Text { text } if text.trim().is_empty()) {
+                        continue;
+                    }
+                    let part_idx = start + offset;
+                    let part_key = format!("{}:{part_idx}", msg.id);
+                    body_parts =
+                        body_parts.child(render_part(ui, &part_key, part, pending_actions, false));
+                    has_body_children = true;
+                }
+            }
         } else if matches!(msg.parts[idx], ChatContentPart::Subagent { .. }) {
             let start = idx;
             while idx < msg.parts.len()
@@ -1841,6 +1851,7 @@ fn render_message(
                 &msg.parts[start..idx],
                 ui.chats.expanded_tools,
             ));
+            has_body_children = true;
         } else {
             let part_key = format!("{}:{idx}", msg.id);
             let is_streaming_tail = is_streaming_msg && last_text_idx == Some(idx);
@@ -1851,17 +1862,9 @@ fn render_message(
                 pending_actions,
                 is_streaming_tail,
             ));
+            has_body_children = true;
             idx += 1;
         }
-    }
-    if is_streaming_msg && last_text_idx.is_none() {
-        body_parts = body_parts.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(streaming_cursor()),
-        );
     }
 
     let mut row = view()
@@ -1952,17 +1955,20 @@ fn render_message(
         };
 
         let status_el: Option<AnyElement> = match msg.status {
-            ChatMessageStatus::Streaming => {
-                let (phase, started_at) = streaming_phase
-                    .cloned()
-                    .unwrap_or_else(|| ("Thinking…".to_owned(), msg.created_at));
-                Some(streaming_indicator_pill(ui, phase, started_at).into_element())
-            }
+            ChatMessageStatus::Streaming => None,
             ChatMessageStatus::Interrupted => {
                 Some(status("Interrupted", Tone::Attention).into_element())
             }
             ChatMessageStatus::Failed => Some(status("Failed", Tone::Attention).into_element()),
             ChatMessageStatus::Completed => None,
+        };
+        let streaming_tail_el: Option<AnyElement> = if msg.status == ChatMessageStatus::Streaming {
+            let (phase, started_at) = streaming_phase
+                .cloned()
+                .unwrap_or_else(|| ("Thinking…".to_owned(), msg.created_at));
+            Some(streaming_indicator_inline(ui, phase, started_at).into_element())
+        } else {
+            None
         };
 
         if source_tag.is_some() || status_el.is_some() {
@@ -1992,16 +1998,32 @@ fn render_message(
             hover_meta = hover_meta.child(muted(timestamp).text_size(px(11.)));
         }
 
-        row.child(body_parts).child(hover_meta)
+        row.children(has_body_children.then_some(body_parts))
+            .children(streaming_tail_el)
+            .child(hover_meta)
     }
 }
 
 fn is_tool_done(status: &str) -> bool {
-    matches!(status, "completed" | "ok" | "done" | "failed" | "error")
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "done" | "ok" | "succeeded" | "failed" | "error" | "canceled" | "cancelled"
+    )
 }
 
 fn is_tool_failed(status: &str) -> bool {
-    matches!(status, "failed" | "error")
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "canceled" | "cancelled"
+    )
+}
+
+fn is_activity_part(part: &ChatContentPart) -> bool {
+    match part {
+        ChatContentPart::ToolCall { .. } | ChatContentPart::Thinking { .. } => true,
+        ChatContentPart::Text { text } => text.trim().is_empty(),
+        _ => false,
+    }
 }
 
 fn render_tool_call_group(
@@ -2010,18 +2032,26 @@ fn render_tool_call_group(
     start_idx: usize,
     parts: &[ChatContentPart],
 ) -> AnyElement {
-    let count = parts.len();
-    let group_key = format!("{msg_id}:tool-group:{start_idx}");
+    let first_tool_id = parts.iter().find_map(|p| match p {
+        ChatContentPart::ToolCall { id, .. } if !id.trim().is_empty() => Some(id.trim()),
+        _ => None,
+    });
+    let group_key = match first_tool_id {
+        Some(tid) => format!("{msg_id}:tool-group:{tid}"),
+        None => format!("{msg_id}:tool-group:{start_idx}"),
+    };
     let toggle_key = group_key.clone();
     let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&group_key)));
 
+    let mut tool_count = 0usize;
+    let mut failed_count = 0usize;
     let mut running_tool: Option<String> = None;
-    let mut any_failed = false;
     let mut single_name = String::new();
     for part in parts {
         if let ChatContentPart::ToolCall { name, status, .. } = part {
+            tool_count += 1;
             let trimmed = name.trim();
-            if count == 1 {
+            if tool_count == 1 {
                 single_name = trimmed.to_owned();
             }
             if !is_tool_done(status) {
@@ -2032,31 +2062,39 @@ fn render_tool_call_group(
                 });
             }
             if is_tool_failed(status) {
-                any_failed = true;
+                failed_count += 1;
             }
         }
     }
+    let any_failed = failed_count > 0;
 
     let summary_text = if let Some(active) = &running_tool {
-        if count == 1 {
+        if tool_count == 1 {
             format!("Running {active}")
         } else {
-            format!("Running {active} · {count} tools")
+            format!("Running {active} · {tool_count} tools")
         }
-    } else if count == 1 {
+    } else if tool_count == 1 {
         if single_name.is_empty() {
             "Ran 1 tool".to_owned()
         } else {
             single_name
         }
+    } else if failed_count > 0 {
+        format!("Ran {tool_count} tools ({failed_count} failed)")
     } else {
-        format!("Ran {count} tools")
+        format!("Ran {tool_count} tools")
     };
 
     let is_running = running_tool.is_some();
     let owned_parts: Vec<(usize, ChatContentPart)> = parts
         .iter()
         .enumerate()
+        .filter(|(_, p)| match p {
+            ChatContentPart::ToolCall { .. } => true,
+            ChatContentPart::Thinking { text } => !text.trim().is_empty(),
+            _ => false,
+        })
         .map(|(offset, part)| (start_idx + offset, part.clone()))
         .collect();
     let msg_id_owned = msg_id.to_owned();
@@ -2102,28 +2140,121 @@ fn render_tool_call_group(
         .child(muted(move || if expanded.get() { "▾" } else { "▸" }).text_size(px(11.)));
 
     view()
-        .pl_2p5()
-        .border_l(px(2.))
-        .border_color(if is_running {
-            ACCENT
-        } else if any_failed {
-            ATTENTION
-        } else {
-            BORDER
-        })
         .gap_1()
         .child(summary_btn)
         .child(when(
             move || expanded.get(),
             move || {
-                if owned_parts.len() == 1 {
+                if owned_parts.len() == 1
+                    && matches!(owned_parts[0].1, ChatContentPart::ToolCall { .. })
+                {
                     let (_, part) = &owned_parts[0];
-                    render_single_tool_details(part).into_element()
+                    view()
+                        .pl_2p5()
+                        .border_l(px(1.))
+                        .border_color(BORDER)
+                        .child(render_single_tool_details(part))
+                        .into_element()
                 } else {
-                    let mut list = view().gap_1().pt_0p5().pl_2();
+                    let mut list = view()
+                        .gap_1()
+                        .pt_0p5()
+                        .pl_2p5()
+                        .border_l(px(1.))
+                        .border_color(if is_running {
+                            ACCENT
+                        } else if any_failed {
+                            ATTENTION
+                        } else {
+                            BORDER
+                        });
                     for (part_idx, part) in &owned_parts {
                         let key = format!("{msg_id_owned}:{part_idx}");
-                        list = list.child(render_single_tool_row(ui, &key, part));
+                        match part {
+                            ChatContentPart::ToolCall { .. } => {
+                                list = list.child(render_single_tool_row(ui, &key, part));
+                            }
+                            ChatContentPart::Thinking { text: thought } => {
+                                let non_empty_lines: Vec<&str> = thought
+                                    .lines()
+                                    .map(str::trim)
+                                    .filter(|l| !l.is_empty())
+                                    .collect();
+                                let first_line = non_empty_lines.first().copied().unwrap_or("");
+                                let has_more_lines = non_empty_lines.len() > 1;
+                                let truncated = first_line.chars().count() > 100;
+                                let snippet = if truncated {
+                                    let head: String = first_line.chars().take(100).collect();
+                                    format!("{head}…")
+                                } else if has_more_lines {
+                                    format!("{first_line}…")
+                                } else {
+                                    first_line.to_owned()
+                                };
+                                let thought_key = format!("{key}:thought");
+                                let thought_toggle = thought_key.clone();
+                                let thought_open = computed(move || {
+                                    ui.chats.expanded_tools.with(|s| s.contains(&thought_key))
+                                });
+                                let full_thought = thought.trim().to_owned();
+                                list = list.child(
+                                    view()
+                                        .gap_1()
+                                        .child(
+                                            press_target()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .py_0p5()
+                                                .px_1()
+                                                .rounded(px(4.))
+                                                .hover(|s| s.bg(INSET))
+                                                .on_press(move || {
+                                                    state::toggle_tool_expanded(
+                                                        ui,
+                                                        thought_toggle.clone(),
+                                                    );
+                                                })
+                                                .child(
+                                                    muted(move || {
+                                                        if thought_open.get() {
+                                                            "▾"
+                                                        } else {
+                                                            "▸"
+                                                        }
+                                                    })
+                                                    .text_size(px(11.))
+                                                    .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    muted("Thought")
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    muted(snippet)
+                                                        .text_size(px(11.5))
+                                                        .truncate()
+                                                        .min_w(px(0.))
+                                                        .flex_1(),
+                                                ),
+                                        )
+                                        .child(when(
+                                            move || thought_open.get(),
+                                            move || {
+                                                view().pl_4().pb_1().child(
+                                                    label(full_thought.clone())
+                                                        .text_size(px(11.5))
+                                                        .text_color(MUTED)
+                                                        .select_text(),
+                                                )
+                                            },
+                                        )),
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                     list.into_element()
                 }
@@ -2222,10 +2353,8 @@ fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> Any
         status.clone()
     };
     view()
-        .pl_2p5()
-        .py_1()
-        .border_l(px(2.))
-        .border_color(BORDER)
+        .py_0p5()
+        .px_1()
         .gap_1()
         .child(
             press_target()

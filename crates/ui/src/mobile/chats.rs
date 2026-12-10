@@ -3310,7 +3310,7 @@ fn render_mobile_message(
     };
 
     let status_pill_opt: Option<(&'static str, Tone)> = match msg.status {
-        ChatMessageStatus::Streaming => Some(("Writing…", Tone::Info)),
+        ChatMessageStatus::Streaming => None,
         ChatMessageStatus::Interrupted => Some(("Interrupted", Tone::Attention)),
         ChatMessageStatus::Failed => Some(("Failed", Tone::Danger)),
         ChatMessageStatus::Completed => None,
@@ -3329,6 +3329,30 @@ fn render_mobile_message(
     let mut row = view().w_full().min_w(px(0.)).gap_2();
     if !is_first {
         row = row.pt_3();
+    }
+
+    if msg.sender_kind == ChatSenderKind::System
+        && msg.parts.len() == 1
+        && let ChatContentPart::Text { text: notice } = &msg.parts[0]
+        && !notice.trim().is_empty()
+    {
+        return row.child(
+            view()
+                .w_full()
+                .py_1()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .child(view().flex_1().h(px(1.)).bg(BORDER))
+                .child(
+                    text(notice.trim().to_owned())
+                        .text_size(px(11.5))
+                        .text_color(MUTED)
+                        .truncate()
+                        .min_w(px(0.)),
+                )
+                .child(view().flex_1().h(px(1.)).bg(BORDER)),
+        );
     }
 
     if !is_user {
@@ -3378,6 +3402,40 @@ fn render_mobile_message(
     let mut idx = 0usize;
     while idx < msg.parts.len() {
         let part = &msg.parts[idx];
+        if is_mobile_activity_part(part) {
+            let start = idx;
+            while idx < msg.parts.len() && is_mobile_activity_part(&msg.parts[idx]) {
+                idx += 1;
+            }
+            let slice = &msg.parts[start..idx];
+            if slice
+                .iter()
+                .any(|p| matches!(p, ChatContentPart::ToolCall { .. }))
+            {
+                row = row.child(render_mobile_tool_group(
+                    &msg.id,
+                    start,
+                    slice,
+                    expanded_tools,
+                ));
+                continue;
+            }
+            for sub in slice {
+                if let ChatContentPart::Thinking { text } = sub
+                    && !text.trim().is_empty()
+                {
+                    row = row.child(
+                        view()
+                            .w_full()
+                            .pl_2p5()
+                            .border_l(px(1.))
+                            .border_color(BORDER)
+                            .child(mobile_footnote(text.clone())),
+                    );
+                }
+            }
+            continue;
+        }
         if matches!(part, ChatContentPart::Subagent { .. }) {
             let start = idx;
             while idx < msg.parts.len()
@@ -3409,18 +3467,8 @@ fn render_mobile_message(
             } => {
                 row = row.child(render_image_preview(name, mime_type, data_base64));
             }
-            ChatContentPart::Thinking { text } => {
-                if !text.trim().is_empty() {
-                    row = row.child(
-                        view()
-                            .w_full()
-                            .pl_2p5()
-                            .border_l(px(2.))
-                            .border_color(BORDER)
-                            .child(mobile_footnote(text.clone())),
-                    );
-                }
-            }
+            // Handled above by `is_mobile_activity_part` grouping.
+            ChatContentPart::Thinking { .. } | ChatContentPart::ToolCall { .. } => {}
             ChatContentPart::Plan { steps } => {
                 if !steps.is_empty() {
                     let mut list = view()
@@ -3446,87 +3494,6 @@ fn render_mobile_message(
                     }
                     row = row.child(list);
                 }
-            }
-            ChatContentPart::ToolCall {
-                id,
-                name,
-                status,
-                output,
-                error,
-                ..
-            } => {
-                let key = if id.is_empty() {
-                    format!("{}:t:{idx}", msg.id)
-                } else {
-                    format!("{}:{id}", msg.id)
-                };
-                let k_check = key.clone();
-                let is_open = computed(move || expanded_tools.with(|set| set.contains(&k_check)));
-                let tool_name = name.clone();
-                let tool_status = status.clone();
-                let tool_out = output.clone();
-                let tool_err = error.clone();
-                row = row.child(dynamic(move || {
-                    let open = is_open.get();
-                    let k = key.clone();
-                    let mut box_v = view().w_full().gap_1().child(
-                        press_target()
-                            .w_full()
-                            .py_1()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        icon_tinted(
-                                            if open {
-                                                Icon::ChevronDown
-                                            } else {
-                                                Icon::Forward
-                                            },
-                                            MUTED,
-                                        )
-                                        .w(px(12.))
-                                        .h(px(12.)),
-                                    )
-                                    .child(
-                                        text(tool_name.clone())
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(TEXT)
-                                            .truncate(),
-                                    ),
-                            )
-                            .children(
-                                (!tool_status.is_empty())
-                                    .then(|| status_pill(tool_status.clone(), Tone::Neutral)),
-                            )
-                            .on_press(move |_: &()| {
-                                expanded_tools.update(|set| {
-                                    if !set.remove(&k) {
-                                        set.insert(k.clone());
-                                    }
-                                });
-                            }),
-                    );
-                    if open {
-                        if let Some(err) = tool_err.as_deref().filter(|s| !s.is_empty()) {
-                            box_v = box_v
-                                .child(text(err.to_owned()).text_size(px(12.5)).text_color(DANGER));
-                        } else if let Some(out) = tool_out.as_ref().filter(|v| !v.is_null()) {
-                            let s = out.as_str().map(str::to_owned).unwrap_or_else(|| {
-                                serde_json::to_string_pretty(out).unwrap_or_default()
-                            });
-                            box_v = box_v.child(mobile_footnote(s));
-                        }
-                    }
-                    box_v
-                }));
             }
             ChatContentPart::DiffSummary {
                 summary,
@@ -3762,6 +3729,25 @@ fn render_mobile_message(
             }
         }
         idx += 1;
+    }
+
+    if !is_user && msg.status == ChatMessageStatus::Streaming {
+        let phase = streaming_phase_label(None, std::slice::from_ref(msg));
+        row = row.child(
+            view()
+                .self_start()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .py_0p5()
+                .child(view().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(ACCENT))
+                .child(
+                    text(phase)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(MUTED),
+                ),
+        );
     }
 
     if !copy_text.is_empty() && msg.status == ChatMessageStatus::Completed {
@@ -4484,4 +4470,355 @@ pub(crate) fn render_mobile_action_card(
     block = block.child(btn_row);
 
     block
+}
+
+fn is_mobile_activity_part(part: &ChatContentPart) -> bool {
+    match part {
+        ChatContentPart::ToolCall { .. } | ChatContentPart::Thinking { .. } => true,
+        ChatContentPart::Text { text } => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn is_mobile_tool_done(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "done" | "ok" | "succeeded" | "failed" | "error" | "canceled" | "cancelled"
+    )
+}
+
+fn is_mobile_tool_failed(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "canceled" | "cancelled"
+    )
+}
+
+fn render_mobile_tool_group(
+    msg_id: &str,
+    start_idx: usize,
+    parts: &[ChatContentPart],
+    expanded_tools: Signal<std::collections::BTreeSet<String>>,
+) -> AnyElement {
+    let first_tool_id = parts.iter().find_map(|p| match p {
+        ChatContentPart::ToolCall { id, .. } if !id.trim().is_empty() => Some(id.trim()),
+        _ => None,
+    });
+    let group_key = match first_tool_id {
+        Some(tid) => format!("{msg_id}:m-tool-group:{tid}"),
+        None => format!("{msg_id}:m-tool-group:{start_idx}"),
+    };
+    let k_check = group_key.clone();
+    let is_open = computed(move || expanded_tools.with(|set| set.contains(&k_check)));
+
+    let mut tool_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut running_tool: Option<String> = None;
+    let mut single_name = String::new();
+    for part in parts {
+        if let ChatContentPart::ToolCall { name, status, .. } = part {
+            tool_count += 1;
+            let trimmed = name.trim();
+            if tool_count == 1 {
+                single_name = trimmed.to_owned();
+            }
+            if !is_mobile_tool_done(status) {
+                running_tool = Some(if trimmed.is_empty() {
+                    "tool".to_owned()
+                } else {
+                    trimmed.to_owned()
+                });
+            }
+            if is_mobile_tool_failed(status) {
+                failed_count += 1;
+            }
+        }
+    }
+    let is_running = running_tool.is_some();
+    let any_failed = failed_count > 0;
+    let summary_text = if let Some(active) = &running_tool {
+        if tool_count == 1 {
+            format!("Running {active}")
+        } else {
+            format!("Running {active} · {tool_count} tools")
+        }
+    } else if tool_count == 1 {
+        if single_name.is_empty() {
+            "Ran 1 tool".to_owned()
+        } else {
+            single_name
+        }
+    } else if failed_count > 0 {
+        format!("Ran {tool_count} tools ({failed_count} failed)")
+    } else {
+        format!("Ran {tool_count} tools")
+    };
+
+    let owned_parts: Vec<(usize, ChatContentPart)> = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| match p {
+            ChatContentPart::ToolCall { .. } => true,
+            ChatContentPart::Thinking { text } => !text.trim().is_empty(),
+            _ => false,
+        })
+        .map(|(offset, part)| (start_idx + offset, part.clone()))
+        .collect();
+    let msg_id_owned = msg_id.to_owned();
+
+    dynamic(move || {
+        let open = is_open.get();
+        let toggle_key = group_key.clone();
+        let mut header = press_target()
+            .self_start()
+            .py_1()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .active(|s| s.opacity(0.6))
+            .on_press(move |_: &()| {
+                expanded_tools.update(|set| {
+                    if !set.remove(&toggle_key) {
+                        set.insert(toggle_key.clone());
+                    }
+                });
+            });
+        header = if is_running {
+            header.child(view().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(ACCENT))
+        } else if any_failed {
+            header.child(
+                text("×")
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(DANGER),
+            )
+        } else {
+            header.child(
+                text("✓")
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(SUCCESS),
+            )
+        };
+        header = header
+            .child(
+                text(summary_text.clone())
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_running { TEXT } else { MUTED }),
+            )
+            .child(
+                text(if open { "▾" } else { "▸" })
+                    .text_size(px(11.))
+                    .text_color(MUTED),
+            );
+
+        let mut container = view().w_full().gap_1().child(header);
+        if open {
+            if owned_parts.len() == 1
+                && let ChatContentPart::ToolCall { output, error, .. } = &owned_parts[0].1
+            {
+                let mut detail = view()
+                    .w_full()
+                    .pl_2p5()
+                    .border_l(px(1.))
+                    .border_color(BORDER)
+                    .gap_1();
+                if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
+                    detail =
+                        detail.child(text(err.to_owned()).text_size(px(12.)).text_color(DANGER));
+                } else if let Some(out) = output.as_ref().filter(|v| !v.is_null()) {
+                    let s = out
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| serde_json::to_string_pretty(out).unwrap_or_default());
+                    detail = detail.child(mobile_footnote(s));
+                }
+                container = container.child(detail);
+                return container;
+            }
+            let mut list = view()
+                .w_full()
+                .pl_2p5()
+                .border_l(px(1.))
+                .border_color(if is_running {
+                    ACCENT
+                } else if any_failed {
+                    DANGER
+                } else {
+                    BORDER
+                })
+                .gap_1p5();
+            for (part_idx, part) in &owned_parts {
+                match part {
+                    ChatContentPart::Thinking { text: thought } => {
+                        let non_empty: Vec<&str> = thought
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        let first_line = non_empty.first().copied().unwrap_or("");
+                        let preview = if non_empty.len() > 1 {
+                            format!("{first_line}…")
+                        } else {
+                            first_line.to_owned()
+                        };
+                        let t_key = format!("{msg_id_owned}:m-thought:{part_idx}");
+                        let t_check = t_key.clone();
+                        let t_open =
+                            computed(move || expanded_tools.with(|set| set.contains(&t_check)));
+                        let full = thought.trim().to_owned();
+                        list = list.child(
+                            view()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    press_target()
+                                        .w_full()
+                                        .py_0p5()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            text(move || if t_open.get() { "▾" } else { "▸" })
+                                                .text_size(px(11.))
+                                                .text_color(MUTED),
+                                        )
+                                        .child(
+                                            text("Thought")
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(MUTED)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            text(preview)
+                                                .text_size(px(11.5))
+                                                .text_color(MUTED)
+                                                .truncate()
+                                                .min_w(px(0.))
+                                                .flex_1(),
+                                        )
+                                        .on_press(move |_: &()| {
+                                            expanded_tools.update(|set| {
+                                                if !set.remove(&t_key) {
+                                                    set.insert(t_key.clone());
+                                                }
+                                            });
+                                        }),
+                                )
+                                .child(when(
+                                    move || t_open.get(),
+                                    move || view().pl_3().child(mobile_footnote(full.clone())),
+                                )),
+                        );
+                    }
+                    ChatContentPart::ToolCall {
+                        id,
+                        name,
+                        status,
+                        output,
+                        error,
+                        ..
+                    } => {
+                        let item_key = if id.is_empty() {
+                            format!("{msg_id_owned}:t:{part_idx}")
+                        } else {
+                            format!("{msg_id_owned}:{id}")
+                        };
+                        let i_check = item_key.clone();
+                        let item_open =
+                            computed(move || expanded_tools.with(|set| set.contains(&i_check)));
+                        let toggle_item = item_key.clone();
+                        let glyph = if !is_mobile_tool_done(status) {
+                            "●"
+                        } else if is_mobile_tool_failed(status) {
+                            "×"
+                        } else {
+                            "✓"
+                        };
+                        let glyph_color = if !is_mobile_tool_done(status) {
+                            ACCENT
+                        } else if is_mobile_tool_failed(status) {
+                            DANGER
+                        } else {
+                            SUCCESS
+                        };
+                        let err_owned = error.clone();
+                        let out_owned = output.clone();
+                        list = list.child(
+                            view()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    press_target()
+                                        .w_full()
+                                        .py_0p5()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            text(glyph).text_size(px(11.5)).text_color(glyph_color),
+                                        )
+                                        .child(
+                                            text(name.clone())
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(TEXT)
+                                                .truncate()
+                                                .min_w(px(0.))
+                                                .flex_1(),
+                                        )
+                                        .child(
+                                            text(move || if item_open.get() { "▾" } else { "▸" })
+                                                .text_size(px(11.))
+                                                .text_color(MUTED),
+                                        )
+                                        .on_press(move |_: &()| {
+                                            expanded_tools.update(|set| {
+                                                if !set.remove(&toggle_item) {
+                                                    set.insert(toggle_item.clone());
+                                                }
+                                            });
+                                        }),
+                                )
+                                .child(when(
+                                    move || item_open.get(),
+                                    move || {
+                                        if let Some(err) =
+                                            err_owned.as_deref().filter(|s| !s.is_empty())
+                                        {
+                                            view()
+                                                .pl_3()
+                                                .child(
+                                                    text(err.to_owned())
+                                                        .text_size(px(12.))
+                                                        .text_color(DANGER),
+                                                )
+                                                .into_element()
+                                        } else if let Some(out) =
+                                            out_owned.as_ref().filter(|v| !v.is_null())
+                                        {
+                                            let s = out.as_str().map(str::to_owned).unwrap_or_else(
+                                                || {
+                                                    serde_json::to_string_pretty(out)
+                                                        .unwrap_or_default()
+                                                },
+                                            );
+                                            view().pl_3().child(mobile_footnote(s)).into_element()
+                                        } else {
+                                            view().into_element()
+                                        }
+                                    },
+                                )),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            container = container.child(list);
+        }
+        container
+    })
+    .into_element()
 }
