@@ -15,7 +15,7 @@ use canban_acp::{
 };
 use canban_bots::{
     AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, BotCommandInfo,
-    ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread,
+    ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread,
     ContextCompactionBuilder, DiffFileStat, PendingAction, PendingActionStatus, PlanStep,
     ResourceRef, SourceTrust, SubagentStep,
 };
@@ -420,23 +420,27 @@ fn upsert_subagent_part(
     error: Option<String>,
     target_thread_id: Option<String>,
     now_ms: u64,
-) {
+) -> usize {
     let terminal = is_terminal_subagent_status(&status);
-    if let Some(ChatContentPart::Subagent {
-        role: existing_role,
-        model: existing_model,
-        status: existing_status,
-        task: existing_task,
-        latest_activity: existing_activity,
-        summary: existing_summary,
-        error: existing_error,
-        started_at,
-        finished_at,
-        target_thread_id: existing_target_thread_id,
-        ..
-    }) = parts
+    if let Some((
+        idx,
+        ChatContentPart::Subagent {
+            role: existing_role,
+            model: existing_model,
+            status: existing_status,
+            task: existing_task,
+            latest_activity: existing_activity,
+            summary: existing_summary,
+            error: existing_error,
+            started_at,
+            finished_at,
+            target_thread_id: existing_target_thread_id,
+            ..
+        },
+    )) = parts
         .iter_mut()
-        .find(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &subagent_id))
+        .enumerate()
+        .find(|(_, p)| matches!(p, ChatContentPart::Subagent { id, .. } if id == &subagent_id))
     {
         if let Some(r) = role.filter(|s| !s.is_empty()) {
             *existing_role = r;
@@ -466,7 +470,9 @@ fn upsert_subagent_part(
         if target_thread_id.is_some() {
             *existing_target_thread_id = target_thread_id;
         }
+        idx
     } else {
+        let idx = parts.len();
         parts.push(ChatContentPart::Subagent {
             id: subagent_id,
             role: role
@@ -483,6 +489,7 @@ fn upsert_subagent_part(
             finished_at: terminal.then_some(now_ms),
             target_thread_id,
         });
+        idx
     }
 }
 
@@ -499,12 +506,14 @@ fn parse_available_commands_update(update: &Value) -> Option<Vec<BotCommandInfo>
     })
 }
 
-/// Apply an incoming ACP `session/update` JSON payload onto `parts`, returning `true` if modified.
+/// Apply an incoming ACP `session/update` JSON payload onto `parts`, returning the incremental
+/// [`ChatDeltaPatch`] describing the mutation if modified.
 pub(crate) fn apply_session_update_to_parts_at(
+    msg_id: &str,
     parts: &mut Vec<ChatContentPart>,
     update: &Value,
     now_ms: u64,
-) -> bool {
+) -> Option<ChatDeltaPatch> {
     let kind = update
         .get("sessionUpdate")
         .or_else(|| update.get("session_update"))
@@ -520,16 +529,23 @@ pub(crate) fn apply_session_update_to_parts_at(
                 .or_else(|| update.get("text").and_then(Value::as_str))
                 .unwrap_or("");
             if chunk.is_empty() {
-                return false;
+                return None;
             }
-            if let Some(ChatContentPart::Text { text }) = parts.last_mut() {
+            let part_index = if let Some(ChatContentPart::Text { text }) = parts.last_mut() {
                 text.push_str(chunk);
+                parts.len() - 1
             } else {
+                let idx = parts.len();
                 parts.push(ChatContentPart::Text {
                     text: chunk.to_owned(),
                 });
-            }
-            true
+                idx
+            };
+            Some(ChatDeltaPatch::AppendText {
+                message_id: msg_id.to_owned(),
+                part_index,
+                delta: chunk.to_owned(),
+            })
         }
         "agent_thought_chunk" | "thinking_delta" | "thinking" => {
             let chunk = update
@@ -538,25 +554,30 @@ pub(crate) fn apply_session_update_to_parts_at(
                 .or_else(|| update.get("text").and_then(Value::as_str))
                 .unwrap_or("");
             if chunk.is_empty() {
-                return false;
+                return None;
             }
-            if let Some(ChatContentPart::Thinking { text }) = parts.last_mut() {
+            let part_index = if let Some(ChatContentPart::Thinking { text }) = parts.last_mut() {
                 text.push_str(chunk);
+                parts.len() - 1
             } else {
+                let idx = parts.len();
                 parts.push(ChatContentPart::Thinking {
                     text: chunk.to_owned(),
                 });
-            }
-            true
+                idx
+            };
+            Some(ChatDeltaPatch::AppendThinking {
+                message_id: msg_id.to_owned(),
+                part_index,
+                delta: chunk.to_owned(),
+            })
         }
         "plan" => {
             let entries = update
                 .get("entries")
                 .or_else(|| update.get("steps"))
                 .and_then(Value::as_array);
-            let Some(entries) = entries else {
-                return false;
-            };
+            let entries = entries?;
             let steps: Vec<PlanStep> = entries
                 .iter()
                 .filter_map(|e| {
@@ -573,16 +594,24 @@ pub(crate) fn apply_session_update_to_parts_at(
                     Some(PlanStep { label, status })
                 })
                 .collect();
-            if let Some(ChatContentPart::Plan { steps: existing }) = parts
+            let part_index = if let Some((idx, ChatContentPart::Plan { steps: existing })) = parts
                 .iter_mut()
+                .enumerate()
                 .rev()
-                .find(|p| matches!(p, ChatContentPart::Plan { .. }))
+                .find(|(_, p)| matches!(p, ChatContentPart::Plan { .. }))
             {
                 *existing = steps;
+                idx
             } else {
+                let idx = parts.len();
                 parts.push(ChatContentPart::Plan { steps });
-            }
-            true
+                idx
+            };
+            Some(ChatDeltaPatch::UpsertPart {
+                message_id: msg_id.to_owned(),
+                part_index,
+                part: parts[part_index].clone(),
+            })
         }
         "subagent_update" | "subagent_started" | "subagent_delta" | "subagent_completed" => {
             let subagent_id = extract_str_field(
@@ -627,7 +656,7 @@ pub(crate) fn apply_session_update_to_parts_at(
                 extract_str_field(update, &["targetThreadId", "target_thread_id"])
                     .map(str::to_owned);
 
-            upsert_subagent_part(
+            let part_index = upsert_subagent_part(
                 parts,
                 subagent_id,
                 role,
@@ -640,7 +669,11 @@ pub(crate) fn apply_session_update_to_parts_at(
                 target_thread_id,
                 now_ms,
             );
-            true
+            Some(ChatDeltaPatch::UpsertPart {
+                message_id: msg_id.to_owned(),
+                part_index,
+                part: parts[part_index].clone(),
+            })
         }
         "tool_call" | "tool_call_update" => {
             let call_id = update
@@ -677,13 +710,16 @@ pub(crate) fn apply_session_update_to_parts_at(
             //    nest it into `Subagent.steps` and update `latest_activity`.
             if let Some(parent_id) =
                 extract_str_field(update, &["parentToolCallId", "parent_tool_call_id"])
-                && let Some(ChatContentPart::Subagent {
-                    steps,
-                    latest_activity,
-                    ..
-                }) = parts
-                    .iter_mut()
-                    .find(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == parent_id))
+                && let Some((
+                    part_index,
+                    ChatContentPart::Subagent {
+                        steps,
+                        latest_activity,
+                        ..
+                    },
+                )) = parts.iter_mut().enumerate().find(
+                    |(_, p)| matches!(p, ChatContentPart::Subagent { id, .. } if id == parent_id),
+                )
             {
                 let detail = extract_step_detail(&arguments, output.as_ref(), error.as_deref());
                 if let Some(existing_step) = steps.iter_mut().find(|s| s.id == call_id) {
@@ -721,7 +757,11 @@ pub(crate) fn apply_session_update_to_parts_at(
                     }
                     *latest_activity = Some(active_label);
                 }
-                return true;
+                return Some(ChatDeltaPatch::UpsertPart {
+                    message_id: msg_id.to_owned(),
+                    part_index,
+                    part: parts[part_index].clone(),
+                });
             }
 
             // 2. If this tool call represents a Subagent spawn/update, upsert `ChatContentPart::Subagent`.
@@ -774,7 +814,7 @@ pub(crate) fn apply_session_update_to_parts_at(
                         })
                         .map(str::to_owned);
 
-                upsert_subagent_part(
+                let part_index = upsert_subagent_part(
                     parts,
                     call_id,
                     role,
@@ -787,44 +827,58 @@ pub(crate) fn apply_session_update_to_parts_at(
                     target_thread_id,
                     now_ms,
                 );
-                return true;
-            }
-
-            if let Some(ChatContentPart::ToolCall {
-                name: existing_name,
-                arguments: existing_args,
-                status: existing_status,
-                output: existing_out,
-                error: existing_err,
-                ..
-            }) = parts
-                .iter_mut()
-                .find(|p| matches!(p, ChatContentPart::ToolCall { id, .. } if id == &call_id))
-            {
-                if name != "tool" {
-                    *existing_name = name;
-                }
-                if !arguments.is_null() {
-                    *existing_args = arguments;
-                }
-                *existing_status = status;
-                if output.is_some() {
-                    *existing_out = output;
-                }
-                if error.is_some() {
-                    *existing_err = error;
-                }
-            } else {
-                parts.push(ChatContentPart::ToolCall {
-                    id: call_id,
-                    name,
-                    arguments,
-                    status,
-                    output,
-                    error,
+                return Some(ChatDeltaPatch::UpsertPart {
+                    message_id: msg_id.to_owned(),
+                    part_index,
+                    part: parts[part_index].clone(),
                 });
             }
-            true
+
+            let part_index =
+                if let Some((
+                    idx,
+                    ChatContentPart::ToolCall {
+                        name: existing_name,
+                        arguments: existing_args,
+                        status: existing_status,
+                        output: existing_out,
+                        error: existing_err,
+                        ..
+                    },
+                )) = parts.iter_mut().enumerate().find(
+                    |(_, p)| matches!(p, ChatContentPart::ToolCall { id, .. } if id == &call_id),
+                ) {
+                    if name != "tool" {
+                        *existing_name = name;
+                    }
+                    if !arguments.is_null() {
+                        *existing_args = arguments;
+                    }
+                    *existing_status = status;
+                    if output.is_some() {
+                        *existing_out = output;
+                    }
+                    if error.is_some() {
+                        *existing_err = error;
+                    }
+                    idx
+                } else {
+                    let idx = parts.len();
+                    parts.push(ChatContentPart::ToolCall {
+                        id: call_id,
+                        name,
+                        arguments,
+                        status,
+                        output,
+                        error,
+                    });
+                    idx
+                };
+            Some(ChatDeltaPatch::UpsertPart {
+                message_id: msg_id.to_owned(),
+                part_index,
+                part: parts[part_index].clone(),
+            })
         }
         "diff_summary" => {
             let summary = update
@@ -846,6 +900,7 @@ pub(crate) fn apply_session_update_to_parts_at(
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let part_index = parts.len();
             parts.push(ChatContentPart::DiffSummary {
                 summary,
                 files_changed,
@@ -853,23 +908,34 @@ pub(crate) fn apply_session_update_to_parts_at(
                 deletions,
                 files,
             });
-            true
+            Some(ChatDeltaPatch::UpsertPart {
+                message_id: msg_id.to_owned(),
+                part_index,
+                part: parts[part_index].clone(),
+            })
         }
         _ => {
             // Best-effort fallback for plain text updates without an explicit `sessionUpdate` tag.
             if let Some(text_chunk) = update.get("text").and_then(Value::as_str)
                 && !text_chunk.is_empty()
             {
-                if let Some(ChatContentPart::Text { text }) = parts.last_mut() {
+                let part_index = if let Some(ChatContentPart::Text { text }) = parts.last_mut() {
                     text.push_str(text_chunk);
+                    parts.len() - 1
                 } else {
+                    let idx = parts.len();
                     parts.push(ChatContentPart::Text {
                         text: text_chunk.to_owned(),
                     });
-                }
-                return true;
+                    idx
+                };
+                return Some(ChatDeltaPatch::AppendText {
+                    message_id: msg_id.to_owned(),
+                    part_index,
+                    delta: text_chunk.to_owned(),
+                });
             }
-            false
+            None
         }
     }
 }
@@ -1581,9 +1647,10 @@ impl AppServer {
     )> {
         let config = self.config();
         let now_ms = self.now_ms();
-        let mut store = self.store.lock().unwrap();
-        let canonical_tid = bots::canonical_thread_id(&req.thread_id);
-        store.write_topic("chat", |db| {
+        let prepared = {
+            let mut store = self.store.lock().unwrap();
+            let canonical_tid = bots::canonical_thread_id(&req.thread_id);
+            store.write_topic("chat", |db| {
             let thread = db
                 .get_chat_thread(canonical_tid)?
                 .with_context(|| format!("Chat thread not found: {}", req.thread_id))?;
@@ -1805,7 +1872,7 @@ impl AppServer {
             };
             let (inserted, _) = db.append_chat_message(&assistant_msg)?;
             Ok((
-                inserted.id,
+                inserted,
                 acp_session_id,
                 backend_kind,
                 profile.id,
@@ -1816,6 +1883,30 @@ impl AppServer {
                 compacted,
             ))
         })
+        }?;
+        let (
+            inserted,
+            acp_session_id,
+            backend_kind,
+            profile_id,
+            cwd,
+            bot_opt,
+            thread,
+            resumable_prev_session,
+            compacted,
+        ) = prepared;
+        self.emit_chat_delta(&thread.id, &inserted);
+        Ok((
+            inserted.id,
+            acp_session_id,
+            backend_kind,
+            profile_id,
+            cwd,
+            bot_opt,
+            thread,
+            resumable_prev_session,
+            compacted,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2404,7 +2495,7 @@ impl AppServer {
 
     fn handle_acp_session_update(&self, msg_id: &str, thread_id: &str, update: &Value) {
         let now_ms = self.now_ms();
-        let updated_msg = {
+        let patch = {
             let mut store = self.store.lock().unwrap();
             store
                 .write_topic("chat", |db| {
@@ -2414,10 +2505,12 @@ impl AppServer {
                     if msg.status != ChatMessageStatus::Streaming {
                         return Ok(None);
                     }
-                    if apply_session_update_to_parts_at(&mut msg.parts, update, now_ms) {
+                    if let Some(patch) =
+                        apply_session_update_to_parts_at(msg_id, &mut msg.parts, update, now_ms)
+                    {
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
-                        Ok(Some(msg))
+                        Ok(Some(patch))
                     } else {
                         Ok(None)
                     }
@@ -2425,8 +2518,8 @@ impl AppServer {
                 .ok()
                 .flatten()
         };
-        if let Some(msg) = updated_msg {
-            self.emit_chat_delta(thread_id, &msg);
+        if let Some(patch) = patch {
+            self.emit_chat_delta_patch(thread_id, &patch);
         }
     }
 

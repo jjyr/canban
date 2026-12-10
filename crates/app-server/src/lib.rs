@@ -1528,11 +1528,35 @@ impl AppServer {
     }
     pub(crate) fn emit_chat_delta(&self, thread_id: &str, msg: &canban_bots::ChatMessage) {
         if let Ok(message) = serde_json::to_value(msg) {
+            let patch = json!({
+                "op": "full_message",
+                "message": message.clone(),
+            });
             let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = self.push_tx.send(state::PushEvent::ChatDelta {
                 seq,
                 thread_id: thread_id.to_owned(),
-                message,
+                patch: Some(patch),
+                message: Some(message),
+            });
+        }
+    }
+    pub(crate) fn emit_chat_delta_patch(
+        &self,
+        thread_id: &str,
+        patch: &canban_bots::ChatDeltaPatch,
+    ) {
+        if let canban_bots::ChatDeltaPatch::FullMessage { message } = patch {
+            self.emit_chat_delta(thread_id, message);
+            return;
+        }
+        if let Ok(patch_val) = serde_json::to_value(patch) {
+            let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.push_tx.send(state::PushEvent::ChatDelta {
+                seq,
+                thread_id: thread_id.to_owned(),
+                patch: Some(patch_val),
+                message: None,
             });
         }
     }

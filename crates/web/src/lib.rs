@@ -157,6 +157,18 @@ fn is_desktop_only_topic(topic: &str) -> bool {
     matches!(topic, "terminals" | "terminal" | "herdr")
 }
 
+fn chat_delta_payload(thread_id: String, patch: Option<Value>, message: Option<Value>) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("thread_id".to_owned(), json!(thread_id));
+    if let Some(patch) = patch {
+        map.insert("patch".to_owned(), patch);
+    }
+    if let Some(message) = message {
+        map.insert("message".to_owned(), message);
+    }
+    Value::Object(map)
+}
+
 fn item_from_push_event(ev: PushEvent) -> Option<GatewayStreamItem> {
     match ev {
         PushEvent::StateChanged { topic, .. } if is_desktop_only_topic(topic) => None,
@@ -186,15 +198,13 @@ fn item_from_push_event(ev: PushEvent) -> Option<GatewayStreamItem> {
         PushEvent::ChatDelta {
             seq,
             thread_id,
+            patch,
             message,
         } => Some(GatewayStreamItem::Frame(WebEventFrame {
             kind: "event",
             topic: "chat.delta".to_owned(),
             id: Some(seq.to_string()),
-            payload: Some(json!({
-                "thread_id": thread_id,
-                "message": message,
-            })),
+            payload: Some(chat_delta_payload(thread_id, patch, message)),
         })),
         PushEvent::WebSessionRevoked { session_id, .. } => {
             Some(GatewayStreamItem::SessionRevoked(session_id))
@@ -227,15 +237,13 @@ fn item_from_client_event(ev: ClientPushEvent) -> Option<GatewayStreamItem> {
         ClientPushEvent::ChatDelta {
             seq,
             thread_id,
+            patch,
             message,
         } => Some(GatewayStreamItem::Frame(WebEventFrame {
             kind: "event",
             topic: "chat.delta".to_owned(),
             id: Some(seq.to_string()),
-            payload: Some(json!({
-                "thread_id": thread_id,
-                "message": message,
-            })),
+            payload: Some(chat_delta_payload(thread_id, patch, message)),
         })),
         ClientPushEvent::WebSessionRevoked { session_id, .. } => {
             Some(GatewayStreamItem::SessionRevoked(session_id))

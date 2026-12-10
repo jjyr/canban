@@ -1047,6 +1047,9 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "multi_host_web_payload.gzip_compression_verified",
     "multi_host_web_payload.transport_zstd_verified",
     "multi_host_web_payload.bounce_resync_verified",
+    "web_flaky.incremental_chat_delta_verified",
+    "web_flaky.reconnect_coalesced_verified",
+    "web_flaky.outbox_queue_fifo_idempotent_verified",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1202,6 +1205,12 @@ const MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE: &[&str] = &[
     "multi_host_web_payload.bounce_resync_verified",
 ];
 
+const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
+    "web_flaky.incremental_chat_delta_verified",
+    "web_flaky.reconnect_coalesced_verified",
+    "web_flaky.outbox_queue_fifo_idempotent_verified",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
@@ -1215,6 +1224,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::ChatToKanbanDelivery => CHAT_DELIVERY_REQUIRED_COVERAGE,
         Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
         Scenario::MultiHostWebPayload => MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE,
+        Scenario::WebFlakyReconnectAndStream => WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE,
         Scenario::WebGatewayLifecycle => WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE,
         _ => &[],
     }
@@ -1251,6 +1261,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.commands_listed",
     "chaos.web.pair_and_push",
     "chaos.web.mobile_payload_budget",
+    "chaos.web.flaky_queue_and_delta",
     "chaos.app_focus",
     "transport.local_framed_rpc",
     "world.quiesce_natural",

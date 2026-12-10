@@ -300,6 +300,29 @@
       unsubscribePush();
       return { ok: true };
     }
+    if (name === "canban:storage:get") {
+      const key = args && typeof args.key === "string" ? args.key : "";
+      if (!key) return { value: null };
+      try {
+        return { value: window.localStorage.getItem(key) };
+      } catch {
+        return { value: null };
+      }
+    }
+    if (name === "canban:storage:set") {
+      const key = args && typeof args.key === "string" ? args.key : "";
+      if (!key) return { ok: false };
+      try {
+        if (args.value === null || args.value === undefined) {
+          window.localStorage.removeItem(key);
+        } else {
+          window.localStorage.setItem(key, String(args.value));
+        }
+        return { ok: true };
+      } catch {
+        return { ok: false };
+      }
+    }
     return null;
   }
 

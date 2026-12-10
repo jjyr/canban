@@ -7,8 +7,9 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 use canban_bots::{
-    BotScope, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatMessage, ChatMessageStatus,
-    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus,
+    BotScope, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatDeltaPatch, ChatMessage,
+    ChatMessageStatus, ChatOutboxQueue, ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction,
+    PendingActionStatus, QueuedChatSend, ReconnectCoalescer,
 };
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
@@ -1259,6 +1260,127 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     "CHAOS WEB PAYLOAD: chat.messages.list missing messages array on {target_host}"
                 );
             }
+
+            // Lightweight flaky-outbox + reconnect coalescer + incremental ChatDeltaPatch check.
+            let now_ms = world.now_ms();
+            let mut coalescer = ReconnectCoalescer::default();
+            coalescer.on_connected(now_ms);
+            coalescer.mark_resynced(now_ms);
+            coalescer.on_disconnect(now_ms);
+            ensure!(
+                !coalescer.should_show_banner(now_ms + 400),
+                "CHAOS WEB FLAKY: brief 400ms blip flashed banner"
+            );
+            coalescer.on_connected(now_ms + 400);
+            ensure!(
+                !coalescer.should_resync_on_reconnect(now_ms + 400, false),
+                "CHAOS WEB FLAKY: reconnect within cooldown was not coalesced"
+            );
+            coalescer.on_disconnect(now_ms + 500);
+            ensure!(
+                coalescer.should_show_banner(now_ms + 2_500),
+                "CHAOS WEB FLAKY: sustained 2000ms outage did not show banner"
+            );
+            coalescer.on_connected(now_ms + 2_500);
+            ensure!(
+                coalescer.should_resync_on_reconnect(now_ms + 2_500, false),
+                "CHAOS WEB FLAKY: reconnect after cooldown did not trigger resync"
+            );
+
+            let outbox_key = format!("chaos-outbox-{target_host}-{tag}");
+            let outbox_text = format!("Chaos outbox flaky msg {tag}");
+            let mut outbox = ChatOutboxQueue::new();
+            ensure!(outbox.enqueue(QueuedChatSend {
+                client_request_key: outbox_key.clone(),
+                thread_id: MAIN_THREAD_ID.to_owned(),
+                content: outbox_text.clone(),
+                steer: false,
+                queued_at_ms: now_ms,
+                attempts: 0,
+                next_retry_at_ms: now_ms,
+                last_error: None,
+            }));
+            let serialized = outbox.to_json()?;
+            let mut outbox = ChatOutboxQueue::from_json(&serialized)?;
+            let ready = outbox
+                .peek_ready(now_ms)
+                .expect("restored chaos outbox item must be ready")
+                .clone();
+            ensure!(outbox.mark_in_flight(&ready.client_request_key));
+            let send_params = json!({
+                "thread_id": ready.thread_id,
+                "client_request_key": ready.client_request_key,
+                "text": ready.content,
+                "trigger_turn": false,
+            });
+            let first_send = match world.server_call(&target_host, "chat.send", send_params.clone())
+            {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            // Simulate dropped ACK -> transient failure -> reconnect -> idempotent replay.
+            let _ = outbox.mark_transient_failure(&ready.client_request_key, now_ms, "dropped ACK");
+            outbox.on_reconnect(now_ms + 50);
+            ensure!(outbox.mark_in_flight(&ready.client_request_key));
+            let retry_send = match world.server_call(&target_host, "chat.send", send_params) {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            ensure!(
+                retry_send["idempotent"].as_bool() == Some(true)
+                    && retry_send["created"].as_bool() == Some(false)
+                    && retry_send["message"]["id"] == first_send["message"]["id"],
+                "CHAOS WEB FLAKY: dropped-ACK outbox retry was not idempotent on {target_host}: first={first_send}, retry={retry_send}"
+            );
+            ensure!(outbox.ack_sent(&ready.client_request_key).is_some() && outbox.is_empty());
+
+            // Verify ChatDeltaPatch incremental apply_to roundtrip on a synthetic assistant message.
+            let synth_id = format!("chaos-delta-msg-{tag}");
+            let mut local_msgs = Vec::new();
+            let base_msg = ChatMessage {
+                id: synth_id.clone(),
+                thread_id: MAIN_THREAD_ID.to_owned(),
+                sequence: 1,
+                client_request_key: None,
+                sender_kind: ChatSenderKind::Bot,
+                sender_id: MAIN_BOT_ID.to_owned(),
+                profile_id: None,
+                parts: Vec::new(),
+                status: ChatMessageStatus::Streaming,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            ensure!(
+                ChatDeltaPatch::FullMessage { message: base_msg }.apply_to(&mut local_msgs)
+                    && ChatDeltaPatch::AppendThinking {
+                        message_id: synth_id.clone(),
+                        part_index: 0,
+                        delta: "plan ".to_owned(),
+                    }
+                    .apply_to(&mut local_msgs)
+                    && ChatDeltaPatch::AppendText {
+                        message_id: synth_id.clone(),
+                        part_index: 1,
+                        delta: format!("ok-{tag}"),
+                    }
+                    .apply_to(&mut local_msgs),
+                "CHAOS WEB FLAKY: ChatDeltaPatch::apply_to failed"
+            );
+            let reconstructed_text: String = local_msgs[0]
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    ChatContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            ensure!(
+                local_msgs.len() == 1 && reconstructed_text == format!("ok-{tag}"),
+                "CHAOS WEB FLAKY: ChatDeltaPatch reconstructed text mismatch"
+            );
+            world.hit("chaos.web.flaky_queue_and_delta");
 
             let _ = world.sample_remote_transport_wire_stats();
             world.hit("chaos.web.mobile_payload_budget");

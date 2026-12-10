@@ -2019,6 +2019,54 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     let last_commands_event_tick = stored(0u64);
     let send_seq = stored(0u64);
     let queue_seq = stored(0u64);
+    #[cfg(target_arch = "wasm32")]
+    let delta_gap_tick = signal(0u64);
+    #[cfg(target_arch = "wasm32")]
+    let last_fetch_state = stored(Option::<(String, u64)>::None);
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::init_chat_outbox();
+        let mut delta_rx = crate::backend_web::subscribe_chat_deltas();
+        let tid_delta = thread_id.clone();
+        ui.spawn(async move {
+            while let Some(first) = delta_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = delta_rx.try_recv() {
+                    batch.push(more);
+                }
+                let mut matching = Vec::new();
+                for ev in batch {
+                    if ev.thread_id == tid_delta
+                        || strip_host_prefix(&ev.thread_id) == strip_host_prefix(&tid_delta)
+                    {
+                        matching.push(ev.patch);
+                    }
+                }
+                if matching.is_empty() {
+                    continue;
+                }
+                let Some(mut list) = messages.try_get() else {
+                    break;
+                };
+                let mut needs_fallback = false;
+                for patch in matching {
+                    if !patch.apply_to(&mut list) {
+                        needs_fallback = true;
+                    }
+                }
+                if !messages.try_set(list) {
+                    break;
+                }
+                if needs_fallback {
+                    let Some(cur) = delta_gap_tick.try_get() else {
+                        break;
+                    };
+                    let _ = delta_gap_tick.try_set(cur.wrapping_add(1));
+                }
+            }
+        });
+    }
 
     let is_streaming = computed(move || {
         let acp_active = model
@@ -2057,6 +2105,19 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         let m = model.get();
         let tid = m.thread_id.clone();
         let seq = m.last_sequence;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let gap_tick = delta_gap_tick.get();
+            let prev = last_fetch_state.with(|s| s.clone());
+            let local_max_seq = messages
+                .with_untracked(|list| list.iter().map(|msg| msg.sequence).max().unwrap_or(0));
+            let key_changed = prev.as_ref() != Some(&(tid.clone(), gap_tick));
+            let seq_behind = seq > local_max_seq;
+            if !key_changed && !seq_behind {
+                return;
+            }
+            last_fetch_state.replace(Some((tid.clone(), gap_tick)));
+        }
         let ticket = fetch_epoch.get().wrapping_add(1);
         fetch_epoch.replace(ticket);
 
@@ -2146,6 +2207,27 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 });
                 if matched {
                     let _ = commands_event_tick.try_set(cur_tick.wrapping_add(1));
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let resync_or_chat = batch.iter().any(|ev| {
+                        matches!(
+                            ev.app_event(),
+                            Some(AppEvent::Changed {
+                                topic: "resync" | "chat",
+                                ..
+                            })
+                        )
+                    });
+                    if resync_or_chat {
+                        let has_streaming = messages.try_get().is_some_and(|list| {
+                            list.iter()
+                                .any(|m| m.status == ChatMessageStatus::Streaming)
+                        });
+                        if has_streaming && let Some(cur_gap) = delta_gap_tick.try_get() {
+                            let _ = delta_gap_tick.try_set(cur_gap.wrapping_add(1));
+                        }
+                    }
                 }
             }
         });
@@ -2248,6 +2330,24 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 if clear_composer {
                     draft.set(String::new());
                     attached_images.set(Vec::new());
+                }
+                return;
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            if images.is_empty() && matches!(method, "chat.send" | "chat.steer") {
+                if let Some(mut s) = ui.chats.cancelled_threads.try_get() {
+                    s.remove(&tid_base);
+                    let _ = ui.chats.cancelled_threads.try_set(s);
+                }
+                crate::backend_web::enqueue_chat_send(
+                    tid_base.clone(),
+                    text_val,
+                    method == "chat.steer",
+                );
+                if clear_composer {
+                    let _ = draft.try_set(String::new());
+                    let _ = attached_images.try_set(Vec::new());
                 }
                 return;
             }
@@ -2518,9 +2618,28 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                             .map(|a| (a.id.clone(), a.clone()))
                             .collect();
 
+                        #[cfg(target_arch = "wasm32")]
+                        let pending_outbox: Vec<(
+                            canban_types::QueuedChatSend,
+                            bool,
+                        )> = crate::backend_web::pending_chat_outbox_for_thread(&m.thread_id)
+                            .into_iter()
+                            .filter(|(item, _)| {
+                                !msgs.iter().any(|existing| {
+                                    existing.client_request_key.as_deref()
+                                        == Some(item.client_request_key.as_str())
+                                })
+                            })
+                            .collect();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let pending_outbox: Vec<(
+                            canban_types::QueuedChatSend,
+                            bool,
+                        )> = Vec::new();
+
                         let mut col = view().w_full().gap_3();
 
-                        if is_loading && msgs.is_empty() {
+                        if is_loading && msgs.is_empty() && pending_outbox.is_empty() {
                             return col.child(mobile_footnote("Loading…")).into_element();
                         }
 
@@ -2540,7 +2659,39 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                             ));
                         }
 
-                        if msgs.is_empty() && m.open_actions.is_empty() {
+                        for (out_idx, (item, in_flight)) in pending_outbox.iter().enumerate() {
+                            let is_first = msgs.is_empty() && out_idx == 0;
+                            let mut row = view().w_full().min_w(px(0.)).gap_1p5().opacity(0.85);
+                            if !is_first {
+                                row = row.pt_3().border_t_1().border_color(BORDER);
+                            }
+                            let (badge_label, badge_tone) = if *in_flight {
+                                ("Sending…", Tone::Info)
+                            } else {
+                                ("Queued", Tone::Neutral)
+                            };
+                            row = row
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            text("You")
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ACCENT),
+                                        )
+                                        .child(status_pill(badge_label, badge_tone)),
+                                )
+                                .child(render_mobile_markdown(ui, &item.content));
+                            col = col.child(row);
+                        }
+
+                        if msgs.is_empty() && pending_outbox.is_empty() && m.open_actions.is_empty()
+                        {
                             return col
                                 .child(empty_state(
                                     Icon::MessageSquare,

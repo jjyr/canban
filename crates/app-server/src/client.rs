@@ -66,7 +66,8 @@ pub enum ClientPushEvent {
     ChatDelta {
         seq: u64,
         thread_id: String,
-        message: Value,
+        patch: Option<Value>,
+        message: Option<Value>,
     },
     WebSessionRevoked {
         seq: u64,
@@ -697,14 +698,25 @@ fn subscribe_session(
             }
             Some("usage.changed") => ClientPushEvent::UsageChanged(msg["params"]["state"].take()),
             Some("herdr.install") => ClientPushEvent::HerdrInstall(msg["params"]["state"].take()),
-            Some("chat.delta") => ClientPushEvent::ChatDelta {
-                seq: msg["params"]["seq"].as_u64().unwrap_or(0),
-                thread_id: msg["params"]["thread_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                message: msg["params"]["message"].take(),
-            },
+            Some("chat.delta") => {
+                let patch = match msg["params"]["patch"].take() {
+                    Value::Null => None,
+                    v => Some(v),
+                };
+                let message = match msg["params"]["message"].take() {
+                    Value::Null => None,
+                    v => Some(v),
+                };
+                ClientPushEvent::ChatDelta {
+                    seq: msg["params"]["seq"].as_u64().unwrap_or(0),
+                    thread_id: msg["params"]["thread_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    patch,
+                    message,
+                }
+            }
             Some("web.session.revoked") => ClientPushEvent::WebSessionRevoked {
                 seq: msg["params"]["seq"].as_u64().unwrap_or(0),
                 session_id: msg["params"]["session_id"]

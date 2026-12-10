@@ -738,17 +738,27 @@ where
                             }
                         }))
                     }
-                    Ok(state::PushEvent::ChatDelta { seq, thread_id, message }) => {
-                        want_snapshot.then(|| json!({
+                    Ok(state::PushEvent::ChatDelta {
+                        seq,
+                        thread_id,
+                        patch,
+                        message,
+                    }) => want_snapshot.then(|| {
+                        let mut params = serde_json::Map::new();
+                        params.insert("seq".to_owned(), json!(seq));
+                        params.insert("thread_id".to_owned(), json!(thread_id));
+                        if let Some(patch) = patch {
+                            params.insert("patch".to_owned(), patch);
+                        }
+                        if let Some(message) = message {
+                            params.insert("message".to_owned(), message);
+                        }
+                        json!({
                             "jsonrpc": "2.0",
                             "method": "chat.delta",
-                            "params": {
-                                "seq": seq,
-                                "thread_id": thread_id,
-                                "message": message,
-                            }
-                        }))
-                    }
+                            "params": Value::Object(params),
+                        })
+                    }),
                     Ok(state::PushEvent::WebSessionRevoked { seq, session_id }) => {
                         Some(json!({
                             "jsonrpc": "2.0",

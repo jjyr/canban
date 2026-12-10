@@ -1,7 +1,9 @@
+mod client_queue;
 mod compaction;
 mod routing;
 mod slug;
 
+pub use client_queue::*;
 pub use compaction::*;
 pub use routing::*;
 pub use slug::*;
@@ -874,6 +876,124 @@ impl ChatMessage {
                 .take(max_chars.saturating_sub(1))
                 .collect();
             Some(format!("{truncated}…"))
+        }
+    }
+}
+
+/// Incremental or full patch delivered over `chat.delta` push events.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ChatDeltaPatch {
+    AppendText {
+        message_id: String,
+        part_index: usize,
+        delta: String,
+    },
+    AppendThinking {
+        message_id: String,
+        part_index: usize,
+        delta: String,
+    },
+    UpsertPart {
+        message_id: String,
+        part_index: usize,
+        part: ChatContentPart,
+    },
+    FullMessage {
+        message: ChatMessage,
+    },
+}
+
+impl ChatDeltaPatch {
+    /// Returns the target `ChatMessage` identifier affected by this patch.
+    pub fn message_id(&self) -> &str {
+        match self {
+            Self::AppendText { message_id, .. }
+            | Self::AppendThinking { message_id, .. }
+            | Self::UpsertPart { message_id, .. } => message_id.as_str(),
+            Self::FullMessage { message } => message.id.as_str(),
+        }
+    }
+
+    /// Applies this patch deterministically in place to a thread's message list.
+    /// Returns `false` if the target message or part index does not match (signaling the client
+    /// to fall back to `chat.messages.list`).
+    pub fn apply_to(&self, messages: &mut Vec<ChatMessage>) -> bool {
+        match self {
+            Self::FullMessage { message } => {
+                if let Some(existing) = messages.iter_mut().find(|m| m.id == message.id) {
+                    *existing = message.clone();
+                } else {
+                    messages.push(message.clone());
+                }
+                true
+            }
+            Self::AppendText {
+                message_id,
+                part_index,
+                delta,
+            } => {
+                let Some(msg) = messages.iter_mut().find(|m| m.id == *message_id) else {
+                    return false;
+                };
+                if *part_index < msg.parts.len() {
+                    if let ChatContentPart::Text { text } = &mut msg.parts[*part_index] {
+                        text.push_str(delta);
+                        true
+                    } else {
+                        false
+                    }
+                } else if *part_index == msg.parts.len() {
+                    msg.parts.push(ChatContentPart::Text {
+                        text: delta.clone(),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::AppendThinking {
+                message_id,
+                part_index,
+                delta,
+            } => {
+                let Some(msg) = messages.iter_mut().find(|m| m.id == *message_id) else {
+                    return false;
+                };
+                if *part_index < msg.parts.len() {
+                    if let ChatContentPart::Thinking { text } = &mut msg.parts[*part_index] {
+                        text.push_str(delta);
+                        true
+                    } else {
+                        false
+                    }
+                } else if *part_index == msg.parts.len() {
+                    msg.parts.push(ChatContentPart::Thinking {
+                        text: delta.clone(),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::UpsertPart {
+                message_id,
+                part_index,
+                part,
+            } => {
+                let Some(msg) = messages.iter_mut().find(|m| m.id == *message_id) else {
+                    return false;
+                };
+                if *part_index < msg.parts.len() {
+                    msg.parts[*part_index] = part.clone();
+                    true
+                } else if *part_index == msg.parts.len() {
+                    msg.parts.push(part.clone());
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 }

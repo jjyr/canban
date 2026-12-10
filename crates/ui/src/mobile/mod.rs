@@ -982,64 +982,58 @@ fn ios_retained_tab_stack(
 
 #[cfg(target_arch = "wasm32")]
 fn ws_reconnect_banner() -> impl IntoElement {
-    when(
-        move || {
-            crate::backend_web::ws_connection_state()
-                != crate::backend_web::WsConnectionState::Connected
-        },
-        move || {
-            let label = move || match crate::backend_web::ws_connection_state() {
-                crate::backend_web::WsConnectionState::Disconnected => "Disconnected",
-                crate::backend_web::WsConnectionState::Reconnecting => "Reconnecting…",
-                crate::backend_web::WsConnectionState::Connected => "",
-            };
-            view()
-                .w_full()
-                .min_h(px(36.))
-                .px_4()
-                .py_1p5()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(BORDER)
-                .bg(ATTENTION_SURFACE)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(ATTENTION))
-                        .child(
-                            text(label)
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ATTENTION),
-                        ),
-                )
-                .child(
-                    press_target()
-                        .min_h(px(26.))
-                        .px_2p5()
-                        .rounded(px(6.))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.65))
-                        .child(
-                            text("Retry")
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ACCENT),
-                        )
-                        .on_press(move |_: &()| {
-                            crate::backend_web::retry_ws_connect();
-                        }),
-                )
-        },
-    )
+    when(crate::backend_web::ws_banner_visible, move || {
+        let label = move || match crate::backend_web::ws_connection_state() {
+            crate::backend_web::WsConnectionState::Disconnected => "Disconnected",
+            crate::backend_web::WsConnectionState::Reconnecting => "Reconnecting…",
+            crate::backend_web::WsConnectionState::Connected => "",
+        };
+        view()
+            .w_full()
+            .min_h(px(36.))
+            .px_4()
+            .py_1p5()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(BORDER)
+            .bg(ATTENTION_SURFACE)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(ATTENTION))
+                    .child(
+                        text(label)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ATTENTION),
+                    ),
+            )
+            .child(
+                press_target()
+                    .min_h(px(26.))
+                    .px_2p5()
+                    .rounded(px(6.))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.65))
+                    .child(
+                        text("Retry")
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ACCENT),
+                    )
+                    .on_press(move |_: &()| {
+                        crate::backend_web::retry_ws_connect();
+                    }),
+            )
+    })
 }
 
 /// Reusable production mobile shell rendered by [`CanbanMobile`] and Gallery phone scenes.

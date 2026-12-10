@@ -28,7 +28,8 @@ pub enum PushEvent {
     ChatDelta {
         seq: u64,
         thread_id: String,
-        message: Value,
+        patch: Option<Value>,
+        message: Option<Value>,
     },
     WebSessionRevoked {
         seq: u64,

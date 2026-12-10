@@ -8,7 +8,10 @@
 
 use crate::backend::BackendEvent;
 use anyhow::{Context, Result, anyhow};
-use canban_types::{AppEvent, Config, HostConnectionState, HostSummary, RuntimeState, Snapshot};
+use canban_types::{
+    AppEvent, ChatDeltaPatch, ChatMessage, ChatOutboxQueue, Config, HostConnectionState,
+    HostSummary, QueuedChatSend, ReconnectCoalescer, RuntimeState, Snapshot,
+};
 use nsh_core::{
     platform::{HttpBody, HttpCache, HttpRequest},
     prelude::*,
@@ -25,6 +28,25 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 const DEFAULT_ORIGIN: &str = "http://127.0.0.1:7421";
 const INITIAL_RECONNECT_MS: u64 = 500;
 const MAX_RECONNECT_MS: u64 = 15_000;
+const CHAT_OUTBOX_STORAGE_KEY: &str = "canban_chat_outbox_v1";
+
+#[derive(Clone, Debug)]
+pub struct WebChatDeltaEvent {
+    pub seq: Option<u64>,
+    pub thread_id: String,
+    pub patch: ChatDeltaPatch,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedChatOutbox {
+    #[serde(default)]
+    session_id: Option<String>,
+    queue: ChatOutboxQueue,
+}
+
+pub fn now_ms() -> u64 {
+    nsh_core::time::unix_ms().max(0.0) as u64
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WsConnectionState {
@@ -80,14 +102,28 @@ struct WebState {
     last_state_hash: Option<String>,
     cached_snapshot: Option<Snapshot>,
     subscribers: Vec<UnboundedSender<BackendEvent>>,
+    chat_delta_subscribers: Vec<UnboundedSender<WebChatDeltaEvent>>,
     ws_installed: bool,
     ws_connected: bool,
     ws_had_open: bool,
     ws_had_disconnect: bool,
     ws_wanted: bool,
+    ws_attempt_failed: bool,
     ws_state: Option<Signal<WsConnectionState>>,
+    ws_banner_visible: Option<Signal<bool>>,
+    ws_banner_timer_gen: u64,
+    coalescer: ReconnectCoalescer,
+    last_ws_seq: Option<u64>,
+    last_delta_seq: Option<u64>,
+    seq_at_disconnect: Option<u64>,
     reconnect_ms: u64,
     reconnect_scheduled: bool,
+    outbox: ChatOutboxQueue,
+    outbox_loaded: bool,
+    outbox_loading: bool,
+    outbox_version: Option<Signal<u64>>,
+    outbox_retry_timer_gen: u64,
+    outbox_key_seq: u64,
     auth_checking: bool,
     auth_listener: Option<Box<dyn Fn()>>,
     push_installed: bool,
@@ -111,14 +147,28 @@ impl Default for WebState {
             last_state_hash: None,
             cached_snapshot: None,
             subscribers: Vec::new(),
+            chat_delta_subscribers: Vec::new(),
             ws_installed: false,
             ws_connected: false,
             ws_had_open: false,
             ws_had_disconnect: false,
             ws_wanted: false,
+            ws_attempt_failed: false,
             ws_state: None,
+            ws_banner_visible: None,
+            ws_banner_timer_gen: 0,
+            coalescer: ReconnectCoalescer::default(),
+            last_ws_seq: None,
+            last_delta_seq: None,
+            seq_at_disconnect: None,
             reconnect_ms: INITIAL_RECONNECT_MS,
             reconnect_scheduled: false,
+            outbox: ChatOutboxQueue::new(),
+            outbox_loaded: false,
+            outbox_loading: false,
+            outbox_version: None,
+            outbox_retry_timer_gen: 0,
+            outbox_key_seq: 0,
             auth_checking: false,
             auth_listener: None,
             push_installed: false,
@@ -148,6 +198,17 @@ fn clear_cached_state(st: &mut WebState) {
     st.cached_snapshot = None;
     st.cached_config = Config::default();
     st.cached_hosts.clear();
+    st.last_ws_seq = None;
+    st.last_delta_seq = None;
+    st.seq_at_disconnect = None;
+}
+
+fn clear_outbox_state(st: &mut WebState) {
+    st.outbox = ChatOutboxQueue::new();
+    st.outbox_loaded = false;
+    st.outbox_loading = false;
+    st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
+    persist_outbox(None, &st.outbox);
 }
 
 fn notify_unauthorized() {
@@ -157,7 +218,9 @@ fn notify_unauthorized() {
         st.session_id = None;
         st.ws_wanted = false;
         clear_cached_state(&mut st);
+        clear_outbox_state(&mut st);
     });
+    bump_outbox_version();
     disconnect_events();
     STATE.with(|s| {
         if let Some(cb) = s.borrow().auth_listener.as_ref() {
@@ -167,24 +230,34 @@ fn notify_unauthorized() {
 }
 
 pub fn set_authenticated(status: &WebSessionStatus) {
+    let mut cleared_outbox = false;
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        let auth_changed = !status.authenticated
-            || st.authenticated != status.authenticated
-            || st.session_id != status.session_id;
-        st.authenticated = status.authenticated;
-        st.session_id = if status.authenticated {
+        let next_session = if status.authenticated {
             status.session_id.clone()
         } else {
             None
         };
+        let session_switched = st.session_id.is_some() && st.session_id != next_session;
+        let auth_changed = !status.authenticated
+            || st.authenticated != status.authenticated
+            || st.session_id != status.session_id;
+        st.authenticated = status.authenticated;
+        st.session_id = next_session;
         if auth_changed {
             clear_cached_state(&mut st);
+        }
+        if !status.authenticated || session_switched {
+            clear_outbox_state(&mut st);
+            cleared_outbox = true;
         }
         if let Some(name) = status.host_name.clone().filter(|n| !n.trim().is_empty()) {
             st.host_name = Some(name);
         }
     });
+    if cleared_outbox {
+        bump_outbox_version();
+    }
 }
 
 pub fn commit_snapshot_hash(hash: Option<String>) {
@@ -266,10 +339,24 @@ pub fn subscribe() -> Option<UnboundedReceiver<BackendEvent>> {
     Some(rx)
 }
 
+pub fn subscribe_chat_deltas() -> UnboundedReceiver<WebChatDeltaEvent> {
+    let (tx, rx) = unbounded_channel();
+    STATE.with(|s| s.borrow_mut().chat_delta_subscribers.push(tx));
+    rx
+}
+
 fn broadcast_event(ev: BackendEvent) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+    });
+}
+
+fn broadcast_chat_delta(ev: WebChatDeltaEvent) {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.chat_delta_subscribers
+            .retain(|tx| tx.send(ev.clone()).is_ok());
     });
 }
 
@@ -379,7 +466,11 @@ pub async fn auth_pair(code: &str, device_label: &str) -> Result<WebSessionStatu
     )
     .await?;
     if !(200..300).contains(&status) {
-        anyhow::bail!("{}", extract_error_message(&val, status));
+        let msg = extract_error_message(&val, status);
+        if (400..500).contains(&status) && !matches!(status, 401 | 408 | 429) {
+            anyhow::bail!("HTTP {status}: {msg}");
+        }
+        anyhow::bail!("{msg}");
     }
     let session: WebSessionStatus = serde_json::from_value(val).context("decode /api/auth/pair")?;
     set_authenticated(&session);
@@ -412,7 +503,11 @@ pub async fn call_routed(
         anyhow::bail!("Session expired");
     }
     if !(200..300).contains(&status) {
-        anyhow::bail!("{}", extract_error_message(&val, status));
+        let msg = extract_error_message(&val, status);
+        if (400..500).contains(&status) && !matches!(status, 401 | 408 | 429) {
+            anyhow::bail!("HTTP {status}: {msg}");
+        }
+        anyhow::bail!("{msg}");
     }
     if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
         anyhow::bail!(
@@ -444,7 +539,13 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
     if val.get("unchanged").and_then(Value::as_bool) == Some(true) {
         if let Some(hash) = val.get("state_hash").and_then(Value::as_str) {
             STATE.with(|s| {
-                s.borrow_mut().last_state_hash = Some(hash.to_owned());
+                let mut st = s.borrow_mut();
+                st.last_state_hash = Some(hash.to_owned());
+                st.coalescer.mark_resynced(now_ms());
+            });
+        } else {
+            STATE.with(|s| {
+                s.borrow_mut().coalescer.mark_resynced(now_ms());
             });
         }
         return Ok(None);
@@ -470,6 +571,7 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
         // Do NOT commit `last_state_hash` here: `presenter` commits it only after
         // verifying `snapshot_epoch` so stale-epoch discards never poison `if_none_match`.
         st.cached_snapshot = Some(snapshot.clone());
+        st.coalescer.mark_resynced(now_ms());
         if !snapshot.host_summaries.is_empty() {
             let mut hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
             hosts.sort_by(|a, b| {
@@ -553,6 +655,19 @@ fn ensure_ws_state_signal() -> Signal<WsConnectionState> {
     })
 }
 
+fn ensure_ws_banner_signal() -> Signal<bool> {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(sig) = st.ws_banner_visible {
+            sig
+        } else {
+            let sig = signal(false);
+            st.ws_banner_visible = Some(sig);
+            sig
+        }
+    })
+}
+
 fn set_ws_state(next: WsConnectionState) {
     STATE.with(|s| {
         if let Some(sig) = s.borrow().ws_state {
@@ -561,8 +676,43 @@ fn set_ws_state(next: WsConnectionState) {
     });
 }
 
+fn set_ws_banner_visible(visible: bool) {
+    STATE.with(|s| {
+        if let Some(sig) = s.borrow().ws_banner_visible {
+            let _ = sig.try_set(visible);
+        }
+    });
+}
+
 pub fn ws_connection_state() -> WsConnectionState {
     ensure_ws_state_signal().get()
+}
+
+pub fn ws_banner_visible() -> bool {
+    ensure_ws_banner_signal().get()
+}
+
+fn parse_chat_delta_event(inner: &Value, seq: Option<u64>) -> Option<WebChatDeltaEvent> {
+    let thread_id = inner
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let patch = inner
+        .get("patch")
+        .and_then(|v| serde_json::from_value::<ChatDeltaPatch>(v.clone()).ok())
+        .or_else(|| {
+            inner
+                .get("message")
+                .and_then(|v| serde_json::from_value::<ChatMessage>(v.clone()).ok())
+                .map(|message| ChatDeltaPatch::FullMessage { message })
+        })?;
+    Some(WebChatDeltaEvent {
+        seq,
+        thread_id,
+        patch,
+    })
 }
 
 pub fn retry_ws_connect() {
@@ -573,6 +723,7 @@ pub fn retry_ws_connect() {
             return false;
         }
         st.ws_wanted = true;
+        st.ws_attempt_failed = false;
         st.reconnect_ms = INITIAL_RECONNECT_MS;
         st.reconnect_scheduled = false;
         true
@@ -600,7 +751,12 @@ fn schedule_reconnect() {
             let should_connect = STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 st.reconnect_scheduled = false;
-                st.ws_wanted && st.authenticated && !st.ws_connected
+                if st.ws_wanted && st.authenticated && !st.ws_connected {
+                    st.ws_attempt_failed = false;
+                    true
+                } else {
+                    false
+                }
             });
             if should_connect {
                 set_ws_state(WsConnectionState::Reconnecting);
@@ -612,6 +768,8 @@ fn schedule_reconnect() {
 
 pub fn install_ws_bridge() {
     let _ = ensure_ws_state_signal();
+    let _ = ensure_ws_banner_signal();
+    let _ = ensure_outbox_version_signal();
     let already = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.ws_installed {
@@ -630,11 +788,42 @@ pub fn install_ws_bridge() {
         if kind != "event" {
             return;
         }
+        let seq = payload.get("id").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        });
+        if let Some(seq_val) = seq {
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.last_ws_seq = Some(st.last_ws_seq.map_or(seq_val, |prev| prev.max(seq_val)));
+            });
+        }
         let topic_raw = payload
             .get("topic")
             .and_then(Value::as_str)
             .unwrap_or("state");
         let inner = payload.get("payload").cloned().unwrap_or(Value::Null);
+        if topic_raw == "chat.delta" {
+            if let Some(seq_val) = seq {
+                let duplicate = STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    if st.last_delta_seq.is_some_and(|prev| seq_val <= prev) {
+                        true
+                    } else {
+                        st.last_delta_seq = Some(seq_val);
+                        false
+                    }
+                });
+                if duplicate {
+                    return;
+                }
+            }
+            if let Some(delta) = parse_chat_delta_event(&inner, seq) {
+                broadcast_chat_delta(delta);
+                return;
+            }
+            // Fall through on unparseable `chat.delta` so `"chat"` triggers a safe reload.
+        }
         let host_id = inner
             .get("host_id")
             .and_then(Value::as_str)
@@ -678,20 +867,31 @@ pub fn install_ws_bridge() {
 
     on_host_event("canban:ws:state", |payload| {
         let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
+        let now = now_ms();
         match state {
             "open" => {
                 let needs_resync = STATE.with(|s| {
                     let mut st = s.borrow_mut();
                     st.ws_connected = true;
+                    st.ws_attempt_failed = false;
                     st.reconnect_ms = INITIAL_RECONNECT_MS;
                     st.reconnect_scheduled = false;
-                    let resync = st.ws_had_open || st.ws_had_disconnect;
+                    st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
+                    st.coalescer.on_connected(now);
+                    let is_reconnect = st.ws_had_open || st.ws_had_disconnect;
+                    let seq_advanced = match (st.seq_at_disconnect, st.last_ws_seq) {
+                        (Some(before), Some(cur)) => cur > before,
+                        _ => false,
+                    };
                     st.ws_had_open = true;
                     st.ws_had_disconnect = false;
-                    resync
+                    st.seq_at_disconnect = None;
+                    is_reconnect && st.coalescer.should_resync_on_reconnect(now, seq_advanced)
                 });
                 set_ws_state(WsConnectionState::Connected);
+                set_ws_banner_visible(false);
                 send_presence(FOREGROUND.with(Cell::get));
+                outbox_on_reconnect(now);
                 if needs_resync {
                     broadcast_event(BackendEvent::local(AppEvent::Changed {
                         topic: "resync",
@@ -700,24 +900,67 @@ pub fn install_ws_bridge() {
                 }
             }
             "closed" | "error" => {
-                let (should_check_auth, next_state) = STATE.with(|s| {
-                    let mut st = s.borrow_mut();
-                    st.ws_connected = false;
-                    st.ws_had_disconnect = true;
-                    let next = if st.authenticated && st.ws_wanted {
-                        WsConnectionState::Reconnecting
-                    } else {
-                        WsConnectionState::Disconnected
-                    };
-                    let check = if st.authenticated && st.ws_wanted && !st.auth_checking {
-                        st.auth_checking = true;
-                        true
-                    } else {
-                        false
-                    };
-                    (check, next)
-                });
+                let (should_check_auth, next_state, show_banner_now, banner_grace_timer) = STATE
+                    .with(|s| {
+                        let mut st = s.borrow_mut();
+                        st.ws_connected = false;
+                        st.ws_had_disconnect = true;
+                        if !st.ws_attempt_failed {
+                            st.ws_attempt_failed = true;
+                            if st.seq_at_disconnect.is_none() {
+                                st.seq_at_disconnect = st.last_ws_seq;
+                            }
+                            st.coalescer.on_disconnect(now);
+                        }
+                        let next = if st.authenticated && st.ws_wanted {
+                            WsConnectionState::Reconnecting
+                        } else {
+                            WsConnectionState::Disconnected
+                        };
+                        let show_now = st.authenticated
+                            && st.ws_wanted
+                            && st.coalescer.should_show_banner(now);
+                        let grace_timer = if !show_now && st.authenticated && st.ws_wanted {
+                            let delay = st
+                                .coalescer
+                                .disconnected_since_ms()
+                                .map(|since| {
+                                    since
+                                        .saturating_add(st.coalescer.banner_grace_ms)
+                                        .saturating_sub(now)
+                                })
+                                .unwrap_or(st.coalescer.banner_grace_ms)
+                                .max(1);
+                            st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
+                            Some((st.ws_banner_timer_gen, delay))
+                        } else {
+                            None
+                        };
+                        let check = if st.authenticated && st.ws_wanted && !st.auth_checking {
+                            st.auth_checking = true;
+                            true
+                        } else {
+                            false
+                        };
+                        (check, next, show_now, grace_timer)
+                    });
                 set_ws_state(next_state);
+                set_ws_banner_visible(show_banner_now);
+                if let Some((timer_gen, delay_ms)) = banner_grace_timer {
+                    set_timeout(Duration::from_millis(delay_ms), move || {
+                        let should_show = STATE.with(|s| {
+                            let st = s.borrow();
+                            st.ws_banner_timer_gen == timer_gen
+                                && st.authenticated
+                                && st.ws_wanted
+                                && !st.ws_connected
+                                && st.coalescer.should_show_banner(now_ms())
+                        });
+                        if should_show {
+                            set_ws_banner_visible(true);
+                        }
+                    });
+                }
                 if should_check_auth {
                     spawn(async move {
                         let res = auth_session().await;
@@ -744,9 +987,11 @@ pub fn install_ws_bridge() {
 
 pub fn connect_events() {
     install_ws_bridge();
+    init_chat_outbox();
     let already_connected = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.ws_wanted = true;
+        st.ws_attempt_failed = false;
         st.reconnect_ms = INITIAL_RECONNECT_MS;
         st.reconnect_scheduled = false;
         st.ws_connected
@@ -763,9 +1008,14 @@ pub fn disconnect_events() {
         st.ws_wanted = false;
         st.ws_connected = false;
         st.ws_had_disconnect = false;
+        st.ws_attempt_failed = false;
         st.reconnect_scheduled = false;
+        st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
+        st.coalescer = ReconnectCoalescer::default();
+        st.seq_at_disconnect = None;
     });
     set_ws_state(WsConnectionState::Disconnected);
+    set_ws_banner_visible(false);
     host_post("canban:ws:close", json!({}));
 }
 
@@ -786,13 +1036,323 @@ pub fn send_presence(foreground: bool) {
 pub fn on_foreground() {
     send_presence(true);
     let should_reconnect = STATE.with(|s| {
-        let st = s.borrow();
-        st.authenticated && st.ws_wanted && !st.ws_connected
+        let mut st = s.borrow_mut();
+        if st.authenticated && st.ws_wanted && !st.ws_connected {
+            st.ws_attempt_failed = false;
+            true
+        } else {
+            false
+        }
     });
     if should_reconnect {
         set_ws_state(WsConnectionState::Reconnecting);
         host_post("canban:ws:connect", json!({ "path": "/api/events" }));
+    } else {
+        flush_chat_outbox();
     }
+}
+
+fn ensure_outbox_version_signal() -> Signal<u64> {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(sig) = st.outbox_version {
+            sig
+        } else {
+            let sig = signal(0u64);
+            st.outbox_version = Some(sig);
+            sig
+        }
+    })
+}
+
+fn bump_outbox_version() {
+    let sig = ensure_outbox_version_signal();
+    let next = sig.get_untracked().wrapping_add(1);
+    let _ = sig.try_set(next);
+}
+
+fn persist_outbox(session_id: Option<&str>, queue: &ChatOutboxQueue) {
+    if queue.is_empty() {
+        host_post(
+            "canban:storage:set",
+            json!({ "key": CHAT_OUTBOX_STORAGE_KEY, "value": Value::Null }),
+        );
+    } else {
+        let wrapped = PersistedChatOutbox {
+            session_id: session_id.map(str::to_owned),
+            queue: queue.clone(),
+        };
+        if let Ok(raw) = serde_json::to_string(&wrapped) {
+            host_post(
+                "canban:storage:set",
+                json!({ "key": CHAT_OUTBOX_STORAGE_KEY, "value": raw }),
+            );
+        }
+    }
+}
+
+fn is_permanent_chat_send_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("network request failed")
+        || lower.contains("session expired")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("http 5")
+        || lower.contains("http 429")
+        || lower.contains("http 408")
+        || lower.contains("unavailable")
+    {
+        return false;
+    }
+    lower.contains("http 4")
+        || lower.contains("not permitted")
+        || lower.contains("forbidden")
+        || lower.contains("not found")
+        || lower.contains("disabled")
+        || lower.contains("invalid")
+        || lower.contains("required")
+        || lower.contains("empty")
+        || lower.contains("unsupported")
+}
+
+pub fn init_chat_outbox() {
+    let _ = ensure_outbox_version_signal();
+    let expected_session = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated || st.outbox_loaded || st.outbox_loading {
+            return None;
+        }
+        st.outbox_loading = true;
+        Some(st.session_id.clone())
+    });
+    let Some(expected_session) = expected_session else {
+        return;
+    };
+    spawn(async move {
+        let restored = host_call(
+            "canban:storage:get",
+            json!({ "key": CHAT_OUTBOX_STORAGE_KEY }),
+        )
+        .await
+        .ok()
+        .and_then(|val| val.get("value").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|raw| {
+            serde_json::from_str::<PersistedChatOutbox>(&raw)
+                .ok()
+                .map(|p| (p.session_id, p.queue))
+                .or_else(|| ChatOutboxQueue::from_json(&raw).ok().map(|q| (None, q)))
+        });
+
+        let changed = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.outbox_loading = false;
+            if !st.authenticated || st.session_id != expected_session {
+                return false;
+            }
+            st.outbox_loaded = true;
+            let mut updated = false;
+            if let Some((stored_session, mut loaded)) = restored {
+                let session_matches = match (&stored_session, &st.session_id) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if session_matches && !loaded.is_empty() {
+                    let existing: Vec<QueuedChatSend> = st.outbox.items().to_vec();
+                    for item in existing {
+                        loaded.enqueue(item);
+                    }
+                    st.outbox = loaded;
+                    updated = true;
+                } else if !session_matches {
+                    // Drop persisted outbox from a previous/different paired session.
+                    persist_outbox(st.session_id.as_deref(), &st.outbox);
+                    return false;
+                }
+            }
+            if !st.outbox.is_empty() {
+                persist_outbox(st.session_id.as_deref(), &st.outbox);
+            }
+            updated
+        });
+        if changed {
+            bump_outbox_version();
+        }
+        flush_chat_outbox();
+    });
+}
+
+pub fn enqueue_chat_send(thread_id: String, content: String, steer: bool) -> String {
+    init_chat_outbox();
+    let now = now_ms();
+    let key = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.outbox_key_seq = st.outbox_key_seq.wrapping_add(1);
+        let key = format!("web-chat:{now}:{}", st.outbox_key_seq);
+        st.outbox.enqueue(QueuedChatSend {
+            client_request_key: key.clone(),
+            thread_id,
+            content,
+            steer,
+            queued_at_ms: now,
+            attempts: 0,
+            next_retry_at_ms: now,
+            last_error: None,
+        });
+        if st.outbox_loaded {
+            persist_outbox(st.session_id.as_deref(), &st.outbox);
+        }
+        key
+    });
+    bump_outbox_version();
+    flush_chat_outbox();
+    key
+}
+
+pub fn pending_chat_outbox_for_thread(thread_id: &str) -> Vec<(QueuedChatSend, bool)> {
+    let _ = ensure_outbox_version_signal().get();
+    STATE.with(|s| {
+        let st = s.borrow();
+        st.outbox
+            .pending_for_thread(thread_id)
+            .into_iter()
+            .map(|item| {
+                (
+                    item.clone(),
+                    st.outbox.is_in_flight(&item.client_request_key),
+                )
+            })
+            .collect()
+    })
+}
+
+fn schedule_outbox_retry() {
+    let next_timer = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated {
+            return None;
+        }
+        let wakeup_ms = st.outbox.next_wakeup_ms()?;
+        let delay_ms = wakeup_ms.saturating_sub(now_ms()).max(50);
+        st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
+        Some((st.outbox_retry_timer_gen, delay_ms))
+    });
+    if let Some((timer_gen, delay_ms)) = next_timer {
+        set_timeout(Duration::from_millis(delay_ms), move || {
+            let still_current = STATE.with(|s| s.borrow().outbox_retry_timer_gen == timer_gen);
+            if still_current {
+                flush_chat_outbox();
+            }
+        });
+    }
+}
+
+fn outbox_on_reconnect(now: u64) {
+    let has_items = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated || st.outbox.is_empty() {
+            return false;
+        }
+        st.outbox.on_reconnect(now);
+        if st.outbox_loaded {
+            persist_outbox(st.session_id.as_deref(), &st.outbox);
+        }
+        true
+    });
+    if has_items {
+        bump_outbox_version();
+        flush_chat_outbox();
+    }
+}
+
+pub fn flush_chat_outbox() {
+    let mut ready_items: Vec<QueuedChatSend> = Vec::new();
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated {
+            return;
+        }
+        let now = now_ms();
+        while let Some(item) = st.outbox.peek_ready(now).cloned() {
+            if st.outbox.mark_in_flight(&item.client_request_key) {
+                ready_items.push(item);
+            } else {
+                break;
+            }
+        }
+    });
+    if !ready_items.is_empty() {
+        bump_outbox_version();
+    }
+    for item in ready_items {
+        spawn(async move {
+            let method = if item.steer {
+                "chat.steer"
+            } else {
+                "chat.send"
+            };
+            let params = json!({
+                "thread_id": item.thread_id,
+                "text": item.content,
+                "client_request_key": item.client_request_key,
+            });
+            match call_routed(method, params, None).await {
+                Ok(val) => {
+                    STATE.with(|s| {
+                        let mut st = s.borrow_mut();
+                        st.outbox.ack_sent(&item.client_request_key);
+                        if st.authenticated && st.outbox_loaded {
+                            persist_outbox(st.session_id.as_deref(), &st.outbox);
+                        }
+                    });
+                    bump_outbox_version();
+                    if let Some(message) = val
+                        .get("message")
+                        .and_then(|v| serde_json::from_value::<ChatMessage>(v.clone()).ok())
+                    {
+                        broadcast_chat_delta(WebChatDeltaEvent {
+                            seq: None,
+                            thread_id: item.thread_id,
+                            patch: ChatDeltaPatch::FullMessage { message },
+                        });
+                    }
+                    flush_chat_outbox();
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    let session_expired = err_msg.to_ascii_lowercase().contains("session expired");
+                    let permanent = is_permanent_chat_send_error(&err_msg);
+                    let removed = STATE.with(|s| {
+                        let mut st = s.borrow_mut();
+                        if !st.authenticated || session_expired {
+                            // Never re-persist queued items after 401/logout revocation.
+                            return false;
+                        }
+                        let removed_item = if permanent {
+                            st.outbox
+                                .mark_permanent_failure(&item.client_request_key, err_msg);
+                            true
+                        } else {
+                            st.outbox
+                                .mark_transient_failure(&item.client_request_key, now_ms(), err_msg)
+                                .is_none()
+                        };
+                        if st.outbox_loaded {
+                            persist_outbox(st.session_id.as_deref(), &st.outbox);
+                        }
+                        removed_item
+                    });
+                    bump_outbox_version();
+                    if removed {
+                        flush_chat_outbox();
+                    } else if !session_expired {
+                        schedule_outbox_retry();
+                    }
+                }
+            }
+        });
+    }
+    schedule_outbox_retry();
 }
 
 fn set_push_status_val(status: WebPushStatus) {
