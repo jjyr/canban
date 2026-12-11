@@ -3719,6 +3719,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
 struct WebPairCodeState {
     code: String,
     expires_at: u64,
+    created_at_host_ms: u64,
 }
 
 fn format_web_pair_code(code: &str) -> String {
@@ -3839,12 +3840,67 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
     let pair_open = signal(false);
     let pair_state = signal(Option::<WebPairCodeState>::None);
     let pair_busy = signal(false);
+    let sessions_loaded = signal(false);
+    let pair_baseline_ids = signal(Option::<std::collections::HashSet<String>>::None);
+    let pair_poll_in_flight = signal(false);
+    let pair_poll_counter = signal(0_u64);
+    let just_paired_label = signal(Option::<String>::None);
     let now_tick = signal(canban_types::now());
 
     let tick = set_interval(Duration::from_secs(1), move || {
-        if pair_open.get_untracked() {
-            let _ = now_tick.try_set(canban_types::now());
+        if !pair_open.get_untracked() {
+            return;
         }
+        let _ = now_tick.try_set(canban_types::now());
+        let step = pair_poll_counter.get_untracked().wrapping_add(1);
+        let _ = pair_poll_counter.try_set(step);
+        if !step.is_multiple_of(2) || pair_poll_in_flight.get_untracked() {
+            return;
+        }
+        let Some(active_pair) = pair_state.get_untracked() else {
+            return;
+        };
+        if !crate::backend::is_connected() {
+            return;
+        }
+        let host_id = selected_host.get_untracked();
+        let epoch = request_epoch.get_untracked();
+        let _ = pair_poll_in_flight.try_set(true);
+        ui.spawn(async move {
+            let res = blocking(move || {
+                crate::backend::call_routed(
+                    "web.session.list",
+                    json!({ "host_id": host_id, "include_revoked": false }),
+                    None,
+                )
+            })
+            .await;
+            let _ = pair_poll_in_flight.try_set(false);
+            if request_epoch.try_get() != Some(epoch) || !pair_open.get_untracked() {
+                return;
+            }
+            if let Ok(Ok(val)) = res
+                && let Ok(list) = serde_json::from_value::<Vec<WebSessionInfo>>(
+                    val.get("sessions").cloned().unwrap_or(json!([])),
+                )
+            {
+                let _ = sessions_loaded.try_set(true);
+                let baseline = pair_baseline_ids.get_untracked();
+                let newly_paired = list.iter().find(|s| match &baseline {
+                    Some(ids) => !ids.contains(&s.id),
+                    None => s.created_at >= active_pair.created_at_host_ms,
+                });
+                let paired_device = newly_paired.map(|s| s.device_label.clone());
+                let _ = web_sessions.try_set(list);
+                if let Some(device_label) = paired_device {
+                    let _ = pair_open.try_set(false);
+                    let _ = pair_state.try_set(None);
+                    let _ = pair_baseline_ids.try_set(None);
+                    let _ = just_paired_label.try_set(Some(device_label.clone()));
+                    ui.notify(format!("Paired {device_label}"));
+                }
+            }
+        });
     });
     cleanup(move || drop(tick));
 
@@ -3902,6 +3958,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                     val.get("sessions").cloned().unwrap_or(json!([])),
                 )
             {
+                let _ = sessions_loaded.try_set(true);
                 let _ = web_sessions.try_set(list);
             }
         });
@@ -3918,6 +3975,10 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
         pair_busy.set(false);
         pair_open.set(false);
         pair_state.set(None);
+        sessions_loaded.set(false);
+        pair_baseline_ids.set(None);
+        pair_poll_in_flight.set(false);
+        just_paired_label.set(None);
         web_err.set(None);
         web_status.set(default_web_server_status());
         web_sessions.set(Vec::new());
@@ -3938,13 +3999,16 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
     let request_pair_code = move || {
         let host_id = selected_host.get_untracked();
         let epoch = request_epoch.get_untracked();
+        just_paired_label.set(None);
         if !crate::backend::is_connected() {
-            let exp = canban_types::now().saturating_add(600_000);
+            let now = canban_types::now();
+            let exp = now.saturating_add(600_000);
             pair_state.set(Some(WebPairCodeState {
                 code: "ABCD2345".to_owned(),
                 expires_at: exp,
+                created_at_host_ms: now,
             }));
-            now_tick.set(canban_types::now());
+            now_tick.set(now);
             return;
         }
         run_host_web_rpc(
@@ -3959,8 +4023,22 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             move |val| {
                 let code = val["code"].as_str().unwrap_or_default().to_owned();
                 let expires_at = val["expires_at"].as_u64().unwrap_or(0);
+                let ttl_secs = val["ttl_secs"].as_u64().unwrap_or(600);
+                let created_at_host_ms = expires_at.saturating_sub(ttl_secs.saturating_mul(1000));
                 if !code.is_empty() {
-                    let _ = pair_state.try_set(Some(WebPairCodeState { code, expires_at }));
+                    let baseline = sessions_loaded.get_untracked().then(|| {
+                        web_sessions.with_untracked(|list| {
+                            list.iter()
+                                .map(|s| s.id.clone())
+                                .collect::<std::collections::HashSet<_>>()
+                        })
+                    });
+                    let _ = pair_baseline_ids.try_set(baseline);
+                    let _ = pair_state.try_set(Some(WebPairCodeState {
+                        code,
+                        expires_at,
+                        created_at_host_ms,
+                    }));
                     let _ = now_tick.try_set(canban_types::now());
                 }
             },
@@ -4029,6 +4107,9 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             json!({}),
             move |val| {
                 let _ = pair_open.try_set(false);
+                let _ = pair_state.try_set(None);
+                let _ = pair_baseline_ids.try_set(None);
+                let _ = just_paired_label.try_set(None);
                 apply_status(val);
             },
         );
@@ -4057,6 +4138,25 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
         let is_pair_open = pair_open.get();
         let pair = pair_state.get();
         let is_pair_busy = pair_busy.get();
+        let paired_banner = (!is_pair_open)
+            .then(|| just_paired_label.get())
+            .flatten()
+            .map(|dev_label| {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(SUCCESS))
+                    .child(
+                        label(format!("Paired · {dev_label}"))
+                            .text_size(px(12.))
+                            .text_color(SUCCESS)
+                            .truncate(),
+                    )
+            });
         let running = st.running && !host_offline;
         let ts_on = st.tailscale_serve;
         let port = if st.port == 0 { 7421 } else { st.port };
@@ -4177,6 +4277,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                         let next = !pair_open.get_untracked();
                         pair_open.set(next);
                         if next {
+                            just_paired_label.set(None);
                             let expired = pair_state
                                 .get_untracked()
                                 .is_none_or(|p| p.expires_at <= canban_types::now());
@@ -4423,6 +4524,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             .child(ts_row)
             .children(url_row)
             .children(err_row)
+            .children(paired_banner)
             .children(pair_row)
             .child(devices_col)
     }))

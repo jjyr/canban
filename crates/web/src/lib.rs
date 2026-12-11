@@ -41,6 +41,9 @@ const EMBEDDED_NSH_JS: &[u8] = include_bytes!("../assets/nsh.js");
 const EMBEDDED_MANIFEST: &[u8] = include_bytes!("../assets/manifest.webmanifest");
 const EMBEDDED_SW_JS: &[u8] = include_bytes!("../assets/sw.js");
 const EMBEDDED_ICON_SVG: &[u8] = include_bytes!("../assets/icon.svg");
+const EMBEDDED_APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
+const EMBEDDED_ICON_192_PNG: &[u8] = include_bytes!("../assets/icon-192.png");
+const EMBEDDED_ICON_512_PNG: &[u8] = include_bytes!("../assets/icon-512.png");
 
 /// Configuration for the HTTP/WebSocket WebUI gateway.
 #[derive(Clone, Debug)]
@@ -360,6 +363,9 @@ pub fn router(backend: GatewayBackend, assets_dir: Option<PathBuf>) -> Router {
         .route("/manifest.webmanifest", get(serve_manifest))
         .route("/sw.js", get(serve_sw_js))
         .route("/icon.svg", get(serve_icon_svg))
+        .route("/apple-touch-icon.png", get(serve_apple_touch_icon))
+        .route("/icon-192.png", get(serve_icon_192))
+        .route("/icon-512.png", get(serve_icon_512))
         .with_state(state)
 }
 
@@ -1298,5 +1304,32 @@ async fn serve_icon_svg(State(state): State<Arc<GatewayState>>) -> Response {
         "icon.svg",
         EMBEDDED_ICON_SVG,
         "image/svg+xml",
+    )
+}
+
+async fn serve_apple_touch_icon(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "apple-touch-icon.png",
+        EMBEDDED_APPLE_TOUCH_ICON_PNG,
+        "image/png",
+    )
+}
+
+async fn serve_icon_192(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "icon-192.png",
+        EMBEDDED_ICON_192_PNG,
+        "image/png",
+    )
+}
+
+async fn serve_icon_512(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "icon-512.png",
+        EMBEDDED_ICON_512_PNG,
+        "image/png",
     )
 }
