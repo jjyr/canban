@@ -5,6 +5,8 @@
 //! human auxiliary shell PTY (`sidebar_focused = true`).
 use super::*;
 use crate::presenter::dispatch_complete;
+use nsh_core::element::desktop::{MenuItem, popup_menu};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WorkbenchTab {
@@ -129,7 +131,19 @@ pub(super) fn picker(ui: Ui) {
             })
         })
     {
-        target.files.scope.set(Some(make_scope(host, dir, name)));
+        if let Some(wt) = active_worktree_for_project_untracked(ui, &pid) {
+            let scope_label = if wt.branch.is_empty() {
+                format!("{name} · Worktree")
+            } else {
+                format!("{name} · {}", wt.branch)
+            };
+            target
+                .files
+                .scope
+                .set(Some(make_scope(host, wt.worktree_path, scope_label)));
+        } else {
+            target.files.scope.set(Some(make_scope(host, dir, name)));
+        }
         return;
     }
     if let Some(scope) = ui.files.selected.with_untracked(|key| {
@@ -247,6 +261,7 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
     effect(move || {
         let pane = ui.focused_pane();
         let page = pane.page.get();
+        let card_id = pane.card.get();
         let active_pid = if page == "chats" {
             let tid = pane.chats.selected_thread.get();
             let scoped = ui
@@ -260,15 +275,113 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
             let active = pane.project.get();
             (!active.is_empty()).then_some(active)
         };
-        if let Some(wt) = ui.files.workbench_worktree.get_untracked()
-            && active_pid.as_deref() != Some(wt.project_id.as_str())
-        {
-            let _ = ui.files.workbench_worktree.try_set(None);
+        if let Some(wt) = ui.files.workbench_worktree.get_untracked() {
+            let still_valid = page == "card"
+                && !card_id.is_empty()
+                && active_pid.as_deref() == Some(wt.project_id.as_str())
+                && ui.snapshot.with(|s| {
+                    card_worktree_option_in_snapshot(s, &wt.project_id, &card_id)
+                        .is_some_and(|opt| opt.worktree_path == wt.worktree_path)
+                });
+            if !still_valid {
+                let _ = ui.files.workbench_worktree.try_set(None);
+            }
         }
     });
 
     let tab = computed(move || ui.files.workbench_tab.get());
     let on_chats = computed(move || ui.focused_pane().page.get() == "chats");
+    let active_checkout = computed(move || resolve_workbench_checkout(ui));
+    let git_status = signal(None::<(String, WorkbenchGitStatus)>);
+    let git_fetch_ticket = signal(0_u64);
+
+    effect(move || {
+        let open = ui.files.sidebar_open.get();
+        let _rev = ui.files.workbench_git_revision.get();
+        let _summary_rev = ui.review_state.summary_revision.get();
+        let checkout = active_checkout.get();
+        if !open {
+            return;
+        }
+        let Some(target) = checkout else {
+            git_status.set(None);
+            return;
+        };
+        if target.cwd.trim().is_empty() {
+            git_status.set(None);
+            return;
+        }
+        let key = target.checkout_key();
+        let offline = target.host_offline;
+        let seeded = ui
+            .snapshot
+            .with_untracked(|s| seed_git_status_from_terminals(s, &target.host_id, &target.cwd));
+        if !ui.has_rpc_dispatcher() {
+            let preview = seeded.or_else(|| {
+                let fallback_branch = if target.using_card_worktree {
+                    target
+                        .card_worktree
+                        .as_ref()
+                        .map(|c| c.branch.clone())
+                        .filter(|b| !b.is_empty())
+                } else {
+                    ui.snapshot.with_untracked(|s| {
+                        s.projects
+                            .iter()
+                            .find(|p| p.id == target.project_id)
+                            .and_then(|p| p.target_branch.clone())
+                            .filter(|b| !b.is_empty())
+                    })
+                };
+                fallback_branch.map(|branch| WorkbenchGitStatus {
+                    is_git: true,
+                    branch,
+                    detached: false,
+                    has_commits: true,
+                    has_remote: true,
+                    dirty: false,
+                    dirty_count: 0,
+                    ahead: 0,
+                    behind: 0,
+                })
+            });
+            git_status.set(preview.map(|st| (key, st)));
+            return;
+        }
+        if let Some(seed) = seeded
+            && git_status.with_untracked(|cur| cur.as_ref().is_none_or(|(k, _)| k != &key))
+        {
+            git_status.set(Some((key.clone(), seed)));
+        }
+        if offline {
+            return;
+        }
+        let ticket = git_fetch_ticket.get_untracked().wrapping_add(1);
+        git_fetch_ticket.set(ticket);
+        let mut params = json!({
+            "host_id": target.host_id,
+            "project_id": target.project_id,
+            "cwd": target.cwd,
+        });
+        if target.using_card_worktree
+            && let Some(ref card_opt) = target.card_worktree
+        {
+            params["card_id"] = json!(card_opt.card_id);
+        }
+        let project_id = target.project_id.clone();
+        ui.spawn(async move {
+            let res = ui.call_in_window("git.refs", params, project_id).await;
+            if git_fetch_ticket.try_get() != Some(ticket) {
+                return;
+            }
+            let next = match res {
+                Ok(val) => parse_git_refs_status(&val),
+                Err(_) => WorkbenchGitStatus::default(),
+            };
+            let _ = git_status.try_set(Some((key, next)));
+        });
+    });
+
     let tabs = dynamic(move || {
         let chats_mode = on_chats.get();
         let mut row = view().flex_row().items_center().gap_1();
@@ -309,6 +422,13 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
                     close(ui)
                 })),
         )
+        .child(workbench_context_and_git_header(
+            ui,
+            active_checkout,
+            git_status,
+            tab,
+            on_chats,
+        ))
         .child(dynamic(move || match tab.get() {
             WorkbenchTab::Board => workbench_board(ui).into_element(),
             WorkbenchTab::Diff => workbench_diff(ui).into_element(),
@@ -508,8 +628,6 @@ struct MiniCardRow {
 #[derive(Clone, PartialEq, Eq)]
 struct MiniBoardModel {
     project_id: String,
-    project_name: String,
-    is_override: bool,
     cards: Vec<MiniCardRow>,
 }
 
@@ -871,16 +989,9 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                 WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
                 c @ (WorkbenchProjectContext::Locked { .. }
                 | WorkbenchProjectContext::Selected { .. }) => {
-                    let is_override = c.is_selected_override();
-                    let (pid, project_name) = match c {
-                        WorkbenchProjectContext::Locked {
-                            project_id,
-                            project_name,
-                        }
-                        | WorkbenchProjectContext::Selected {
-                            project_id,
-                            project_name,
-                        } => (project_id, project_name),
+                    let pid = match c {
+                        WorkbenchProjectContext::Locked { project_id, .. }
+                        | WorkbenchProjectContext::Selected { project_id, .. } => project_id,
                         WorkbenchProjectContext::Unselected => unreachable!(),
                     };
                     let pid_for_cards = pid.clone();
@@ -904,64 +1015,17 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                         });
                         MiniBoardModel {
                             project_id: pid_for_cards.clone(),
-                            project_name: project_name.clone(),
-                            is_override,
                             cards,
                         }
                     });
-                    let pid_open = pid.clone();
                     view()
                         .flex_1()
                         .min_h(px(0.))
                         .min_w(px(0.))
                         .flex_col()
-                        .child(
-                            view()
-                                .px_3()
-                                .py_2()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    label(move || model.with(|m| m.project_name.clone()))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(12.5))
-                                        .truncate()
-                                        .min_w(px(0.)),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_shrink_0()
-                                        .children(is_override.then(|| {
-                                            compact_action("Change", Variant::Quiet, move |_| {
-                                                batch(move || {
-                                                    let _ =
-                                                        ui.files.workbench_worktree.try_set(None);
-                                                    let _ =
-                                                        ui.files.workbench_project.try_set(None);
-                                                });
-                                            })
-                                        }))
-                                        .child(compact_action(
-                                            "Full Board",
-                                            Variant::Quiet,
-                                            move |_| {
-                                                let pane = ui.focused_pane();
-                                                pane.project.set(pid_open.clone());
-                                                pane.open_board();
-                                            },
-                                        )),
-                                ),
-                        )
                         .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
                             let m = model.get();
-                            let _ = (&m.project_id, m.is_override);
+                            let _ = &m.project_id;
                             if m.cards.is_empty() {
                                 return view()
                                     .p_5()
@@ -1017,12 +1081,653 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
         }))
 }
 
+fn normalize_dir_for_cmp(path: &str) -> &str {
+    let trimmed = path.trim();
+    if trimmed.len() > 1 {
+        trimmed.trim_end_matches('/')
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CardWorktreeOption {
+    card_id: String,
+    card_number: u64,
+    project_id: String,
+    worktree_path: String,
+    branch: String,
+}
+
+fn card_worktree_option_in_snapshot(
+    s: &canban_types::Snapshot,
+    project_id: &str,
+    card_id: &str,
+) -> Option<CardWorktreeOption> {
+    if project_id.is_empty() || card_id.is_empty() {
+        return None;
+    }
+    let project = s.projects.iter().find(|p| p.id == project_id)?;
+    let card = s
+        .cards
+        .iter()
+        .find(|c| c.id == card_id && c.project_id == project_id && c.removed_at.is_none())?;
+    let wt_path = card
+        .worktree
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            card.workspace
+                .as_ref()
+                .map(|w| w.path.trim())
+                .filter(|p| !p.is_empty())
+        })?;
+    if normalize_dir_for_cmp(wt_path) == normalize_dir_for_cmp(&project.directory) {
+        return None;
+    }
+    let branch = card
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            card.workspace
+                .as_ref()
+                .and_then(|w| w.branch.as_deref())
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+        })
+        .unwrap_or_default()
+        .to_owned();
+    Some(CardWorktreeOption {
+        card_id: card.id.clone(),
+        card_number: card.number,
+        project_id: card.project_id.clone(),
+        worktree_path: wt_path.to_owned(),
+        branch,
+    })
+}
+
+fn focused_card_worktree(ui: Ui, project_id: &str) -> Option<CardWorktreeOption> {
+    let pane = ui.focused_pane();
+    if pane.page.get() != "card" {
+        return None;
+    }
+    let card_id = pane.card.get();
+    ui.snapshot
+        .with(|s| card_worktree_option_in_snapshot(s, project_id, &card_id))
+}
+
+fn focused_card_worktree_untracked(ui: Ui, project_id: &str) -> Option<CardWorktreeOption> {
+    let pane = ui.focused_pane();
+    if pane.page.get_untracked() != "card" {
+        return None;
+    }
+    let card_id = pane.card.get_untracked();
+    ui.snapshot
+        .with_untracked(|s| card_worktree_option_in_snapshot(s, project_id, &card_id))
+}
+
+fn active_worktree_for_project(ui: Ui, project_id: &str) -> Option<WorkbenchWorktreeTarget> {
+    let wt = ui.files.workbench_worktree.get()?;
+    if wt.project_id != project_id || wt.worktree_path.trim().is_empty() {
+        return None;
+    }
+    let card_opt = focused_card_worktree(ui, project_id)?;
+    (card_opt.worktree_path == wt.worktree_path).then_some(wt)
+}
+
 pub(super) fn active_worktree_for_project_untracked(
-    _ui: Ui,
-    _project_id: &str,
+    ui: Ui,
+    project_id: &str,
 ) -> Option<WorkbenchWorktreeTarget> {
-    // Workbench Files | Diff | >_ Shell remain consistently Project-level.
+    let wt = ui.files.workbench_worktree.get_untracked()?;
+    if wt.project_id != project_id || wt.worktree_path.trim().is_empty() {
+        return None;
+    }
+    let card_opt = focused_card_worktree_untracked(ui, project_id)?;
+    (card_opt.worktree_path == wt.worktree_path).then_some(wt)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkbenchCheckoutTarget {
+    host_id: String,
+    host_offline: bool,
+    project_id: String,
+    project_name: String,
+    is_override: bool,
+    cwd: String,
+    card_worktree: Option<CardWorktreeOption>,
+    using_card_worktree: bool,
+}
+
+impl WorkbenchCheckoutTarget {
+    fn checkout_key(&self) -> String {
+        format!("{}:{}", self.host_id, self.cwd)
+    }
+}
+
+fn resolve_workbench_checkout(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
+    let ctx = resolve_workbench_project(ui);
+    let is_override = ctx.is_selected_override();
+    let (project_id, project_name) = match ctx {
+        WorkbenchProjectContext::Locked {
+            project_id,
+            project_name,
+        }
+        | WorkbenchProjectContext::Selected {
+            project_id,
+            project_name,
+        } => (project_id, project_name),
+        WorkbenchProjectContext::Unselected => return None,
+    };
+    let (host_id, host_offline, project_dir) = ui.snapshot.with(|s| {
+        s.projects.iter().find(|p| p.id == project_id).map(|p| {
+            let host = s.project_host(&p.id).to_owned();
+            let offline = s.is_host_offline(&host);
+            (host, offline, p.directory.clone())
+        })
+    })?;
+    let card_worktree = focused_card_worktree(ui, &project_id);
+    let selected_wt = active_worktree_for_project(ui, &project_id);
+    let (cwd, using_card_worktree) = match selected_wt {
+        Some(wt) => (wt.worktree_path, true),
+        None => (project_dir, false),
+    };
+    Some(WorkbenchCheckoutTarget {
+        host_id,
+        host_offline,
+        project_id,
+        project_name,
+        is_override,
+        cwd,
+        card_worktree,
+        using_card_worktree,
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WorkbenchGitStatus {
+    is_git: bool,
+    branch: String,
+    detached: bool,
+    has_commits: bool,
+    has_remote: bool,
+    dirty: bool,
+    dirty_count: u64,
+    ahead: u64,
+    behind: u64,
+}
+
+impl WorkbenchGitStatus {
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        if self.detached {
+            Some("Git sync unavailable: detached HEAD")
+        } else if !self.has_commits {
+            Some("Git sync unavailable: no commits")
+        } else if !self.has_remote {
+            Some("Git sync unavailable: no remote configured")
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_git_refs_status(v: &Value) -> WorkbenchGitStatus {
+    let current_branch = v["current_branch"].as_str().unwrap_or("").trim();
+    let head_sha = v["head_sha"].as_str().unwrap_or("").trim();
+    let is_git = !current_branch.is_empty() || !head_sha.is_empty();
+    if !is_git {
+        return WorkbenchGitStatus::default();
+    }
+    let detached = current_branch.is_empty();
+    let branch = if detached {
+        "HEAD".to_owned()
+    } else {
+        current_branch.to_owned()
+    };
+    let dirty_count = v["dirty_count"].as_u64().unwrap_or(0);
+    let dirty = v["dirty"].as_bool().unwrap_or(false) || dirty_count > 0;
+    let ahead = v["ahead"].as_u64().unwrap_or(0);
+    let behind = v["behind"].as_u64().unwrap_or(0);
+    let has_remote = v["has_sync_remote"].as_bool().unwrap_or(false)
+        || v["has_remote"].as_bool().unwrap_or(false);
+    WorkbenchGitStatus {
+        is_git: true,
+        branch,
+        detached,
+        has_commits: !head_sha.is_empty(),
+        has_remote,
+        dirty,
+        dirty_count,
+        ahead,
+        behind,
+    }
+}
+
+fn seed_git_status_from_terminals(
+    s: &canban_types::Snapshot,
+    host_id: &str,
+    cwd: &str,
+) -> Option<WorkbenchGitStatus> {
+    let target_norm = normalize_dir_for_cmp(cwd);
+    for ctx in &s.terminal_contexts {
+        if s.terminal_host(&ctx.terminal_id) != host_id {
+            continue;
+        }
+        let path_match = ctx
+            .directory_root
+            .as_deref()
+            .is_some_and(|p| normalize_dir_for_cmp(p) == target_norm)
+            || ctx
+                .cwd
+                .as_deref()
+                .is_some_and(|p| normalize_dir_for_cmp(p) == target_norm);
+        if !path_match {
+            continue;
+        }
+        let git = ctx.git.as_ref()?;
+        let branch = ctx
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .unwrap_or("HEAD")
+            .to_owned();
+        let detached = matches!(git.sync, canban_types::TerminalGitSync::Detached);
+        let has_commits = !matches!(git.sync, canban_types::TerminalGitSync::NoCommits);
+        let has_remote = !matches!(git.sync, canban_types::TerminalGitSync::NoRemote);
+        return Some(WorkbenchGitStatus {
+            is_git: true,
+            branch,
+            detached,
+            has_commits,
+            has_remote,
+            dirty: ctx.dirty,
+            dirty_count: if ctx.dirty { 1 } else { 0 },
+            ahead: u64::from(ctx.ahead),
+            behind: u64::from(ctx.behind),
+        });
+    }
     None
+}
+
+fn sync_workbench_git(ui: Ui, target: WorkbenchCheckoutTarget, status: WorkbenchGitStatus) {
+    if let Some(reason) = status.unavailable_reason() {
+        ui.notify(reason);
+        return;
+    }
+    let offline = ui
+        .snapshot
+        .with_untracked(|s| s.is_host_offline(&target.host_id));
+    if offline {
+        ui.notify(format!(
+            "Sync Git branch {} unavailable: host is offline",
+            status.branch
+        ));
+        return;
+    }
+    if ui
+        .pending_methods
+        .with_untracked(|s| s.contains("git.sync"))
+    {
+        return;
+    }
+    if !ui.has_rpc_dispatcher() {
+        ui.notify(format!(
+            "{} is already up to date (Gallery preview)",
+            status.branch
+        ));
+        return;
+    }
+
+    let card_id = if target.using_card_worktree {
+        target.card_worktree.as_ref().map(|c| c.card_id.clone())
+    } else {
+        None
+    };
+
+    ui.pending_methods.update(|s| {
+        s.insert("git.sync");
+    });
+    ui.status
+        .set(format!("Syncing Git branch {}…", status.branch));
+    ui.operation_error.set(String::new());
+    ui.review_state.read_cache.with(|cache| {
+        cache.invalidate_checkout(
+            &target.host_id,
+            &target.project_id,
+            &target.cwd,
+            card_id.as_deref(),
+        );
+    });
+
+    let mut params = json!({
+        "host_id": target.host_id,
+        "project_id": target.project_id,
+        "cwd": target.cwd,
+        "request_key": ui.next_request_key(),
+    });
+    if !status.branch.is_empty() && !status.detached {
+        params["expected_branch"] = json!(status.branch);
+    }
+    if let Some(ref cid) = card_id {
+        params["card_id"] = json!(cid);
+    }
+    let project_for_route = target.project_id.clone();
+
+    ui.spawn(async move {
+        let result = ui
+            .call_in_window("git.sync", params, project_for_route)
+            .await;
+        if let Some(mut s) = ui.pending_methods.try_get() {
+            s.remove("git.sync");
+            let _ = ui.pending_methods.try_set(s);
+        }
+        let _ = ui.review_state.read_cache.try_with(|cache| {
+            cache.invalidate_checkout(
+                &target.host_id,
+                &target.project_id,
+                &target.cwd,
+                card_id.as_deref(),
+            );
+        });
+        if let Some(n) = ui.files.workbench_git_revision.try_get() {
+            let _ = ui.files.workbench_git_revision.try_set(n.wrapping_add(1));
+        }
+
+        match result {
+            Ok(val) => {
+                ui.notify(crate::terminals::worktrees::format_git_sync_summary(
+                    &val,
+                    &status.branch,
+                ));
+                let focused = ui.focused_pane();
+                if focused.page.try_get() == Some("review".into())
+                    && crate::review::git_scope(focused)
+                        == (target.host_id.clone(), target.project_id.clone())
+                    && focused.review_state.checkout_cwd.try_get().as_deref()
+                        == Some(target.cwd.as_str())
+                {
+                    crate::review::load_refs(focused);
+                    let branch = focused.review_state.log_branch.get_untracked();
+                    crate::review::git_ops::load_branch_log(focused, branch, false);
+                    crate::review::refresh_active_diff(focused, false);
+                }
+            }
+            Err(e) => {
+                let err = format!("Git sync ({}): {e:#}", status.branch);
+                let _ = ui.status.try_set(err.clone());
+                let _ = ui.operation_error.try_set(err);
+            }
+        }
+    });
+}
+
+fn workbench_context_and_git_header(
+    ui: Ui,
+    active_checkout: Memo<Option<WorkbenchCheckoutTarget>>,
+    git_status: Signal<Option<(String, WorkbenchGitStatus)>>,
+    tab: Memo<WorkbenchTab>,
+    on_chats: Memo<bool>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let cur_tab = tab.get();
+        let chats_mode = on_chats.get();
+        if cur_tab == WorkbenchTab::Board && chats_mode {
+            return view().into_element();
+        }
+        let Some(target) = active_checkout.get() else {
+            return view().into_element();
+        };
+
+        let left_context = if let Some(card_opt) = target.card_worktree.clone() {
+            let project_label = format!("{} (Project)", target.project_name);
+            let card_label = format!("Card #{} (Worktree)", card_opt.card_number);
+            let active_label = if target.using_card_worktree {
+                card_label.clone()
+            } else {
+                project_label.clone()
+            };
+            let is_card = target.using_card_worktree;
+            let wt_target = WorkbenchWorktreeTarget {
+                project_id: card_opt.project_id.clone(),
+                worktree_path: card_opt.worktree_path.clone(),
+                branch: card_opt.branch.clone(),
+            };
+            press_target()
+                .flex_1()
+                .min_w(px(0.))
+                .px_1()
+                .py_0p5()
+                .rounded(px(4.))
+                .hover(|s| s.bg(INSET))
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .tooltip(hint_tooltip(target.cwd.clone()))
+                .on_press(move || {
+                    let project_item = MenuItem::new(project_label.clone())
+                        .checked(!is_card)
+                        .on_select(move || {
+                            let _ = ui.files.workbench_worktree.try_set(None);
+                        });
+                    let wt_next = wt_target.clone();
+                    let card_item = MenuItem::new(card_label.clone())
+                        .checked(is_card)
+                        .on_select(move || {
+                            let _ = ui.files.workbench_worktree.try_set(Some(wt_next.clone()));
+                        });
+                    ui.spawn(async move {
+                        popup_menu(vec![project_item, card_item]).await;
+                    });
+                })
+                .child(
+                    icon_tinted(if is_card { Icon::Branch } else { Icon::Folder }, MUTED)
+                        .w(px(12.))
+                        .h(px(12.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    label(active_label)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(12.))
+                        .truncate()
+                        .min_w(px(0.)),
+                )
+                .child(
+                    icon_tinted(Icon::ChevronDown, MUTED)
+                        .w(px(11.))
+                        .h(px(11.))
+                        .flex_shrink_0(),
+                )
+                .into_element()
+        } else {
+            label(target.project_name.clone())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.5))
+                .truncate()
+                .min_w(px(0.))
+                .flex_1()
+                .into_element()
+        };
+
+        let mut right_actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+        if target.is_override {
+            right_actions =
+                right_actions.child(compact_action("Change", Variant::Quiet, move |_| {
+                    batch(move || {
+                        let _ = ui.files.workbench_worktree.try_set(None);
+                        let _ = ui.files.workbench_project.try_set(None);
+                    });
+                }));
+        }
+        match cur_tab {
+            WorkbenchTab::Board => {
+                let pid_open = target.project_id.clone();
+                right_actions =
+                    right_actions.child(compact_action("Full Board", Variant::Quiet, move |_| {
+                        let pane = ui.focused_pane();
+                        pane.project.set(pid_open.clone());
+                        pane.open_board();
+                    }));
+            }
+            WorkbenchTab::Diff => {
+                let pid_open = target.project_id.clone();
+                let wt_cwd = target.using_card_worktree.then(|| target.cwd.clone());
+                right_actions =
+                    right_actions.child(compact_action("Open Git", Variant::Quiet, move |_| {
+                        let pane = ui.focused_pane();
+                        pane.project.set(pid_open.clone());
+                        if let Some(ref cwd) = wt_cwd {
+                            crate::review::git_ops::select_checkout(pane, cwd.clone());
+                            pane.navigate("review");
+                        } else {
+                            crate::review::open_compare(pane);
+                        }
+                    }));
+            }
+            WorkbenchTab::Files | WorkbenchTab::Shell => {}
+        }
+
+        let context_row = view()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(BORDER)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(left_context)
+            .child(right_actions);
+
+        let expected_key = target.checkout_key();
+        let current_git = git_status.with(|entry| {
+            entry
+                .as_ref()
+                .filter(|(k, st)| k == &expected_key && st.is_git)
+                .map(|(_, st)| st.clone())
+        });
+
+        let mut header = view().flex_shrink_0().flex_col().child(context_row);
+
+        if let Some(st) = current_git {
+            let offline = target.host_offline;
+            let syncing = ui.is_method_pending("git.sync");
+            let unavailable = st.unavailable_reason();
+            let sync_disabled = syncing || offline || unavailable.is_some();
+            let sync_hint = if let Some(reason) = unavailable {
+                reason.to_owned()
+            } else {
+                crate::terminals::worktrees::sync_git_button_hint(
+                    &st.branch,
+                    u32::try_from(st.ahead).unwrap_or(u32::MAX),
+                    u32::try_from(st.behind).unwrap_or(u32::MAX),
+                    syncing,
+                    offline,
+                )
+            };
+
+            let mut left_git = view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    icon_tinted(Icon::Branch, MUTED)
+                        .w(px(11.5))
+                        .h(px(11.5))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    label(st.branch.clone())
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .truncate()
+                        .min_w(px(0.))
+                        .tooltip(hint_tooltip(format!("{} · {}", st.branch, target.cwd))),
+                );
+
+            if st.dirty {
+                let dirty_hint = if st.dirty_count > 0 {
+                    format!("{} uncommitted changes — open Diff", st.dirty_count)
+                } else {
+                    "Uncommitted changes — open Diff".to_owned()
+                };
+                left_git = left_git.child(
+                    press_target()
+                        .px_1()
+                        .rounded(px(3.))
+                        .hover(|s| s.bg(INSET))
+                        .flex_shrink_0()
+                        .tooltip(hint_tooltip(dirty_hint))
+                        .on_press(move || open_tab(ui, WorkbenchTab::Diff))
+                        .child(
+                            label("*")
+                                .font_family(MONO_FONT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.))
+                                .text_color(ATTENTION),
+                        ),
+                );
+            }
+
+            if st.ahead > 0 || st.behind > 0 {
+                let mut counts = String::new();
+                if st.ahead > 0 {
+                    counts.push_str(&format!("↑{}", st.ahead));
+                }
+                if st.behind > 0 {
+                    if !counts.is_empty() {
+                        counts.push(' ');
+                    }
+                    counts.push_str(&format!("↓{}", st.behind));
+                }
+                left_git = left_git.child(
+                    muted(counts)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .tabular_nums()
+                        .flex_shrink_0(),
+                );
+            }
+
+            let target_sync = target.clone();
+            let st_sync = st.clone();
+            let sync_btn = view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip(sync_hint))
+                .child(
+                    compact_action(
+                        if syncing { "Syncing…" } else { "Sync" },
+                        Variant::Quiet,
+                        move |_| {
+                            sync_workbench_git(ui, target_sync.clone(), st_sync.clone());
+                        },
+                    )
+                    .disabled(move || sync_disabled),
+                );
+
+            header = header.child(
+                view()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(left_git)
+                    .child(sync_btn),
+            );
+        }
+
+        header.into_element()
+    })
 }
 
 fn workbench_diff(ui: Ui) -> impl IntoElement {
@@ -1037,13 +1742,18 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
     };
 
     effect(move || {
-        // Keep Diff consistently Project-level (NOT bound to Card worktrees).
         let next_pid = match ctx.get() {
             WorkbenchProjectContext::Locked { project_id, .. }
             | WorkbenchProjectContext::Selected { project_id, .. } => project_id,
             WorkbenchProjectContext::Unselected => String::new(),
         };
-        let next_cwd = String::new();
+        let next_cwd = if next_pid.is_empty() {
+            String::new()
+        } else {
+            active_worktree_for_project(ui, &next_pid)
+                .map(|wt| wt.worktree_path)
+                .unwrap_or_default()
+        };
         let next_card = String::new();
         let cwd_changed = diff_ui.review_state.checkout_cwd.get_untracked() != next_cwd;
         let proj_changed =
@@ -1057,14 +1767,29 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                     let _ = diff_ui.review_state.active_draft_scope.try_set(None);
                 }
                 let _ = diff_ui.review_state.checkout_cwd.try_set(next_cwd);
-                if proj_changed || cwd_changed {
-                    let _ = diff_ui.review_state.review_card_id.try_set(String::new());
-                    let _ = diff_ui.review_state.mode.try_set("git".to_owned());
-                    let _ = diff_ui.review_state.base_ref.try_set(String::new());
-                }
+                let _ = diff_ui.review_state.review_card_id.try_set(String::new());
+                let _ = diff_ui.review_state.mode.try_set("git".to_owned());
+                let _ = diff_ui.review_state.base_ref.try_set(String::new());
             });
             if cwd_changed && !proj_changed && diff_ui.has_rpc_dispatcher() {
+                crate::review::invalidate_reads(diff_ui);
                 crate::review::load_refs_and_compare(diff_ui, true);
+            }
+        }
+    });
+
+    let last_git_rev = stored(ui.files.workbench_git_revision.get_untracked());
+    effect(move || {
+        let rev = ui.files.workbench_git_revision.get();
+        if last_git_rev.with(|prev| *prev != rev) {
+            last_git_rev.replace(rev);
+            if ui.files.sidebar_open.get_untracked()
+                && ui.files.workbench_tab.get_untracked() == WorkbenchTab::Diff
+                && diff_ui.has_rpc_dispatcher()
+                && !diff_project.get_untracked().is_empty()
+            {
+                crate::review::invalidate_reads(diff_ui);
+                crate::review::load_refs_and_compare(diff_ui, false);
             }
         }
     });
@@ -1076,66 +1801,8 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
         .flex_col()
         .child(dynamic(move || match ctx.get() {
             WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
-            c @ (WorkbenchProjectContext::Locked { .. }
-            | WorkbenchProjectContext::Selected { .. }) => {
-                let is_override = c.is_selected_override();
-                let (pid, project_name) = match c {
-                    WorkbenchProjectContext::Locked {
-                        project_id,
-                        project_name,
-                    }
-                    | WorkbenchProjectContext::Selected {
-                        project_id,
-                        project_name,
-                    } => (project_id, project_name),
-                    WorkbenchProjectContext::Unselected => unreachable!(),
-                };
-                let pid_open = pid.clone();
-                view()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
-                    .flex_col()
-                    .child(
-                        view()
-                            .px_3()
-                            .py_1p5()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                label(project_name)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(12.5))
-                                    .truncate()
-                                    .min_w(px(0.)),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_shrink_0()
-                                    .children(is_override.then(|| {
-                                        compact_action("Change", Variant::Quiet, move |_| {
-                                            batch(move || {
-                                                let _ = ui.files.workbench_worktree.try_set(None);
-                                                let _ = ui.files.workbench_project.try_set(None);
-                                            });
-                                        })
-                                    }))
-                                    .child(compact_action("Open Git", Variant::Quiet, move |_| {
-                                        let pane = ui.focused_pane();
-                                        pane.project.set(pid_open.clone());
-                                        crate::review::open_compare(pane);
-                                    })),
-                            ),
-                    )
-                    .child(crate::review::screen(diff_ui))
-                    .into_element()
+            WorkbenchProjectContext::Locked { .. } | WorkbenchProjectContext::Selected { .. } => {
+                crate::review::screen(diff_ui).into_element()
             }
         }))
 }
@@ -1152,63 +1819,26 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
             WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
             c @ (WorkbenchProjectContext::Locked { .. }
             | WorkbenchProjectContext::Selected { .. }) => {
-                let is_override = c.is_selected_override();
-                let (pid, project_name) = match c {
-                    WorkbenchProjectContext::Locked {
-                        project_id,
-                        project_name,
-                    }
-                    | WorkbenchProjectContext::Selected {
-                        project_id,
-                        project_name,
-                    } => (project_id, project_name),
+                let pid = match c {
+                    WorkbenchProjectContext::Locked { project_id, .. }
+                    | WorkbenchProjectContext::Selected { project_id, .. } => project_id,
                     WorkbenchProjectContext::Unselected => unreachable!(),
                 };
-                // Keep Files consistently Project-level (NOT bound to Card worktrees).
+                let selected_wt = active_worktree_for_project(ui, &pid);
                 let project_filter = ui.snapshot.with_untracked(|s| {
-                    s.projects
-                        .iter()
-                        .find(|p| p.id == pid)
-                        .map(|p| (s.project_host(&p.id).to_owned(), p.directory.clone()))
+                    s.projects.iter().find(|p| p.id == pid).map(|p| {
+                        let dir = selected_wt
+                            .as_ref()
+                            .map(|wt| wt.worktree_path.clone())
+                            .unwrap_or_else(|| p.directory.clone());
+                        (s.project_host(&p.id).to_owned(), dir)
+                    })
                 });
                 view()
                     .flex_1()
                     .min_w(px(0.))
                     .min_h(px(0.))
                     .flex_col()
-                    .child(
-                        view()
-                            .px_3()
-                            .py_1p5()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                label(project_name)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(12.5))
-                                    .truncate()
-                                    .min_w(px(0.)),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_shrink_0()
-                                    .children(is_override.then(|| {
-                                        compact_action("Change", Variant::Quiet, move |_| {
-                                            batch(move || {
-                                                let _ = ui.files.workbench_worktree.try_set(None);
-                                                let _ = ui.files.workbench_project.try_set(None);
-                                            });
-                                        })
-                                    })),
-                            ),
-                    )
                     .child(
                         view()
                             .h(px(36.))
@@ -1297,16 +1927,19 @@ pub(crate) fn select_shell_index(ui: Ui, index: usize) {
 }
 
 pub(crate) fn create_auxiliary_shell(ui: Ui) {
-    // Keep >_ Shell consistently Project-level (NOT bound to Card worktrees).
     let project_id = resolved_project_id_untracked(ui).unwrap_or_default();
     let cwd = if !project_id.is_empty() {
-        ui.snapshot.with_untracked(|s| {
-            s.projects
-                .iter()
-                .find(|p| p.id == project_id)
-                .map(|p| p.directory.clone())
-                .unwrap_or_default()
-        })
+        if let Some(wt) = active_worktree_for_project_untracked(ui, &project_id) {
+            wt.worktree_path
+        } else {
+            ui.snapshot.with_untracked(|s| {
+                s.projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| p.directory.clone())
+                    .unwrap_or_default()
+            })
+        }
     } else {
         String::new()
     };

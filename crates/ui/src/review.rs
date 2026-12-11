@@ -1302,6 +1302,7 @@ pub(crate) fn init(ui: Ui) {
 pub(crate) fn handle_host_events(ui: Ui, events: &[crate::backend::BackendEvent]) {
     let (host, project) = git_scope(ui);
     let mut active_changed = false;
+    let mut any_review_event = false;
     for event in events {
         let Some(canban_types::AppEvent::Changed { topic, card_id }) = event.app_event() else {
             continue;
@@ -1309,6 +1310,7 @@ pub(crate) fn handle_host_events(ui: Ui, events: &[crate::backend::BackendEvent]
         if !matches!(*topic, "resync" | "review") {
             continue;
         }
+        any_review_event = true;
         let host_id = event.host_id();
         let card = card_id.as_ref().and_then(|id| {
             ui.snapshot
@@ -1329,6 +1331,11 @@ pub(crate) fn handle_host_events(ui: Ui, events: &[crate::backend::BackendEvent]
                 cwd == ui.review_state.checkout_cwd.get_untracked()
                     || card_id.as_deref() == Some(ui.card.get_untracked().as_str())
             });
+    }
+    if any_review_event {
+        ui.files
+            .workbench_git_revision
+            .update(|n| *n = n.wrapping_add(1));
     }
     if active_changed {
         ui.review_state.summary_revision.update(|n| *n += 1);
