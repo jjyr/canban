@@ -57,26 +57,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let cancelled_stream = stored(false);
 
     let role_options = computed(move || {
-        let current_project = ui.current_card().map(|c| c.project_id).unwrap_or_default();
         let mut bots: Vec<BotPickerOption> = ui.snapshot.with(|snap| {
-            let mut project_bots: Vec<BotPickerOption> = snap
-                .bots
-                .iter()
-                .filter(|b| {
-                    b.enabled
-                        && b.scope == canban_types::BotScope::Project
-                        && b.scope_id.as_deref() == Some(current_project.as_str())
-                })
-                .map(|b| BotPickerOption {
-                    bot_id: Some(b.id.clone()),
-                    slug: b.slug.clone(),
-                    profile_id: if b.acp_agent.trim().is_empty() {
-                        b.profile_id.clone()
-                    } else {
-                        b.acp_agent.clone()
-                    },
-                })
-                .collect();
             let mut custom_bots: Vec<BotPickerOption> = snap
                 .bots
                 .iter()
@@ -96,8 +77,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 })
                 .collect();
             custom_bots.sort_by(|a, b| a.slug.cmp(&b.slug));
-            project_bots.extend(custom_bots);
-            project_bots
+            custom_bots
         });
         bots.dedup_by(|a, b| a.slug == b.slug);
         bots

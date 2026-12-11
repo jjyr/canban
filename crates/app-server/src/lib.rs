@@ -120,6 +120,10 @@ pub type TcpProbeOverride = Arc<dyn Fn(&str) -> Result<u64> + Send + Sync>;
 /// Pluggable hook invoked during merge-batch test execution for simulation testing.
 pub type BatchTestsHook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
+/// Pluggable cross-host RPC forwarder for `canban_remote_call` in deterministic simulation.
+pub type PeerForwarder =
+    Arc<dyn Fn(&canban_types::SavedHost, &str, Value, &str) -> Result<Value> + Send + Sync>;
+
 pub struct AppServer {
     _development: Option<instance::Registration>,
     updates_disabled: bool,
@@ -142,6 +146,7 @@ pub struct AppServer {
     subscribe_rejections: AtomicU64,
     tcp_probe_override: Mutex<Option<TcpProbeOverride>>,
     on_batch_tests_hook: Mutex<Option<BatchTestsHook>>,
+    peer_forwarder: Mutex<Option<PeerForwarder>>,
     last_cardless_prune_at: AtomicU64,
     sim_abrupt_crash: Arc<AtomicBool>,
     utilities: utilities::Utilities,
@@ -997,6 +1002,7 @@ impl AppServer {
             subscribe_rejections: AtomicU64::new(0),
             tcp_probe_override: Mutex::new(None),
             on_batch_tests_hook: Mutex::new(None),
+            peer_forwarder: Mutex::new(None),
             last_cardless_prune_at: AtomicU64::new(0),
             sim_abrupt_crash: Arc::new(AtomicBool::new(false)),
             utilities,
@@ -1420,6 +1426,16 @@ impl AppServer {
     }
     pub fn set_on_batch_tests_hook(&self, hook: Option<BatchTestsHook>) {
         *self.on_batch_tests_hook.lock().unwrap() = hook;
+    }
+
+    /// Installs an optional deterministic cross-host RPC forwarder used by `canban_remote_call`
+    /// in simulation tests instead of opening live network connections.
+    pub fn set_peer_forwarder(&self, forwarder: Option<PeerForwarder>) {
+        *self.peer_forwarder.lock().unwrap() = forwarder;
+    }
+
+    pub(crate) fn peer_forwarder(&self) -> Option<PeerForwarder> {
+        self.peer_forwarder.lock().unwrap().clone()
     }
     pub fn endpoint(&self) -> PathBuf {
         self.home.join("app.sock")

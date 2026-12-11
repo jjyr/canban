@@ -378,8 +378,17 @@ fn local_candidates_with_format(
     format: ReferenceFormat,
 ) -> Vec<EditorCompletionItem> {
     if trigger == '@' {
-        let mut bots: Vec<&canban_types::Bot> =
-            snapshot.bots.iter().filter(|b| b.enabled).collect();
+        let operating_host = crate::chats::state::operating_host_id_from_snapshot(snapshot);
+        let has_remote = snapshot.host_summaries.len() >= 2;
+        let mut bots: Vec<&canban_types::Bot> = snapshot
+            .bots
+            .iter()
+            .filter(|b| {
+                b.enabled
+                    && (!crate::chats::state::is_main_bot(b)
+                        || snapshot.host_of(&b.id) == operating_host)
+            })
+            .collect();
         if !bots.is_empty() {
             bots.sort_by(|a, b| {
                 crate::chats::state::is_main_bot(b)
@@ -390,12 +399,19 @@ fn local_candidates_with_format(
                 .into_iter()
                 .enumerate()
                 .map(|(i, b)| {
+                    let is_main = crate::chats::state::is_main_bot(b);
                     let display = crate::chats::state::bot_display_name(b);
                     let agent = b.acp_agent.trim();
-                    let detail = if agent.is_empty() {
-                        display
+                    let host_suffix = if has_remote && !is_main {
+                        let hid = snapshot.host_of(&b.id);
+                        format!(" · {}", snapshot.host_display_name(hid))
                     } else {
-                        format!("{display} · {agent}")
+                        String::new()
+                    };
+                    let detail = if agent.is_empty() {
+                        format!("{display}{host_suffix}")
+                    } else {
+                        format!("{display} · {agent}{host_suffix}")
                     };
                     item(b.slug.clone(), detail, format!("@{} ", b.slug), range, i)
                 })

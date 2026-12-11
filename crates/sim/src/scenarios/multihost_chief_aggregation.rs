@@ -456,6 +456,126 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("multihost_chief.cross_host_dispatch_verified");
 
+        // 3b. Verify `canban_list_hosts` and `canban_remote_call` end-to-end on `local-server`
+        //     with a paired `remote-a` peer in `hosts.json` + deterministic `PeerForwarder`.
+        {
+            let local_srv = world.server("local-server").unwrap();
+            let remote_a_srv = world.server("remote-a").unwrap();
+            let paired_hosts = canban_types::HostsFile {
+                hosts: vec![canban_types::SavedHost {
+                    id: "remote-a".to_owned(),
+                    name: "Remote A".to_owned(),
+                    transport: canban_types::HostTransport::Tcp {
+                        addr: "10.0.0.2:7742".to_owned(),
+                        server_pubkey: Some("sim-remote-a-pubkey".to_owned()),
+                        tailscale_auth: false,
+                    },
+                    ssh_target: None,
+                    server_id: None,
+                    enabled: true,
+                    added_at: 1,
+                }],
+            };
+            std::fs::create_dir_all(local_srv.home.join("config"))?;
+            std::fs::write(
+                local_srv.home.join("config/hosts.json"),
+                serde_json::to_vec_pretty(&paired_hosts)?,
+            )?;
+            let remote_a_clone = remote_a_srv.clone();
+            local_srv.set_peer_forwarder(Some(std::sync::Arc::new(
+                move |peer, method, params, _req_key| {
+                    ensure!(peer.id == "remote-a", "unexpected peer {}", peer.id);
+                    remote_a_clone.call(method, params)
+                },
+            )));
+
+            let tok_local = local_srv.mcp_registry().issue_token(
+                "sess-local-main",
+                McpTokenClaims {
+                    actor_kind: McpActorKind::Bot,
+                    bot_id: Some(MAIN_BOT_ID.to_owned()),
+                    scope_id: None,
+                    resource_ref: None,
+                    source_trust: McpSourceTrust::TrustedOwner,
+                    enabled_toolsets: vec!["core".into(), "cross_host".into()],
+                    issued_at: local_srv.now_ms() as i64,
+                    expires_at: local_srv.now_ms() as i64 + 600_000,
+                },
+            )?;
+            let list_hosts_resp = local_srv
+                .mcp_call_in_process(
+                    &tok_local,
+                    JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.to_owned(),
+                        id: Some(JsonRpcId::Number(101)),
+                        method: "tools/call".to_owned(),
+                        params: json!({ "name": "canban_list_hosts", "arguments": {} }),
+                    },
+                )
+                .context("canban_list_hosts response missing")?;
+            let list_hosts_text = list_hosts_resp
+                .result
+                .as_ref()
+                .and_then(|r| r["content"][0]["text"].as_str())
+                .context("canban_list_hosts text missing")?;
+            ensure!(
+                list_hosts_text.contains("remote-a"),
+                "canban_list_hosts must include paired peer remote-a: {list_hosts_text}"
+            );
+
+            let remote_call_resp = local_srv
+                .mcp_call_in_process(
+                    &tok_local,
+                    JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.to_owned(),
+                        id: Some(JsonRpcId::Number(102)),
+                        method: "tools/call".to_owned(),
+                        params: json!({
+                            "name": "canban_remote_call",
+                            "arguments": {
+                                "host_id": "remote-a",
+                                "method": "bot.list",
+                                "params": {},
+                            }
+                        }),
+                    },
+                )
+                .context("canban_remote_call response missing")?;
+            let remote_call_text = remote_call_resp
+                .result
+                .as_ref()
+                .and_then(|r| r["content"][0]["text"].as_str())
+                .context("canban_remote_call text missing")?;
+            let remote_call_val: Value = serde_json::from_str(remote_call_text)?;
+            let executed_text = if remote_call_val.get("status").and_then(Value::as_str)
+                == Some("pending_approval")
+            {
+                let act_id = remote_call_val["action_id"]
+                    .as_str()
+                    .context("remote_call approval action_id missing")?;
+                let resolved = local_srv.call(
+                    "action.resolve",
+                    json!({
+                        "action_id": act_id,
+                        "resolution_request_key": format!("mh-remote-call-{seed}"),
+                        "decision": "approve",
+                    }),
+                )?;
+                ensure!(
+                    resolved["side_effect"]["executed"].as_bool() == Some(true),
+                    "approving canban_remote_call must execute on paired peer: {resolved}"
+                );
+                resolved["side_effect"]["result"].to_string()
+            } else {
+                remote_call_text.to_owned()
+            };
+            ensure!(
+                executed_text.contains(&remote_a_bot_id_raw),
+                "canban_remote_call(bot.list) must return remote-a bots: {executed_text}"
+            );
+            local_srv.set_peer_forwarder(None);
+        }
+
         // 4. Host disconnect (`host_offline == true`) & reconnect idempotency on `remote-b`.
         let remote_b_bot = world.client_call(
             "bot.create",

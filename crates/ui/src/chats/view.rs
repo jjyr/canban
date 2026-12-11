@@ -37,6 +37,16 @@ const BOT_SEARCH_TOOLTIP: &str = "Search bots · ⌘F";
 #[cfg(not(target_os = "macos"))]
 const BOT_SEARCH_TOOLTIP: &str = "Search bots · Ctrl+F";
 
+#[cfg(target_os = "macos")]
+const NEW_BOT_KEY: &str = "mod+shift+b";
+#[cfg(not(target_os = "macos"))]
+const NEW_BOT_KEY: &str = "ctrl+shift+b";
+
+#[cfg(target_os = "macos")]
+const NEW_BOT_SHORTCUT_LABEL: &str = "⌘⇧B";
+#[cfg(not(target_os = "macos"))]
+const NEW_BOT_SHORTCUT_LABEL: &str = "Ctrl+Shift+B";
+
 #[derive(Clone, PartialEq, Eq)]
 struct ChannelRow {
     thread_id: String,
@@ -865,6 +875,15 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             },
             move |_| state::toggle_sidebar(ui),
         );
+        on_key_with(
+            NEW_BOT_KEY,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| state::open_new_bot_modal(ui, None),
+        );
         if !ui.files.sidebar_focused.get() && !ui.chats.drawer_open.get() {
             on_key_with(
                 BOT_SEARCH_KEY,
@@ -1059,9 +1078,9 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     "BOTS".to_owned()
                 };
                 let add_tooltip = if m.multi_host {
-                    format!("New Bot on {}", group.host_name)
+                    format!("New Bot on {} · {NEW_BOT_SHORTCUT_LABEL}", group.host_name)
                 } else {
-                    "New Bot".to_owned()
+                    format!("New Bot · {NEW_BOT_SHORTCUT_LABEL}")
                 };
                 let target_host = if m.multi_host {
                     Some(group.host_id.clone())

@@ -1819,11 +1819,32 @@ impl AppMcpExecutor<'_> {
                 let res = self.server.resolve_action_rpc(arguments)?;
                 Ok(McpToolCallResult::json(res))
             }
-            "canban_list_hosts" => Ok(McpToolCallResult::json(json!({
-                "server_id": self.server.identity,
-                "primary_host_id": Value::Null,
-                "is_primary": true,
-            }))),
+            "canban_list_hosts" => {
+                let hosts_file = crate::hosts::load_hosts_file(&self.server.home);
+                let peers: Vec<Value> = hosts_file
+                    .hosts
+                    .into_iter()
+                    .map(|h| {
+                        let transport = match &h.transport {
+                            canban_types::HostTransport::Local => "local",
+                            canban_types::HostTransport::Tcp { .. } => "tcp",
+                            canban_types::HostTransport::Ssh { .. } => "ssh",
+                        };
+                        json!({
+                            "id": h.id,
+                            "name": h.name,
+                            "enabled": h.enabled,
+                            "transport": transport,
+                        })
+                    })
+                    .collect();
+                Ok(McpToolCallResult::json(json!({
+                    "server_id": self.server.identity,
+                    "primary_host_id": Value::Null,
+                    "is_primary": true,
+                    "hosts": peers,
+                })))
+            }
             "canban_remote_call" => {
                 const REMOTE_CALL_ALLOWLIST: &[&str] = &[
                     "app.state",
@@ -1863,10 +1884,17 @@ impl AppMcpExecutor<'_> {
                     .get("method")
                     .and_then(Value::as_str)
                     .context("method is required")?;
-                let _params = arguments
+                let params = arguments
                     .get("params")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                let request_key = arguments
+                    .get("request_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("mcp-remote-{}", self.server.next_id()));
                 if host_id.trim().is_empty()
                     || host_id == "local"
                     || host_id == self.server.identity
@@ -1878,9 +1906,34 @@ impl AppMcpExecutor<'_> {
                 if !REMOTE_CALL_ALLOWLIST.contains(&method) {
                     bail!("Method '{method}' is not permitted via canban_remote_call");
                 }
-                bail!(
-                    "Remote peer forwarding to host '{host_id}' requires an active paired peer connection"
-                )
+                let peer = crate::hosts::resolve_paired_peer(&self.server.home, host_id)?;
+                let response = if let Some(forwarder) = self.server.peer_forwarder() {
+                    let prepared = crate::hosts::prepare_peer_forward_params(
+                        &peer.id,
+                        method,
+                        params,
+                        &request_key,
+                    )?;
+                    forwarder(&peer, method, prepared, &request_key)?
+                } else {
+                    let local_home = self.server.home.clone();
+                    let req = crate::hosts::PeerForwardRequest {
+                        host_id: peer.id.clone(),
+                        method: method.to_owned(),
+                        params,
+                        request_key,
+                    };
+                    std::thread::spawn(move || -> Result<Value> {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .context("build tokio runtime for remote peer call")?;
+                        rt.block_on(crate::hosts::forward_to_paired_peer(&local_home, req))
+                    })
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("remote peer forwarding thread panicked"))??
+                };
+                Ok(McpToolCallResult::json(response))
             }
             other => bail!("Unsupported MCP tool: {other}"),
         }
