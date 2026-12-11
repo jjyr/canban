@@ -709,7 +709,10 @@ fn active_scope(ui: Ui) -> Scope {
 }
 
 pub(crate) fn new_file(ui: Ui) {
-    let scope = active_scope(ui);
+    new_file_in_scope(ui, active_scope(ui));
+}
+
+pub(crate) fn new_file_in_scope(ui: Ui, scope: Scope) {
     let mut seq = 0;
     ui.files.untitled_seq.update(|next| {
         *next += 1;
@@ -901,6 +904,7 @@ fn doc_matches_project(key: &Key, doc: &Document, host: &str, directory: &str) -
 }
 
 pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<(String, String)>) -> impl IntoElement {
+    let new_file_filter = project_filter.clone();
     view()
         .h_full()
         .min_w(px(0.))
@@ -990,7 +994,14 @@ pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<(String, String)>) ->
                     }))
                 }))),
         )
-        .child(chrome_button(Icon::Note, "New File", move |_| new_file(ui)))
+        .child(chrome_button(Icon::Note, "New File", move |_| {
+            if let Some((host, dir)) = new_file_filter.clone() {
+                let label = filename(&dir).to_owned();
+                new_file_in_scope(ui, make_scope(host, dir, label));
+            } else {
+                new_file(ui);
+            }
+        }))
         .child(chrome_button(Icon::Plus, "Open File", move |_| {
             sidebar::picker(ui)
         }))
@@ -1653,6 +1664,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
 }
 
 pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<(String, String)>) -> impl IntoElement {
+    let new_file_filter = project_filter.clone();
     let active = computed(move || {
         let selected = ui.files.selected.get();
         let tabs = ui.files.tabs.get();
@@ -1695,8 +1707,18 @@ pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<(String, String)>) ->
                             .accessibility_label("Open File…"),
                     )
                     .child(
-                        action("New File", Variant::Quiet, move |_| new_file(ui))
-                            .accessibility_label("New File"),
+                        action("New File", Variant::Quiet, {
+                            let filter = new_file_filter.clone();
+                            move |_| {
+                                if let Some((host, dir)) = filter.clone() {
+                                    let label = filename(&dir).to_owned();
+                                    new_file_in_scope(ui, make_scope(host, dir, label));
+                                } else {
+                                    new_file(ui);
+                                }
+                            }
+                        })
+                        .accessibility_label("New File"),
                     )
                     .into_element();
             };

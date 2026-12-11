@@ -275,7 +275,7 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
             let active = pane.project.get();
             (!active.is_empty()).then_some(active)
         };
-        if let Some(wt) = ui.files.workbench_worktree.get_untracked() {
+        if let Some(wt) = ui.files.workbench_worktree.get() {
             let still_valid = page == "card"
                 && !card_id.is_empty()
                 && active_pid.as_deref() == Some(wt.project_id.as_str())
@@ -297,10 +297,14 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
 
     effect(move || {
         let open = ui.files.sidebar_open.get();
+        let cur_tab = tab.get();
+        let chats_mode = on_chats.get();
         let _rev = ui.files.workbench_git_revision.get();
         let _summary_rev = ui.review_state.summary_revision.get();
         let checkout = active_checkout.get();
-        if !open {
+        let ticket = git_fetch_ticket.get_untracked().wrapping_add(1);
+        git_fetch_ticket.set(ticket);
+        if !open || (cur_tab == WorkbenchTab::Board && chats_mode) {
             return;
         }
         let Some(target) = checkout else {
@@ -356,8 +360,6 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
         if offline {
             return;
         }
-        let ticket = git_fetch_ticket.get_untracked().wrapping_add(1);
-        git_fetch_ticket.set(ticket);
         let mut params = json!({
             "host_id": target.host_id,
             "project_id": target.project_id,
@@ -369,16 +371,27 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
             params["card_id"] = json!(card_opt.card_id);
         }
         let project_id = target.project_id.clone();
+        let host_id_check = target.host_id.clone();
         ui.spawn(async move {
             let res = ui.call_in_window("git.refs", params, project_id).await;
             if git_fetch_ticket.try_get() != Some(ticket) {
                 return;
             }
-            let next = match res {
-                Ok(val) => parse_git_refs_status(&val),
-                Err(_) => WorkbenchGitStatus::default(),
-            };
-            let _ = git_status.try_set(Some((key, next)));
+            match res {
+                Ok(val) => {
+                    let _ = git_status.try_set(Some((key, parse_git_refs_status(&val))));
+                }
+                Err(_) => {
+                    let is_now_offline = ui
+                        .snapshot
+                        .with_untracked(|s| s.is_host_offline(&host_id_check));
+                    let has_same_key = git_status
+                        .with_untracked(|cur| cur.as_ref().is_some_and(|(k, _)| k == &key));
+                    if !(is_now_offline && has_same_key) {
+                        let _ = git_status.try_set(Some((key, WorkbenchGitStatus::default())));
+                    }
+                }
+            }
         });
     });
 
@@ -1472,6 +1485,7 @@ fn workbench_context_and_git_header(
     tab: Memo<WorkbenchTab>,
     on_chats: Memo<bool>,
 ) -> impl IntoElement {
+    let syncing_memo = computed(move || ui.is_method_pending("git.sync"));
     dynamic(move || {
         let cur_tab = tab.get();
         let chats_mode = on_chats.get();
@@ -1615,7 +1629,7 @@ fn workbench_context_and_git_header(
 
         if let Some(st) = current_git {
             let offline = target.host_offline;
-            let syncing = ui.is_method_pending("git.sync");
+            let syncing = syncing_memo.get();
             let unavailable = st.unavailable_reason();
             let sync_disabled = syncing || offline || unavailable.is_some();
             let sync_hint = if let Some(reason) = unavailable {
@@ -1770,6 +1784,12 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                 let _ = diff_ui.review_state.review_card_id.try_set(String::new());
                 let _ = diff_ui.review_state.mode.try_set("git".to_owned());
                 let _ = diff_ui.review_state.base_ref.try_set(String::new());
+                let _ = diff_ui.review_state.compare_ref.try_set(String::new());
+                let _ = diff_ui.review_state.three_dot.try_set(false);
+                let _ = diff_ui.review_state.log_branch.try_set(String::new());
+                let _ = diff_ui.review_state.selected_file.try_set(String::new());
+                let _ = diff_ui.review_state.active_line.try_set(None);
+                let _ = diff_ui.review_state.error.try_set(String::new());
             });
             if cwd_changed && !proj_changed && diff_ui.has_rpc_dispatcher() {
                 crate::review::invalidate_reads(diff_ui);
@@ -1863,12 +1883,81 @@ struct ShellTabRow {
     command_label: Option<String>,
 }
 
+fn shell_matches_checkout(
+    e: &crate::terminals::Entry,
+    target: &WorkbenchCheckoutTarget,
+    preferred_id: &str,
+) -> bool {
+    if e.host_id != target.host_id {
+        return false;
+    }
+    let target_norm = normalize_dir_for_cmp(&target.cwd);
+    if let Some(loc) = e.location.as_ref()
+        && let Some(dir) = loc.directory_root.as_deref().or(loc.cwd.as_deref())
+    {
+        return normalize_dir_for_cmp(dir) == target_norm;
+    }
+    // Before initial location discovery arrives, keep a freshly spawned shell visible
+    // if it matches the active project/selection.
+    if e.saved.id == preferred_id {
+        return e
+            .project_id
+            .as_deref()
+            .is_none_or(|p| p == target.project_id);
+    }
+    !target.using_card_worktree
+        && e.project_id.as_deref() == Some(target.project_id.as_str())
+        && e.saved.origin_card_id.is_none()
+}
+
+fn resolve_workbench_checkout_untracked(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
+    let project_id = resolved_project_id_untracked(ui)?;
+    let (host_id, host_offline, project_dir, project_name) = ui.snapshot.with_untracked(|s| {
+        s.projects.iter().find(|p| p.id == project_id).map(|p| {
+            let host = s.project_host(&p.id).to_owned();
+            let offline = s.is_host_offline(&host);
+            (
+                host,
+                offline,
+                p.directory.clone(),
+                s.project_display_name(&p.id),
+            )
+        })
+    })?;
+    let card_worktree = focused_card_worktree_untracked(ui, &project_id);
+    let selected_wt = active_worktree_for_project_untracked(ui, &project_id);
+    let (cwd, using_card_worktree) = match selected_wt {
+        Some(wt) => (wt.worktree_path, true),
+        None => (project_dir, false),
+    };
+    Some(WorkbenchCheckoutTarget {
+        host_id,
+        host_offline,
+        project_id,
+        project_name,
+        is_override: false,
+        cwd,
+        card_worktree,
+        using_card_worktree,
+    })
+}
+
 fn workbench_shell_ids_untracked(ui: Ui) -> Vec<String> {
+    let checkout = resolve_workbench_checkout_untracked(ui);
+    let preferred = ui.files.shell_terminal_id.get_untracked();
     ui.closing_terminals.with_untracked(|closing| {
         ui.terminal_entries.with_untracked(|entries| {
             entries
                 .iter()
-                .filter(|e| e.listed() && e.saved.agent.is_none() && !closing.contains(&e.saved.id))
+                .filter(|e| {
+                    e.listed()
+                        && e.saved.agent.is_none()
+                        && !closing.contains(&e.saved.id)
+                        && checkout
+                            .as_ref()
+                            .filter(|t| !t.cwd.trim().is_empty())
+                            .is_none_or(|t| shell_matches_checkout(e, t, &preferred))
+                })
                 .map(|e| e.saved.id.clone())
                 .collect()
         })
@@ -1965,7 +2054,10 @@ pub(crate) fn create_auxiliary_shell(ui: Ui) {
 }
 
 fn workbench_shell(ui: Ui) -> impl IntoElement {
+    let active_checkout = computed(move || resolve_workbench_checkout(ui));
     let shells = computed(move || {
+        let checkout = active_checkout.get();
+        let preferred = ui.files.shell_terminal_id.get_untracked();
         ui.terminal_entries.with(|entries| {
             entries
                 .iter()
@@ -1973,6 +2065,10 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
                     e.listed()
                         && e.saved.agent.is_none()
                         && !ui.closing_terminals.with(|c| c.contains(&e.saved.id))
+                        && checkout
+                            .as_ref()
+                            .filter(|t| !t.cwd.trim().is_empty())
+                            .is_none_or(|t| shell_matches_checkout(e, t, &preferred))
                 })
                 .map(|e| {
                     let cmd = e.saved.shell_command();
