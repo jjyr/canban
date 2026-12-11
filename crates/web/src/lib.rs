@@ -327,6 +327,7 @@ struct CachedStaticAsset {
     source_path: Option<PathBuf>,
     raw_len: usize,
     modified: Option<SystemTime>,
+    etag: HeaderValue,
     raw_bytes: Bytes,
     gzip_bytes: Option<Bytes>,
 }
@@ -997,14 +998,56 @@ fn build_compressible_response(
     resp
 }
 
+fn compute_asset_etag(raw_bytes: &[u8]) -> HeaderValue {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in raw_bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let tag = format!("\"{hash:016x}-{}\"", raw_bytes.len());
+    HeaderValue::from_str(&tag).expect("hex ETag is valid ASCII")
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    let Ok(expected) = etag.to_str() else {
+        return false;
+    };
+    let expected = expected.strip_prefix("W/").unwrap_or(expected).trim();
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|part| part.trim())
+        .any(|candidate| {
+            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate).trim() == expected
+        })
+}
+
 fn build_precompressed_response(
     headers: &HeaderMap,
     status: StatusCode,
     content_type: &'static str,
     cache_control: Option<&'static str>,
+    etag: Option<&HeaderValue>,
     raw_bytes: Bytes,
     gzip_bytes: Option<Bytes>,
 ) -> Response {
+    if status == StatusCode::OK
+        && let Some(tag) = etag
+        && if_none_match_matches(headers, tag)
+    {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        resp.headers_mut().insert(header::ETAG, tag.clone());
+        if let Some(cc) = cache_control {
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+        }
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        return resp;
+    }
+    let raw_len = raw_bytes.len();
     let (body, compressed) = if accepts_gzip(headers)
         && let Some(gz) = gzip_bytes
     {
@@ -1018,6 +1061,13 @@ fn build_precompressed_response(
     if let Some(cc) = cache_control {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+    }
+    if let Some(tag) = etag {
+        resp.headers_mut().insert(header::ETAG, tag.clone());
+    }
+    if let Ok(val) = HeaderValue::from_str(&raw_len.to_string()) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-canban-raw-size"), val);
     }
     resp.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
@@ -1083,14 +1133,18 @@ fn load_cached_static_asset(
     expected_len: usize,
     modified: Option<SystemTime>,
     embedded: Option<&'static [u8]>,
-) -> Option<(Bytes, Option<Bytes>)> {
+) -> Option<(Bytes, Option<Bytes>, HeaderValue)> {
     if let Ok(guard) = cache.lock()
         && let Some(entry) = guard.as_ref()
         && entry.source_path == source_path
         && entry.raw_len == expected_len
         && entry.modified == modified
     {
-        return Some((entry.raw_bytes.clone(), entry.gzip_bytes.clone()));
+        return Some((
+            entry.raw_bytes.clone(),
+            entry.gzip_bytes.clone(),
+            entry.etag.clone(),
+        ));
     }
 
     let raw_bytes = match &source_path {
@@ -1098,6 +1152,7 @@ fn load_cached_static_asset(
         None => Bytes::from_static(embedded?),
     };
     let actual_len = raw_bytes.len();
+    let etag = compute_asset_etag(&raw_bytes);
     let gzip_bytes = gzip_compress_best(&raw_bytes)
         .filter(|gz| gz.len() < actual_len)
         .map(Bytes::from);
@@ -1107,11 +1162,12 @@ fn load_cached_static_asset(
             source_path,
             raw_len: actual_len,
             modified,
+            etag: etag.clone(),
             raw_bytes: raw_bytes.clone(),
             gzip_bytes: gzip_bytes.clone(),
         });
     }
-    Some((raw_bytes, gzip_bytes))
+    Some((raw_bytes, gzip_bytes, etag))
 }
 
 async fn serve_index(State(state): State<Arc<GatewayState>>) -> Response {
@@ -1134,19 +1190,24 @@ async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap
         Some((path, len, mtime)) => (Some(path), len, mtime, None),
         None => (None, EMBEDDED_NSH_JS.len(), None, Some(EMBEDDED_NSH_JS)),
     };
-    let (raw_bytes, gzip_bytes) = load_cached_static_asset(
+    let (raw_bytes, gzip_bytes, etag) = load_cached_static_asset(
         &state.nsh_js_cache,
         source_path,
         expected_len,
         modified,
         embedded,
     )
-    .unwrap_or_else(|| (Bytes::from_static(EMBEDDED_NSH_JS), None));
+    .unwrap_or_else(|| {
+        let raw = Bytes::from_static(EMBEDDED_NSH_JS);
+        let tag = compute_asset_etag(&raw);
+        (raw, None, tag)
+    });
     build_precompressed_response(
         &headers,
         StatusCode::OK,
         "application/javascript; charset=utf-8",
         Some("no-cache"),
+        Some(&etag),
         raw_bytes,
         gzip_bytes,
     )
@@ -1167,7 +1228,11 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
                 && entry.raw_len == expected_len
                 && entry.modified == modified
             {
-                Some((entry.raw_bytes.clone(), entry.gzip_bytes.clone()))
+                Some((
+                    entry.raw_bytes.clone(),
+                    entry.gzip_bytes.clone(),
+                    entry.etag.clone(),
+                ))
             } else {
                 None
             }
@@ -1192,11 +1257,12 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
         }
     };
     match asset {
-        Some((raw_bytes, gzip_bytes)) => build_precompressed_response(
+        Some((raw_bytes, gzip_bytes, etag)) => build_precompressed_response(
             &headers,
             StatusCode::OK,
             "application/wasm",
             Some("no-cache"),
+            Some(&etag),
             raw_bytes,
             gzip_bytes,
         ),

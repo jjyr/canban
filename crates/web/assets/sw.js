@@ -1,4 +1,11 @@
-const SHELL_CACHE = "canban-shell-v1";
+const SHELL_CACHE = "canban-shell-v2";
+// Precache only tiny shell assets during install so first load never downloads
+// the large /canban_web.wasm twice concurrently over slow links.
+const PRECACHE_ASSETS = [
+  "/nsh.js",
+  "/manifest.webmanifest",
+  "/icon.svg",
+];
 const SHELL_ASSETS = [
   "/nsh.js",
   "/canban_web.wasm",
@@ -12,7 +19,7 @@ self.addEventListener("install", (event) => {
       .open(SHELL_CACHE)
       .then((cache) =>
         Promise.all(
-          SHELL_ASSETS.map((asset) =>
+          PRECACHE_ASSETS.map((asset) =>
             cache.add(asset).catch(() => {})
           )
         )
@@ -47,15 +54,27 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       caches.open(SHELL_CACHE).then((cache) =>
         cache.match(req).then((cached) => {
-          const networkFetch = fetch(req)
-            .then((resp) => {
-              if (resp && resp.ok) {
-                cache.put(req, resp.clone()).catch(() => {});
-              }
-              return resp;
+          if (cached) {
+            const etag = cached.headers.get("ETag");
+            const revalidate = fetch(req.url, {
+              headers: etag ? { "If-None-Match": etag } : undefined,
+              cache: "no-cache",
             })
-            .catch(() => cached);
-          return cached || networkFetch;
+              .then((resp) => {
+                if (resp && resp.status === 200) {
+                  return cache.put(req, resp.clone());
+                }
+              })
+              .catch(() => {});
+            event.waitUntil(revalidate);
+            return cached;
+          }
+          return fetch(req).then((resp) => {
+            if (resp && resp.status === 200) {
+              cache.put(req, resp.clone()).catch(() => {});
+            }
+            return resp;
+          });
         })
       )
     );

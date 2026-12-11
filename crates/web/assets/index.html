@@ -35,22 +35,151 @@
     left: var(--sal);
     overflow: hidden;
   }
-  #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-    font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #8a8a8e; }
+  #status {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 24px;
+    box-sizing: border-box;
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #9ba1a6;
+    text-align: center;
+  }
+  #status-stage { color: #e4e7ec; font-weight: 500; }
+  #status-detail { font-size: 12px; color: #8a8a8e; font-variant-numeric: tabular-nums; }
+  #status-bar-wrap {
+    width: min(240px, 70vw);
+    height: 3px;
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  #status-bar {
+    width: 0%;
+    height: 100%;
+    background: #5b9cf6;
+    transition: width 120ms linear;
+  }
+  #status-actions { display: none; gap: 8px; margin-top: 4px; }
+  #status-actions button {
+    appearance: none;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.08);
+    color: #e4e7ec;
+    font: inherit;
+    font-size: 12px;
+    padding: 6px 14px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  #status-log {
+    display: none;
+    width: min(420px, 90vw);
+    max-height: 38vh;
+    overflow: auto;
+    margin-top: 6px;
+    padding: 8px 10px;
+    text-align: left;
+    font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #b5bac1;
+    background: rgba(255, 255, 255, 0.04);
+    border-radius: 6px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+    -webkit-user-select: text;
+  }
 </style>
 </head>
 <body>
 <div id="app"></div>
-<div id="status">Loading…</div>
+<div id="status">
+  <div id="status-stage">Loading runtime…</div>
+  <div id="status-bar-wrap"><div id="status-bar"></div></div>
+  <div id="status-detail"></div>
+  <div id="status-actions">
+    <button id="status-retry" type="button">Retry</button>
+    <button id="status-toggle-log" type="button">Log</button>
+  </div>
+  <pre id="status-log"></pre>
+</div>
 <script type="module">
-  import { createPlayer } from "/nsh.js";
-
   let activePlayer = null;
   let activeSocket = null;
   let pendingNavigateUrl = null;
+  const bootStartMs = performance.now();
+  const bootLogs = [];
+  let currentStage = "init";
+
+  const appEl = document.getElementById("app");
+  const status = document.getElementById("status");
+  const statusStage = document.getElementById("status-stage");
+  const statusDetail = document.getElementById("status-detail");
+  const statusBarWrap = document.getElementById("status-bar-wrap");
+  const statusBar = document.getElementById("status-bar");
+  const statusActions = document.getElementById("status-actions");
+  const statusRetry = document.getElementById("status-retry");
+  const statusToggleLog = document.getElementById("status-toggle-log");
+  const statusLog = document.getElementById("status-log");
+  const params = new URLSearchParams(location.search);
+
+  function fmtBytes(n) {
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${n} B`;
+  }
+
+  function logBoot(msg) {
+    const dt = ((performance.now() - bootStartMs) / 1000).toFixed(2);
+    bootLogs.push(`[+${dt}s] ${msg}`);
+    if (bootLogs.length > 60) bootLogs.shift();
+    statusLog.textContent = bootLogs.join("\n");
+  }
+
+  function setProgress(stage, detail, pct) {
+    currentStage = stage;
+    statusStage.textContent = stage;
+    statusDetail.textContent = detail || "";
+    if (typeof pct === "number" && Number.isFinite(pct)) {
+      statusBarWrap.style.display = "";
+      statusBar.style.width = `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
+    } else {
+      statusBarWrap.style.display = "none";
+    }
+  }
+
+  function showBootError(stage, err) {
+    const msg = String(err?.message ?? err);
+    logBoot(`ERROR (${stage}): ${msg}`);
+    status.style.display = "";
+    statusStage.textContent = `${stage} failed`;
+    statusDetail.textContent = msg;
+    statusBarWrap.style.display = "none";
+    statusActions.style.display = "flex";
+    statusLog.style.display = "block";
+  }
+
+  statusRetry.addEventListener("click", () => {
+    location.reload();
+  });
+  statusToggleLog.addEventListener("click", () => {
+    statusLog.style.display = statusLog.style.display === "block" ? "none" : "block";
+  });
+  window.addEventListener("error", (e) => {
+    logBoot(`window.error: ${e.message || e.error}`);
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    logBoot(`unhandledrejection: ${e.reason?.message ?? e.reason}`);
+  });
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker.register("/sw.js").catch((err) => {
+      logBoot(`sw register skipped: ${err?.message ?? err}`);
+    });
     navigator.serviceWorker.addEventListener("message", (event) => {
       const msg = event.data;
       if (msg && msg.type === "canban:navigate") {
@@ -63,10 +192,6 @@
       }
     });
   }
-
-  const appEl = document.getElementById("app");
-  const status = document.getElementById("status");
-  const params = new URLSearchParams(location.search);
 
   function syncVisualViewport() {
     const vv = window.visualViewport;
@@ -328,7 +453,6 @@
 
   const options = {
     dialogs: "viewport",
-    wasm: "/canban_web.wasm",
     host: { post, call: post },
   };
   const theme = params.get("theme");
@@ -341,22 +465,99 @@
     options.idiom = idiom;
   }
 
-  createPlayer(document.getElementById("app"), options)
-    .then((player) => {
-      activePlayer = player;
-      window.player = player;
-      status.style.display = "none";
-      player.runRust();
-      if (pendingNavigateUrl) {
-        const url = pendingNavigateUrl;
-        pendingNavigateUrl = null;
-        player.hostEvent("canban:navigate", { url });
-      }
-    })
-    .catch((err) => {
-      status.textContent = String(err?.message ?? err);
-      status.style.display = "";
+  async function fetchWasmWithProgress() {
+    const url = "/canban_web.wasm";
+    const t0 = performance.now();
+    logBoot(`fetch ${url} (${location.host})`);
+    setProgress("Downloading app…", "Connecting…", 5);
+    const resp = await fetch(url);
+    logBoot(
+      `response ${resp.status} ${resp.headers.get("content-type") || ""} ` +
+      `enc=${resp.headers.get("content-encoding") || "none"} ` +
+      `len=${resp.headers.get("content-length") || "?"} ` +
+      `raw=${resp.headers.get("x-canban-raw-size") || "?"}`
+    );
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} fetching ${url}`);
+    }
+    const rawTotal = Number(resp.headers.get("x-canban-raw-size") || 0);
+    const wireTotal = Number(resp.headers.get("content-length") || 0);
+    const total = rawTotal > 0 ? rawTotal : wireTotal;
+    if (!resp.body || typeof ReadableStream === "undefined") {
+      setProgress("Compiling WebAssembly…", "", 90);
+      return resp;
+    }
+    const reader = resp.body.getReader();
+    let loaded = 0;
+    let lastPaint = 0;
+    const stream = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            const dt = ((performance.now() - t0) / 1000).toFixed(1);
+            logBoot(`downloaded ${fmtBytes(loaded)} in ${dt}s`);
+            setProgress("Compiling WebAssembly…", `${fmtBytes(loaded)} · ${dt}s`, 95);
+            controller.close();
+            return;
+          }
+          loaded += value.byteLength;
+          const now = performance.now();
+          if (now - lastPaint >= 100) {
+            lastPaint = now;
+            const elapsedSec = Math.max(0.1, (now - t0) / 1000);
+            const speed = fmtBytes(Math.round(loaded / elapsedSec)) + "/s";
+            if (total > 0) {
+              const pct = Math.min(94, (loaded / total) * 90 + 5);
+              const rawPct = Math.min(100, Math.round((loaded / total) * 100));
+              setProgress(
+                "Downloading app…",
+                `${fmtBytes(loaded)} / ${fmtBytes(total)} (${rawPct}%) · ${speed}`,
+                pct
+              );
+            } else {
+              setProgress("Downloading app…", `${fmtBytes(loaded)} · ${speed}`, 50);
+            }
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          const dt = ((performance.now() - t0) / 1000).toFixed(1);
+          logBoot(`stream error after ${fmtBytes(loaded)} (${dt}s): ${err?.message ?? err}`);
+          controller.error(err);
+        }
+      },
+      cancel() {
+        reader.cancel().catch(() => {});
+      },
     });
+    const outHeaders = new Headers();
+    outHeaders.set("Content-Type", resp.headers.get("Content-Type") || "application/wasm");
+    return new Response(stream, { status: resp.status, headers: outHeaders });
+  }
+
+  async function boot() {
+    logBoot(`boot ${location.origin}${location.pathname}`);
+    setProgress("Loading runtime…", "/nsh.js", 2);
+    const { createPlayer } = await import("/nsh.js");
+    logBoot("nsh.js loaded");
+    options.wasm = await fetchWasmWithProgress();
+    const player = await createPlayer(appEl, options);
+    logBoot("wasm instantiated");
+    setProgress("Starting…", "", 100);
+    activePlayer = player;
+    window.player = player;
+    status.style.display = "none";
+    player.runRust();
+    if (pendingNavigateUrl) {
+      const url = pendingNavigateUrl;
+      pendingNavigateUrl = null;
+      player.hostEvent("canban:navigate", { url });
+    }
+  }
+
+  boot().catch((err) => {
+    showBootError(currentStage, err);
+  });
 </script>
 </body>
 </html>
