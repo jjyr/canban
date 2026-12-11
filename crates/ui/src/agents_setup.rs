@@ -2255,7 +2255,7 @@ fn custom_model_inline_editor(
 
 fn engine_display_name(ui: Ui, id: &str) -> String {
     if let Some(tpl) = id.strip_prefix("herdr:") {
-        return format!("Herdr · {tpl}");
+        return canban_profiles::display_name(tpl).unwrap_or(tpl).to_owned();
     }
     if let Some(name) = canban_profiles::display_name(id) {
         return name.to_owned();
@@ -2439,7 +2439,7 @@ pub fn onboarding_banner(ui: Ui) -> impl IntoElement {
                                         .font_weight(FontWeight::MEDIUM),
                                 )
                                 .child(muted(
-                                    "Pick which installed Herdr CLI Agents appear in @mentions and back @developer.",
+                                    "Pick which installed CLI Agents appear in @mentions and back @developer.",
                                 )),
                         ),
                 )
@@ -3009,7 +3009,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
 
     settings_section(
         "Agents & Identities",
-        "Manage enabled Herdr CLI Agents, @identities, and the default interactive Agent.",
+        "Manage enabled CLI Agents, @identities, and the default interactive Agent.",
     )
     .trailing(
         view()

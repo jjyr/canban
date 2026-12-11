@@ -119,7 +119,7 @@ pub const CATALOG: &[Command] = &[
         key: "",
         display: "Settings",
         context: "Preferences",
-        keywords: "diagnostics health logs server.log herdr sqlite latency tailscale",
+        keywords: "diagnostics health logs server.log pty sqlite latency tailscale",
     },
     Command {
         id: "new-card",
@@ -415,7 +415,7 @@ pub const CATALOG: &[Command] = &[
         key: "",
         display: "Agents",
         context: "Preferences",
-        keywords: "agent-setup setup agent onboard enable disable herdr identities default",
+        keywords: "agent-setup setup agent onboard enable disable identities default",
     },
     Command {
         id: "go-settings-agents",

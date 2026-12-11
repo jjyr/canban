@@ -169,7 +169,10 @@ pub fn provider(profile: &Profile) -> (Icon, String) {
         }),
     };
     if let Some(tpl) = provider_key.strip_prefix("herdr:") {
-        return (agent_icon(tpl), format!("Herdr · {tpl}"));
+        let name = canban_profiles::display_name(tpl)
+            .map(str::to_owned)
+            .unwrap_or_else(|| tpl.to_owned());
+        return (agent_icon(tpl), name);
     }
     match provider_key {
         "codex" => (Icon::Codex, "Codex".into()),
@@ -198,11 +201,10 @@ pub fn effective_provider(
             .filter(|ov| !ov.is_empty())
     {
         if let Some(override_id) = ov.agent.as_deref() {
-            let label = override_id
-                .strip_prefix("herdr:")
-                .map(|t| format!("Herdr · {t}"))
-                .or_else(|| canban_profiles::display_name(override_id).map(str::to_owned))
-                .unwrap_or_else(|| override_id.to_owned());
+            let clean_id = override_id.strip_prefix("herdr:").unwrap_or(override_id);
+            let label = canban_profiles::display_name(clean_id)
+                .map(str::to_owned)
+                .unwrap_or_else(|| clean_id.to_owned());
             return (agent_icon(override_id), label, true);
         }
         let (mark, label) = provider(profile);

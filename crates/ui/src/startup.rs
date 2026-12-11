@@ -355,11 +355,11 @@ impl BootProgress {
 
         self.herdr_state = StepState::Active;
         self.herdr_started_ms = Some(elapsed_ms);
-        self.herdr_detail = "Probing Herdr Core (`hc`) runtime…".into();
+        self.herdr_detail = "Initializing built-in PTY runtime…".into();
         self.herdr_substeps = vec![
             BootSubStep {
                 id: "locate".into(),
-                label: "Locate `hc` binary & resolve runtime".into(),
+                label: "Verify PTY runtime".into(),
                 state: SubStepState::Active,
             },
             BootSubStep {
@@ -368,9 +368,9 @@ impl BootProgress {
                 state: SubStepState::Pending,
             },
         ];
-        self.push_log(elapsed_ms, "HERDR", "probing `hc` runtime daemon…");
+        self.push_log(elapsed_ms, "PTY", "initializing built-in PTY runtime…");
         self.percent = self.percent.max(82);
-        self.status_line = "Verifying Herdr Core…".into();
+        self.status_line = "Initializing PTY runtime…".into();
     }
 
     pub fn mark_herdr_ready(
@@ -382,7 +382,13 @@ impl BootProgress {
         self.herdr_state = StepState::Ready;
         self.herdr_elapsed_ms =
             Some(elapsed_ms.saturating_sub(self.herdr_started_ms.unwrap_or(elapsed_ms)));
-        self.herdr_badge_suffix = version.filter(|v| !v.is_empty()).map(|v| format!("hc {v}"));
+        self.herdr_badge_suffix = version.filter(|v| !v.is_empty()).map(|v| {
+            if v == "builtin-pty" {
+                "built-in".to_owned()
+            } else {
+                format!("hc {v}")
+            }
+        });
         self.herdr_detail = match resolved_hc.filter(|p| !p.is_empty()) {
             Some(path) => format!(
                 "Persistent PTY supervisor online ({})",
@@ -395,12 +401,13 @@ impl BootProgress {
             version.filter(|v| !v.is_empty()),
             resolved_hc.filter(|p| !p.is_empty()),
         ) {
+            (Some("builtin-pty"), None) => "built-in PTY runtime online".into(),
             (Some(v), Some(p)) => format!("hc {v} online ({})", compact_user_path(p)),
             (Some(v), None) => format!("hc {v} online"),
-            (None, Some(p)) => format!("hc runtime online ({})", compact_user_path(p)),
-            (None, None) => "hc runtime online".into(),
+            (None, Some(p)) => format!("PTY runtime online ({})", compact_user_path(p)),
+            (None, None) => "PTY runtime online".into(),
         };
-        self.push_log(elapsed_ms, "HERDR", msg);
+        self.push_log(elapsed_ms, "PTY", msg);
         self.percent = self.percent.max(90);
         self.status_line = "Loading workspace snapshot…".into();
     }
@@ -934,7 +941,7 @@ fn startup_checklist(
         .rounded(px(RADIUS))
         .child(step_row("AppServer", app_detail, app_state))
         .child(view().h(px(1.)).w_full().bg(BORDER))
-        .child(step_row("Herdr Core", herdr_detail, herdr_state))
+        .child(step_row("PTY Runtime", herdr_detail, herdr_state))
 }
 
 fn format_post_clock(ms: u64) -> String {
@@ -952,7 +959,7 @@ fn format_step_secs(ms: u64) -> String {
 fn log_tag_color(tag: &str) -> ThemeColor {
     match tag {
         "MIGRATE" | "HANDOFF" => ATTENTION,
-        "RPC" | "HERDR" | "DAEMON" | "REMOTE" => ACCENT,
+        "RPC" | "PTY" | "HERDR" | "DAEMON" | "REMOTE" => ACCENT,
         "SNAPSHOT" => SUCCESS,
         _ => MUTED,
     }
@@ -1194,7 +1201,7 @@ pub fn checking_screen(boot: Signal<BootProgress>, elapsed_ms: Signal<u64>) -> i
         .rounded(px(RADIUS))
         .child(post_step_row("AppServer", boot, elapsed_ms, true))
         .child(view().h(px(1.)).w_full().bg(BORDER))
-        .child(post_step_row("Herdr Core", boot, elapsed_ms, false));
+        .child(post_step_row("PTY Runtime", boot, elapsed_ms, false));
 
     let boot_log_box = view()
         .gap_1p5()

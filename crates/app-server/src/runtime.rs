@@ -2077,7 +2077,7 @@ impl AppServer {
                 }
                 let run = entry.agent.as_ref().unwrap();
                 if run.core_id.as_deref() != Some(core_id.as_str()) {
-                    self.connection_lost(&entry,"replaced","Original Herdr core identity changed; inspect the original runtime before starting a replacement")?;
+                    self.connection_lost(&entry,"replaced","Original runtime identity changed; inspect the original runtime before starting a replacement")?;
                     continue;
                 }
                 let Some(value) = values

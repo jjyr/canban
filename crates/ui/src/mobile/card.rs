@@ -125,7 +125,7 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
                     let err = a
                         .error
                         .clone()
-                        .or_else(|| core_replaced.then(|| "Herdr core restarted".to_owned()));
+                        .or_else(|| core_replaced.then(|| "Runtime restarted".to_owned()));
                     Some((tid.to_owned(), retryable, err))
                 })
             });

@@ -2216,8 +2216,11 @@ pub fn dispatch_complete(
                 } else {
                     match method {
                         "herdr.status" => ui.notify(format!(
-                            "Herdr connected · core {}",
-                            value["core"]["id"].as_str().unwrap_or("")
+                            "Runtime connected · {}",
+                            value["core"]["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("ready")
                         )),
                         "config.reload" => ui.notify("Configuration reloaded"),
                         "agent.setup" => ui.notify("Agent setup saved"),

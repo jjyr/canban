@@ -446,7 +446,7 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                                         }).text_size(px(12.)))
                                         .into_element()
                                 } else {
-                                    muted("Runs directly in the Project checkout via Herdr Terminals.")
+                                    muted("Runs directly in the Project checkout.")
                                         .text_size(px(11.5))
                                         .into_element()
                                 }),

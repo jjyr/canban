@@ -1,5 +1,5 @@
 //! Dedicated `Settings -> Diagnostics` view inspecting connection transport, daemon & SQLite health,
-//! Herdr Core supervision, toolchain / Agent binaries, and live `server.log` / `updater.log` tails.
+//! built-in PTY runtime, toolchain / Agent binaries, and live `server.log` / `updater.log` tails.
 use crate::presenter::*;
 use canban_types::*;
 use canban_ui_kit::{tokens::*, *};
@@ -67,13 +67,6 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
                 "active_card_count": 5,
                 "active_terminal_count": 2,
             },
-            "herdr": {
-                "check": { "installed": true, "ready": true },
-                "core_id": "core-local-mac",
-                "observer_connected": true,
-                "observed_terminals": 2,
-                "session": "canban",
-            },
             "toolchain": {
                 "git": { "available": true, "path": "/usr/bin/git", "version": "git version 2.47.0" },
                 "python3": { "available": true, "path": "/usr/bin/python3", "version": "Python 3.12.6" },
@@ -118,13 +111,6 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
                 "active_card_count": 8,
                 "active_terminal_count": 4,
             },
-            "herdr": {
-                "check": { "installed": true, "ready": true },
-                "core_id": "core-home-linux",
-                "observer_connected": true,
-                "observed_terminals": 4,
-                "session": "canban",
-            },
             "toolchain": {
                 "git": { "available": true, "path": "/usr/bin/git", "version": "git version 2.45.2" },
                 "python3": { "available": true, "path": "/usr/bin/python3", "version": "Python 3.12.3" },
@@ -142,7 +128,7 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
         "exists": true,
         "path": if is_local { "/Users/demo/.canban/server.log" } else { "/home/builder/.canban/server.log" },
         "size_bytes": 2048,
-        "text": "[2026-11-15T09:12:04Z INFO] AppServer ready (API v52, WAL journal)\n[2026-11-15T09:12:05Z INFO] Herdr Core observer subscribed (session=canban)\n[2026-11-15T09:45:19Z INFO] Workflow step `develop` admitted on Card #40 (@developer)"
+        "text": "[2026-11-15T09:12:04Z INFO] AppServer ready (API v52, WAL journal)\n[2026-11-15T09:12:05Z INFO] Built-in PTY runtime ready (2 active terminals)\n[2026-11-15T09:45:19Z INFO] Workflow step `develop` admitted on Card #40 (@developer)"
     });
     (status, logs)
 }
@@ -230,7 +216,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
 
     settings_section(
         "Diagnostics & Runtime",
-        "Transport connectivity, AppServer & SQLite health, Herdr Core supervision, toolchain binaries, and daemon logs.",
+        "Transport, AppServer, SQLite, PTY runtime, toolchain, and daemon logs.",
     )
     .trailing(
         view()
@@ -279,7 +265,6 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
             .find(|h| h.id == host_id)
             .cloned()
             .or_else(|| hosts.into_iter().next());
-        let runtime = crate::config_for_host(&host_id);
         let diag = ui.diagnostics.get();
 
         let mut stack = view().gap_4().min_w(px(0.));
@@ -303,7 +288,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
 
         if let Some(err) = diag["error"].as_str() {
             stack = stack.child(pills);
-            let mut conn_group = settings_group().title("Connection & Herdr Configuration");
+            let mut conn_group = settings_group().title("Connection");
             if let Some(h) = &summary {
                 conn_group = conn_group
                     .row(settings_kv_row("Host", mono_val(h.name.clone())))
@@ -311,9 +296,6 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                     .row(settings_kv_row("Endpoint", mono_val(h.endpoint_label.clone())))
                     .row(settings_kv_row("Status", mono_val(h.connection.short_status())));
             }
-            conn_group = conn_group
-                .row(settings_kv_row("Herdr executable", mono_val(runtime.hc)))
-                .row(settings_kv_row("Herdr session", mono_val(runtime.hc_session)));
             stack = stack.child(conn_group);
 
             let hid_rec = host_id.clone();
@@ -353,7 +335,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
         if diag.is_null() {
             stack = stack.child(pills).child(loading_panel(
                 "Running host diagnostics…",
-                "Inspecting AppServer & SQLite WAL, Herdr Core supervision, toolchain binaries, and daemon logs.",
+                "Inspecting AppServer, SQLite WAL, PTY runtime, toolchain binaries, and daemon logs.",
             ));
             return stack;
         }
@@ -362,11 +344,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
         let stg = &diag["storage"];
         let db_ok = stg["healthy"].as_bool().unwrap_or(false);
         let db_bytes = stg["db_size_bytes"].as_u64().unwrap_or(0);
-        let herdr = &diag["herdr"];
-        let hc_ready = herdr["check"]["ready"].as_bool().unwrap_or(false);
-        let obs_conn = herdr["observer_connected"].as_bool().unwrap_or(false);
-        let obs_ptys = herdr["observed_terminals"].as_u64().unwrap_or(0);
-        let herdr_ok = hc_ready && obs_conn;
+        let active_terminals = stg["active_terminal_count"].as_u64().unwrap_or(0);
         let tc = &diag["toolchain"];
         let git_ok = tc["git"]["available"].as_bool().unwrap_or(false);
         let py_ok = tc["python3"]["available"].as_bool().unwrap_or(false);
@@ -381,18 +359,12 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 if db_ok { Tone::Success } else { Tone::Danger },
             ))
             .child(status(
-                if obs_conn {
-                    format!("Herdr · {obs_ptys} PTYs")
-                } else if hc_ready {
-                    "Herdr · Ready".to_owned()
+                if active_terminals == 1 {
+                    "PTY · 1 active".to_owned()
                 } else {
-                    "Herdr · Unavailable".to_owned()
+                    format!("PTY · {active_terminals} active")
                 },
-                if herdr_ok || hc_ready {
-                    Tone::Success
-                } else {
-                    Tone::Danger
-                },
+                Tone::Success,
             ))
             .child(status(
                 if git_ok && py_ok {
@@ -408,7 +380,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
             ));
         stack = stack.child(pills);
 
-        // Group 1: Connection, Service & Herdr Runtime
+        // Group 1: Connection & Runtime
         let mut runtime_group = settings_group().title("Connection & Runtime");
         if let Some(h) = &summary {
             runtime_group = runtime_group
@@ -532,39 +504,12 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                     "{} projects · {} active cards · {} live terminals",
                     stg["project_count"].as_u64().unwrap_or(0),
                     stg["active_card_count"].as_u64().unwrap_or(0),
-                    stg["active_terminal_count"].as_u64().unwrap_or(0),
+                    active_terminals,
                 )),
             ))
             .row(settings_kv_row(
-                "Herdr runtime",
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(mono_val(format!(
-                        "{} · session `{}` · core {}",
-                        runtime.hc,
-                        herdr["session"].as_str().unwrap_or(&runtime.hc_session),
-                        herdr["core_id"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("unverified"),
-                    )))
-                    .child(compact_action(
-                        "Check connection",
-                        Variant::Secondary,
-                        move |_| dispatch(ui, "herdr.status", json!({})),
-                    )),
-            ))
-            .row(settings_kv_row(
-                "Observer stream",
-                mono_val(if obs_conn {
-                    format!("Connected ({obs_ptys} observed PTYs)")
-                } else {
-                    "Reconnecting / idle".into()
-                }),
+                "PTY runtime",
+                mono_val(format!("Built-in · {active_terminals} active")),
             ));
         stack = stack.child(runtime_group);
 

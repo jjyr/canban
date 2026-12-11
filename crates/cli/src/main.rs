@@ -159,7 +159,7 @@ enum Cmd {
         #[arg(long, env = "CANBAN_PROJECT")]
         project: Option<String>,
     },
-    /// Compatibility shim for an older in-flight callback; lifecycle is observed through Herdr.
+    /// Compatibility shim for an older in-flight callback; lifecycle is observed directly by AppServer.
     #[command(hide = true)]
     AgentNotify {
         provider: String,

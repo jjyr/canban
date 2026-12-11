@@ -56,14 +56,12 @@ impl Entry {
                 .then_some(())
                 .and(r.observed_agent.as_deref())
         })?;
-        if let Some(tpl) = engine.strip_prefix("herdr:") {
-            return Some((crate::profiles::agent_icon(tpl), format!("Herdr · {tpl}")));
-        }
+        let clean = engine.strip_prefix("herdr:").unwrap_or(engine);
         Some((
-            crate::profiles::agent_icon(engine),
-            canban_profiles::display_name(engine)
+            crate::profiles::agent_icon(clean),
+            canban_profiles::display_name(clean)
                 .map(str::to_owned)
-                .unwrap_or_else(|| engine.to_owned()),
+                .unwrap_or_else(|| clean.to_owned()),
         ))
     }
     pub fn herdr_status(&self) -> HerdrStatus {

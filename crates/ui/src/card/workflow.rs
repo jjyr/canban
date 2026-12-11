@@ -167,10 +167,8 @@ pub fn render(ui: Ui) -> impl IntoElement {
                                 "failed" | "blocked" | "needs_report" | "missing" | "unknown"
                             ));
                     let err = a.error.clone().or_else(|| {
-                        core_replaced.then(|| {
-                            "Original Herdr core identity changed; retry to start on current Core"
-                                .into()
-                        })
+                        core_replaced
+                            .then(|| "Runtime restarted; retry to start on current session".into())
                     });
                     Some((
                         t.id.clone(),

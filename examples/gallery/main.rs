@@ -136,7 +136,7 @@ fn gallery_startup_post_fixture(mode: &str) -> impl IntoElement {
                 b.mark_app_ready(canban_app_server::API_VERSION, Some("9f3a1c02abcd"), ms);
             }),
             30 => boot.update(|b| {
-                b.mark_herdr_ready(Some("0.4.2"), Some("/Users/preview/.local/bin/hc"), ms);
+                b.mark_herdr_ready(Some("builtin-pty"), None, ms);
                 b.mark_snapshot_loading(ms);
             }),
             34 => boot.update(|b| {

@@ -2439,7 +2439,7 @@ fn script_editor_dialog(ctx: Ctx) -> impl IntoElement {
                     )),
             )
             .child(
-                muted("Runs in the Card worktree via Herdr Core; writes exported vars to $CANBAN_ENV and step outputs to $CANBAN_OUTPUT.")
+                muted("Runs in the Card worktree; writes exported vars to $CANBAN_ENV and step outputs to $CANBAN_OUTPUT.")
                     .text_size(px(12.)),
             )
             .child(

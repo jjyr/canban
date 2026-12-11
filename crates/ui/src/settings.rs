@@ -62,7 +62,7 @@ impl SectionId {
             "updates" => Some(Self::Updates),
             "scheduling" => Some(Self::Scheduling),
             "agents" | "engines" => Some(Self::Agents),
-            "diagnostics" | "herdr" => Some(Self::Diagnostics),
+            "diagnostics" => Some(Self::Diagnostics),
             "storage" => Some(Self::Storage),
             "acknowledgements" | "about" | "licenses" => Some(Self::Acknowledgements),
             _ => None,
@@ -883,7 +883,7 @@ fn storage_section(ui: Ui) -> impl IntoElement {
             )
             .row(
                 view().px_3p5().py_2p5().child(
-                    muted("Closing this window keeps AppServer and scheduling running. Herdr owns the terminal programs.")
+                    muted("Closing this window keeps AppServer, scheduling, and active terminals running.")
                         .text_size(px(12.)),
                 ),
             ),

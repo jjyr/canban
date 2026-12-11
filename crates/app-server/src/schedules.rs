@@ -1057,7 +1057,7 @@ impl AppServer {
                     };
                     let err = if core_replaced {
                         Some(
-                            "Original Herdr core identity changed; retry or close the Agent terminal"
+                            "Original runtime identity changed; retry or close the Agent terminal"
                                 .to_owned(),
                         )
                     } else {

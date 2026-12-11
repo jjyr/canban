@@ -1527,7 +1527,7 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
                                                 .text_size(px(15.)),
                                         )
                                         .child(muted(
-                                            "Run Canban + Herdr autonomously on a remote Linux or macOS host; data streams directly over Tailscale whenever reachable.",
+                                            "Run Canban autonomously on a remote Linux or macOS host; data streams directly over Tailscale whenever reachable.",
                                         )),
                                 )
                                 .child(chrome_button(Icon::Close, "Close", move |_| {
@@ -2189,7 +2189,7 @@ fn connect_ssh_tab(
                                 let _ = feedback_tone.try_set(Tone::Attention);
                                 if msg.contains("canban_not_installed") {
                                     let _ = feedback.try_set(format!(
-                                        "Canban is not yet installed on {target}. Click 'Install & Pair in Terminal…' to bootstrap `hc` + `canban` + systemd user service."
+                                        "Canban is not yet installed on {target}. Click 'Install & Pair in Terminal…' to bootstrap `canban` and the systemd user service."
                                     ));
                                 } else {
                                     let _ = feedback.try_set(format!(
