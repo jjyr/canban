@@ -623,7 +623,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
         McpToolSpec {
             name: "canban_remote_call".into(),
             toolset: "cross_host".into(),
-            domain: McpCapabilityDomain::Dispatch,
+            domain: McpCapabilityDomain::Read,
             description: "Forward a scoped query or action to a paired remote Canban host.".into(),
             input_schema: json!({
                 "type": "object",
@@ -635,7 +635,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 },
                 "required": ["host_id", "method"]
             }),
-            high_risk_write: true,
+            high_risk_write: false,
         },
     ];
     reg.register_many(specs)

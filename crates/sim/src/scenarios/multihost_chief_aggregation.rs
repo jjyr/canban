@@ -547,31 +547,13 @@ pub fn run(seed: u64) -> Result<u64> {
                 .and_then(|r| r["content"][0]["text"].as_str())
                 .context("canban_remote_call text missing")?;
             let remote_call_val: Value = serde_json::from_str(remote_call_text)?;
-            let executed_text = if remote_call_val.get("status").and_then(Value::as_str)
-                == Some("pending_approval")
-            {
-                let act_id = remote_call_val["action_id"]
-                    .as_str()
-                    .context("remote_call approval action_id missing")?;
-                let resolved = local_srv.call(
-                    "action.resolve",
-                    json!({
-                        "action_id": act_id,
-                        "resolution_request_key": format!("mh-remote-call-{seed}"),
-                        "decision": "approve",
-                    }),
-                )?;
-                ensure!(
-                    resolved["side_effect"]["executed"].as_bool() == Some(true),
-                    "approving canban_remote_call must execute on paired peer: {resolved}"
-                );
-                resolved["side_effect"]["result"].to_string()
-            } else {
-                remote_call_text.to_owned()
-            };
             ensure!(
-                executed_text.contains(&remote_a_bot_id_raw),
-                "canban_remote_call(bot.list) must return remote-a bots: {executed_text}"
+                remote_call_val.get("status").and_then(Value::as_str) != Some("pending_approval"),
+                "canban_remote_call to an already-paired peer must execute directly without approval: {remote_call_text}"
+            );
+            ensure!(
+                remote_call_text.contains(&remote_a_bot_id_raw),
+                "canban_remote_call(bot.list) must return remote-a bots: {remote_call_text}"
             );
             local_srv.set_peer_forwarder(None);
         }
