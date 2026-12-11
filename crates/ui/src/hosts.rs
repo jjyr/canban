@@ -3794,7 +3794,44 @@ fn default_web_server_status() -> WebServerStatus {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_host_web_rpc(
+    ui: Ui,
+    host_id: String,
+    request_epoch: Signal<u64>,
+    expected_epoch: u64,
+    busy: Signal<bool>,
+    err: Signal<Option<String>>,
+    method: &'static str,
+    mut params: serde_json::Value,
+    on_ok: impl FnOnce(serde_json::Value) + 'static,
+) {
+    err.set(None);
+    busy.set(true);
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("host_id".to_owned(), json!(host_id));
+    }
+    ui.spawn(async move {
+        let res = blocking(move || crate::backend::call_routed(method, params, None)).await;
+        if request_epoch.try_get() != Some(expected_epoch) {
+            return;
+        }
+        let _ = busy.try_set(false);
+        match res {
+            Ok(Ok(val)) => on_ok(val),
+            Ok(Err(e)) => {
+                let _ = err.try_set(Some(format!("{e:#}")));
+            }
+            Err(e) => {
+                let _ = err.try_set(Some(e.to_string()));
+            }
+        }
+    });
+}
+
 fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
+    let selected_host = signal("local".to_owned());
+    let request_epoch = signal(0_u64);
     let web_status = signal(default_web_server_status());
     let web_sessions = signal(Vec::<WebSessionInfo>::new());
     let web_busy = signal(false);
@@ -3821,15 +3858,45 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
         }
     };
 
-    let reload_sessions = move || {
+    let reload_for_host = move |host_id: String, epoch: u64| {
         if !crate::backend::is_connected() {
             return;
         }
+        let host_for_status = host_id.clone();
         ui.spawn(async move {
             let res = blocking(move || {
-                crate::backend::call_local("web.session.list", json!({ "include_revoked": false }))
+                crate::backend::call_routed(
+                    "web.server.status",
+                    json!({ "host_id": host_for_status }),
+                    None,
+                )
             })
             .await;
+            if request_epoch.try_get() != Some(epoch) {
+                return;
+            }
+            match res {
+                Ok(Ok(val)) => apply_status(val),
+                Ok(Err(e)) => {
+                    let _ = web_err.try_set(Some(format!("{e:#}")));
+                }
+                Err(e) => {
+                    let _ = web_err.try_set(Some(e.to_string()));
+                }
+            }
+        });
+        ui.spawn(async move {
+            let res = blocking(move || {
+                crate::backend::call_routed(
+                    "web.session.list",
+                    json!({ "host_id": host_id, "include_revoked": false }),
+                    None,
+                )
+            })
+            .await;
+            if request_epoch.try_get() != Some(epoch) {
+                return;
+            }
             if let Ok(Ok(val)) = res
                 && let Ok(list) = serde_json::from_value::<Vec<WebSessionInfo>>(
                     val.get("sessions").cloned().unwrap_or(json!([])),
@@ -3840,23 +3907,37 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
         });
     };
 
-    let reload_status = move || {
-        if !crate::backend::is_connected() {
+    let select_host = move |next_host: String| {
+        if selected_host.get_untracked() == next_host {
             return;
         }
-        ui.spawn(async move {
-            let res =
-                blocking(move || crate::backend::call_local("web.server.status", json!({}))).await;
-            if let Ok(Ok(val)) = res {
-                apply_status(val);
-            }
-        });
+        let next_epoch = request_epoch.get_untracked().wrapping_add(1);
+        request_epoch.set(next_epoch);
+        selected_host.set(next_host.clone());
+        web_busy.set(false);
+        pair_busy.set(false);
+        pair_open.set(false);
+        pair_state.set(None);
+        web_err.set(None);
+        web_status.set(default_web_server_status());
+        web_sessions.set(Vec::new());
+        let is_offline = next_host != "local"
+            && ui.hosts.with_untracked(|hosts| {
+                hosts
+                    .iter()
+                    .find(|h| h.id == next_host)
+                    .is_some_and(HostSummary::is_offline)
+            });
+        if !is_offline {
+            reload_for_host(next_host, next_epoch);
+        }
     };
 
-    reload_status();
-    reload_sessions();
+    reload_for_host("local".to_owned(), 0);
 
     let request_pair_code = move || {
+        let host_id = selected_host.get_untracked();
+        let epoch = request_epoch.get_untracked();
         if !crate::backend::is_connected() {
             let exp = canban_types::now().saturating_add(600_000);
             pair_state.set(Some(WebPairCodeState {
@@ -3866,8 +3947,11 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             now_tick.set(canban_types::now());
             return;
         }
-        run_device_rpc(
+        run_host_web_rpc(
             ui,
+            host_id,
+            request_epoch,
+            epoch,
             pair_busy,
             web_err,
             "web.pair.create",
@@ -3884,6 +3968,8 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
     };
 
     let start_or_update_server = move |tailscale_serve: bool| {
+        let host_id = selected_host.get_untracked();
+        let epoch = request_epoch.get_untracked();
         let cur = web_status.get_untracked();
         let port = if cur.port == 0 { 7421 } else { cur.port };
         if !crate::backend::is_connected() {
@@ -3900,8 +3986,11 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             });
             return;
         }
-        run_device_rpc(
+        run_host_web_rpc(
             ui,
+            host_id,
+            request_epoch,
+            epoch,
             web_busy,
             web_err,
             "web.server.start",
@@ -3913,23 +4002,27 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
     };
 
     let stop_server = move || {
+        let host_id = selected_host.get_untracked();
+        let epoch = request_epoch.get_untracked();
         if !crate::backend::is_connected() {
-            let cur = web_status.get_untracked();
             web_err.set(None);
             pair_open.set(false);
             web_status.set(WebServerStatus {
                 running: false,
-                port: cur.port,
-                bind_addr: cur.bind_addr,
+                port: web_status.get_untracked().port,
+                bind_addr: web_status.get_untracked().bind_addr,
                 url: None,
-                tailscale_serve: cur.tailscale_serve,
+                tailscale_serve: web_status.get_untracked().tailscale_serve,
                 tailscale_url: None,
                 error: None,
             });
             return;
         }
-        run_device_rpc(
+        run_host_web_rpc(
             ui,
+            host_id,
+            request_epoch,
+            epoch,
             web_busy,
             web_err,
             "web.server.stop",
@@ -3949,13 +4042,22 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
     }
 
     container.child(dynamic(move || {
+        let hosts = ui.hosts.get();
+        let active_host_id = selected_host.get();
+        let active_host = hosts.iter().find(|h| h.id == active_host_id);
+        let host_offline =
+            active_host_id != "local" && active_host.is_some_and(HostSummary::is_offline);
+        let active_host_name = active_host
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| crate::platform::LOCAL_HOST_NAME.to_owned());
+        let multi_host = hosts.len() >= 2;
         let st = web_status.get();
         let sessions = web_sessions.get();
         let err = web_err.get();
         let is_pair_open = pair_open.get();
         let pair = pair_state.get();
         let is_pair_busy = pair_busy.get();
-        let running = st.running;
+        let running = st.running && !host_offline;
         let ts_on = st.tailscale_serve;
         let port = if st.port == 0 { 7421 } else { st.port };
         let display_url = if running {
@@ -3963,6 +4065,26 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
         } else {
             None
         };
+
+        let host_switcher = multi_host.then(|| {
+            let mut row = view().flex_row().flex_wrap().items_center().gap_1p5();
+            for h in &hosts {
+                let hid = h.id.clone();
+                let hid_sel = h.id.clone();
+                let label_text = if h.is_offline() {
+                    format!("{} · Offline", h.name)
+                } else {
+                    h.name.clone()
+                };
+                row = row.child(compact_segment(
+                    label_text,
+                    None,
+                    move || selected_host.get() == hid_sel,
+                    move |_| select_host(hid.clone()),
+                ));
+            }
+            row
+        });
 
         let header = view()
             .flex_row()
@@ -3981,13 +4103,23 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(if running {
-                        SUCCESS
-                    } else {
-                        MUTED
-                    }))
                     .child(
-                        muted(if running {
+                        view()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(if host_offline {
+                                ATTENTION
+                            } else if running {
+                                SUCCESS
+                            } else {
+                                MUTED
+                            }),
+                    )
+                    .child(
+                        muted(if host_offline {
+                            "Offline".to_owned()
+                        } else if running {
                             format!("Running · :{port}")
                         } else {
                             "Stopped".to_owned()
@@ -3998,12 +4130,12 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             )
             .child(if running {
                 compact_action("Stop", Variant::Secondary, move |_| stop_server())
-                    .disabled(move || web_busy.get())
+                    .disabled(move || web_busy.get() || host_offline)
             } else {
                 compact_action("Start", Variant::Primary, move |_| {
                     start_or_update_server(ts_on)
                 })
-                .disabled(move || web_busy.get())
+                .disabled(move || web_busy.get() || host_offline)
             });
 
         let ts_row = view()
@@ -4030,7 +4162,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                                 }
                             },
                         )
-                        .disabled(move || web_busy.get()),
+                        .disabled(move || web_busy.get() || host_offline),
                     ),
             )
             .child(
@@ -4054,7 +4186,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                         }
                     },
                 )
-                .disabled(move || !running || pair_busy.get()),
+                .disabled(move || !running || pair_busy.get() || host_offline),
             );
 
         let url_row = display_url.map(|url_text| {
@@ -4209,10 +4341,15 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                             )
                             .child(badge(format!("{}", sessions.len()))),
                     )
-                    .child(compact_action("Refresh", Variant::Quiet, move |_| {
-                        reload_status();
-                        reload_sessions();
-                    })),
+                    .child(
+                        compact_action("Refresh", Variant::Quiet, move |_| {
+                            reload_for_host(
+                                selected_host.get_untracked(),
+                                request_epoch.get_untracked(),
+                            );
+                        })
+                        .disabled(move || host_offline),
+                    ),
             );
 
         if sessions.is_empty() {
@@ -4249,8 +4386,13 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                             }
                             let sid_remove = sid.clone();
                             let label_done = dev_label_notify.clone();
-                            run_device_rpc(
+                            let target_host = selected_host.get_untracked();
+                            let epoch = request_epoch.get_untracked();
+                            run_host_web_rpc(
                                 ui,
+                                target_host,
+                                request_epoch,
+                                epoch,
                                 web_busy,
                                 web_err,
                                 "web.session.revoke",
@@ -4272,10 +4414,12 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             }
         }
 
+        let _ = active_host_name;
         view()
             .gap_2()
             .min_w(px(0.))
             .child(header)
+            .children(host_switcher)
             .child(ts_row)
             .children(url_row)
             .children(err_row)

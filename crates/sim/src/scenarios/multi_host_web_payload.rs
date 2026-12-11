@@ -209,6 +209,33 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected 1 web push subscription: {push_status}"
         );
 
+        // 1b. Verify host-routed `web.pair.create` & `web.server.status` targeting `remote-a`
+        //     via `MultiHostClient` (so Desktop UI can pair a phone directly to any remote host).
+        let remote_a_web_status =
+            world.client_call("web.server.status", json!({ "host_id": "remote-a" }), None)?;
+        ensure!(
+            remote_a_web_status.get("running").is_some(),
+            "host-routed web.server.status on remote-a must return status object: {remote_a_web_status}"
+        );
+        let remote_a_pair = world.client_call(
+            "web.pair.create",
+            json!({ "host_id": "remote-a", "ttl_secs": 300 }),
+            None,
+        )?;
+        let remote_a_pair_code = remote_a_pair["code"]
+            .as_str()
+            .context("host-routed web.pair.create on remote-a missing code")?
+            .to_owned();
+        let remote_a_exch = world.server_call(
+            "remote-a",
+            "web.pair.exchange",
+            json!({ "code": remote_a_pair_code, "device_label": "Phone Paired to Remote A" }),
+        )?;
+        ensure!(
+            remote_a_exch["session"]["id"].as_str().is_some(),
+            "pairing code created via host_id=remote-a must exchange on remote-a: {remote_a_exch}"
+        );
+
         // 2. Populate realistic multi-machine state: projects, workflows, cards, comments, terminals.
         let mut local_card_id = String::new();
         let mut local_pid = String::new();
