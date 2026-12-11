@@ -222,6 +222,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 .count();
             Ok(enabled_mains == 3)
         })?;
+        // Verify UI `strip_host_prefix` / `is_main_bot_id` unwraps real `host::<host_id>::main` IDs
+        // produced by `qualify_host_id` so remote `Mentat` bots are never misclassified as custom bots.
+        let qualified_remote_main = canban_types::qualify_host_id("remote-a", MAIN_BOT_ID);
+        ensure!(
+            canban_ui::chats::state::strip_host_prefix(&qualified_remote_main) == MAIN_BOT_ID
+                && canban_ui::chats::state::is_main_bot_id(&qualified_remote_main),
+            "UI is_main_bot_id must recognize qualified remote main bot ID '{qualified_remote_main}'"
+        );
 
         // Retired `host.set_primary` compatibility RPC must remain a non-destructive no-op that
         // keeps `remote-a`'s `main` bot enabled.

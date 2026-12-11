@@ -577,7 +577,7 @@ pub fn find_chief_thread_id(snapshot: &Snapshot) -> String {
 }
 
 pub fn strip_host_prefix(id: &str) -> &str {
-    id.split_once("::").map_or(id, |(_, rest)| rest)
+    canban_types::unqualified_entity_id(id)
 }
 
 /// Builds a fallback primary thread ID for a Bot, preserving any host prefix (`<host>::`).
