@@ -679,8 +679,7 @@ fn resolve_runtime_id(
     }
 }
 
-/// Merge one or more remote host snapshots into a base snapshot, qualifying colliding IDs
-/// and flagging `chief_conflict` whenever more than one host reports an active `* Chief`.
+/// Merge one or more remote host snapshots into a base snapshot, qualifying colliding IDs.
 pub fn merge_host_snapshots(
     mut base: Snapshot,
     remotes: impl IntoIterator<Item = (Snapshot, HostSummary)>,
@@ -791,6 +790,9 @@ impl Snapshot {
         for b in &self.bots {
             self.entity_hosts.insert(b.id.clone(), h.clone());
         }
+        for bs in &self.bot_schedules {
+            self.entity_hosts.insert(bs.id.clone(), h.clone());
+        }
         for t in &self.chat_threads {
             self.entity_hosts.insert(t.id.clone(), h.clone());
         }
@@ -873,20 +875,6 @@ impl Snapshot {
             self.pending_actions.iter().map(|p| p.id.clone()).collect();
         let existing_acp_sessions: HashSet<String> =
             self.acp_sessions.iter().map(|s| s.id.clone()).collect();
-        let self_has_active_chief = self
-            .bots
-            .iter()
-            .any(|b| b.enabled && unqualified_entity_id(&b.id) == CHIEF_BOT_ID);
-        let remote_has_active_chief = remote
-            .bots
-            .iter()
-            .any(|b| b.enabled && unqualified_entity_id(&b.id) == CHIEF_BOT_ID);
-        if self_has_active_chief && remote_has_active_chief {
-            self.chief_conflict = true;
-        }
-        if remote.chief_conflict {
-            self.chief_conflict = true;
-        }
 
         let mut project_map: HashMap<String, String> = HashMap::new();
         let mut card_map: HashMap<String, String> = HashMap::new();

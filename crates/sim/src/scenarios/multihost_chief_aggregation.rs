@@ -1,24 +1,25 @@
 //! Named DST scenario: `multihost_chief_aggregation`.
 //!
-//! Exercises multi-host `* Chief` topology (`local` Primary + `remote-a` + `remote-b`):
-//! 1. Single-Primary-Host convergence (demoting remotes -> `chief_conflict == false`, zero
-//!    double-aggregation of remote entities inside Primary Host snapshot).
-//! 2. Cross-host proposal & approval/dispatch routed through `MultiHostClient`.
-//! 3. Host disconnect (`host_offline == true` on remote `PendingAction`) & reconnect idempotency.
-//! 4. Split-brain `* Chief` detection (`has_chief_conflict() == true` / `merged.chief_conflict == true`)
-//!    and clean resolution via demotion.
-//! 5. Live `* Chief` machine migration:
-//!    - Online migration (`migrate_chief_async("local", "remote-a", false)`) preserving `BotMemory`
-//!      and `ChatMessages` and demoting `"local"`.
-//!    - Offline failover (`migrate_chief_async("remote-a", "remote-b", true)`) while `remote-a` is
-//!      partitioned, followed by reconnect split-brain detection and resolution.
+//! Exercises host-autonomous multi-host Bot topology (`local` + `remote-a` + `remote-b`):
+//! 1. Host-autonomous Primary (`main`) Bots: all 3 connected hosts independently keep their own
+//!    enabled `main` bot without conflict or demotion; retired `host.set_primary` is a no-op that
+//!    preserves `main.enabled == true`; zero double-aggregation of remote projects into local snapshot.
+//! 2. Host-routed custom/specialist Bot CRUD (`bot.create` with `host_id`, `bot.update`,
+//!    `bot.memory.*`, `chat.send`) via `MultiHostClient`, plus verification that `project.create`
+//!    never creates project bots and `bot.create` rejects retired `scope: "project"`.
+//! 3. Cross-host proposal & approval/dispatch routed through `MultiHostClient`.
+//! 4. Host disconnect (`host_offline == true` on remote `PendingAction`) & reconnect idempotency.
+//! 5. Crash & bounce recovery of a remote host keeping its autonomous `main` bot and specialist bots.
+//! 6. Real SQLite v29 -> v30 migration removing legacy `scope = 'project'` bots & dependents and
+//!    re-enabling a previously disabled `main` bot while preserving `specialist` bots.
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use canban_bots::{CHIEF_BOT_ID, CHIEF_THREAD_ID};
+use canban_bots::{BotScope, MAIN_BOT_ID, MAIN_THREAD_ID, bot_thread_id};
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use crate::{
@@ -27,38 +28,223 @@ use crate::{
     world::{SimWorldConfig, run_with_world},
 };
 
+fn verify_sqlite_v30_migration(seed: u64) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("canban.sqlite");
+
+    // Initialize a fresh DB then downgrade cleanly to schema v29.
+    drop(canban_storage::Store::open(tmp.path())?);
+    {
+        let mut conn = Connection::open(&db_path)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        canban_storage::migrations::apply(&mut conn, 29)?;
+
+        let policy_json = serde_json::to_string(&canban_bots::PermissionPolicy::default())?;
+        let toolsets_json = serde_json::to_string(&vec!["core".to_owned()])?;
+
+        // Ensure `main` bot exists and simulate a previously demoted/disabled `main` bot.
+        conn.execute(
+            "INSERT OR IGNORE INTO bots(id, slug, name, scope, scope_id, profile_id, acp_agent,\
+             model, mode, role_instruction, enabled_toolsets_json, permission_policy_json,\
+             briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at)\
+             VALUES('main', 'main', 'Mentat', 'global', NULL, 'agy', 'agy', NULL, NULL,\
+             'Main bot', ?1, ?2, NULL, '{}', 0, 100, 100)",
+            params![toolsets_json, policy_json],
+        )?;
+        conn.execute("UPDATE bots SET enabled = 0 WHERE id = 'main'", [])?;
+
+        // Seed a legacy `scope = 'project'` bot with dependent memory, thread, message, read
+        // cursor, schedule, and pending action.
+        let legacy_bot_id = format!("bot:project:legacy-{seed}");
+        let legacy_thread_id = bot_thread_id(&legacy_bot_id);
+        conn.execute(
+            "INSERT INTO bots(id, slug, name, scope, scope_id, profile_id, acp_agent,\
+             model, mode, role_instruction, enabled_toolsets_json, permission_policy_json,\
+             briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at)\
+             VALUES(?1, 'legacy-proj', 'Legacy Project Bot', 'project', 'proj-legacy', 'codex',\
+             'codex', NULL, NULL, 'Retired project bot', ?2, ?3, NULL, '{}', 1, 100, 100)",
+            params![legacy_bot_id, toolsets_json, policy_json],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_memories(bot_id, content, revision, updated_at)\
+             VALUES(?1, 'legacy memory', 1, 100)",
+            params![legacy_bot_id],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_threads(id, owner_kind, owner_id, scope_id, bot_id, title, pinned,\
+             last_message_at, last_sequence, archived, created_at)\
+             VALUES(?1, 'bot', ?2, 'proj-legacy', ?2, 'Legacy Project Bot', 0, 150, 1, 0, 100)",
+            params![legacy_thread_id, legacy_bot_id],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_messages(id, thread_id, sequence, client_request_key, sender_kind,\
+             sender_id, profile_id, parts_json, status, created_at, updated_at)\
+             VALUES('msg-legacy-proj-1', ?1, 1, 'k-legacy', 'user', 'human', NULL,\
+             '[{\"type\":\"text\",\"text\":\"legacy\"}]', 'completed', 150, 150)",
+            params![legacy_thread_id],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_reads(thread_id, last_read_sequence, updated_at)\
+             VALUES(?1, 1, 150)",
+            params![legacy_thread_id],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_schedules(id, bot_id, name, cron, timezone, prompt, enabled,\
+             next_run_at, last_run_at, last_status, created_at, updated_at)\
+             VALUES('bsched-legacy-proj', ?1, 'Legacy Cron', '0 9 * * *', NULL, 'Ping', 1,\
+             200, NULL, NULL, 100, 100)",
+            params![legacy_bot_id],
+        )?;
+        conn.execute(
+            "INSERT INTO pending_actions(id, host_id, kind, status, thread_id, message_id, bot_id,\
+             scope_id, resource_kind, resource_id, acp_session_id, source_trust, title, payload_json,\
+             expires_at, created_at, resolved_at, resolved_by, resolution_request_key, resolution_json)\
+             VALUES('act-legacy-proj', 'local', 'bot_ask', 'open', ?1, 'msg-legacy-proj-1', ?2,\
+             'proj-legacy', NULL, NULL, NULL, 'trusted_owner', 'Legacy Ask', '{}', NULL, 150,\
+             NULL, NULL, NULL, NULL)",
+            params![legacy_thread_id, legacy_bot_id],
+        )?;
+
+        // Seed a non-bot Card thread referencing the legacy project bot's `bot_id`:
+        // v30 MUST preserve this Card thread and its messages, clearing only `bot_id` to NULL.
+        let card_thread_id = format!("thread:card:keep-{seed}");
+        conn.execute(
+            "INSERT INTO chat_threads(id, owner_kind, owner_id, scope_id, bot_id, title, pinned,\
+             last_message_at, last_sequence, archived, created_at)\
+             VALUES(?1, 'card', 'card-keep-1', 'proj-legacy', ?2, 'Keep Card Thread', 0, 160, 1, 0, 100)",
+            params![card_thread_id, legacy_bot_id],
+        )?;
+        conn.execute(
+            "INSERT INTO chat_messages(id, thread_id, sequence, client_request_key, sender_kind,\
+             sender_id, profile_id, parts_json, status, created_at, updated_at)\
+             VALUES('msg-keep-card-1', ?1, 1, 'k-keep-card', 'user', 'human', NULL,\
+             '[{\"type\":\"text\",\"text\":\"preserve card thread\"}]', 'completed', 160, 160)",
+            params![card_thread_id],
+        )?;
+
+        // Seed a `specialist` bot that MUST survive v30 untouched.
+        let keep_bot_id = format!("bot-keep-spec-{seed}");
+        conn.execute(
+            "INSERT INTO bots(id, slug, name, scope, scope_id, profile_id, acp_agent,\
+             model, mode, role_instruction, enabled_toolsets_json, permission_policy_json,\
+             briefing_schedule_json, external_bindings_json, enabled, created_at, updated_at)\
+             VALUES(?1, 'keep-spec', 'Keep Specialist', 'specialist', NULL, 'agy', 'agy',\
+             NULL, NULL, 'Keep me', ?2, ?3, NULL, '{}', 1, 100, 100)",
+            params![keep_bot_id, toolsets_json, policy_json],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_memories(bot_id, content, revision, updated_at)\
+             VALUES(?1, 'preserved memory', 1, 100)",
+            params![keep_bot_id],
+        )?;
+
+        // Run real v29 -> v30 migration.
+        canban_storage::migrations::apply(&mut conn, canban_storage::migrations::CURRENT)?;
+    }
+
+    let store = canban_storage::Store::open(tmp.path())?;
+    let db = store.db();
+    let bots = db.list_bots()?;
+    ensure!(
+        !bots.iter().any(|b| b.scope == BotScope::Project),
+        "v30 migration left retired project bots behind: {bots:?}"
+    );
+    let main_bot = db
+        .get_bot(MAIN_BOT_ID)?
+        .context("main bot missing after v30 migration")?;
+    ensure!(
+        main_bot.enabled,
+        "v30 migration must re-enable previously disabled main bot"
+    );
+    let keep_bot_id = format!("bot-keep-spec-{seed}");
+    ensure!(
+        db.get_bot(&keep_bot_id)?.is_some(),
+        "v30 migration must preserve specialist bots"
+    );
+    ensure!(
+        db.get_bot_memory(&keep_bot_id)?
+            .is_some_and(|m| m.content == "preserved memory"),
+        "v30 migration must preserve specialist bot memory"
+    );
+    let legacy_bot_id = format!("bot:project:legacy-{seed}");
+    let legacy_thread_id = bot_thread_id(&legacy_bot_id);
+    ensure!(
+        db.get_bot_memory(&legacy_bot_id)?.is_none(),
+        "v30 migration must delete legacy project bot memory"
+    );
+    ensure!(
+        db.get_chat_thread(&legacy_thread_id)?.is_none(),
+        "v30 migration must delete legacy project bot thread"
+    );
+    ensure!(
+        db.list_bot_schedules(Some(&legacy_bot_id))?.is_empty(),
+        "v30 migration must delete legacy project bot schedules"
+    );
+    ensure!(
+        db.get_pending_action("act-legacy-proj")?.is_none(),
+        "v30 migration must delete legacy project bot pending actions"
+    );
+    let card_thread_id = format!("thread:card:keep-{seed}");
+    let kept_card_thread = db
+        .get_chat_thread(&card_thread_id)?
+        .context("v30 migration must preserve non-bot card threads")?;
+    ensure!(
+        kept_card_thread.bot_id.is_none(),
+        "v30 migration must clear retired project bot_id on preserved card thread"
+    );
+    let kept_card_msgs = db.list_chat_messages_page(&card_thread_id, None, None, 10)?;
+    ensure!(
+        kept_card_msgs.len() == 1,
+        "v30 migration must preserve messages on non-bot card threads"
+    );
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
+    verify_sqlite_v30_migration(seed)?;
+
     let mut cfg = SimWorldConfig::desktop_default(seed, "multihost_chief_aggregation");
     cfg.remote_hosts = vec!["remote-a".into(), "remote-b".into()];
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        world.hit("multihost_chief.sqlite_v30_migration_verified");
 
         // Wait for all 3 hosts (local + remote-a + remote-b) to connect.
         world.heal_and_quiesce(15_000)?;
 
-        // 1. Initially all 3 hosts boot with local Chief enabled -> split-brain MUST be detected!
+        // 1. All 3 hosts independently keep their own enabled `main` bot without conflict/demotion.
         world.wait_until(10_000, |w| {
             let merged = w.client_merged_snapshot()?;
-            Ok(merged.chief_conflict && w.client().has_chief_conflict())
+            let enabled_mains = merged
+                .bots
+                .iter()
+                .filter(|b| canban_types::unqualified_entity_id(&b.id) == MAIN_BOT_ID && b.enabled)
+                .count();
+            Ok(enabled_mains == 3)
         })?;
-        world.hit("multihost_chief.initial_split_brain_detected");
 
-        // Demote `remote-a` and `remote-b` to designate `"local"` as sole Primary Host.
-        for remote in ["remote-a", "remote-b"] {
-            world.server_call(
-                remote,
-                "host.set_primary",
-                json!({ "host_id": "local-server", "force": true }),
-            )?;
-        }
-        world.wait_until(10_000, |w| {
-            let merged = w.client_merged_snapshot()?;
-            Ok(!merged.chief_conflict && !w.client().has_chief_conflict())
-        })?;
-        world.hit("multihost_chief.single_primary_converged");
+        // Retired `host.set_primary` compatibility RPC must remain a non-destructive no-op that
+        // keeps `remote-a`'s `main` bot enabled.
+        let retired_resp = world.server_call(
+            "remote-a",
+            "host.set_primary",
+            json!({ "host_id": "local-server", "force": true }),
+        )?;
+        ensure!(
+            retired_resp["retired"].as_bool() == Some(true)
+                && retired_resp["is_primary"].as_bool() == Some(true),
+            "expected retired host.set_primary compatibility response, got: {retired_resp}"
+        );
+        let remote_a_main =
+            world.server_call("remote-a", "bot.get", json!({ "bot_id": MAIN_BOT_ID }))?;
+        ensure!(
+            remote_a_main["bot"]["enabled"].as_bool() == Some(true),
+            "remote-a main bot must stay enabled after retired host.set_primary"
+        );
+        world.hit("multihost_chief.host_autonomous_main_bots");
         oracle.check_step_invariants(world)?;
 
-        // 2. Cross-host approval & dispatch on `remote-a`.
+        // 2. Host-routed Bot CRUD via `MultiHostClient` + retired `scope: "project"` rejection.
         let dir_a = world.project_dir("mh-proj-a")?;
         let proj_a = world.client_call(
             "project.create",
@@ -68,42 +254,131 @@ pub fn run(seed: u64) -> Result<u64> {
         let pid_a_qual = proj_a["id"].as_str().context("proj_a id")?.to_owned();
         let pid_a_raw = canban_types::unqualified_entity_id(&pid_a_qual).to_owned();
 
-        // Confirm Primary Host's own snapshot does NOT re-embed remote-a's project (zero double-aggregation).
+        // Confirm `local-server` snapshot does NOT re-embed `remote-a`'s project (zero double-aggregation).
         let local_snap = world.server("local-server").unwrap().snapshot()?;
         ensure!(
             !local_snap.projects.iter().any(|p| p.id == pid_a_raw),
-            "Primary Host snapshot must never re-embed remote host projects"
+            "local host snapshot must never re-embed remote host projects"
         );
 
-        // Create an explicit project-scoped Bot on remote-a (remote-a's Main bot is demoted/disabled).
-        let proj_a_bot = world.server_call(
+        // Confirm `project.create` never auto-provisions a project bot and `bot.create` rejects `scope: "project"`.
+        let remote_a_proj_bots = world.server_call(
             "remote-a",
+            "bot.list",
+            json!({ "scope": "project", "scope_id": pid_a_raw }),
+        )?;
+        ensure!(
+            remote_a_proj_bots["bots"]
+                .as_array()
+                .is_some_and(|arr| arr.is_empty()),
+            "project.create must never create project bots: {remote_a_proj_bots}"
+        );
+        let rejected_proj_bot = world
+            .client_call(
+                "bot.create",
+                json!({
+                    "host_id": "remote-a",
+                    "name": "Retired Project Bot",
+                    "scope": "project",
+                    "scope_id": pid_a_raw,
+                }),
+                None,
+            )
+            .expect_err("bot.create with scope=project must be rejected");
+        ensure!(
+            rejected_proj_bot.to_string().contains("retired")
+                || rejected_proj_bot.to_string().contains("Project"),
+            "unexpected error rejecting scope=project: {rejected_proj_bot:#}"
+        );
+
+        // Create a Specialist Bot on `remote-a` via `MultiHostClient` `host_id` routing.
+        let remote_a_bot = world.client_call(
             "bot.create",
             json!({
-                "name": "Remote A Bot",
-                "scope": "project",
+                "host_id": "remote-a",
+                "name": "Remote A Specialist",
+                "slug": "remote-a-spec",
+                "scope": "specialist",
                 "scope_id": pid_a_raw,
-            }),
-        )?;
-        let proj_a_bot_id = proj_a_bot["bot"]["id"]
-            .as_str()
-            .context("remote-a project bot missing")?
-            .to_owned();
-        world.server_call(
-            "remote-a",
-            "bot.update",
-            json!({
-                "bot_id": proj_a_bot_id,
                 "permission_mode": "auto",
             }),
+            None,
         )?;
+        let remote_a_bot_id_raw = remote_a_bot["bot"]["id"]
+            .as_str()
+            .context("remote-a specialist bot missing")?
+            .to_owned();
+        let remote_a_bot_id_qual = canban_types::qualify_host_id("remote-a", &remote_a_bot_id_raw);
+        let remote_a_thread_id_qual =
+            canban_types::qualify_host_id("remote-a", &bot_thread_id(&remote_a_bot_id_raw));
 
+        // Verify the bot landed on `remote-a` and NOT on `local-server`.
+        ensure!(
+            world
+                .server("remote-a")
+                .unwrap()
+                .snapshot()?
+                .bots
+                .iter()
+                .any(|b| b.id == remote_a_bot_id_raw),
+            "host-routed bot.create did not persist on remote-a"
+        );
+        ensure!(
+            !world
+                .server("local-server")
+                .unwrap()
+                .snapshot()?
+                .bots
+                .iter()
+                .any(|b| b.id == remote_a_bot_id_raw),
+            "remote-a bot must not leak onto local-server"
+        );
+
+        // Route `bot.memory.update`, `bot.memory.get`, and `chat.send` via `MultiHostClient` to `remote-a`.
+        let routed_mem = format!("REMOTE-A-ROUTED-MEMORY-{seed}");
+        world.client_call(
+            "bot.memory.update",
+            json!({ "bot_id": remote_a_bot_id_qual, "content": routed_mem }),
+            None,
+        )?;
+        let mem_readback = world.client_call(
+            "bot.memory.get",
+            json!({ "bot_id": remote_a_bot_id_qual }),
+            None,
+        )?;
+        ensure!(
+            mem_readback["memory"]["content"].as_str() == Some(routed_mem.as_str()),
+            "host-routed bot.memory.get mismatch: {mem_readback}"
+        );
+        let routed_msg_text = format!("Host-routed chat message seed={seed}");
+        world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": remote_a_thread_id_qual,
+                "client_request_key": format!("mh-routed-chat-{seed}"),
+                "text": routed_msg_text,
+                "trigger_turn": false,
+            }),
+            None,
+        )?;
+        let remote_a_msgs = world.server_call(
+            "remote-a",
+            "chat.messages.list",
+            json!({ "thread_id": bot_thread_id(&remote_a_bot_id_raw), "limit": 50 }),
+        )?;
+        ensure!(
+            serde_json::to_string(&remote_a_msgs)?.contains(&routed_msg_text),
+            "host-routed chat.send did not land on remote-a: {remote_a_msgs}"
+        );
+        world.hit("multihost_chief.host_routed_bot_crud");
+
+        // 3. Cross-host proposal & approval/dispatch on `remote-a`.
         let srv_a = world.server("remote-a").unwrap();
         let tok_a = srv_a.mcp_registry().issue_token(
             "sess-remote-a",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(proj_a_bot_id),
+                bot_id: Some(remote_a_bot_id_raw.clone()),
                 scope_id: Some(pid_a_raw.clone()),
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
@@ -181,18 +456,18 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("multihost_chief.cross_host_dispatch_verified");
 
-        // 3. Host disconnect (`host_offline == true`) & reconnect idempotency on `remote-b`.
-        // Create an enabled Custom Bot on remote-b with `auto` permission preset (remote-b's Main bot is demoted/disabled).
-        let remote_b_bot = world.server_call(
-            "remote-b",
+        // 4. Host disconnect (`host_offline == true`) & reconnect idempotency on `remote-b`.
+        let remote_b_bot = world.client_call(
             "bot.create",
             json!({
+                "host_id": "remote-b",
                 "name": "Remote B Ops",
                 "slug": "remote-b-ops",
                 "scope": "specialist",
                 "permission_mode": "auto",
                 "enabled_toolsets": ["core"],
             }),
+            None,
         )?;
         let remote_b_bot_id = remote_b_bot["bot"]["id"]
             .as_str()
@@ -295,67 +570,44 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("multihost_chief.reconnect_idempotent_resolve");
 
-        // 4. Online live `* Chief` machine migration (`local` -> `remote-a`, `force: false`).
-        let chief_mem = format!("CHIEF-PORTABLE-MEMORY-{seed}");
-        world.server_call(
-            "local-server",
-            "bot.memory.update",
-            json!({ "bot_id": CHIEF_BOT_ID, "content": chief_mem }),
-        )?;
-        world.server_call(
-            "local-server",
+        // 5. Crash & bounce `remote-a`: local & remote-b keep working independently, and when
+        //    `remote-a` returns, all 3 hosts still have enabled autonomous `main` bots and
+        //    `remote-a`'s specialist bot + messages survive intact.
+        //    Also verify `MultiHostClient` routes local `MAIN_THREAD_ID` to `local` even when
+        //    `active_project_id` is a qualified remote project (`pid_a_qual`).
+        let local_main_msg = format!("Local autonomous main message seed={seed}");
+        world.client_call(
             "chat.send",
             json!({
-                "thread_id": CHIEF_THREAD_ID,
-                "client_request_key": format!("chief-pre-migrate-{seed}"),
-                "text": format!("Portable Chief message seed={seed}"),
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("local-main-msg-{seed}"),
+                "text": local_main_msg,
                 "trigger_turn": false,
             }),
+            Some(&pid_a_qual),
         )?;
-
-        let report_online = world.client_run_on("ui-client", 15_000, |c| async move {
-            c.migrate_chief_async("local", "remote-a", false).await
-        })?;
-        ensure!(
-            report_online.source_exported && report_online.source_demoted && !report_online.forced,
-            "unexpected online migration report: {report_online:?}"
-        );
-
-        // Verify `remote-a` now has active `* Chief` with migrated BotMemory & ChatMessage, and
-        // `"local"` is demoted with zero split-brain conflict.
-        let remote_a_mem = world.server_call(
-            "remote-a",
-            "bot.memory.get",
-            json!({ "bot_id": CHIEF_BOT_ID }),
+        let local_main_msgs = world.server_call(
+            "local-server",
+            "chat.messages.list",
+            json!({ "thread_id": MAIN_THREAD_ID, "limit": 20 }),
         )?;
         ensure!(
-            remote_a_mem["memory"]["content"].as_str() == Some(chief_mem.as_str()),
-            "Chief BotMemory did not migrate to remote-a: {remote_a_mem}"
+            local_main_msgs["messages"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|m| m.to_string().contains(&local_main_msg))),
+            "chat.send to local MAIN_THREAD_ID with remote active_project_id must route to local: {local_main_msgs}"
         );
-        let remote_a_msgs = world.server_call(
+        let remote_a_main_msgs = world.server_call(
             "remote-a",
             "chat.messages.list",
-            json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
+            json!({ "thread_id": MAIN_THREAD_ID, "limit": 20 }),
         )?;
         ensure!(
-            serde_json::to_string(&remote_a_msgs)?
-                .contains(&format!("Portable Chief message seed={seed}")),
-            "Chief ChatMessages did not migrate to remote-a"
+            !remote_a_main_msgs["messages"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|m| m.to_string().contains(&local_main_msg))),
+            "chat.send to local MAIN_THREAD_ID must NOT misroute to remote-a: {remote_a_main_msgs}"
         );
-        let local_chief_after =
-            world.server_call("local-server", "bot.get", json!({ "bot_id": CHIEF_BOT_ID }))?;
-        ensure!(
-            local_chief_after["bot"]["enabled"].as_bool() == Some(false),
-            "local Chief should be disabled after migration to remote-a"
-        );
-        world.wait_until(10_000, |w| {
-            let merged = w.client_merged_snapshot()?;
-            Ok(!merged.chief_conflict && !w.client().has_chief_conflict())
-        })?;
-        world.hit("multihost_chief.online_migration_verified");
-
-        // 5. Offline `force: true` failover (`remote-a` -> `remote-b`) while `remote-a` is crashed,
-        //    followed by reconnect split-brain detection & one-click demotion.
         world.crash_server("remote-a")?;
         world.advance(Duration::from_millis(500))?;
         world.wait_until(15_000, |w| {
@@ -363,42 +615,22 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .any(|s| s.id == "remote-a" && s.is_offline()))
         })?;
-
-        let report_force = world.client_run_on("ui-client", 15_000, |c| async move {
-            c.migrate_chief_async("remote-a", "remote-b", true).await
-        })?;
-        ensure!(
-            report_force.forced && !report_force.source_exported && !report_force.source_demoted,
-            "unexpected force failover report: {report_force:?}"
-        );
-        let remote_b_chief =
-            world.server_call("remote-b", "bot.get", json!({ "bot_id": CHIEF_BOT_ID }))?;
-        ensure!(
-            remote_b_chief["bot"]["enabled"].as_bool() == Some(true),
-            "remote-b Chief must be enabled after force failover"
-        );
-        world.hit("multihost_chief.force_failover_verified");
-
-        // Bounce `remote-a` back online -> split-brain (`remote-a` + `remote-b` both active) MUST surface!
         world.bounce_server("remote-a")?;
         world.heal_and_quiesce(20_000)?;
         world.wait_until(10_000, |w| {
             let merged = w.client_merged_snapshot()?;
-            Ok(merged.chief_conflict && w.client().has_chief_conflict())
+            let enabled_mains = merged
+                .bots
+                .iter()
+                .filter(|b| canban_types::unqualified_entity_id(&b.id) == MAIN_BOT_ID && b.enabled)
+                .count();
+            let has_spec = merged.bots.iter().any(|b| {
+                canban_types::unqualified_entity_id(&b.id) == remote_a_bot_id_raw
+                    && merged.entity_hosts.get(&b.id).map(String::as_str) == Some("remote-a")
+            });
+            Ok(enabled_mains == 3 && has_spec)
         })?;
-        world.hit("multihost_chief.reconnect_split_brain_detected");
-
-        // Resolve split-brain by demoting `remote-a` to point at `remote-b`.
-        world.server_call(
-            "remote-a",
-            "host.set_primary",
-            json!({ "host_id": "remote-b", "force": true }),
-        )?;
-        world.wait_until(10_000, |w| {
-            let merged = w.client_merged_snapshot()?;
-            Ok(!merged.chief_conflict && !w.client().has_chief_conflict())
-        })?;
-        world.hit("multihost_chief.split_brain_resolved");
+        world.hit("multihost_chief.reconnect_autonomous_recovery");
 
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;

@@ -525,6 +525,7 @@ impl MarkdownInput {
             .value(move || Some(value.get().into()))
             .on_change(move |v: &SharedString| value.set(v.to_string()))
             .soft_wrap(true)
+            .scroll_beyond_last_line(false)
             .read_only(move || self.preview.get())
             .text_color(TEXT)
             .py_1()
@@ -696,13 +697,13 @@ impl MarkdownInput {
         });
         let height = computed(move || {
             if !expanded.get() {
-                return 40.;
+                return 28.;
             }
             if !compact {
                 return max_height.get().max(120.);
             }
-            let lines = value.with(|v| v.lines().count());
-            (56. + lines.saturating_sub(2) as f32 * 20.).min(max_height.get().max(56.))
+            let lines = value.with(|v| v.split('\n').count().max(1));
+            (28. + lines.saturating_sub(1) as f32 * 20.).min(max_height.get().max(28.))
         });
         let previous_size = stored(None::<(bool, f32)>);
         effect(move || {

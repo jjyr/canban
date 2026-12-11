@@ -1,6 +1,5 @@
 //! Mobile `Settings` tab (flat hairline Hosts / Preferences / Sync),
 //! device-local Theme picker persisted via local `utilities.configure`,
-//! Primary Host (`* Chief` execution machine) selector,
 //! pushed `HostDetail` page, Offline Sync Queue sheet, and Host Diagnostics sheet.
 #[cfg(not(target_arch = "wasm32"))]
 use super::chrome::confirm_destructive;
@@ -208,7 +207,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 let hosts = hosts_memo.get();
                 let (total_sync, conflicts, failed) = sync_memo.get();
                 let theme_name = current_theme_name(ui);
-                let primary_host_label = current_primary_host_name(&hosts, ui);
 
                 #[allow(unused_mut)]
                 let mut host_rows: Vec<AnyElement> = hosts
@@ -410,38 +408,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     })
                     .into_element();
 
-                let primary_host_row = press_target()
-                    .w_full()
-                    .min_h(px(50.))
-                    .px_4()
-                    .py_2p5()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .active(|s| s.opacity(0.72))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(icon_tinted(Icon::Server, ACCENT).w(px(17.)).h(px(17.)))
-                            .child(text("Primary Host").text_size(px(15.5)).text_color(TEXT)),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(mobile_footnote(primary_host_label))
-                            .child(disclosure_chevron()),
-                    )
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        state.open_sheet(MobileSheet::PrimaryHostPicker);
-                    })
-                    .into_element();
-
                 let acp_runtimes_section = {
                     let rt_state = ui.chats.acp_runtimes.get();
                     let entries = if rt_state.runtimes.is_empty() {
@@ -608,11 +574,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .into_element();
 
                 #[allow(unused_mut)]
-                let mut pref_rows: Vec<AnyElement> = vec![
-                    primary_host_row.into_element(),
-                    theme_row.into_element(),
-                    schedules_row,
-                ];
+                let mut pref_rows: Vec<AnyElement> = vec![theme_row.into_element(), schedules_row];
                 #[cfg(target_arch = "wasm32")]
                 {
                     let sign_out_row = press_target()
@@ -954,170 +916,6 @@ pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoEl
             })
             .collect();
         hairline_list_inset(rows, 50.0)
-    })
-}
-
-fn current_primary_host_id(ui: Ui) -> Option<String> {
-    ui.snapshot.with_untracked(|s| s.primary_host_id.clone())
-}
-
-fn current_primary_host_name(hosts: &[HostSummary], ui: Ui) -> String {
-    let configured = current_primary_host_id(ui);
-    if let Some(id) = configured.as_deref()
-        && let Some(h) = hosts.iter().find(|h| h.id == id)
-    {
-        return h.name.clone();
-    }
-    hosts
-        .iter()
-        .find(|h| h.is_local)
-        .or_else(|| hosts.first())
-        .map(|h| h.name.clone())
-        .unwrap_or_else(|| "Local".to_owned())
-}
-
-/// Bottom sheet for choosing the Primary Host (`* Chief` execution machine).
-pub(crate) fn primary_host_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
-    let hosts_memo = computed(move || mobile_hosts(ui));
-    let current_id = computed(move || ui.snapshot.with(|s| s.primary_host_id.clone()));
-    let force_failover = signal(false);
-
-    dynamic(move || {
-        let hosts = hosts_memo.get();
-        let cur_id = current_id.get();
-        if hosts.is_empty() {
-            return empty_state(Icon::Server, Tone::Neutral, "No hosts", "", None).into_element();
-        }
-
-        let current_primary = cur_id.clone().or_else(|| {
-            hosts
-                .iter()
-                .find(|h| h.is_local)
-                .or_else(|| hosts.first())
-                .map(|h| h.id.clone())
-        });
-
-        let rows: Vec<AnyElement> = hosts
-            .iter()
-            .map(|host| {
-                let is_sel = current_primary.as_deref() == Some(host.id.as_str());
-                let target_id = host.id.clone();
-                let target_name = host.name.clone();
-                let from_id = current_primary.clone();
-                let online = matches!(host.connection, HostConnectionState::Connected { .. });
-                press_target()
-                    .w_full()
-                    .min_h(px(54.))
-                    .px_4()
-                    .py_2p5()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .disabled(move || !online || ui.is_method_pending("host.set_primary"))
-                    .disabled_style(|s| s.opacity(0.45))
-                    .active(|s| s.opacity(0.72))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap_0p5()
-                            .child(
-                                text(host.name.clone())
-                                    .text_size(px(MOBILE_BODY))
-                                    .font_weight(if is_sel {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_sel { ACCENT } else { TEXT })
-                                    .truncate(),
-                            )
-                            .child(mobile_footnote(if online {
-                                "Connected"
-                            } else {
-                                "Offline"
-                            })),
-                    )
-                    .children(
-                        is_sel.then(|| icon_tinted(Icon::Check, ACCENT).w(px(18.)).h(px(18.))),
-                    )
-                    .on_press(move |_: &()| {
-                        if is_sel {
-                            state.close_sheet();
-                            return;
-                        }
-                        trigger_haptic(Haptic::Selection);
-                        let force = force_failover.get_untracked();
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if let Some(backend) = crate::backend::get()
-                            && let Some(remote) = backend.remote_client()
-                            && let Some(ref old_host) = from_id
-                        {
-                            let old_h = old_host.clone();
-                            let new_h = target_id.clone();
-                            let new_name = target_name.clone();
-                            ui.spawn(async move {
-                                match remote.migrate_chief_async(&old_h, &new_h, force).await {
-                                    Ok(_) => {
-                                        ui.notify(format!("Primary Host: {new_name}"));
-                                        crate::presenter::refresh(ui);
-                                    }
-                                    Err(err) => {
-                                        ui.operation_error.set(err.to_string());
-                                    }
-                                }
-                            });
-                        } else {
-                            dispatch(
-                                ui,
-                                "host.set_primary",
-                                json!({
-                                    "primary_host_id": target_id,
-                                    "force": force,
-                                }),
-                            );
-                            ui.notify(format!("Primary Host: {target_name}"));
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            let _ = &from_id;
-                            dispatch(
-                                ui,
-                                "host.set_primary",
-                                json!({
-                                    "primary_host_id": target_id,
-                                    "force": force,
-                                }),
-                            );
-                            ui.notify(format!("Primary Host: {target_name}"));
-                        }
-                        state.close_sheet();
-                    })
-                    .into_element()
-            })
-            .collect();
-
-        view()
-            .w_full()
-            .gap_3()
-            .child(hairline_list(rows))
-            .child(
-                view()
-                    .w_full()
-                    .px_4()
-                    .py_2()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(text("Force failover").text_size(px(14.5)).text_color(TEXT))
-                    .child(mobile_switch(
-                        move || force_failover.get(),
-                        "Force failover",
-                        move |v| force_failover.set(v),
-                    )),
-            )
-            .into_element()
     })
 }
 

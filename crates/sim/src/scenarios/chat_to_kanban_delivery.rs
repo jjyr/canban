@@ -117,8 +117,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("project id missing")?
             .to_owned();
 
-        // Confirm project.create does not auto-provision a Project Bot under the Two-Layer model,
-        // then create an explicit project-scoped Bot to exercise scoped memory, promotion, and bundle sync.
+        // Confirm project.create does not auto-provision a Project Bot, and bot.create rejects
+        // retired `scope: "project"`. Then create a project-associated Specialist Bot to exercise
+        // scoped memory, promotion, and bundle sync.
         let initial_bots_val = world.server_call(
             "local-server",
             "bot.list",
@@ -130,18 +131,49 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|arr| arr.is_empty()),
             "project.create must not auto-provision a project bot, got: {initial_bots_val}"
         );
+        let rejected_proj_bot = world
+            .server_call(
+                "local-server",
+                "bot.create",
+                json!({
+                    "name": "Retired Project Bot",
+                    "scope": "project",
+                    "scope_id": pid,
+                }),
+            )
+            .expect_err("bot.create must reject retired scope=project");
+        ensure!(
+            rejected_proj_bot.to_string().contains("retired")
+                || rejected_proj_bot.to_string().contains("Project"),
+            "unexpected error rejecting scope=project: {rejected_proj_bot:#}"
+        );
+        // Verify zero legacy engineering role bots (`developer`, `reviewer`, `planner`, `merger`)
+        // are auto-seeded on fresh startup under the Bot Redesign.
+        let specialist_bots =
+            world.server_call("local-server", "bot.list", json!({ "scope": "specialist" }))?;
+        let specialist_ids: Vec<&str> = specialist_bots["bots"]
+            .as_array()
+            .context("specialist bots array missing")?
+            .iter()
+            .filter_map(|b| b["id"].as_str())
+            .collect();
+        ensure!(
+            specialist_ids.is_empty(),
+            "expected zero auto-seeded specialist/role bots on fresh startup, got: {specialist_ids:?}"
+        );
+
         let created_proj_bot = world.server_call(
             "local-server",
             "bot.create",
             json!({
-                "name": "Delivery Project Bot",
-                "scope": "project",
+                "name": "Delivery Specialist Bot",
+                "scope": "specialist",
                 "scope_id": pid,
             }),
         )?;
         let proj_bot_id = created_proj_bot["bot"]["id"]
             .as_str()
-            .context("created project bot missing")?
+            .context("created specialist bot missing")?
             .to_owned();
         let proj_thread_id = bot_thread_id(&proj_bot_id);
         let mem_note = format!("Delivery Bot Memory seed={seed}");
@@ -166,23 +198,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
 
-        // Verify zero legacy engineering role bots (`developer`, `reviewer`, `planner`, `merger`)
-        // are auto-seeded on fresh startup under the Bot Redesign.
-        let specialist_bots =
-            world.server_call("local-server", "bot.list", json!({ "scope": "specialist" }))?;
-        let specialist_ids: Vec<&str> = specialist_bots["bots"]
-            .as_array()
-            .context("specialist bots array missing")?
-            .iter()
-            .filter_map(|b| b["id"].as_str())
-            .collect();
-        ensure!(
-            specialist_ids.is_empty(),
-            "expected zero auto-seeded specialist/role bots on fresh startup, got: {specialist_ids:?}"
-        );
-
-        // Configure the Project Bot's ACP agent (`agy`); Card sub-conversations with omitted
-        // `bot_id` must inherit the Project Bot's ACP agent and long-term `BotMemory`.
+        // Configure the Specialist Bot's ACP agent (`agy`).
         world.server_call(
             "local-server",
             "bot.update",
@@ -356,7 +372,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "thread_id": card_thread,
                 "client_request_key": format!("card-subconv-{seed}"),
-                "profile_id": "developer",
+                "bot_id": proj_bot_id,
                 "text": "Implement the feature in this card sub-conversation",
             }),
             None,
@@ -692,27 +708,20 @@ pub fn run(seed: u64) -> Result<u64> {
             "bot.list",
             json!({ "scope": "project", "scope_id": imported_pid }),
         )?;
-        let imported_bot_id = imported_bots["bots"][0]["id"]
-            .as_str()
-            .context("imported project bot missing")?
-            .to_owned();
-        let imported_mem = world.server_call(
-            "remote-a",
-            "bot.memory.get",
-            json!({ "bot_id": imported_bot_id }),
-        )?;
         ensure!(
-            imported_mem["memory"]["content"].as_str() == Some(mem_note.as_str()),
-            "imported project BotMemory mismatch: {imported_mem}"
+            imported_bots["bots"]
+                .as_array()
+                .is_some_and(|arr| arr.is_empty()),
+            "project.import must not create retired project bots: {imported_bots}"
         );
         let imported_msgs = world.server_call(
             "remote-a",
             "chat.messages.list",
-            json!({ "thread_id": bot_thread_id(&imported_bot_id), "limit": 50 }),
+            json!({ "thread_id": proj_thread_id, "limit": 50 }),
         )?;
         ensure!(
             serde_json::to_string(&imported_msgs)?.contains("Card is live."),
-            "imported project Bot thread messages did not survive project_bundle round-trip"
+            "project-scoped chat thread messages did not survive project_bundle round-trip"
         );
         world.hit("chat_delivery.project_bundle_roundtrip");
 

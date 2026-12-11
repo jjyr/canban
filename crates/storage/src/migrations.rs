@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 29;
+pub const CURRENT: u32 = 30;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -118,6 +118,11 @@ const STEPS: &[Migration] = &[
         version: 29,
         up: web_push_subscriptions_up,
         down: web_push_subscriptions_down,
+    },
+    Migration {
+        version: 30,
+        up: retire_project_bots_and_reenable_main_up,
+        down: retire_project_bots_and_reenable_main_down,
     },
 ];
 
@@ -570,64 +575,6 @@ fn bots_chat_acp_up(tx: &Transaction<'_>) -> Result<()> {
     // Seed built-in `* Chief` bot, its memory, and its pinned thread.
     let chief = canban_bots::Bot::default_chief(0);
     insert_seeded_bot(tx, &chief, true)?;
-
-    // Seed default project Bots for existing non-archived projects ordered by id ASC.
-    let mut used_slugs: std::collections::BTreeSet<String> = {
-        let mut q = tx.prepare("SELECT slug FROM bots")?;
-        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?
-    };
-    used_slugs.insert(canban_bots::CHIEF_BOT_SLUG.to_owned());
-    let project_rows: Vec<(String, String, String)> = {
-        let mut q = tx.prepare("SELECT id, state, data FROM projects ORDER BY id ASC")?;
-        let rows = q.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    for (project_id, state, raw_data) in project_rows {
-        if state == "archived" {
-            continue;
-        }
-        let parsed: Value = serde_json::from_str(&raw_data).unwrap_or(Value::Null);
-        if parsed.get("archived_at").is_some_and(|v| !v.is_null()) {
-            continue;
-        }
-        let has_project_bot: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM bots WHERE scope = 'project' AND scope_id = ?1)",
-            [&project_id],
-            |r| r.get(0),
-        )?;
-        if has_project_bot {
-            continue;
-        }
-        let project_name = parsed
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(&project_id)
-            .to_owned();
-        let created_at = parsed
-            .get("created_at")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let slug =
-            canban_bots::allocate_project_bot_slug(&project_name, &project_id, &mut used_slugs);
-        let bot_id = format!("bot:project:{project_id}");
-        let bot = canban_bots::Bot::default_project_bot(
-            bot_id,
-            slug,
-            project_id,
-            project_name,
-            canban_bots::DEFAULT_ACP_AGENT,
-            created_at,
-        );
-        insert_seeded_bot(tx, &bot, false)?;
-    }
 
     Ok(())
 }
@@ -1094,6 +1041,34 @@ fn web_push_subscriptions_up(tx: &Transaction<'_>) -> Result<()> {
 
 fn web_push_subscriptions_down(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("DROP TABLE IF EXISTS web_push_subscriptions;")?;
+    Ok(())
+}
+
+fn retire_project_bots_and_reenable_main_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DELETE FROM pending_actions \
+         WHERE bot_id IN (SELECT id FROM bots WHERE scope = 'project') \
+            OR thread_id IN (\
+                SELECT id FROM chat_threads \
+                WHERE owner_kind = 'bot' AND owner_id IN (SELECT id FROM bots WHERE scope = 'project')\
+            );\
+         DELETE FROM bot_schedules \
+         WHERE bot_id IN (SELECT id FROM bots WHERE scope = 'project');\
+         DELETE FROM chat_threads \
+         WHERE owner_kind = 'bot' AND owner_id IN (SELECT id FROM bots WHERE scope = 'project');\
+         UPDATE chat_threads \
+         SET bot_id = NULL \
+         WHERE bot_id IN (SELECT id FROM bots WHERE scope = 'project');\
+         DELETE FROM bot_memories \
+         WHERE bot_id IN (SELECT id FROM bots WHERE scope = 'project');\
+         DELETE FROM bots WHERE scope = 'project';\
+         UPDATE bots SET enabled = 1 WHERE id = 'main';",
+    )?;
+    Ok(())
+}
+
+fn retire_project_bots_and_reenable_main_down(_tx: &Transaction<'_>) -> Result<()> {
+    // Non-structural data cleanup (retired project bots and re-enabled main bot); safe no-op on downgrade.
     Ok(())
 }
 

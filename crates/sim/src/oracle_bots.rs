@@ -3,8 +3,8 @@
 //! Enforces:
 //! 1. Zero orphaned open `permission` actions referencing dead or missing ACP sessions.
 //! 2. Zero `ChatMessage` sequence gaps per thread and consistent `read_cursor` / `unread_count`.
-//! 3. `Needs You` badge count == open actionable count across servers and merged client views
-//!    (plus `chief_conflict` parity between `MultiHostClient::has_chief_conflict()` and `Snapshot`).
+//! 3. `Needs You` badge count == open actionable count across servers and merged client views.
+//! 4. Every host keeps its own enabled `main` bot, and zero retired `BotScope::Project` bots exist.
 //! 4. `max_agents` concurrency cap never exceeded by active ACP sessions.
 //! 5. `UntrustedExternal` hard wall: `Memory`, `Decision`, and `Config` capability domains can
 //!    never be auto-approved regardless of `PermissionPolicy`, and no untrusted approval action
@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
-use canban_bots::{ChatMessage, PendingAction, PendingActionStatus, SourceTrust};
+use canban_bots::{BotScope, ChatMessage, PendingAction, PendingActionStatus, SourceTrust};
 use canban_mcp::{
     McpActorKind, McpCapabilityDomain, McpPermissionPolicy, McpSourceTrust, McpTokenClaims,
     McpToolSpec, PermissionDecision, PermissionEvaluator,
@@ -47,18 +47,35 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
             );
         }
 
-        // 1b. Main bot identity & BotSchedule invariants.
+        // 1b. Main bot identity, host-autonomous enabled invariant, zero retired project bots,
+        //     and BotSchedule invariants.
         let bot_ids: BTreeSet<&str> = snap.bots.iter().map(|b| b.id.as_str()).collect();
+        let mut saw_main = false;
         for bot in &snap.bots {
+            ensure!(
+                bot.scope != BotScope::Project,
+                "[{host_name}] RETIRED PROJECT BOT INVARIANT VIOLATION: bot '{}' ({}) has scope=project",
+                bot.id,
+                bot.name
+            );
             if bot.is_main() {
+                saw_main = true;
                 ensure!(
                     bot.id == canban_bots::MAIN_BOT_ID && bot.slug == canban_bots::MAIN_BOT_SLUG,
                     "[{host_name}] MAIN BOT INVARIANT VIOLATION: id='{}' slug='{}'",
                     bot.id,
                     bot.slug
                 );
+                ensure!(
+                    bot.enabled,
+                    "[{host_name}] MAIN BOT DISABLED VIOLATION: host-autonomous main bot must stay enabled"
+                );
             }
         }
+        ensure!(
+            saw_main,
+            "[{host_name}] MAIN BOT MISSING VIOLATION: every host must maintain its own main bot"
+        );
         for sched in &snap.bot_schedules {
             ensure!(
                 bot_ids.contains(sched.bot_id.as_str()),
@@ -249,14 +266,28 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
         }
     }
 
-    // 7. Client-side merged `Needs You` badge consistency and `chief_conflict` parity.
+    // 7. Client-side merged `Needs You` badge consistency and merged bot invariants.
     for client_name in world.client_names() {
-        let Some(client) = world.client_named(&client_name) else {
+        let Some(_client) = world.client_named(&client_name) else {
             continue;
         };
         let Ok(merged) = world.client_merged_snapshot_on(&client_name) else {
             continue;
         };
+        for bot in &merged.bots {
+            ensure!(
+                bot.scope != BotScope::Project,
+                "[{client_name}] MERGED RETIRED PROJECT BOT VIOLATION: bot '{}' has scope=project",
+                bot.id
+            );
+            if canban_types::unqualified_entity_id(&bot.id) == canban_bots::MAIN_BOT_ID {
+                ensure!(
+                    bot.enabled,
+                    "[{client_name}] MERGED MAIN BOT DISABLED VIOLATION: bot '{}' must stay enabled",
+                    bot.id
+                );
+            }
+        }
         let mut merged_action_ids = BTreeSet::new();
         for action in &merged.pending_actions {
             ensure!(
@@ -278,12 +309,6 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
         ensure!(
             open_badge + non_open_in_badge == merged.pending_actions.len(),
             "[{client_name}] MERGED ACTION COUNT INVARIANT FAILED"
-        );
-        ensure!(
-            client.has_chief_conflict() == merged.chief_conflict,
-            "[{client_name}] CHIEF CONFLICT PARITY VIOLATION: client.has_chief_conflict()={} != merged.chief_conflict={}",
-            client.has_chief_conflict(),
-            merged.chief_conflict
         );
     }
 

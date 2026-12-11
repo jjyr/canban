@@ -1,4 +1,4 @@
-//! Bot CRUD, BotMemory, Project Bot auto-provisioning, Chief export/import, and Primary Host switching.
+//! Bot CRUD, BotMemory, BotSchedules, and host-autonomous Main bot lifecycle.
 
 use super::*;
 use canban_bots::{
@@ -100,7 +100,14 @@ pub(crate) fn ensure_main_bot_in_tx(
 ) -> Result<()> {
     let default_agent = resolve_default_acp_agent(config, exec_runner);
     let main_bot = match db.get_bot(MAIN_BOT_ID)? {
-        Some(existing) => existing,
+        Some(mut existing) => {
+            if !existing.enabled {
+                existing.enabled = true;
+                existing.updated_at = now_ms;
+                db.save_bot(&existing)?;
+            }
+            existing
+        }
         None => {
             let bot = Bot::default_main(now_ms, &default_agent);
             db.save_bot(&bot)?;
@@ -138,87 +145,10 @@ pub(crate) fn ensure_main_bot_in_tx(
     Ok(())
 }
 
-/// Deterministically provisions a deduplicated Project Bot, its initial `BotMemory`,
-/// and its primary `ChatThread` inside an active write transaction.
-///
-/// Retained for explicit opt-in provisioning; `project.create` no longer auto-creates project bots.
-#[allow(dead_code)]
-pub(crate) fn provision_project_bot_in_tx(
-    db: Db<'_>,
-    project: &Project,
-    acp_agent: &str,
-    now_ms: u64,
-    id_gen: &dyn canban_types::IdGen,
-) -> Result<Bot> {
-    let mut used_slugs = db.list_bot_slugs()?;
-    let slug = allocate_project_bot_slug(&project.name, &project.id, &mut used_slugs);
-    let bot_id = format!("bot-{}", id_gen.next_id());
-    let bot = Bot::default_project_bot(
-        &bot_id,
-        &slug,
-        &project.id,
-        &project.name,
-        acp_agent,
-        now_ms,
-    );
-    db.save_bot(&bot)?;
-    db.save_bot_memory(&BotMemory {
-        bot_id: bot.id.clone(),
-        content: String::new(),
-        revision: 1,
-        updated_at: now_ms,
-    })?;
-    let thread = ChatThread {
-        id: bot_thread_id(&bot.id),
-        owner: ThreadOwner::Bot {
-            bot_id: bot.id.clone(),
-        },
-        scope_id: Some(project.id.clone()),
-        bot_id: Some(bot.id.clone()),
-        title: bot.name.clone(),
-        pinned: false,
-        last_message_at: now_ms,
-        last_sequence: 0,
-        archived: false,
-        created_at: now_ms,
-    };
-    db.save_chat_thread(&thread)?;
-    Ok(bot)
-}
-
 impl AppServer {
     pub(crate) fn default_acp_agent(&self) -> String {
         let cfg = self.config();
         resolve_default_acp_agent(&cfg, self.exec_runner.as_ref())
-    }
-
-    pub(super) fn persist_primary_host_id(&self, next_primary: Option<String>) -> Result<()> {
-        let mut active = self.config.write().unwrap();
-        let path = self.home.join("config/agents.json");
-        let mut raw: Value = if path.exists() {
-            serde_json::from_slice(&std::fs::read(&path)?)?
-        } else {
-            serde_json::to_value(&*active)?
-        };
-        if let Some(obj) = raw.as_object_mut() {
-            match &next_primary {
-                Some(host) => {
-                    obj.insert("primary_host_id".to_owned(), json!(host));
-                }
-                None => {
-                    obj.remove("primary_host_id");
-                }
-            }
-        }
-        canban_context::atomic_with_durability(
-            &path,
-            &serde_json::to_vec_pretty(&raw)?,
-            self.fs_durability,
-        )?;
-        active.primary_host_id = next_primary;
-        drop(active);
-        self.emit("configuration", None);
-        Ok(())
     }
 
     pub(super) fn bot_list_rpc(&self, p: Value) -> Result<Value> {
@@ -287,6 +217,10 @@ impl AppServer {
         ensure!(
             scope != BotScope::Global,
             "Cannot create additional global Main bots"
+        );
+        ensure!(
+            scope != BotScope::Project,
+            "Project-scoped bots are retired; create a Specialist bot instead"
         );
         let scope_id = p
             .get("scope_id")
@@ -705,8 +639,7 @@ impl AppServer {
         Ok(json!({ "bundle": bundle }))
     }
 
-    /// Imports `Main`'s portable state (`chief.import`) and activates `Main` on this host
-    /// (`primary_host_id = None`). Supports `force: true` failover when `bundle` is null/omitted.
+    /// Imports `Main`'s portable state (`chief.import`) onto this host without demoting any host.
     pub(super) fn chief_import_rpc(&self, p: Value) -> Result<Value> {
         let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
         let raw_bundle = match p.get("bundle") {
@@ -742,94 +675,39 @@ impl AppServer {
             })?;
             0
         };
-        self.persist_primary_host_id(None)?;
         self.emit("chat", None);
         Ok(json!({
             "imported": true,
-            "primary_host_id": Value::Null,
             "bot_id": MAIN_BOT_ID,
             "messages_count": messages_count,
             "force": force,
         }))
     }
 
-    /// Sets the designated Primary Host (`host.set_primary`), supporting both graceful migration
-    /// and `force: true` failover promotion/demotion.
+    /// Retired compatibility handler for `host.set_primary`.
+    /// Every host autonomously owns its own enabled `Main` bot and is never demoted.
     pub(super) fn host_set_primary_rpc(&self, p: Value) -> Result<Value> {
-        let target_host = p
-            .get("host_id")
-            .or_else(|| p.get("host"))
-            .or_else(|| p.get("primary_host_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .context("host_id is required")?;
         let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
-        let is_local = target_host == "local" || target_host == self.identity;
         let now_ms = self.now_ms();
-
-        if is_local {
-            // Optional Main bundle supplied during live migration from another host.
-            if let Some(bundle_val) = p.get("bundle").filter(|v| !v.is_null()) {
-                let bundle: ChiefExportBundle = serde_json::from_value(bundle_val.clone())
-                    .context("Invalid ChiefExportBundle in host.set_primary")?;
-                let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
-                self.store
-                    .lock()
-                    .unwrap()
-                    .write_topic("chat", |db| db.import_chief_bundle(&bundle))?;
-            } else {
-                // Ensure local Main bot exists and is enabled.
-                let default_agent = self.default_acp_agent();
-                self.store.lock().unwrap().write_topic("chat", |db| {
-                    let mut main_bot = db
-                        .get_bot(MAIN_BOT_ID)?
-                        .unwrap_or_else(|| Bot::default_main(now_ms, &default_agent));
-                    main_bot.enabled = true;
-                    main_bot.updated_at = now_ms;
-                    db.save_bot(&main_bot)?;
-                    Ok(())
-                })?;
-            }
-            self.persist_primary_host_id(None)?;
-            self.emit("chat", None);
-            return Ok(json!({
-                "primary_host_id": Value::Null,
-                "is_primary": true,
-                "force": force,
-                "server_id": self.identity,
-            }));
-        }
-
-        // Demote this host so `target_host` is the sole Primary Host running `Main`.
-        let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
-        let exported_bundle = if !force {
-            Some(
-                self.store
-                    .lock()
-                    .unwrap()
-                    .db()
-                    .export_chief_bundle(now_ms)?,
-            )
-        } else {
-            None
-        };
+        let default_agent = self.default_acp_agent();
         self.store.lock().unwrap().write_topic("chat", |db| {
-            if let Some(mut main_bot) = db.get_bot(MAIN_BOT_ID)? {
-                main_bot.enabled = false;
+            let mut main_bot = db
+                .get_bot(MAIN_BOT_ID)?
+                .unwrap_or_else(|| Bot::default_main(now_ms, &default_agent));
+            if !main_bot.enabled {
+                main_bot.enabled = true;
                 main_bot.updated_at = now_ms;
                 db.save_bot(&main_bot)?;
             }
             Ok(())
         })?;
-        self.persist_primary_host_id(Some(target_host.to_owned()))?;
         self.emit("chat", None);
         Ok(json!({
-            "primary_host_id": target_host,
-            "is_primary": false,
+            "primary_host_id": Value::Null,
+            "is_primary": true,
+            "retired": true,
             "force": force,
             "server_id": self.identity,
-            "exported_bundle": exported_bundle,
         }))
     }
 

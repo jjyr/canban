@@ -1,5 +1,5 @@
-//! Desktop Chats home (`Main`, Project & Custom Bots, streaming ACP feed,
-//! inline ActionCards, Bot Settings & Memory drawer, and Primary Host conflict resolution).
+//! Desktop Chats home (operating host Primary Bot, per-host custom Bots, streaming ACP feed,
+//! inline ActionCards, and Bot Settings & Memory drawer).
 pub(crate) mod commands;
 pub mod state;
 mod view;

@@ -470,51 +470,6 @@ impl Bot {
     pub fn default_chief(now_ms: u64) -> Self {
         Self::default_main(now_ms, DEFAULT_ACP_AGENT)
     }
-
-    pub fn default_project_bot(
-        bot_id: impl Into<String>,
-        slug: impl Into<String>,
-        project_id: impl Into<String>,
-        project_name: impl Into<String>,
-        acp_agent: impl Into<String>,
-        now_ms: u64,
-    ) -> Self {
-        let project_name = project_name.into();
-        let name = if project_name.trim().is_empty() {
-            "Project Bot".to_owned()
-        } else {
-            project_name
-        };
-        let agent = acp_agent.into();
-        let agent = if agent.trim().is_empty() {
-            DEFAULT_ACP_AGENT.to_owned()
-        } else {
-            agent
-        };
-        Self {
-            id: bot_id.into(),
-            slug: slug.into(),
-            name: name.clone(),
-            scope: BotScope::Project,
-            scope_id: Some(project_id.into()),
-            profile_id: agent.clone(),
-            acp_agent: agent,
-            model: None,
-            mode: None,
-            role_instruction: format!(
-                "You are the dedicated project Bot for {name}. Help plan, triage, dispatch, and review work within this project while respecting approval policies."
-            ),
-            enabled_toolsets: DEFAULT_PROJECT_TOOLSETS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-            permission_policy: PermissionPolicy::strict(),
-            external_bindings: BTreeMap::new(),
-            enabled: true,
-            created_at: now_ms,
-            updated_at: now_ms,
-        }
-    }
 }
 
 /// Persistent long-term memory document owned by a Bot.

@@ -140,19 +140,18 @@ pub fn run(seed: u64) -> Result<u64> {
         let mut oracle = InvariantOracle::default();
         world.heal_and_quiesce(15_000)?;
 
-        // Designate local-server as sole Primary Host across the 3-machine topology.
-        for remote in ["remote-a", "remote-b"] {
-            let _ = tracked_server_call(
-                world,
-                WireChannel::NodeSync,
-                remote,
-                "host.set_primary",
-                json!({ "host_id": "local-server", "force": true }),
-            )?;
-        }
+        // Verify all 3 hosts independently keep their own enabled `main` bot in the merged snapshot.
         world.wait_until(10_000, |w| {
             let merged = w.client_merged_snapshot()?;
-            Ok(!merged.chief_conflict)
+            let enabled_mains = merged
+                .bots
+                .iter()
+                .filter(|b| {
+                    canban_types::unqualified_entity_id(&b.id) == canban_bots::MAIN_BOT_ID
+                        && b.enabled
+                })
+                .count();
+            Ok(enabled_mains == 3)
         })?;
 
         // 1. Pair a WebUI/Mobile session on local-server and configure Web Push + presence.

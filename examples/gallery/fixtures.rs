@@ -6044,7 +6044,7 @@ fn option_c_profiles() -> Vec<canban_types::Profile> {
     ]
 }
 
-pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
+pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
     use canban_types::{
         AcpSessionState, ActionCard, ActionCardOption, Bot, BotSchedule, BotScope, ChatContentPart,
         ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary, DiffFileStat,
@@ -6055,20 +6055,29 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, chief_conflict: bool) {
 
     let now_ms = canban_types::now();
     let (mut snap, hosts) = multi_host_workspace(false);
-    snap.chief_conflict = chief_conflict;
+    // Multi-host bots are host-autonomous; chief_conflict was retired.
 
     let mut main_bot = Bot::default_main(now_ms.saturating_sub(86_400_000), "agy");
     main_bot.model = Some("gemini-2.5-pro".into());
     main_bot.mode = Some("code".into());
-    let mut project_bot = Bot::default_project_bot(
-        "bot-proj-canban",
-        "canban",
-        "remote-linux-core",
-        "Canban Core",
-        "codex",
-        now_ms.saturating_sub(43_200_000),
-    );
-    project_bot.model = Some("gpt-5.4".into());
+    let project_bot = Bot {
+        id: "bot-spec-canban".into(),
+        slug: "canban".into(),
+        name: "Canban Core".into(),
+        scope: BotScope::Specialist,
+        scope_id: Some("remote-linux-core".into()),
+        profile_id: "codex".into(),
+        acp_agent: "codex".into(),
+        model: Some("gpt-5.4".into()),
+        mode: None,
+        role_instruction: "Assist with Canban Core development and reviews.".into(),
+        enabled_toolsets: vec!["core".into(), "kanban".into(), "git".into()],
+        permission_policy: PermissionPolicy::strict(),
+        external_bindings: std::collections::BTreeMap::new(),
+        enabled: true,
+        created_at: now_ms.saturating_sub(43_200_000),
+        updated_at: now_ms.saturating_sub(43_200_000),
+    };
     let qa_bot = Bot {
         id: "bot-spec-qa".into(),
         slug: "qa".into(),
@@ -6686,8 +6695,6 @@ pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
             bot_id: MAIN_BOT_ID.into(),
             slug: "main".into(),
             is_main: true,
-            is_project: false,
-            workspace_name: None,
             enabled: true,
             name: "Mentat".into(),
             role_instruction:

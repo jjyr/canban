@@ -865,32 +865,10 @@ impl AppServer {
                 files: file_metas,
             };
 
-            let project_bots: Vec<canban_bots::Bot> = db
-                .list_bots()?
-                .into_iter()
-                .filter(|b| {
-                    b.scope == canban_bots::BotScope::Project
-                        && b.scope_id.as_deref() == Some(pid.as_str())
-                })
-                .collect();
-            let exported_bot_ids: HashSet<String> =
-                project_bots.iter().map(|b| b.id.clone()).collect();
-            let mut project_bot_memories = Vec::new();
-            for bot in &project_bots {
-                if let Some(mem) = db.get_bot_memory(&bot.id)? {
-                    project_bot_memories.push(mem);
-                }
-            }
             let project_chat_threads: Vec<canban_bots::ChatThread> = db
                 .list_chat_threads(true)?
                 .into_iter()
-                .filter(|th| {
-                    th.scope_id.as_deref() == Some(pid.as_str())
-                        || th
-                            .bot_id
-                            .as_deref()
-                            .is_some_and(|bid| exported_bot_ids.contains(bid))
-                })
+                .filter(|th| th.scope_id.as_deref() == Some(pid.as_str()))
                 .collect();
             let mut project_chat_messages = Vec::new();
             let mut project_chat_reads = Vec::new();
@@ -935,8 +913,8 @@ impl AppServer {
                 note_events,
                 source_observations,
                 activity_segments,
-                bots: project_bots,
-                bot_memories: project_bot_memories,
+                bots: Vec::new(),
+                bot_memories: Vec::new(),
                 chat_threads: project_chat_threads,
                 chat_messages: project_chat_messages,
                 chat_reads: project_chat_reads,
@@ -1446,45 +1424,43 @@ impl AppServer {
                 }
             }
 
-            if !records.bots.is_empty() {
-                let mut used_slugs = db.list_bot_slugs()?;
-                for bot in &records.bots {
-                    let mut imported = bot.clone();
-                    imported.scope = canban_bots::BotScope::Project;
-                    imported.scope_id = Some(pid.clone());
-                    if imported.slug == canban_bots::CHIEF_BOT_SLUG
-                        || used_slugs.contains(&imported.slug)
-                    {
-                        imported.slug = canban_bots::allocate_project_bot_slug(
-                            &imported.name,
-                            &pid,
-                            &mut used_slugs,
-                        );
-                    } else {
-                        used_slugs.insert(imported.slug.clone());
-                    }
-                    db.save_bot(&imported)?;
-                }
-                for mem in &records.bot_memories {
-                    db.save_bot_memory(mem)?;
-                }
-            }
+            let retired_bot_ids: HashSet<&str> =
+                records.bots.iter().map(|b| b.id.as_str()).collect();
+            let mut imported_thread_ids: HashSet<&str> = HashSet::new();
             for th in &records.chat_threads {
+                if matches!(
+                    &th.owner,
+                    canban_bots::ThreadOwner::Bot { bot_id } if retired_bot_ids.contains(bot_id.as_str())
+                ) {
+                    continue;
+                }
                 let mut imported = th.clone();
                 if imported.scope_id.is_none() {
                     imported.scope_id = Some(pid.clone());
                 }
+                if imported
+                    .bot_id
+                    .as_deref()
+                    .is_some_and(|bid| retired_bot_ids.contains(bid))
+                {
+                    imported.bot_id = None;
+                }
                 db.save_chat_thread(&imported)?;
+                imported_thread_ids.insert(th.id.as_str());
             }
             for msg in &records.chat_messages {
-                let _ = db.append_chat_message(msg)?;
+                if imported_thread_ids.contains(msg.thread_id.as_str()) {
+                    let _ = db.append_chat_message(msg)?;
+                }
             }
             for cursor in &records.chat_reads {
-                let _ = db.mark_chat_read(
-                    &cursor.thread_id,
-                    cursor.last_read_sequence,
-                    cursor.updated_at,
-                )?;
+                if imported_thread_ids.contains(cursor.thread_id.as_str()) {
+                    let _ = db.mark_chat_read(
+                        &cursor.thread_id,
+                        cursor.last_read_sequence,
+                        cursor.updated_at,
+                    )?;
+                }
             }
 
             Ok(json!({

@@ -988,15 +988,13 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "chat_delivery.workflow_agent_bot_alias",
     "chat_delivery.review_gate_merged",
     "chat_delivery.project_bundle_roundtrip",
-    "multihost_chief.initial_split_brain_detected",
-    "multihost_chief.single_primary_converged",
+    "multihost_chief.sqlite_v30_migration_verified",
+    "multihost_chief.host_autonomous_main_bots",
+    "multihost_chief.host_routed_bot_crud",
     "multihost_chief.cross_host_dispatch_verified",
     "multihost_chief.host_offline_marked",
     "multihost_chief.reconnect_idempotent_resolve",
-    "multihost_chief.online_migration_verified",
-    "multihost_chief.force_failover_verified",
-    "multihost_chief.reconnect_split_brain_detected",
-    "multihost_chief.split_brain_resolved",
+    "multihost_chief.reconnect_autonomous_recovery",
     // Bot Redesign (Phases 1-3): v27 migration, ACP model/mode switch, invalidation, delegation, schedules
     "bot_redesign.sqlite_v27_migration_verified",
     "bot_redesign.acp_live_model_mode_switch",
@@ -1134,15 +1132,13 @@ const CHAT_DELIVERY_REQUIRED_COVERAGE: &[&str] = &[
 
 const MULTIHOST_CHIEF_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_invariants_checked",
-    "multihost_chief.initial_split_brain_detected",
-    "multihost_chief.single_primary_converged",
+    "multihost_chief.sqlite_v30_migration_verified",
+    "multihost_chief.host_autonomous_main_bots",
+    "multihost_chief.host_routed_bot_crud",
     "multihost_chief.cross_host_dispatch_verified",
     "multihost_chief.host_offline_marked",
     "multihost_chief.reconnect_idempotent_resolve",
-    "multihost_chief.online_migration_verified",
-    "multihost_chief.force_failover_verified",
-    "multihost_chief.reconnect_split_brain_detected",
-    "multihost_chief.split_brain_resolved",
+    "multihost_chief.reconnect_autonomous_recovery",
 ];
 
 const BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[

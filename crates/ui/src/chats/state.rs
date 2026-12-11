@@ -2,9 +2,9 @@ use crate::presenter::{Ui, dispatch_complete};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
-    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary, MAIN_BOT_ID,
-    MAIN_THREAD_ID, PendingActionStatus, PermissionPreset, Profile, ResourceRef, Snapshot,
-    ThreadOwner, bot_thread_id,
+    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary, HostSummary,
+    MAIN_BOT_ID, MAIN_THREAD_ID, PendingActionStatus, PermissionPreset, Profile, ResourceRef,
+    Snapshot, ThreadOwner, bot_thread_id,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -230,8 +230,6 @@ pub struct BotSettingsDraft {
     pub bot_id: String,
     pub slug: String,
     pub is_main: bool,
-    pub is_project: bool,
-    pub workspace_name: Option<String>,
     pub enabled: bool,
     pub name: String,
     pub role_instruction: String,
@@ -263,6 +261,7 @@ pub struct BotMemoryDraft {
 pub struct NewBotDraft {
     pub name: String,
     pub slug: String,
+    pub host_id: Option<String>,
     pub acp_agent: String,
     pub role_instruction: String,
     pub permission_preset: PermissionPreset,
@@ -308,7 +307,9 @@ pub struct State {
     pub new_bot: Signal<NewBotDraft>,
     pub epoch: Signal<u64>,
     pub composer_focus: Signal<u64>,
-    pub conflict_busy: Signal<bool>,
+    pub bot_search: Signal<String>,
+    pub bot_search_focus: Signal<u64>,
+    pub bot_search_focus_handled: Stored<u64>,
     request_seq: Stored<u64>,
 }
 
@@ -342,7 +343,9 @@ impl State {
             new_bot: signal(NewBotDraft::default()),
             epoch: signal(0),
             composer_focus: signal(0),
-            conflict_busy: signal(false),
+            bot_search: signal(String::new()),
+            bot_search_focus: signal(0),
+            bot_search_focus_handled: stored(0),
             request_seq: stored(0),
         }
     }
@@ -361,6 +364,9 @@ impl State {
             drawer_tab: signal(DrawerTab::Settings),
             new_bot_open: signal(false),
             composer_focus: signal(0),
+            bot_search: signal(String::new()),
+            bot_search_focus: signal(0),
+            bot_search_focus_handled: stored(0),
             ..self
         }
     }
@@ -425,11 +431,50 @@ pub fn bot_display_name(bot: &Bot) -> String {
     }
 }
 
+/// Returns the host ID of the current operating machine:
+/// `"local"` when a local host is present (desktop), otherwise the first
+/// connected remote host (or first host in the list) on remote-only/mobile clients.
+pub fn operating_host_id(hosts: &[HostSummary], snapshot: &Snapshot) -> String {
+    if hosts.iter().any(|h| h.is_local || h.id == "local") {
+        return "local".to_owned();
+    }
+    if let Some(h) = hosts.iter().find(|h| !h.is_offline()) {
+        return h.id.clone();
+    }
+    if let Some(h) = hosts.first() {
+        return h.id.clone();
+    }
+    operating_host_id_from_snapshot(snapshot)
+}
+
+pub fn operating_host_id_from_snapshot(snapshot: &Snapshot) -> String {
+    if snapshot.host_summaries.is_empty()
+        || snapshot.host_summaries.contains_key("local")
+        || snapshot.host_summaries.values().any(|h| h.is_local)
+    {
+        return "local".to_owned();
+    }
+    if let Some(h) = snapshot.host_summaries.values().find(|h| !h.is_offline()) {
+        return h.id.clone();
+    }
+    snapshot
+        .host_summaries
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+pub fn is_operating_host_main_bot(snapshot: &Snapshot, operating_host: &str, bot: &Bot) -> bool {
+    is_main_bot(bot) && snapshot.host_of(&bot.id) == operating_host
+}
+
 pub fn main_display_name(snapshot: &Snapshot) -> String {
+    let op_host = operating_host_id_from_snapshot(snapshot);
     snapshot
         .bots
         .iter()
-        .find(|b| is_main_bot(b))
+        .find(|b| is_operating_host_main_bot(snapshot, &op_host, b))
         .map(bot_display_name)
         .unwrap_or_else(|| "Mentat".to_owned())
 }
@@ -509,12 +554,22 @@ pub fn has_available_acp_runtime(runtimes: &AcpRuntimesState, profiles: &[Profil
 }
 
 pub fn find_main_thread_id(snapshot: &Snapshot) -> String {
+    let op_host = operating_host_id_from_snapshot(snapshot);
     snapshot
         .chat_threads
         .iter()
-        .find(|t| t.bot_id.as_deref().is_some_and(is_main_bot_id) || is_main_thread_id(&t.id))
+        .find(|t| {
+            snapshot.host_of(&t.id) == op_host
+                && (t.bot_id.as_deref().is_some_and(is_main_bot_id) || is_main_thread_id(&t.id))
+        })
         .map(|t| t.id.clone())
-        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned())
+        .unwrap_or_else(|| {
+            if op_host == "local" {
+                MAIN_THREAD_ID.to_owned()
+            } else {
+                canban_types::qualify_host_id(&op_host, MAIN_THREAD_ID)
+            }
+        })
 }
 
 pub fn find_chief_thread_id(snapshot: &Snapshot) -> String {
@@ -525,6 +580,14 @@ pub fn strip_host_prefix(id: &str) -> &str {
     id.split_once("::").map_or(id, |(_, rest)| rest)
 }
 
+/// Builds a fallback primary thread ID for a Bot, preserving any host prefix (`<host>::`).
+pub fn fallback_bot_thread_id(bot_id: &str) -> String {
+    match canban_types::split_qualified_host_id(bot_id) {
+        Some((host, raw)) => canban_types::qualify_host_id(host, &bot_thread_id(raw)),
+        None => bot_thread_id(bot_id),
+    }
+}
+
 pub fn bot_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<Bot> {
     if let Some(summary) = snapshot.chat_threads.iter().find(|t| t.id == thread_id)
         && let Some(bot_id) = summary.bot_id.as_deref()
@@ -532,15 +595,24 @@ pub fn bot_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<Bot> {
     {
         return Some(bot.clone());
     }
-    if is_chief_thread_id(thread_id) {
-        return snapshot.bots.iter().find(|b| is_chief_bot(b)).cloned();
+    if is_main_thread_id(thread_id) {
+        let target_host = canban_types::split_qualified_host_id(thread_id)
+            .map(|(h, _)| h.to_owned())
+            .unwrap_or_else(|| operating_host_id_from_snapshot(snapshot));
+        return snapshot
+            .bots
+            .iter()
+            .find(|b| is_main_bot(b) && snapshot.host_of(&b.id) == target_host)
+            .cloned();
     }
+    let thread_host = snapshot.host_of(thread_id);
     snapshot
         .bots
         .iter()
         .find(|b| {
-            let expected = bot_thread_id(strip_host_prefix(&b.id));
-            strip_host_prefix(thread_id) == expected
+            !is_main_bot(b)
+                && snapshot.host_of(&b.id) == thread_host
+                && strip_host_prefix(thread_id) == bot_thread_id(strip_host_prefix(&b.id))
         })
         .cloned()
 }
@@ -880,6 +952,13 @@ pub fn open_thread(ui: Ui, thread_id: String) {
 
 pub fn toggle_sidebar(ui: Ui) {
     ui.chats.sidebar_collapsed.update(|c| *c = !*c);
+}
+
+pub fn focus_bot_search(ui: Ui) {
+    if ui.chats.sidebar_collapsed.get_untracked() {
+        ui.chats.sidebar_collapsed.set(false);
+    }
+    ui.chats.bot_search_focus.update(|n| *n += 1);
 }
 
 pub fn init(ui: Ui) {
@@ -1850,15 +1929,6 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
     };
     let bot_id = bot.id.clone();
     let is_main = is_main_bot(&bot);
-    let is_project = bot.scope == BotScope::Project;
-    let workspace_name = if is_project {
-        bot.scope_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .map(|pid| ui.snapshot.with_untracked(|s| s.project_display_name(pid)))
-    } else {
-        None
-    };
     batch(move || {
         // Mutual exclusion: opening Bot Drawer closes right Workbench.
         ui.files.sidebar_open.set(false);
@@ -1870,8 +1940,6 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
             bot_id: bot.id.clone(),
             slug: bot.slug.clone(),
             is_main,
-            is_project,
-            workspace_name,
             enabled: bot.enabled,
             name: bot.name.clone(),
             role_instruction: bot.role_instruction.clone(),
@@ -1893,7 +1961,7 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
     }
 }
 
-pub fn open_new_bot_modal(ui: Ui) {
+pub fn open_new_bot_modal(ui: Ui, host_id: Option<String>) {
     let loaded = ui
         .chats
         .acp_runtimes
@@ -1912,10 +1980,15 @@ pub fn open_new_bot_modal(ui: Ui) {
                 .unwrap_or_else(|| "agy".to_owned())
         }
     });
+    let resolved_host = host_id.or_else(|| {
+        let hosts = ui.hosts.get_untracked();
+        Some(ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s)))
+    });
     batch(move || {
         ui.chats.new_bot.set(NewBotDraft {
             name: String::new(),
             slug: String::new(),
+            host_id: resolved_host,
             acp_agent: default_agent,
             role_instruction: String::new(),
             permission_preset: PermissionPreset::Strict,
@@ -1952,6 +2025,19 @@ pub fn create_new_bot(ui: Ui) {
         "role_instruction": draft.role_instruction,
         "permission_mode": draft.permission_preset.as_str(),
     });
+    let target_host = draft
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let hosts = ui.hosts.get_untracked();
+            ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s))
+        });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     let acp_agent = draft.acp_agent.trim();
     if !acp_agent.is_empty() {
         params["acp_agent"] = json!(acp_agent);
@@ -1976,30 +2062,36 @@ pub fn create_new_bot(ui: Ui) {
             if (created_bot.is_some() || created_thread.is_some())
                 && let Some(mut snap) = ui.snapshot.try_get()
             {
-                if let Some(bot) = created_bot
-                    && !snap.bots.iter().any(|b| b.id == bot.id)
-                {
-                    snap.bots.push(bot);
+                if let Some(bot) = created_bot {
+                    snap.entity_hosts
+                        .entry(bot.id.clone())
+                        .or_insert_with(|| target_host.clone());
+                    if !snap.bots.iter().any(|b| b.id == bot.id) {
+                        snap.bots.push(bot);
+                    }
                 }
-                if let Some(th) = created_thread
-                    && !snap.chat_threads.iter().any(|t| t.id == th.id)
-                {
-                    snap.chat_threads.push(ChatThreadSummary {
-                        id: th.id,
-                        owner: th.owner,
-                        scope_id: th.scope_id,
-                        bot_id: th.bot_id,
-                        title: th.title,
-                        pinned: th.pinned,
-                        last_message_at: th.last_message_at,
-                        last_sequence: th.last_sequence,
-                        last_read_sequence: 0,
-                        unread_count: 0,
-                        last_preview: None,
-                        active_acp_state: None,
-                        archived: th.archived,
-                        created_at: th.created_at,
-                    });
+                if let Some(th) = created_thread {
+                    snap.entity_hosts
+                        .entry(th.id.clone())
+                        .or_insert_with(|| target_host.clone());
+                    if !snap.chat_threads.iter().any(|t| t.id == th.id) {
+                        snap.chat_threads.push(ChatThreadSummary {
+                            id: th.id,
+                            owner: th.owner,
+                            scope_id: th.scope_id,
+                            bot_id: th.bot_id,
+                            title: th.title,
+                            pinned: th.pinned,
+                            last_message_at: th.last_message_at,
+                            last_sequence: th.last_sequence,
+                            last_read_sequence: 0,
+                            unread_count: 0,
+                            last_preview: None,
+                            active_acp_state: None,
+                            archived: th.archived,
+                            created_at: th.created_at,
+                        });
+                    }
                 }
                 let _ = ui.snapshot.try_set(snap);
             }
@@ -2123,9 +2215,35 @@ pub fn save_bot_settings(ui: Ui) {
     });
 }
 
+pub fn enable_bot(ui: Ui, bot_id: String) {
+    if bot_id.is_empty() {
+        return;
+    }
+    let bid = bot_id.clone();
+    dispatch_complete(
+        ui,
+        "bot.update",
+        json!({ "bot_id": bot_id, "enabled": true }),
+        move |res| match res {
+            Ok(_) => {
+                if let Some(mut s) = ui.chats.bot_settings.try_get()
+                    && s.bot_id == bid
+                {
+                    s.enabled = true;
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+                ui.notify("Bot enabled");
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(err);
+            }
+        },
+    );
+}
+
 pub fn toggle_bot_enabled(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
-    if draft.bot_id.is_empty() || draft.is_main || draft.is_project || draft.saving {
+    if draft.bot_id.is_empty() || draft.is_main || draft.saving {
         return;
     }
     let next_enabled = !draft.enabled;
@@ -2163,7 +2281,7 @@ pub fn toggle_bot_enabled(ui: Ui) {
 
 pub fn delete_bot(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
-    if draft.bot_id.is_empty() || draft.is_main || draft.is_project || draft.saving {
+    if draft.bot_id.is_empty() || draft.is_main || draft.saving {
         return;
     }
     ui.chats.bot_settings.update(|s| {
@@ -2315,48 +2433,6 @@ pub fn save_bot_memory(ui: Ui) {
             }
         }
     });
-}
-
-/// Resolve a Chief split-brain conflict by keeping `keep_host_id` as Primary Host and
-/// demoting all other active Chief hosts.
-pub fn resolve_chief_conflict(ui: Ui, keep_host_id: String) {
-    if ui.chats.conflict_busy.get_untracked() {
-        return;
-    }
-    ui.chats.conflict_busy.set(true);
-    let active_hosts = crate::backend::active_chief_hosts();
-    #[cfg(feature = "native-client")]
-    ui.spawn(async move {
-        let keep = keep_host_id.clone();
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            for hid in active_hosts {
-                if hid == keep {
-                    continue;
-                }
-                let _ = crate::backend::migrate_chief(&hid, &keep, true);
-            }
-            Ok(())
-        })
-        .await;
-        let _ = ui.chats.conflict_busy.try_set(false);
-        match res {
-            Ok(Ok(())) => {
-                ui.notify("Primary Host updated");
-                crate::presenter::refresh(ui);
-            }
-            Ok(Err(err)) => {
-                ui.operation_error.set(err.to_string());
-            }
-            Err(err) => {
-                ui.operation_error.set(err.to_string());
-            }
-        }
-    });
-    #[cfg(not(feature = "native-client"))]
-    {
-        let _ = (active_hosts, keep_host_id);
-        ui.chats.conflict_busy.set(false);
-    }
 }
 
 pub fn thread_is_briefing_message(msg: &ChatMessage) -> bool {

@@ -179,17 +179,9 @@ pub(super) fn reconcile(db: Db<'_>, now_ms: u64) -> Result<()> {
 
 fn resolve_default_project_or_main_bot(
     db: Db<'_>,
-    project_id: Option<&str>,
+    _project_id: Option<&str>,
     now_ms: u64,
 ) -> Result<Bot> {
-    if let Some(pid) = project_id.filter(|pid| !is_global_project_id(pid))
-        && let Some(proj_bot) = db
-            .list_bots()?
-            .into_iter()
-            .find(|b| b.scope == BotScope::Project && b.scope_id.as_deref() == Some(pid))
-    {
-        return Ok(proj_bot);
-    }
     if let Some(main_bot) = db.get_bot(MAIN_BOT_ID)? {
         return Ok(main_bot);
     }

@@ -1819,14 +1819,11 @@ impl AppMcpExecutor<'_> {
                 let res = self.server.resolve_action_rpc(arguments)?;
                 Ok(McpToolCallResult::json(res))
             }
-            "canban_list_hosts" => {
-                let cfg = self.server.config();
-                Ok(McpToolCallResult::json(json!({
-                    "server_id": self.server.identity,
-                    "primary_host_id": cfg.primary_host_id,
-                    "is_primary": cfg.primary_host_id.is_none(),
-                })))
-            }
+            "canban_list_hosts" => Ok(McpToolCallResult::json(json!({
+                "server_id": self.server.identity,
+                "primary_host_id": Value::Null,
+                "is_primary": true,
+            }))),
             "canban_remote_call" => {
                 const REMOTE_CALL_ALLOWLIST: &[&str] = &[
                     "app.state",

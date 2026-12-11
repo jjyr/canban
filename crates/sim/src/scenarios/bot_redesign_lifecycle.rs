@@ -1423,7 +1423,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({ "agent": "agy" }),
         )?;
 
-        // Workflow omitted `bot:` and legacy `bot: reviewer` both fall back cleanly to Project Bot.
+        // Workflow omitted `bot:` and legacy `bot: reviewer` both fall back cleanly to Main Bot.
         let dir = world.project_dir("bot-fallback-proj")?;
         world
             .exec_runner("local-server")
@@ -1435,12 +1435,29 @@ pub fn run(seed: u64) -> Result<u64> {
             None,
         )?;
         let pid = proj["id"].as_str().context("pid")?.to_owned();
+        // Retired `scope: "project"` must be rejected by `bot.create`.
+        let retired_proj_bot_err = world
+            .server_call(
+                "local-server",
+                "bot.create",
+                json!({
+                    "name": "Retired Project Bot",
+                    "scope": "project",
+                    "scope_id": pid,
+                }),
+            )
+            .expect_err("bot.create with scope=project must be rejected");
+        ensure!(
+            retired_proj_bot_err.to_string().contains("retired")
+                || retired_proj_bot_err.to_string().contains("Project"),
+            "unexpected error for retired scope=project: {retired_proj_bot_err:#}"
+        );
         let created_proj_bot = world.server_call(
             "local-server",
             "bot.create",
             json!({
-                "name": "Fallback Project Bot",
-                "scope": "project",
+                "name": "Fallback Specialist Bot",
+                "scope": "specialist",
                 "scope_id": pid,
             }),
         )?;
@@ -1498,14 +1515,14 @@ pub fn run(seed: u64) -> Result<u64> {
             {
                 return Ok(false);
             }
-            let proj_msgs = srv.call(
+            let main_msgs = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": proj_thread_id, "limit": 50 }),
+                json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
             )?;
-            let proj_msgs_str = serde_json::to_string(&proj_msgs)?;
+            let main_msgs_str = serde_json::to_string(&main_msgs)?;
             Ok(
-                proj_msgs_str.contains("Posted with omitted bot field to default Project Bot.")
-                    && proj_msgs_str
+                main_msgs_str.contains("Posted with omitted bot field to default Project Bot.")
+                    && main_msgs_str
                         .contains("Posted with legacy reviewer alias to default Project Bot."),
             )
         })?;

@@ -129,15 +129,11 @@ pub enum MobileSheet {
     ProjectPicker,
     Rework(String),
     ThemePicker,
-    PrimaryHostPicker,
 }
 
 impl MobileSheet {
     fn is_medium_default(&self) -> bool {
-        matches!(
-            self,
-            Self::ProjectPicker | Self::MoveCard(_) | Self::PrimaryHostPicker
-        )
+        matches!(self, Self::ProjectPicker | Self::MoveCard(_))
     }
 }
 
@@ -605,10 +601,6 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
         MobileSheet::ThemePicker => (
             "Theme".into(),
             settings::theme_picker_sheet_body(ui, state).into_element(),
-        ),
-        MobileSheet::PrimaryHostPicker => (
-            "Primary Host".into(),
-            settings::primary_host_picker_sheet_body(ui, state).into_element(),
         ),
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()

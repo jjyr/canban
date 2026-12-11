@@ -1,6 +1,6 @@
 //! Mobile Chats root tab & pushed Chat thread view:
-//! - Root list: pinned Main, decoupled ACP runtime cold-start check,
-//!   unified `BOTS` (`+ New Bot`), and Primary Host conflict banner.
+//! - Root list: operating host Primary Bot, decoupled ACP runtime cold-start check,
+//!   and per-host custom Bots (`+ New Bot`).
 //! - Pushed thread (`MobileRoute::Chat { thread_id }`): ultra-minimal flat canvas with unified
 //!   ACP runtime/model/mode pill, collapsible sticky `Needs You (N)` bar (global for `Main`,
 //!   per-Bot filtered for Project/Custom Bots), rich Markdown rendering (Copy action),
@@ -12,8 +12,8 @@ use super::{
     chrome::{
         MOBILE_BODY, empty_state, hairline_divider, hairline_list_inset, is_android, is_ios,
         is_mobile_os, mobile_button, mobile_field, mobile_footnote, mobile_inline_button,
-        mobile_sheet, mobile_title, offline_sync_banner, section_header, surface_block,
-        tab_scroll_bottom_pad, trigger_haptic,
+        mobile_sheet, mobile_title, offline_sync_banner, section_header, tab_scroll_bottom_pad,
+        trigger_haptic,
     },
 };
 use crate::chats::{
@@ -28,8 +28,8 @@ use crate::presenter::*;
 use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, Bot, BotCommandInfo, BotSchedule,
     BotScope, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary,
-    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus, PermissionPolicy,
-    PermissionPreset, ThreadOwner, bot_thread_id,
+    MAIN_BOT_ID, PendingAction, PendingActionStatus, PermissionPolicy, PermissionPreset,
+    ThreadOwner, bot_thread_id,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::{MenuButtonItem, menu_button, nav_page};
@@ -380,8 +380,6 @@ struct BotChannelRow {
     acp_label: String,
     is_main: bool,
     enabled: bool,
-    scope: BotScope,
-    scope_id: Option<String>,
     needs_you: usize,
     unread: u64,
     preview: Option<String>,
@@ -389,24 +387,57 @@ struct BotChannelRow {
 }
 
 #[derive(Clone, PartialEq)]
+struct MobileHostBotGroup {
+    host_id: String,
+    host_name: String,
+    bots: Vec<BotChannelRow>,
+}
+
+#[derive(Clone, PartialEq)]
 struct ChatsListModel {
-    chief_conflict: bool,
     has_acp_runtime: bool,
     show_onboarding: bool,
     main: Option<BotChannelRow>,
-    bots: Vec<BotChannelRow>,
+    multi_host: bool,
+    host_groups: Vec<MobileHostBotGroup>,
 }
 
 fn build_chats_list_model(ui: Ui) -> ChatsListModel {
     let profiles = ui.profiles.get();
     let runtimes = ui.chats.acp_runtimes.get();
     let has_acp_runtime = has_available_acp_runtime(&runtimes, &profiles);
+    let hosts = ui.hosts.get();
     ui.snapshot.with(|s| {
         let total_open_actions = s
             .pending_actions
             .iter()
             .filter(|a| a.status.is_open())
             .count();
+        let operating_host = chat_state::operating_host_id(&hosts, s);
+
+        let mut ordered_hosts: Vec<(String, String)> = if !hosts.is_empty() {
+            hosts
+                .iter()
+                .map(|h| (h.id.clone(), h.name.clone()))
+                .collect()
+        } else if !s.host_summaries.is_empty() {
+            s.host_summaries
+                .values()
+                .map(|h| (h.id.clone(), h.name.clone()))
+                .collect()
+        } else {
+            vec![(
+                operating_host.clone(),
+                s.host_display_name(&operating_host).to_owned(),
+            )]
+        };
+
+        ordered_hosts.sort_by(|a, b| {
+            let a_op = a.0 == operating_host;
+            let b_op = b.0 == operating_host;
+            b_op.cmp(&a_op)
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
 
         let make_row = |bot: &Bot| -> BotChannelRow {
             let main_bot = is_main_bot(bot);
@@ -414,7 +445,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             let thread = s.chat_threads.iter().find(|t| {
                 t.id == expected_tid
                     || t.bot_id.as_deref() == Some(bot.id.as_str())
-                    || (main_bot && is_main_thread_id(&t.id))
+                    || (main_bot && s.host_of(&t.id) == operating_host && is_main_thread_id(&t.id))
                     || (t.owner.owner_kind() == "bot" && t.owner.owner_id() == bot.id)
             });
             let thread_id = thread
@@ -442,8 +473,6 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
                 acp_label: bot_acp_pill_label(bot, &runtimes),
                 is_main: main_bot,
                 enabled: bot.enabled,
-                scope: bot.scope,
-                scope_id: bot.scope_id.clone(),
                 needs_you,
                 unread: thread.map(|t| t.unread_count).unwrap_or(0),
                 preview: thread.and_then(|t| t.last_preview.clone()),
@@ -452,24 +481,29 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
         };
 
         let mut main: Option<BotChannelRow> = None;
-        let mut bots = Vec::new();
+        let mut bots_by_host: BTreeMap<String, Vec<BotChannelRow>> = BTreeMap::new();
 
         for bot in s.bots.iter() {
             let main_bot = is_main_bot(bot);
+            let host_id = s.host_of(&bot.id).to_owned();
+            if main_bot && host_id != operating_host {
+                continue;
+            }
             let row = make_row(bot);
-            if main_bot || bot.scope == BotScope::Global {
+            if main_bot {
                 if main.is_none() {
                     main = Some(row);
                 }
             } else {
-                bots.push(row);
+                bots_by_host.entry(host_id).or_default().push(row);
             }
         }
 
         // Always surface pinned Main even before snapshot bots populate.
         if main.is_none() {
             let thread = s.chat_threads.iter().find(|t| {
-                is_main_thread_id(&t.id) || t.bot_id.as_deref().is_some_and(is_main_bot_id)
+                s.host_of(&t.id) == operating_host
+                    && (is_main_thread_id(&t.id) || t.bot_id.as_deref().is_some_and(is_main_bot_id))
             });
             let main_name = thread
                 .map(|t| t.title.clone())
@@ -479,7 +513,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
                 bot_id: MAIN_BOT_ID.to_owned(),
                 thread_id: thread
                     .map(|t| t.id.clone())
-                    .unwrap_or_else(|| MAIN_THREAD_ID.to_owned()),
+                    .unwrap_or_else(|| chat_state::find_main_thread_id(s)),
                 slug: "main".to_owned(),
                 name: main_name,
                 acp_label: if runtimes.default_acp_agent.is_empty() {
@@ -489,8 +523,6 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
                 },
                 is_main: true,
                 enabled: true,
-                scope: BotScope::Global,
-                scope_id: None,
                 needs_you: total_open_actions,
                 unread: thread.map(|t| t.unread_count).unwrap_or(0),
                 preview: thread.and_then(|t| t.last_preview.clone()),
@@ -498,16 +530,44 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             });
         }
 
-        bots.sort_by(|a, b| b.enabled.cmp(&a.enabled).then_with(|| a.slug.cmp(&b.slug)));
+        for list in bots_by_host.values_mut() {
+            list.sort_by(|a, b| b.enabled.cmp(&a.enabled).then_with(|| a.slug.cmp(&b.slug)));
+        }
+
+        for hid in bots_by_host.keys() {
+            if !ordered_hosts.iter().any(|(id, _)| id == hid) {
+                ordered_hosts.push((hid.clone(), s.host_display_name(hid).to_owned()));
+            }
+        }
+
+        let multi_host = ordered_hosts.len() >= 2;
+        let host_groups = if multi_host {
+            ordered_hosts
+                .into_iter()
+                .map(|(hid, hname)| MobileHostBotGroup {
+                    bots: bots_by_host.remove(&hid).unwrap_or_default(),
+                    host_id: hid,
+                    host_name: hname,
+                })
+                .collect()
+        } else {
+            let mut all_bots: Vec<BotChannelRow> = bots_by_host.into_values().flatten().collect();
+            all_bots.sort_by(|a, b| b.enabled.cmp(&a.enabled).then_with(|| a.slug.cmp(&b.slug)));
+            vec![MobileHostBotGroup {
+                host_id: operating_host,
+                host_name: "BOTS".to_owned(),
+                bots: all_bots,
+            }]
+        };
 
         let show_onboarding = !has_acp_runtime;
 
         ChatsListModel {
-            chief_conflict: s.chief_conflict,
             has_acp_runtime,
             show_onboarding,
             main,
-            bots,
+            multi_host,
+            host_groups,
         }
     })
 }
@@ -606,12 +666,6 @@ fn channel_row(row: BotChannelRow, state: MobileState) -> AnyElement {
                         .items_center()
                         .gap_1p5()
                         .children((row.enabled && is_active).then(|| live_dot(ACCENT)))
-                        .children((row.scope == BotScope::Project).then(|| {
-                            icon_tinted(Icon::Folder, MUTED)
-                                .w(px(13.))
-                                .h(px(13.))
-                                .flex_shrink_0()
-                        }))
                         .child(
                             mobile_title(title)
                                 .text_color(if !row.enabled {
@@ -744,7 +798,11 @@ fn acp_runtime_picker_list(
     }))
 }
 
-fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
+fn new_bot_sheet_body(
+    ui: Ui,
+    open: Signal<bool>,
+    target_host_id: Option<String>,
+) -> impl IntoElement {
     let default_agent = ui.chats.acp_runtimes.with_untracked(|r| {
         if !r.default_acp_agent.trim().is_empty() {
             r.default_acp_agent.clone()
@@ -835,6 +893,9 @@ fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
             "role_instruction": role,
             "permission_mode": preset.as_str(),
         });
+        if let Some(host_id) = target_host_id.as_deref().filter(|h| !h.trim().is_empty()) {
+            params["host_id"] = json!(host_id);
+        }
         if !acp_agent.is_empty() {
             params["acp_agent"] = json!(acp_agent);
         }
@@ -915,6 +976,7 @@ fn new_bot_sheet_body(ui: Ui, open: Signal<bool>) -> impl IntoElement {
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let model = computed(move || build_chats_list_model(ui));
     let show_new_bot = signal(false);
+    let new_bot_host: Signal<Option<String>> = signal(None);
 
     let list_view = scroll()
         .w_full()
@@ -932,44 +994,6 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     let m = model.get();
                     let mut col = view().w_full().gap_5();
 
-                    if m.chief_conflict {
-                        col = col.child(
-                            view().w_full().px_4().child(
-                                surface_block().p_3().gap_2().child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    icon_tinted(Icon::TriangleAlert, ATTENTION)
-                                                        .w(px(16.))
-                                                        .h(px(16.)),
-                                                )
-                                                .child(
-                                                    text("Multiple Primary Hosts active")
-                                                        .text_size(px(14.))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(ATTENTION),
-                                                ),
-                                        )
-                                        .child(mobile_inline_button(
-                                            "Resolve",
-                                            Variant::Primary,
-                                            move |_| {
-                                                state.open_sheet(MobileSheet::PrimaryHostPicker);
-                                            },
-                                        )),
-                                ),
-                            ),
-                        );
-                    }
-
                     if m.show_onboarding {
                         col = col.child(onboarding_checklist(&m, state));
                     }
@@ -984,58 +1008,71 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         );
                     }
 
-                    let new_bot_btn = press_target()
-                        .px_2()
-                        .py_1()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .active(|s| s.opacity(0.65))
-                        .child(icon_tinted(Icon::Plus, ACCENT).w(px(13.)).h(px(13.)))
-                        .child(
-                            text("New Bot")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ACCENT),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            chat_state::refresh_acp_runtimes(ui);
-                            show_new_bot.set(true);
-                        })
-                        .into_element();
+                    for group in m.host_groups {
+                        let heading = if m.multi_host {
+                            group.host_name.to_uppercase()
+                        } else {
+                            "BOTS".to_owned()
+                        };
+                        let target_hid = if m.multi_host {
+                            Some(group.host_id.clone())
+                        } else {
+                            None
+                        };
+                        let new_bot_btn = press_target()
+                            .px_2()
+                            .py_1()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .active(|s| s.opacity(0.65))
+                            .child(icon_tinted(Icon::Plus, ACCENT).w(px(13.)).h(px(13.)))
+                            .child(
+                                text("New Bot")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ACCENT),
+                            )
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                chat_state::refresh_acp_runtimes(ui);
+                                new_bot_host.set(target_hid.clone());
+                                show_new_bot.set(true);
+                            })
+                            .into_element();
 
-                    if !m.bots.is_empty() {
-                        let rows: Vec<AnyElement> = m
-                            .bots
-                            .into_iter()
-                            .map(|row| channel_row(row, state))
-                            .collect();
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .gap_1()
-                                .child(
-                                    view()
-                                        .px_3()
-                                        .child(section_header("BOTS", Some(new_bot_btn))),
-                                )
-                                .child(hairline_divider())
-                                .child(hairline_list_inset(rows, 16.0))
-                                .child(hairline_divider()),
-                        );
-                    } else if !m.show_onboarding {
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .gap_1()
-                                .child(
-                                    view()
-                                        .px_3()
-                                        .child(section_header("BOTS", Some(new_bot_btn))),
-                                )
-                                .child(hairline_divider()),
-                        );
+                        if !group.bots.is_empty() {
+                            let rows: Vec<AnyElement> = group
+                                .bots
+                                .into_iter()
+                                .map(|row| channel_row(row, state))
+                                .collect();
+                            col = col.child(
+                                view()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(
+                                        view()
+                                            .px_3()
+                                            .child(section_header(heading, Some(new_bot_btn))),
+                                    )
+                                    .child(hairline_divider())
+                                    .child(hairline_list_inset(rows, 16.0))
+                                    .child(hairline_divider()),
+                            );
+                        } else if !m.show_onboarding {
+                            col = col.child(
+                                view()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(
+                                        view()
+                                            .px_3()
+                                            .child(section_header(heading, Some(new_bot_btn))),
+                                    )
+                                    .child(hairline_divider()),
+                            );
+                        }
                     }
 
                     col
@@ -1056,7 +1093,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     "New Bot".into(),
                     false,
                     close_cb,
-                    new_bot_sheet_body(ui, show_new_bot),
+                    new_bot_sheet_body(ui, show_new_bot, new_bot_host.get_untracked()),
                 )
                 .into_element()
             } else {
@@ -1077,8 +1114,6 @@ struct ChatThreadViewModel {
     bot_role_instruction: String,
     bot_permission_preset: PermissionPreset,
     bot_enabled: bool,
-    bot_scope: Option<BotScope>,
-    workspace_name: Option<String>,
     title: String,
     acp_label: String,
     has_acp_runtime: bool,
@@ -1151,18 +1186,9 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .map(|b| b.permission_policy.preset())
             .unwrap_or(PermissionPreset::Strict);
         let bot_enabled = bot.map(|b| b.enabled).unwrap_or(true);
-        let bot_scope = bot.map(|b| b.scope);
         let scope_id = thread
             .and_then(|t| t.scope_id.clone())
             .or_else(|| bot.and_then(|b| b.scope_id.clone()));
-        let workspace_name = if bot_scope == Some(BotScope::Project) {
-            scope_id
-                .as_deref()
-                .filter(|id| !id.trim().is_empty())
-                .map(|pid| s.project_display_name(pid))
-        } else {
-            None
-        };
         let card_id = thread
             .and_then(|t| (t.owner.owner_kind() == "card").then(|| t.owner.owner_id().to_owned()));
         let active_acp_state = s
@@ -1212,8 +1238,6 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             bot_role_instruction,
             bot_permission_preset,
             bot_enabled,
-            bot_scope,
-            workspace_name,
             title,
             acp_label,
             has_acp_runtime,
@@ -1261,8 +1285,6 @@ fn bot_settings_sheet_body(
 
     let bot_id = m.bot_id.clone().unwrap_or_else(|| MAIN_BOT_ID.to_owned());
     let is_main = m.is_main;
-    let is_project = m.bot_scope == Some(BotScope::Project);
-    let workspace_name = m.workspace_name.clone();
 
     let close_all = Rc::new(move || {
         let _ = open.try_set(false);
@@ -1496,39 +1518,6 @@ fn bot_settings_sheet_body(
                         .gap_1p5()
                         .child(section_header("DISPLAY NAME", None))
                         .child(mobile_field(name_sig, "Bot name")),
-                )
-                .children(
-                    workspace_name
-                        .clone()
-                        .filter(|n| !n.is_empty())
-                        .map(|ws_name| {
-                            view()
-                                .w_full()
-                                .gap_1p5()
-                                .child(section_header("WORKSPACE", None))
-                                .child(
-                                    view()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(RADIUS))
-                                        .bg(INSET)
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            icon_tinted(Icon::Folder, MUTED)
-                                                .w(px(14.))
-                                                .h(px(14.))
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            text(ws_name)
-                                                .text_size(px(14.))
-                                                .text_color(TEXT)
-                                                .truncate(),
-                                        ),
-                                )
-                        }),
                 )
                 .child(
                     view()
@@ -1833,7 +1822,7 @@ fn bot_settings_sheet_body(
                     mobile_button("Save", Variant::Primary, move |_| save_fn())
                         .disabled(move || saving.get() || name_sig.with(|s| s.trim().is_empty())),
                 )
-                .children((!is_main && !is_project).then(|| {
+                .children((!is_main).then(|| {
                     view()
                         .w_full()
                         .pt_2()
@@ -2497,20 +2486,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         })
                         .into_element()
                 }))
-                .child(dynamic(move || {
-                    let m = model.get();
-                    let mut right = view().flex_row().items_center().gap_1p5();
-                    if m.bot_scope == Some(BotScope::Project)
-                        && let Some(pid) = m.scope_id.clone()
-                    {
-                        right =
-                            right.child(mobile_inline_button("Board", Variant::Quiet, move |_| {
-                                trigger_haptic(Haptic::Selection);
-                                ui.project.set(pid.clone());
-                                state.select_tab(MobileTab::Board);
-                            }));
-                    }
-                    right = right.child(
+                .child(
+                    view().flex_row().items_center().gap_1p5().child(
                         press_target()
                             .w(px(28.))
                             .h(px(28.))
@@ -2524,9 +2501,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 chat_state::refresh_acp_runtimes(ui);
                                 bot_settings_open.set(true);
                             }),
-                    );
-                    right.into_element()
-                })),
+                    ),
+                ),
         )
         .child(dynamic(move || {
             let m = model.get();

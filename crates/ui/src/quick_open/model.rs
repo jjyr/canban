@@ -92,9 +92,11 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
             tags: Vec::new(),
         });
     }
+    let operating_host = crate::chats::state::operating_host_id_from_snapshot(s);
     for bot in s.bots.iter() {
         let is_main = crate::chats::state::is_main_bot(bot);
-        if !bot.enabled && !is_main && bot.scope != BotScope::Specialist {
+        let hid = s.host_of(&bot.id);
+        if is_main && hid != operating_host {
             continue;
         }
         let thread_id = s
@@ -102,37 +104,41 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
             .iter()
             .find(|t| {
                 t.bot_id.as_deref() == Some(bot.id.as_str())
-                    || (is_main && crate::chats::state::is_main_thread_id(&t.id))
+                    || (is_main
+                        && s.host_of(&t.id) == operating_host
+                        && crate::chats::state::is_main_thread_id(&t.id))
             })
             .map(|t| t.id.clone())
-            .unwrap_or_else(|| bot_thread_id(&bot.id));
+            .unwrap_or_else(|| crate::chats::state::fallback_bot_thread_id(&bot.id));
         let title = crate::chats::state::bot_display_name(bot);
         let handle = format!("@{}", bot.slug);
-        let scope_label = if is_main {
-            "Main".to_owned()
-        } else {
-            match bot.scope {
-                BotScope::Global => "Global".to_owned(),
-                BotScope::Project => bot
-                    .scope_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .map(&project)
-                    .unwrap_or_else(|| "Project".to_owned()),
-                BotScope::Specialist => "Bot".to_owned(),
+        let host_label = s.host_display_name(hid);
+        let host_suffix = if has_remote && !is_main {
+            if s.is_host_offline(hid) {
+                format!(" · {host_label} (offline)")
+            } else {
+                format!(" · {host_label}")
             }
-        };
-        let detail = if bot.slug.is_empty() {
-            format!("Bot · {scope_label}")
         } else {
-            format!("Bot · {scope_label} · {handle}")
+            String::new()
+        };
+        let detail = if is_main {
+            if bot.slug.is_empty() {
+                "Bot · Main".to_owned()
+            } else {
+                format!("Bot · Main · {handle}")
+            }
+        } else if bot.slug.is_empty() {
+            format!("Bot{host_suffix}")
+        } else {
+            format!("Bot{host_suffix} · {handle}")
         };
         let mut fields = vec![
             title.clone(),
             bot.name.clone(),
             bot.slug.clone(),
             handle,
-            scope_label,
+            host_label.to_owned(),
             "chat".to_owned(),
         ];
         if !bot.acp_agent.is_empty() {

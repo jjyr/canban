@@ -683,7 +683,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             let (proj_bot_id, project) = if let Some(proj_bot) = tsnap
                 .bots
                 .iter()
-                .find(|b| b.scope == BotScope::Project && b.enabled && b.scope_id.is_some())
+                .find(|b| b.scope == BotScope::Specialist && b.enabled && b.scope_id.is_some())
             {
                 let Some(project_id) = proj_bot.scope_id.clone() else {
                     return Ok(());
@@ -706,8 +706,8 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     &target_host,
                     "bot.create",
                     json!({
-                        "name": format!("Chaos Project Bot {tag}"),
-                        "scope": "project",
+                        "name": format!("Chaos Specialist Bot {tag}"),
+                        "scope": "specialist",
                         "scope_id": project.id,
                     }),
                 ) else {
