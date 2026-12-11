@@ -713,19 +713,26 @@ impl AppServer {
             step_key: String,
             visit: u32,
             card_id: Option<String>,
-            bot_id: String,
+            bot_id: Option<String>,
+            profile_id: Option<String>,
             thread_id: String,
             saved_msg: ChatMessage,
+            saved_created: bool,
             prompt_text: String,
             cwd: Option<String>,
             source_trust: SourceTrust,
             workspace_config: WorkspaceSettings,
         }
 
+        let max_agents = self.config().scheduler.max_agents.max(1);
         let dispatches: Vec<PendingBotDispatch> = self.store.lock().unwrap().write(|db| {
+            let active_now = canban_scheduler::active_count_at(&db.admission_snapshot()?, now_ms);
             let mut out = Vec::new();
             let mut reserved_threads = std::collections::BTreeSet::new();
             for mut run in db.list::<WorkflowRun>()? {
+                if active_now + out.len() >= max_agents {
+                    break;
+                }
                 if !run.active() || run.state != "waiting_agent" {
                     continue;
                 }
@@ -773,18 +780,6 @@ impl AppServer {
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                     });
-                let (bot, thread) = resolve_bot_and_thread(
-                    db,
-                    bot_ref_owned.as_deref(),
-                    Some(run.project_id.as_str()),
-                    now_ms,
-                )?;
-                if self.acp_runtime.has_active_turn(&thread.id)
-                    || reserved_threads.contains(&thread.id)
-                {
-                    continue;
-                }
-
                 let raw_instruction = pending_agent
                     .and_then(|v| v.get("instruction"))
                     .and_then(Value::as_str)
@@ -805,6 +800,109 @@ impl AppServer {
                 } else {
                     raw_instruction.to_owned()
                 };
+
+                let (resolved_bot_id, resolved_profile_id, thread_id, saved_msg, saved_created) =
+                    if let Some(ref c) = card {
+                        let card_thread_id = format!("thread:card:{}", c.id);
+                        if self.acp_runtime.has_active_turn(&card_thread_id)
+                            || reserved_threads.contains(&card_thread_id)
+                        {
+                            continue;
+                        }
+                        let matched_bot = bot_ref_owned.as_deref().and_then(|raw| {
+                            let clean = raw.trim().trim_start_matches('@');
+                            if clean.is_empty() {
+                                return None;
+                            }
+                            let cbid = crate::bots::canonical_bot_id(clean);
+                            db.get_bot(cbid)
+                                .ok()
+                                .flatten()
+                                .or_else(|| db.get_bot_by_slug(cbid).ok().flatten())
+                        });
+                        if let Some(ref bot) = matched_bot
+                            && !bot.enabled
+                        {
+                            anyhow::bail!("Bot '{}' is disabled", bot.name);
+                        }
+                        if db.get_chat_thread(&card_thread_id)?.is_none() {
+                            let created = canban_bots::ChatThread {
+                                id: card_thread_id.clone(),
+                                owner: canban_bots::ThreadOwner::Resource(ResourceRef::new(
+                                    "card",
+                                    c.id.clone(),
+                                    Some(c.project_id.clone()),
+                                )),
+                                scope_id: Some(c.project_id.clone()),
+                                bot_id: None,
+                                title: c.title.clone(),
+                                pinned: false,
+                                last_message_at: now_ms,
+                                last_sequence: 0,
+                                archived: false,
+                                created_at: now_ms,
+                            };
+                            db.save_chat_thread(&created)?;
+                        }
+                        let bot_id_opt = matched_bot.as_ref().map(|b| b.id.clone());
+                        let profile_id_opt = if bot_id_opt.is_some() {
+                            None
+                        } else {
+                            bot_ref_owned
+                                .as_deref()
+                                .map(|s| s.trim().trim_start_matches('@'))
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        };
+                        let req_key = format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit);
+                        let msg = ChatMessage {
+                            id: format!("msg-{}", self.id_gen.next_id()),
+                            thread_id: card_thread_id.clone(),
+                            sequence: 0,
+                            client_request_key: Some(req_key),
+                            sender_kind: canban_bots::ChatSenderKind::System,
+                            sender_id: format!("workflow:{}", run.id),
+                            profile_id: profile_id_opt.clone(),
+                            parts: vec![canban_bots::ChatContentPart::Text {
+                                text: prompt_text.clone(),
+                            }],
+                            status: canban_bots::ChatMessageStatus::Completed,
+                            created_at: now_ms,
+                            updated_at: now_ms,
+                        };
+                        let (saved, created) = db.append_chat_message(&msg)?;
+                        (bot_id_opt, profile_id_opt, card_thread_id, saved, created)
+                    } else {
+                        let (bot, thread) = resolve_bot_and_thread(
+                            db,
+                            bot_ref_owned.as_deref(),
+                            Some(run.project_id.as_str()),
+                            now_ms,
+                        )?;
+                        if self.acp_runtime.has_active_turn(&thread.id)
+                            || reserved_threads.contains(&thread.id)
+                        {
+                            continue;
+                        }
+                        let scope_id = (!is_global_project_id(&run.project_id))
+                            .then(|| run.project_id.clone());
+                        let resource_ref =
+                            Some(ResourceRef::new("workflow_run", run.id.clone(), scope_id));
+                        let title = format!("Workflow step: {step_key}");
+                        let saved = post_bot_message_db(
+                            db,
+                            self.id_gen.as_ref(),
+                            Some(bot.id.as_str()),
+                            Some(run.project_id.as_str()),
+                            Some(&title),
+                            &prompt_text,
+                            None,
+                            resource_ref,
+                            Some(format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)),
+                            now_ms,
+                        )?;
+                        (Some(bot.id), None, thread.id, saved, true)
+                    };
 
                 let cwd = card
                     .as_ref()
@@ -828,30 +926,14 @@ impl AppServer {
                             .filter(|d| !d.trim().is_empty())
                     });
 
-                let scope_id =
-                    (!is_global_project_id(&run.project_id)).then(|| run.project_id.clone());
-                let resource_ref = Some(ResourceRef::new("workflow_run", run.id.clone(), scope_id));
-                let title = format!("Workflow step: {step_key}");
-                let saved_msg = post_bot_message_db(
-                    db,
-                    self.id_gen.as_ref(),
-                    Some(bot.id.as_str()),
-                    Some(run.project_id.as_str()),
-                    Some(&title),
-                    &prompt_text,
-                    None,
-                    resource_ref,
-                    Some(format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)),
-                    now_ms,
-                )?;
-
                 let source_trust = resolve_workflow_run_source_trust(db, &run, card.as_ref());
 
                 run.inputs["bot_dispatch"] = json!({
                     "step": step_key,
                     "visit": run.visit,
-                    "bot_id": bot.id,
-                    "thread_id": thread.id,
+                    "bot_id": resolved_bot_id,
+                    "profile_id": resolved_profile_id,
+                    "thread_id": thread_id,
                     "message_id": saved_msg.id,
                     "dispatched_at": now_ms,
                 });
@@ -859,8 +941,9 @@ impl AppServer {
                     "step": step_key,
                     "visit": run.visit,
                     "event": "bot_dispatched",
-                    "bot_id": bot.id,
-                    "thread_id": thread.id,
+                    "bot_id": resolved_bot_id,
+                    "profile_id": resolved_profile_id,
+                    "thread_id": thread_id,
                     "at": now_ms,
                 }));
                 run.updated_at = now_ms;
@@ -868,16 +951,18 @@ impl AppServer {
 
                 let workspace_config = run.definition.workspace.clone();
                 let project_id = run.project_id.clone();
-                reserved_threads.insert(thread.id.clone());
+                reserved_threads.insert(thread_id.clone());
                 out.push(PendingBotDispatch {
                     run_id: run.id,
                     project_id,
                     step_key,
                     visit: run.visit,
                     card_id: run.card_id,
-                    bot_id: bot.id,
-                    thread_id: thread.id,
+                    bot_id: resolved_bot_id,
+                    profile_id: resolved_profile_id,
+                    thread_id,
                     saved_msg,
+                    saved_created,
                     prompt_text,
                     cwd,
                     source_trust,
@@ -892,7 +977,9 @@ impl AppServer {
         }
 
         for mut item in dispatches {
-            self.emit_chat_delta(&item.thread_id, &item.saved_msg);
+            if item.saved_created {
+                self.emit_chat_delta(&item.thread_id, &item.saved_msg);
+            }
             let mut prep_err: Option<anyhow::Error> = None;
             if let Some(ref card_id) = item.card_id
                 && item.workspace_config.create_worktree
@@ -917,8 +1004,8 @@ impl AppServer {
                     thread_id: item.thread_id.clone(),
                     prompt_text: item.prompt_text,
                     prompt_blocks: Vec::new(),
-                    bot_id: Some(item.bot_id.clone()),
-                    profile_id: None,
+                    bot_id: item.bot_id.clone(),
+                    profile_id: item.profile_id.clone(),
                     cwd: item.cwd,
                     source_trust: item.source_trust,
                     force_new_context: false,
@@ -931,7 +1018,8 @@ impl AppServer {
             };
             if let Err(err) = spawn_res {
                 let err_msg = err.to_string();
-                let is_busy = err_msg.contains("already has an active ACP turn");
+                let is_busy = err_msg.contains("already has an active ACP turn")
+                    || err_msg.contains("Agent concurrency budget reached");
                 let fail_now = self.now_ms();
                 let _ = self.store.lock().unwrap().write(|db| {
                     let Ok(mut run) = db.get::<WorkflowRun>(&item.run_id) else {

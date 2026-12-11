@@ -373,16 +373,15 @@ pub fn run(seed: u64) -> Result<u64> {
             open_res["ok"] == true && open_res["routed_to_bot"] == true,
             "Expected agent.open routed_to_bot == true, got {open_res}"
         );
-        let open_bot_id = open_res["bot_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("agent.open missing bot_id")?
-            .to_owned();
         let open_thread_id = open_res["thread_id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .context("agent.open missing thread_id")?
             .to_owned();
+        ensure!(
+            open_thread_id.starts_with("thread:card:"),
+            "card agent.open must route directly to thread:card:<id>, got {open_thread_id}"
+        );
         let open_assistant_id = open_res["assistant_message_id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -403,10 +402,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .any(|m| m.id == open_assistant_id && m.status == ChatMessageStatus::Completed))
         })?;
-        ensure!(
-            !open_bot_id.is_empty(),
-            "bot_id should be populated from agent.open"
-        );
         world.hit("workflow_bot_acp.agent_open_routed_verified");
 
         assert_zero_pty_agents(world, "final check")?;

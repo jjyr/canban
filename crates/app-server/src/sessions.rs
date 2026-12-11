@@ -369,7 +369,8 @@ impl AppServer {
     }
     pub(super) fn open_agent(&self, p: Value) -> Result<Value> {
         struct OpenAgentTurnDispatch {
-            bot_id: String,
+            bot_id: Option<String>,
+            profile_id: Option<String>,
             thread_id: String,
             saved_msg: ChatMessage,
             prompt_text: String,
@@ -412,12 +413,53 @@ impl AppServer {
                 .map(|s| s.trim_start_matches('@'))
                 .filter(|s| !s.is_empty())
                 .or_else(|| card.as_ref().and_then(|c| c.assignee.as_deref()));
-            let (bot, thread) = crate::workflow::resolve_bot_and_thread(
-                db,
-                bot_ref,
-                project_id.as_deref(),
-                now_ms,
-            )?;
+            let (resolved_bot_id, resolved_profile_id, thread_id) = if let Some(ref c) = card {
+                let card_thread_id = format!("thread:card:{}", c.id);
+                let matched_bot = bot_ref.and_then(|raw| {
+                    let cbid = crate::bots::canonical_bot_id(raw);
+                    db.get_bot(cbid)
+                        .ok()
+                        .flatten()
+                        .or_else(|| db.get_bot_by_slug(cbid).ok().flatten())
+                });
+                if let Some(ref bot) = matched_bot {
+                    ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                }
+                if db.get_chat_thread(&card_thread_id)?.is_none() {
+                    let created = canban_bots::ChatThread {
+                        id: card_thread_id.clone(),
+                        owner: canban_bots::ThreadOwner::Resource(canban_bots::ResourceRef::new(
+                            "card",
+                            c.id.clone(),
+                            Some(c.project_id.clone()),
+                        )),
+                        scope_id: Some(c.project_id.clone()),
+                        bot_id: None,
+                        title: c.title.clone(),
+                        pinned: false,
+                        last_message_at: now_ms,
+                        last_sequence: 0,
+                        archived: false,
+                        created_at: now_ms,
+                    };
+                    db.save_chat_thread(&created)?;
+                }
+                let bid = matched_bot.as_ref().map(|b| b.id.clone());
+                let pid = if bid.is_some() {
+                    None
+                } else {
+                    bot_ref.map(str::to_owned)
+                };
+                (bid, pid, card_thread_id)
+            } else {
+                let (bot, thread) = crate::workflow::resolve_bot_and_thread(
+                    db,
+                    bot_ref,
+                    project_id.as_deref(),
+                    now_ms,
+                )?;
+                (Some(bot.id), None, thread.id)
+            };
 
             let prompt_text = p
                 .get("prompt")
@@ -435,12 +477,12 @@ impl AppServer {
                     .map(|k| format!("agent_open:{k}"));
                 let msg = ChatMessage {
                     id: format!("msg-{}", self.next_id()),
-                    thread_id: thread.id.clone(),
+                    thread_id: thread_id.clone(),
                     sequence: 0,
                     client_request_key,
                     sender_kind: ChatSenderKind::User,
                     sender_id: "user".to_owned(),
-                    profile_id: None,
+                    profile_id: resolved_profile_id.clone(),
                     parts: vec![ChatContentPart::Text {
                         text: prompt.clone(),
                     }],
@@ -450,36 +492,27 @@ impl AppServer {
                 };
                 let (saved_msg, created) = db.append_chat_message(&msg)?;
                 if created {
-                    let _ = db.mark_chat_read(&thread.id, saved_msg.sequence, now_ms);
-                    let cwd = card
-                        .as_ref()
-                        .and_then(|c| {
-                            c.worktree
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| {
-                                    c.workspace
-                                        .as_ref()
-                                        .map(|w| w.path.as_str())
-                                        .filter(|s| !s.trim().is_empty())
-                                })
-                                .map(str::to_owned)
-                        })
-                        .or_else(|| {
-                            project_id
-                                .as_deref()
-                                .filter(|pid| !is_global_project_id(pid))
-                                .and_then(|pid| db.get::<Project>(pid).ok())
-                                .map(|proj| proj.directory)
-                                .filter(|d| !d.trim().is_empty())
-                        });
+                    let _ = db.mark_chat_read(&thread_id, saved_msg.sequence, now_ms);
+                    let cwd = card.as_ref().and_then(|c| {
+                        c.worktree
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                c.workspace
+                                    .as_ref()
+                                    .map(|w| w.path.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .map(str::to_owned)
+                    });
                     let source_trust = crate::workflow::resolve_effective_source_trust(
                         p.get("source_trust").and_then(Value::as_str),
                         card.as_ref(),
                     );
                     turn_dispatch = Some(OpenAgentTurnDispatch {
-                        bot_id: bot.id.clone(),
-                        thread_id: thread.id.clone(),
+                        bot_id: resolved_bot_id.clone(),
+                        profile_id: resolved_profile_id.clone(),
+                        thread_id: thread_id.clone(),
                         saved_msg,
                         prompt_text: prompt,
                         cwd,
@@ -491,8 +524,9 @@ impl AppServer {
 
             Ok(json!({
                 "ok": true,
-                "bot_id": bot.id,
-                "thread_id": thread.id,
+                "bot_id": resolved_bot_id,
+                "profile_id": resolved_profile_id,
+                "thread_id": thread_id,
                 "routed_to_bot": true,
             }))
         })?;
@@ -501,13 +535,13 @@ impl AppServer {
             self.emit_chat_delta(&dispatch.thread_id, &dispatch.saved_msg);
             self.emit("chat", None);
             if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
-                && let Ok(Some(assistant_msg_id)) =
+                && let Some(assistant_msg_id) =
                     server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
                         thread_id: dispatch.thread_id,
                         prompt_text: dispatch.prompt_text,
                         prompt_blocks: Vec::new(),
-                        bot_id: Some(dispatch.bot_id),
-                        profile_id: None,
+                        bot_id: dispatch.bot_id,
+                        profile_id: dispatch.profile_id,
                         cwd: dispatch.cwd,
                         source_trust: dispatch.source_trust,
                         force_new_context,
@@ -516,7 +550,7 @@ impl AppServer {
                         workflow_step_key: None,
                         workflow_visit: None,
                         card_id: dispatch.card_id,
-                    })
+                    })?
                 && let Some(obj) = res.as_object_mut()
             {
                 obj.insert("assistant_message_id".into(), json!(assistant_msg_id));

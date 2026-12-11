@@ -1989,7 +1989,7 @@ impl AppServer {
                                 && b.scope_id.as_deref() == Some(pid)
                         });
                         if let Some(pb) = project_bot
-                            && (pb.enabled || !explicit_valid_acp)
+                            && pb.enabled
                         {
                             found = Some(pb);
                             matched = !explicit_valid_acp;
