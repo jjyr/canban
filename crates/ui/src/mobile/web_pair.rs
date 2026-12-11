@@ -111,7 +111,7 @@ pub fn CanbanWeb() -> impl IntoElement {
             }) || s.acp_sessions.iter().any(|a| a.state.is_active())
         });
         if has_active_runtime {
-            ui.runtime_clock.set(canban_types::now());
+            ui.runtime_clock.set(ui.now_ms());
         }
     });
 

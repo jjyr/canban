@@ -646,6 +646,46 @@ pub fn run(seed: u64) -> Result<u64> {
 
         oracle.check_quiescent_invariants(world)?;
 
+        // 6. Enforce deterministic peak-per-RPC and total network transfer regression budgets.
+        let web_totals = world.wire_channel_totals(WireChannel::WebMobile);
+        ensure!(
+            web_totals.calls > 0,
+            "expected recorded WebMobile RPC telemetry samples"
+        );
+        ensure!(
+            web_totals.peak_resp_raw_bytes <= 32 * 1024,
+            "WebMobile peak single-RPC raw payload regressed past 32 KiB budget: {}B",
+            web_totals.peak_resp_raw_bytes,
+        );
+        ensure!(
+            web_totals.peak_resp_gzip_bytes <= 8 * 1024,
+            "WebMobile peak single-RPC gzip payload regressed past 8 KiB budget: {}B",
+            web_totals.peak_resp_gzip_bytes,
+        );
+        ensure!(
+            web_totals.total_resp_raw_bytes <= 128 * 1024,
+            "WebMobile total raw response transfer regressed past 128 KiB budget: {}B",
+            web_totals.total_resp_raw_bytes,
+        );
+        ensure!(
+            web_totals.total_resp_gzip_bytes <= 32 * 1024,
+            "WebMobile total gzip response transfer regressed past 32 KiB budget: {}B",
+            web_totals.total_resp_gzip_bytes,
+        );
+        let transport_totals = world.wire_transport_totals();
+        ensure!(
+            transport_totals.wire_bytes > 0 && transport_totals.wire_bytes <= 256 * 1024,
+            "Multi-host Noise_XX+zstd total wire transfer regressed past 256 KiB budget: {}B (raw {}B)",
+            transport_totals.wire_bytes,
+            transport_totals.raw_bytes,
+        );
+        ensure!(
+            transport_totals.wire_bytes * 100 <= transport_totals.raw_bytes * 60,
+            "Multi-host zstd transport compression ratio regressed past 60%: wire={}B raw={}B",
+            transport_totals.wire_bytes,
+            transport_totals.raw_bytes,
+        );
+
         // Print structured WirePayloadTracker ASCII report to stdout for operator inspection.
         print!("{}", world.wire_telemetry_report());
 

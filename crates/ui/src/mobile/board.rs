@@ -1008,7 +1008,7 @@ pub(crate) fn create_card_sheet_body(
                             "stage": st,
                             "assignee": asg,
                             "revision": 1,
-                            "created_at": canban_types::now(),
+                            "created_at": ui.now_ms(),
                         }))
                         .unwrap();
                         ui.snapshot.update(|s| s.cards.push(new_card));

@@ -36,6 +36,11 @@ pub fn is_valid_client_id(raw: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
+#[cfg(target_arch = "wasm32")]
+pub fn now() -> u64 {
+    0
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

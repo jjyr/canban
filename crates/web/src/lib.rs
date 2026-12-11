@@ -957,6 +957,13 @@ fn gzip_compress(bytes: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
+fn gzip_compress_best(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(bytes).ok()?;
+    encoder.finish().ok()
+}
+
 fn build_compressible_response(
     headers: &HeaderMap,
     status: StatusCode,
@@ -1043,15 +1050,22 @@ fn find_wasm_path(assets_dir: Option<&PathBuf>) -> Option<(PathBuf, usize, Optio
     if let Some(dir) = assets_dir {
         candidates.push(dir.join("canban_web.wasm"));
     }
-    candidates.push(PathBuf::from("crates/web/assets/canban_web.wasm"));
-    candidates.push(PathBuf::from(
-        "target/wasm32-unknown-unknown/release/canban_web.wasm",
-    ));
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("canban_web.wasm"));
+        if let Some(bundle_root) = dir.parent() {
+            candidates.push(bundle_root.join("Resources/canban_web.wasm"));
+            candidates.push(bundle_root.join("share/canban_web.wasm"));
+        }
     }
+    candidates.push(PathBuf::from(
+        "target/wasm32-unknown-unknown/wasm-release/canban_web.wasm",
+    ));
+    candidates.push(PathBuf::from(
+        "target/wasm32-unknown-unknown/release/canban_web.wasm",
+    ));
+    candidates.push(PathBuf::from("crates/web/assets/canban_web.wasm"));
     for path in candidates {
         if let Ok(meta) = std::fs::metadata(&path)
             && meta.is_file()
@@ -1084,7 +1098,7 @@ fn load_cached_static_asset(
         None => Bytes::from_static(embedded?),
     };
     let actual_len = raw_bytes.len();
-    let gzip_bytes = gzip_compress(&raw_bytes)
+    let gzip_bytes = gzip_compress_best(&raw_bytes)
         .filter(|gz| gz.len() < actual_len)
         .map(Bytes::from);
 
@@ -1146,7 +1160,38 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
         )
             .into_response();
     };
-    match load_cached_static_asset(&state.wasm_cache, Some(path), expected_len, modified, None) {
+    let cached = {
+        state.wasm_cache.lock().ok().and_then(|guard| {
+            let entry = guard.as_ref()?;
+            if entry.source_path.as_ref() == Some(&path)
+                && entry.raw_len == expected_len
+                && entry.modified == modified
+            {
+                Some((entry.raw_bytes.clone(), entry.gzip_bytes.clone()))
+            } else {
+                None
+            }
+        })
+    };
+    let asset = match cached {
+        Some(hit) => Some(hit),
+        None => {
+            let state_bg = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                load_cached_static_asset(
+                    &state_bg.wasm_cache,
+                    Some(path),
+                    expected_len,
+                    modified,
+                    None,
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    };
+    match asset {
         Some((raw_bytes, gzip_bytes)) => build_precompressed_response(
             &headers,
             StatusCode::OK,

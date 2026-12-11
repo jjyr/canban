@@ -373,9 +373,12 @@ impl Ui {
 
     pub(crate) fn accept_runtime_state(self, runtime: RuntimeState) -> bool {
         let current = self.snapshot.get_untracked();
+        let now_ms = self.now_ms();
         let Some(next) = self
             .committed_writes
-            .try_with(|writes| apply_runtime_state_to_snapshot(&current, runtime, writes))
+            .try_with(|writes| {
+                apply_runtime_state_to_snapshot_at(&current, runtime, writes, now_ms)
+            })
             .flatten()
         else {
             return false;
@@ -625,6 +628,12 @@ impl Ui {
             None => {}
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn new() -> Self {
+        Self::with_clock(|| nsh_core::time::unix_ms().max(0.0) as u64)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Self {
         Self::with_clock(now)
     }
@@ -1916,7 +1925,7 @@ pub fn refresh(ui: Ui) {
                         }
                     }
                     if different {
-                        ui.runtime_clock.set(now());
+                        ui.runtime_clock.set(ui.now_ms());
                         ui.snapshot.set(snapshot);
                     }
                     ui.snapshot_ready.set(true);

@@ -283,7 +283,7 @@ fn conversation_view(
                 actor: "user".into(),
                 message: text_val,
                 data: json!({}),
-                created_at: canban_types::now(),
+                created_at: ui.now_ms(),
             };
             ui.card_timelines.update(|m| {
                 m.entry(send_cid.clone()).or_default().events.push(ev);

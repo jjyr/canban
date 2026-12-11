@@ -293,7 +293,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .map(|run| {
                                 let cid = run.card_id.clone();
                                 let age = crate::components::activity::compact_duration(
-                                    canban_types::now().saturating_sub(run.created_at),
+                                    ui.now_ms().saturating_sub(run.created_at),
                                 );
                                 let title = format!("{} · {}", run.workflow_name, run.rule_id);
                                 let tone = run_tone(&run.state);

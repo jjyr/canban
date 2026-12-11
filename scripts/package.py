@@ -2,6 +2,7 @@
 """Package the built native binaries as a local macOS .app or Linux desktop bundle."""
 from pathlib import Path
 import argparse
+import gzip
 import json
 import os
 import plistlib
@@ -20,6 +21,28 @@ def atomic_write_text(path: Path, content: str):
         staged = Path(stream.name)
     os.chmod(staged, 0o644)
     os.replace(staged, path)
+
+
+def bundle_web_wasm(root: Path, dest: Path, enforce_budget: bool):
+    for wasm_src in (
+        root / "target/wasm32-unknown-unknown/wasm-release/canban_web.wasm",
+        root / "target/wasm32-unknown-unknown/release/canban_web.wasm",
+        root / "crates/web/assets/canban_web.wasm",
+    ):
+        if wasm_src.is_file() and wasm_src.stat().st_size > 0:
+            wasm_bytes = wasm_src.read_bytes()
+            if wasm_bytes[:4] != b"\x00asm":
+                raise SystemExit(f"Invalid WebAssembly magic in {wasm_src}")
+            if enforce_budget:
+                raw_mib = len(wasm_bytes) / (1024 * 1024)
+                gz_mib = len(gzip.compress(wasm_bytes, compresslevel=9)) / (1024 * 1024)
+                if len(wasm_bytes) > 18 * 1024 * 1024 or gz_mib > 7.0:
+                    raise SystemExit(
+                        f"canban_web.wasm exceeded size budget (raw={raw_mib:.2f} MiB > 18 MiB or gzip={gz_mib:.2f} MiB > 7 MiB)"
+                    )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(wasm_src, dest)
+            break
 
 
 root = Path(__file__).resolve().parents[1]
@@ -121,6 +144,8 @@ if platform_kind == "darwin":
     for source in (root / "third_party").glob("*-LICENSE.txt"):
         shutil.copy2(source, resources / source.name)
     shutil.copy2(root / "THIRD_PARTY_NOTICES.md", resources / "THIRD_PARTY_NOTICES.md")
+    if not args.gallery:
+        bundle_web_wasm(root, app / "Contents/Resources/canban_web.wasm", args.release)
     if instance:
         (app / "Contents/Resources/dev-instance.json").write_text(json.dumps(instance, indent=2) + "\n")
 
@@ -210,6 +235,8 @@ elif platform_kind == "linux":
     for source in (root / "third_party").glob("*-LICENSE.txt"):
         shutil.copy2(source, licenses / source.name)
     shutil.copy2(root / "THIRD_PARTY_NOTICES.md", licenses / "THIRD_PARTY_NOTICES.md")
+    if not args.gallery:
+        bundle_web_wasm(root, app / "share/canban_web.wasm", args.release)
 
     dev_descriptor = app / "share/dev-instance.json"
     if instance:

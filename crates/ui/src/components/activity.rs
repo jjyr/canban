@@ -144,8 +144,18 @@ pub fn workflow_step_elapsed(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn wall_now_ms() -> u64 {
+    nsh_core::time::unix_ms().max(0.0) as u64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wall_now_ms() -> u64 {
+    canban_types::now()
+}
+
 pub fn age(time: u64) -> String {
-    let seconds = canban_types::now().saturating_sub(time) / 1000;
+    let seconds = wall_now_ms().saturating_sub(time) / 1000;
     match seconds {
         0..=59 => "just now".into(),
         60..=3599 => format!("{}m ago", seconds / 60),

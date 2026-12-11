@@ -13,7 +13,7 @@ use crate::{
     net::{FaultyTurmoilConnector, StreamFaultPolicy, serve_turmoil_listener_with_faults},
     trace::{CoverageTracker, EventTrace},
     web_push_fake::SimWebPushTransport,
-    wire_telemetry::{RpcPayloadSample, WireChannel, WirePayloadTracker},
+    wire_telemetry::{ChannelPayloadTotals, RpcPayloadSample, WireChannel, WirePayloadTracker},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use canban_app_server::{AppServer, ServerRuntimeEnv, hosts::DesktopGlobalEnvProvider};
@@ -1751,6 +1751,14 @@ impl SimWorld {
     /// Returns a formatted ASCII report of this world's recorded wire payload telemetry.
     pub fn wire_telemetry_report(&self) -> String {
         self.wire_telemetry.lock().unwrap().format_report()
+    }
+
+    pub fn wire_channel_totals(&self, channel: WireChannel) -> ChannelPayloadTotals {
+        self.wire_telemetry.lock().unwrap().channel_totals(channel)
+    }
+
+    pub fn wire_transport_totals(&self) -> canban_transport::TransportWireStats {
+        self.wire_telemetry.lock().unwrap().transport_wire_stats()
     }
 
     /// Flushes this world's wire payload telemetry into the worker-thread-local accumulator.

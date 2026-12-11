@@ -164,9 +164,40 @@ pub struct WirePayloadTracker {
     pub transport_total_frames: u64,
 }
 
+/// Aggregated channel-level peak and total wire transfer metrics across all RPC methods.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelPayloadTotals {
+    pub calls: u64,
+    pub total_req_raw_bytes: u64,
+    pub total_resp_raw_bytes: u64,
+    pub total_resp_gzip_bytes: u64,
+    pub total_resp_zstd_bytes: u64,
+    pub peak_resp_raw_bytes: usize,
+    pub peak_resp_gzip_bytes: usize,
+    pub peak_resp_zstd_bytes: usize,
+}
+
 impl WirePayloadTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn channel_totals(&self, channel: WireChannel) -> ChannelPayloadTotals {
+        let mut out = ChannelPayloadTotals::default();
+        for ((ch, _), stats) in &self.methods {
+            if *ch != channel {
+                continue;
+            }
+            out.calls += stats.count;
+            out.total_req_raw_bytes += stats.total_req_raw_bytes;
+            out.total_resp_raw_bytes += stats.total_resp_raw_bytes;
+            out.total_resp_gzip_bytes += stats.total_resp_gzip_bytes;
+            out.total_resp_zstd_bytes += stats.total_resp_zstd_bytes;
+            out.peak_resp_raw_bytes = out.peak_resp_raw_bytes.max(stats.max_resp_raw_bytes);
+            out.peak_resp_gzip_bytes = out.peak_resp_gzip_bytes.max(stats.max_resp_gzip_bytes);
+            out.peak_resp_zstd_bytes = out.peak_resp_zstd_bytes.max(stats.max_resp_zstd_bytes);
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
