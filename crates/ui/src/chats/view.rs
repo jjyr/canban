@@ -3957,10 +3957,11 @@ fn composer(ui: Ui) -> impl IntoElement {
     let (source, reference_error) = crate::references::attach_with_commands(
         ui,
         editor,
-        editor.source(
+        editor.embedded_source(
             ui.chats.draft,
             "Message",
             "Message @bot, #Card, #file, or /command…",
+            9,
         ),
         ui.chats.draft,
         scope_project,
@@ -4131,6 +4132,11 @@ fn composer(ui: Ui) -> impl IntoElement {
                 .px_3()
                 .py_2()
                 .gap_1p5()
+                .on_press_down(move || {
+                    if !editor.focused.get_untracked() && !editor.held.get_untracked() {
+                        editor.focus();
+                    }
+                })
                 .child(when(
                     move || queued_for_thread.with(|(_, items)| !items.is_empty()),
                     move || {
@@ -4292,9 +4298,26 @@ fn composer(ui: Ui) -> impl IntoElement {
                                 },
                             ));
                         }
-                        right = right.child(compact_action("Stop", Variant::Danger, move |_| {
-                            state::cancel_streaming(ui, tid_cancel.clone());
-                        }));
+                        right = right.child(
+                            view().tooltip(hint_tooltip("Stop")).child(
+                                press_target()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded(px(6.))
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(DANGER)
+                                    .hover(|s| s.opacity(0.9))
+                                    .active(|s| s.opacity(0.6))
+                                    .accessibility_label("Stop")
+                                    .on_press(move |_: &()| {
+                                        state::cancel_streaming(ui, tid_cancel.clone());
+                                    })
+                                    .child(
+                                        icon_tinted(Icon::Stop, ON_ACCENT).w(px(13.)).h(px(13.)),
+                                    ),
+                            ),
+                        );
                     } else {
                         right = right.child(
                             view().tooltip(hint_tooltip("Send")).child(

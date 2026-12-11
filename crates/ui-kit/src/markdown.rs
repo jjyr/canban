@@ -531,6 +531,28 @@ impl MarkdownInput {
             .py_1()
             .size_full()
     }
+    /// Auto-growing multiline rope editor source for embedding inside a unified composer card.
+    /// Uses native `min_rows`/`max_rows` sizing so inserting newlines grows synchronously
+    /// without pushing line 1 above the viewport.
+    pub fn embedded_source(
+        self,
+        value: Signal<String>,
+        name: &str,
+        placeholder: &str,
+        max_rows: u32,
+    ) -> EditorElement {
+        self.base_editor(name, placeholder)
+            .value(move || Some(value.get().into()))
+            .on_change(move |v: &SharedString| value.set(v.to_string()))
+            .soft_wrap(true)
+            .min_rows(Some(1))
+            .max_rows(Some(max_rows.max(1)))
+            .scroll_beyond_last_line(false)
+            .read_only(move || self.preview.get())
+            .text_color(TEXT)
+            .py_1()
+            .w_full()
+    }
     /// Single-line rope editor source supporting caret completion (`@` / `#`)
     /// without newlines or Tab indentation.
     pub fn line_source(
@@ -678,12 +700,14 @@ impl MarkdownInput {
             )
     }
     /// Borderless write-only editor for embedding inside a unified outer composer container.
+    /// Relies on the editor's native `min_rows`/`max_rows` layout so newlines never race a
+    /// lagging wrapper height animation and push line 1 out of view.
     pub fn render_embedded(
         self,
-        value: Signal<String>,
+        _value: Signal<String>,
         source: impl IntoElement,
-        compact: bool,
-        max_height: Signal<f32>,
+        _compact: bool,
+        _max_height: Signal<f32>,
     ) -> View {
         let root = element_ref();
         root.on_focus_in(move || self.active.set(true));
@@ -692,38 +716,16 @@ impl MarkdownInput {
                 self.active.set(false);
             }
         });
-        let expanded = computed(move || {
-            !compact || self.active.get() || self.held.get() || value.with(|v| !v.is_empty())
-        });
-        let height = computed(move || {
-            if !expanded.get() {
-                return 28.;
-            }
-            if !compact {
-                return max_height.get().max(120.);
-            }
-            let lines = value.with(|v| v.split('\n').count().max(1));
-            (28. + lines.saturating_sub(1) as f32 * 20.).min(max_height.get().max(28.))
-        });
-        let previous_size = stored(None::<(bool, f32)>);
-        effect(move || {
-            let next = (expanded.get(), height.get());
-            if let Some(before) = previous_size.replace(Some(next))
-                && (before.0 != next.0 || (before.1 - next.1).abs() > 0.5)
-            {
-                super::motion::layout(root, super::motion::COMPOSER);
-            }
-        });
         view()
             .element_ref(&root)
+            .w_full()
             .min_w(px(0.))
-            .overflow_hidden()
-            .child(
-                view()
-                    .h(move || px(height.get()))
-                    .overflow_hidden()
-                    .child(source),
-            )
+            .on_press_down(move || {
+                if !self.focused.get_untracked() && !self.held.get_untracked() {
+                    self.focus();
+                }
+            })
+            .child(source)
     }
     pub fn render(
         self,

@@ -81,6 +81,7 @@ pub enum Icon {
     ArrowUp,
     ArrowDown,
     ChevronsUpDown,
+    Stop,
 }
 impl Icon {
     fn source(self) -> &'static str {
@@ -162,6 +163,7 @@ impl Icon {
             Self::ArrowUp => include_str!("../assets/lucide/arrow-up.svg"),
             Self::ArrowDown => include_str!("../assets/lucide/arrow-down.svg"),
             Self::ChevronsUpDown => include_str!("../assets/lucide/chevrons-up-down.svg"),
+            Self::Stop => include_str!("../assets/lucide/stop.svg"),
         }
     }
 
