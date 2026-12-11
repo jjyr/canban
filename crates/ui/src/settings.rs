@@ -116,13 +116,6 @@ pub struct CreditEntry {
 
 pub const RUNTIME_CREDITS: &[CreditEntry] = &[
     CreditEntry {
-        name: "Herdr",
-        subtitle: "herdr-core",
-        license: "Apache-2.0",
-        description: "Persistent terminal session daemon, JSON-RPC protocol, and runtime supervision.",
-        links: &[("GitHub", "https://github.com/herdrdev/herdr-core")],
-    },
-    CreditEntry {
         name: "sheprd",
         subtitle: "formerly herdr-gpui",
         license: "Apache-2.0",
@@ -198,11 +191,6 @@ const BUNDLED_DOCS: &[BundledDoc] = &[
         title: "Canban · Apache-2.0",
         markdown: false,
         content: include_str!("../../../LICENSE"),
-    },
-    BundledDoc {
-        title: "Herdr & sheprd · Apache-2.0",
-        markdown: false,
-        content: include_str!("../../../third_party/Herdr-LICENSE.txt"),
     },
     BundledDoc {
         title: "Ghostty · MIT",

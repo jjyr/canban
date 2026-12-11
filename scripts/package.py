@@ -220,7 +220,7 @@ elif platform_kind == "linux":
         "[Desktop Entry]",
         "Type=Application",
         f"Name={name}",
-        "Comment=AI-native Kanban workbench with Git worktree workflows and Herdr PTY terminals",
+        "Comment=AI-native Kanban workbench with Git worktree workflows and PTY terminals",
         f"Exec={executable}",
         f"Icon={app_id}",
         "Terminal=false",
