@@ -1031,6 +1031,11 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.reconnect_coalesced_verified",
     "web_flaky.outbox_queue_fifo_idempotent_verified",
     "web_flaky.idle_completed_card_embed_push_verified",
+    "web_flaky.chat_cache_incremental_sync_verified",
+    "web_flaky.chat_cache_gap_and_reset_recovery_verified",
+    "web_flaky.chat_cache_eviction_and_corrupt_recovery_verified",
+    "web_flaky.offline_outbox_reconnect_cache_parity_verified",
+    "web_flaky.chat_load_error_retry_recovery_verified",
     "workflow_bot_acp.completed_verified",
     "workflow_bot_acp.retry_verified",
     "workflow_bot_acp.cancel_verified",
@@ -1194,6 +1199,11 @@ const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.reconnect_coalesced_verified",
     "web_flaky.outbox_queue_fifo_idempotent_verified",
     "web_flaky.idle_completed_card_embed_push_verified",
+    "web_flaky.chat_cache_incremental_sync_verified",
+    "web_flaky.chat_cache_gap_and_reset_recovery_verified",
+    "web_flaky.chat_cache_eviction_and_corrupt_recovery_verified",
+    "web_flaky.offline_outbox_reconnect_cache_parity_verified",
+    "web_flaky.chat_load_error_retry_recovery_verified",
 ];
 
 const WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE: &[&str] = &[

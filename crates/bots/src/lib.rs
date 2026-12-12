@@ -1,8 +1,10 @@
+mod chat_cache;
 mod client_queue;
 mod compaction;
 mod routing;
 mod slug;
 
+pub use chat_cache::*;
 pub use client_queue::*;
 pub use compaction::*;
 pub use routing::*;

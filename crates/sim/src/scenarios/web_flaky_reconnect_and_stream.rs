@@ -23,19 +23,21 @@
 //!      and a dropped ACK on message #2 replayed with the exact same `client_request_key`.
 //!    - Flushes all 5 messages and asserts `chat.messages.list` contains all 5 in exact FIFO
 //!      order with 0 lost and 0 duplicates, and `queue.is_empty()`.
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use canban_app_server::PushEvent;
 use canban_bots::{
-    ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatOutboxQueue,
-    ChatSenderKind, DEFAULT_RECONNECT_BANNER_GRACE_MS, DEFAULT_RECONNECT_RESYNC_COOLDOWN_MS,
-    MAIN_BOT_ID, MAIN_THREAD_ID, QueuedChatSend, ReconnectCoalescer, ResourceRef, RichEmbed,
+    ActionCard, CHAT_CACHE_VERSION, ChatCacheMergeOutcome, ChatContentPart, ChatDeltaPatch,
+    ChatHistoryCache, ChatMessage, ChatMessageStatus, ChatOutboxQueue, ChatSenderKind,
+    ChatSyncPlan, DEFAULT_RECONNECT_BANNER_GRACE_MS, DEFAULT_RECONNECT_RESYNC_COOLDOWN_MS,
+    MAIN_BOT_ID, MAIN_THREAD_ID, MAX_CACHE_BYTES, MAX_CACHED_THREADS, MAX_MESSAGES_PER_THREAD,
+    QueuedChatSend, ReconnectCoalescer, ResourceRef, RichEmbed, next_chat_follow_state,
 };
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
-use canban_types::{AppEvent, GLOBAL_PROJECT_ID};
+use canban_types::{AppEvent, FailpointAction, GLOBAL_PROJECT_ID};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -944,6 +946,649 @@ pub fn run(seed: u64) -> Result<u64> {
                 .mcp_registry()
                 .revoke_session(&format!("sess-flaky-idle-{seed}"));
             world.hit("web_flaky.idle_completed_card_embed_push_verified");
+        }
+
+        // =====================================================================
+        // Test 5: `ChatHistoryCache` Incremental Sync, Gap/Reset Recovery,
+        //         Eviction/Corrupt Recovery, Offline Multi-Send Outbox Parity,
+        //         and Load-Failure Retry Recovery
+        // =====================================================================
+        {
+            let session_id = format!("web-sess-cache-{seed}");
+            let mut cache = ChatHistoryCache::new(Some(session_id.clone()));
+
+            // Verify scroll-follow state helper semantics.
+            ensure!(
+                next_chat_follow_state(true, 0.0, 48.0)
+                    && next_chat_follow_state(false, 48.0, 48.0)
+                    && !next_chat_follow_state(true, 48.5, 48.0),
+                "next_chat_follow_state threshold semantics mismatch"
+            );
+
+            // 5.1 Cold open -> FullPage -> persist JSON -> simulated browser reload -> Warm reopen (UpToDate, 0 RPCs).
+            let snap_now = world
+                .server("local-server")
+                .context("local-server")?
+                .snapshot()?;
+            let server_last_seq_0 = snap_now
+                .chat_threads
+                .iter()
+                .find(|t| t.id == MAIN_THREAD_ID)
+                .map(|t| t.last_sequence)
+                .context("MAIN_THREAD_ID missing from snapshot")?;
+
+            ensure!(
+                cache.plan_sync(MAIN_THREAD_ID, server_last_seq_0, false, false)
+                    == ChatSyncPlan::FullPage {
+                        limit: MAX_MESSAGES_PER_THREAD
+                    },
+                "cold open must plan FullPage"
+            );
+
+            let full_resp_0 = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+            )?;
+            let full_msgs_0: Vec<ChatMessage> =
+                serde_json::from_value(full_resp_0["messages"].clone())
+                    .context("deserialize cold full page")?;
+            ensure!(
+                !full_msgs_0.is_empty(),
+                "expected non-empty history before Test 5"
+            );
+            cache.store_full_page(MAIN_THREAD_ID, full_msgs_0.clone(), world.now_ms());
+
+            let persisted_blob = cache.to_json_bounded();
+            let mut cache =
+                ChatHistoryCache::from_json_lossy(&persisted_blob, Some(session_id.as_str()));
+            ensure!(
+                cache.messages(MAIN_THREAD_ID) == full_msgs_0,
+                "reloaded ChatHistoryCache diverged from cold FullPage"
+            );
+            ensure!(
+                cache.plan_sync(MAIN_THREAD_ID, server_last_seq_0, false, false)
+                    == ChatSyncPlan::UpToDate,
+                "warm reopen with unchanged server_last_seq must return UpToDate (0 RPCs)"
+            );
+
+            // 5.2 New messages arrive while closed -> Incremental fetches ONLY missing tail -> exact DB parity.
+            for i in 0..3 {
+                world.server_call(
+                    "local-server",
+                    "chat.send",
+                    json!({
+                        "thread_id": MAIN_THREAD_ID,
+                        "client_request_key": format!("cache-tail-{seed}-{i}"),
+                        "text": format!("Tail message #{i} while thread closed (seed={seed})"),
+                        "trigger_turn": false,
+                    }),
+                )?;
+            }
+            let snap_after_tail = world
+                .server("local-server")
+                .context("local-server")?
+                .snapshot()?;
+            let server_last_seq_1 = snap_after_tail
+                .chat_threads
+                .iter()
+                .find(|t| t.id == MAIN_THREAD_ID)
+                .map(|t| t.last_sequence)
+                .context("MAIN_THREAD_ID missing after tail send")?;
+            ensure!(
+                server_last_seq_1 == server_last_seq_0 + 3,
+                "expected server_last_seq to advance by 3: before={server_last_seq_0}, after={server_last_seq_1}"
+            );
+
+            let tail_plan = cache.plan_sync(MAIN_THREAD_ID, server_last_seq_1, false, false);
+            ensure!(
+                tail_plan
+                    == ChatSyncPlan::Incremental {
+                        after_sequence: server_last_seq_0,
+                        limit: MAX_MESSAGES_PER_THREAD,
+                    },
+                "expected Incremental plan after_sequence={server_last_seq_0}, got {tail_plan:?}"
+            );
+            let inc_resp = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({
+                    "thread_id": MAIN_THREAD_ID,
+                    "after_sequence": server_last_seq_0,
+                    "limit": MAX_MESSAGES_PER_THREAD,
+                }),
+            )?;
+            let inc_msgs: Vec<ChatMessage> = serde_json::from_value(inc_resp["messages"].clone())
+                .context("deserialize incremental tail")?;
+            ensure!(
+                inc_msgs.len() == 3,
+                "Incremental RPC must return ONLY the 3 missing tail messages, got {}",
+                inc_msgs.len()
+            );
+            let merge_outcome = cache.merge_incremental_page(
+                MAIN_THREAD_ID,
+                server_last_seq_0,
+                inc_msgs,
+                world.now_ms(),
+            );
+            ensure!(
+                merge_outcome
+                    == ChatCacheMergeOutcome::Merged {
+                        added: 3,
+                        updated: 0
+                    },
+                "unexpected merge_incremental_page outcome: {merge_outcome:?}"
+            );
+
+            let full_resp_1 = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+            )?;
+            let full_msgs_1: Vec<ChatMessage> =
+                serde_json::from_value(full_resp_1["messages"].clone())
+                    .context("deserialize full_msgs_1")?;
+            ensure!(
+                cache.messages(MAIN_THREAD_ID) == full_msgs_1,
+                "incremental cache merge diverged from AppServer DB"
+            );
+
+            // Also verify `prepend_earlier_page` with `before_sequence` on real AppServer.
+            let latest_two = full_msgs_1[full_msgs_1.len().saturating_sub(2)..].to_vec();
+            let oldest_seq_in_slice = latest_two[0].sequence;
+            let mut earlier_cache = ChatHistoryCache::new(Some(session_id.clone()));
+            earlier_cache.store_full_page(MAIN_THREAD_ID, latest_two, world.now_ms());
+            let earlier_resp = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({
+                    "thread_id": MAIN_THREAD_ID,
+                    "before_sequence": oldest_seq_in_slice,
+                    "limit": MAX_MESSAGES_PER_THREAD,
+                }),
+            )?;
+            let earlier_msgs: Vec<ChatMessage> =
+                serde_json::from_value(earlier_resp["messages"].clone())
+                    .context("deserialize before_sequence page")?;
+            earlier_cache.prepend_earlier_page(MAIN_THREAD_ID, earlier_msgs, world.now_ms());
+            ensure!(
+                earlier_cache.messages(MAIN_THREAD_ID) == full_msgs_1,
+                "prepend_earlier_page diverged from AppServer DB"
+            );
+
+            // 5.3 Streaming / open ActionCard mutation -> plan_sync re-fetches from earliest_mutable_seq - 1.
+            let mut mutable_msg = full_msgs_1.last().context("missing last message")?.clone();
+            let mutable_seq = mutable_msg.sequence;
+            mutable_msg.status = ChatMessageStatus::Streaming;
+            mutable_msg
+                .parts
+                .push(ChatContentPart::ActionCard(ActionCard {
+                    action_id: format!("act-cache-{seed}"),
+                    kind: "approval".to_owned(),
+                    title: "Pending approval".to_owned(),
+                    body: String::new(),
+                    status: "open".to_owned(),
+                    options: Vec::new(),
+                    resource_ref: None,
+                    payload: Value::Null,
+                }));
+            ensure!(
+                cache.apply_delta_patch(
+                    MAIN_THREAD_ID,
+                    &ChatDeltaPatch::FullMessage {
+                        message: mutable_msg,
+                    },
+                    world.now_ms(),
+                ),
+                "apply_delta_patch failed for mutable message"
+            );
+            let mutable_plan = cache.plan_sync(MAIN_THREAD_ID, server_last_seq_1, true, false);
+            ensure!(
+                mutable_plan
+                    == ChatSyncPlan::Incremental {
+                        after_sequence: mutable_seq.saturating_sub(1),
+                        limit: MAX_MESSAGES_PER_THREAD,
+                    },
+                "expected Incremental from earliest_mutable_seq-1 ({}), got {mutable_plan:?}",
+                mutable_seq.saturating_sub(1)
+            );
+            let refetch_resp = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({
+                    "thread_id": MAIN_THREAD_ID,
+                    "after_sequence": mutable_seq.saturating_sub(1),
+                    "limit": MAX_MESSAGES_PER_THREAD,
+                }),
+            )?;
+            let refetch_msgs: Vec<ChatMessage> =
+                serde_json::from_value(refetch_resp["messages"].clone())
+                    .context("deserialize mutable refetch")?;
+            ensure!(
+                refetch_msgs.len() == 1 && refetch_msgs[0].sequence == mutable_seq,
+                "mutable incremental refetch must fetch only the mutated message, got {} msgs",
+                refetch_msgs.len()
+            );
+            let mutable_merge = cache.merge_incremental_page(
+                MAIN_THREAD_ID,
+                mutable_seq.saturating_sub(1),
+                refetch_msgs,
+                world.now_ms(),
+            );
+            ensure!(
+                mutable_merge
+                    == ChatCacheMergeOutcome::Merged {
+                        added: 0,
+                        updated: 1
+                    },
+                "expected in-place update of mutable message, got {mutable_merge:?}"
+            );
+            ensure!(
+                cache.messages(MAIN_THREAD_ID) == full_msgs_1,
+                "cache diverged after mutable message incremental refresh"
+            );
+            world.hit("web_flaky.chat_cache_incremental_sync_verified");
+
+            // 5.4 Gap & server-reset recovery.
+            let mut gap_msg = full_msgs_1
+                .last()
+                .context("missing last message for gap test")?
+                .clone();
+            gap_msg.id = format!("msg-gap-{seed}");
+            gap_msg.sequence = server_last_seq_1 + 10;
+            let gap_outcome = cache.merge_incremental_page(
+                MAIN_THREAD_ID,
+                server_last_seq_1,
+                vec![gap_msg],
+                world.now_ms(),
+            );
+            ensure!(
+                gap_outcome == ChatCacheMergeOutcome::GapDetected,
+                "expected GapDetected when fetched[0].sequence skips middle sequences, got {gap_outcome:?}"
+            );
+            // Fallback FullPage restores exact parity.
+            let gap_full_resp = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+            )?;
+            let gap_full_msgs: Vec<ChatMessage> =
+                serde_json::from_value(gap_full_resp["messages"].clone())
+                    .context("deserialize gap fallback full page")?;
+            cache.store_full_page(MAIN_THREAD_ID, gap_full_msgs, world.now_ms());
+            ensure!(
+                cache.messages(MAIN_THREAD_ID) == full_msgs_1,
+                "gap fallback FullPage did not restore exact DB parity"
+            );
+            // Server reset / host switch (`server_last_seq < cached_max_seq`) -> FullPage.
+            let reset_plan = cache.plan_sync(
+                MAIN_THREAD_ID,
+                server_last_seq_1.saturating_sub(1),
+                false,
+                false,
+            );
+            ensure!(
+                reset_plan
+                    == ChatSyncPlan::FullPage {
+                        limit: MAX_MESSAGES_PER_THREAD
+                    },
+                "expected FullPage when server_last_seq < cached_max_seq, got {reset_plan:?}"
+            );
+            world.hit("web_flaky.chat_cache_gap_and_reset_recovery_verified");
+
+            // 5.5 Corrupt JSON, version/session mismatch, LRU & byte-budget eviction, retain_threads.
+            let corrupt = ChatHistoryCache::from_json_lossy("{not-valid-json", Some(&session_id));
+            ensure!(
+                corrupt.threads.is_empty()
+                    && corrupt.session_id.as_deref() == Some(session_id.as_str()),
+                "corrupt JSON must recover to empty cache with expected session_id"
+            );
+            let wrong_session =
+                ChatHistoryCache::from_json_lossy(&persisted_blob, Some("other-session"));
+            ensure!(
+                wrong_session.threads.is_empty()
+                    && wrong_session.session_id.as_deref() == Some("other-session"),
+                "mismatched session_id must discard cached threads"
+            );
+            let wrong_version_raw = json!({
+                "version": CHAT_CACHE_VERSION + 99,
+                "session_id": session_id,
+                "threads": {},
+            })
+            .to_string();
+            let wrong_version =
+                ChatHistoryCache::from_json_lossy(&wrong_version_raw, Some(&session_id));
+            ensure!(
+                wrong_version.version == CHAT_CACHE_VERSION && wrong_version.threads.is_empty(),
+                "unknown version must reset to current empty cache"
+            );
+
+            // LRU thread cap eviction (> MAX_CACHED_THREADS).
+            let mut lru_cache = ChatHistoryCache::new(Some(session_id.clone()));
+            let template_msg = full_msgs_1[0].clone();
+            for i in 0..(MAX_CACHED_THREADS + 4) {
+                let tid = format!("thread:lru:{i:02}");
+                let mut m = template_msg.clone();
+                m.id = format!("m-lru-{i:02}");
+                m.thread_id = tid.clone();
+                m.sequence = 1;
+                lru_cache.store_full_page(&tid, vec![m], 1_000 + i as u64);
+            }
+            let lru_json = lru_cache.to_json_bounded();
+            ensure!(
+                lru_cache.threads.len() == MAX_CACHED_THREADS && lru_json.len() <= MAX_CACHE_BYTES,
+                "LRU cap failed: threads={}, bytes={}",
+                lru_cache.threads.len(),
+                lru_json.len()
+            );
+            for evicted in 0..4 {
+                ensure!(
+                    !lru_cache
+                        .threads
+                        .contains_key(&format!("thread:lru:{evicted:02}")),
+                    "expected oldest thread:lru:{evicted:02} to be evicted"
+                );
+            }
+
+            // Byte-budget eviction (> MAX_CACHE_BYTES).
+            let mut byte_cache = ChatHistoryCache::new(Some(session_id.clone()));
+            let big_text = "x".repeat(400_000);
+            for i in 0..6 {
+                let tid = format!("thread:big:{i:02}");
+                let mut m = template_msg.clone();
+                m.id = format!("m-big-{i:02}");
+                m.thread_id = tid.clone();
+                m.sequence = 1;
+                m.parts = vec![ChatContentPart::Text {
+                    text: big_text.clone(),
+                }];
+                byte_cache.store_full_page(&tid, vec![m], 2_000 + i as u64);
+            }
+            let bounded_json = byte_cache.to_json_bounded();
+            ensure!(
+                bounded_json.len() <= MAX_CACHE_BYTES && byte_cache.threads.len() < 6,
+                "byte-budget eviction failed: bytes={}, threads={}",
+                bounded_json.len(),
+                byte_cache.threads.len()
+            );
+
+            // `retain_threads` prunes deleted threads cleanly.
+            let mut keep_ids = BTreeSet::new();
+            keep_ids.insert("thread:lru:27".to_owned());
+            lru_cache.retain_threads(&keep_ids);
+            ensure!(
+                lru_cache.threads.len() == 1 && lru_cache.threads.contains_key("thread:lru:27"),
+                "retain_threads did not prune deleted threads cleanly"
+            );
+            world.hit("web_flaky.chat_cache_eviction_and_corrupt_recovery_verified");
+
+            // 5.6 Offline multi-message send (3 consecutive messages) -> persist outbox + cache
+            //     -> reload -> reconnect -> FIFO idempotent flush -> exact cache + DB parity.
+            let mut offline_outbox = ChatOutboxQueue::new();
+            let offline_now = world.now_ms();
+            let mut offline_keys = Vec::with_capacity(3);
+            for i in 0..3 {
+                let key = format!("offline-multi-{seed}-{i}");
+                ensure!(
+                    offline_outbox.enqueue(QueuedChatSend {
+                        client_request_key: key.clone(),
+                        thread_id: MAIN_THREAD_ID.to_owned(),
+                        content: format!("Offline consecutive message #{i} (seed={seed})"),
+                        steer: false,
+                        queued_at_ms: offline_now + i as u64,
+                        attempts: 0,
+                        next_retry_at_ms: offline_now,
+                        last_error: None,
+                    }),
+                    "failed to queue offline message #{i}"
+                );
+                offline_keys.push(key);
+            }
+            // Simulate transient offline failure on head item, then persist both outbox & cache.
+            ensure!(offline_outbox.mark_in_flight(&offline_keys[0]));
+            ensure!(
+                offline_outbox
+                    .mark_transient_failure(&offline_keys[0], offline_now, "Network request failed")
+                    .is_some()
+            );
+            let outbox_blob = offline_outbox
+                .to_json()
+                .context("serialize offline outbox")?;
+            let cache_blob = cache.to_json_bounded();
+
+            // Simulate browser reload while still offline, then reconnect.
+            let mut offline_outbox =
+                ChatOutboxQueue::from_json(&outbox_blob).context("reload offline outbox")?;
+            let mut cache =
+                ChatHistoryCache::from_json_lossy(&cache_blob, Some(session_id.as_str()));
+            ensure!(
+                offline_outbox.len() == 3,
+                "reloaded offline outbox lost messages: {}",
+                offline_outbox.len()
+            );
+
+            world.advance(Duration::from_millis(200))?;
+            let rec_now = world.now_ms();
+            offline_outbox.on_reconnect(rec_now);
+
+            let mut replayed_second = false;
+            while let Some(item) = offline_outbox.peek_ready(world.now_ms()).cloned() {
+                ensure!(offline_outbox.mark_in_flight(&item.client_request_key));
+                let resp = world.server_call(
+                    "local-server",
+                    "chat.send",
+                    json!({
+                        "thread_id": item.thread_id,
+                        "client_request_key": item.client_request_key,
+                        "text": item.content,
+                        "steer": item.steer,
+                        "trigger_turn": false,
+                    }),
+                )?;
+                let msg: ChatMessage = serde_json::from_value(resp["message"].clone())
+                    .context("deserialize confirmed offline message")?;
+                // Simulate duplicate idempotent replay on message #2 to verify zero duplicates.
+                if item.client_request_key == offline_keys[1] && !replayed_second {
+                    replayed_second = true;
+                    let dup_resp = world.server_call(
+                        "local-server",
+                        "chat.send",
+                        json!({
+                            "thread_id": item.thread_id,
+                            "client_request_key": item.client_request_key,
+                            "text": item.content,
+                            "steer": item.steer,
+                            "trigger_turn": false,
+                        }),
+                    )?;
+                    ensure!(
+                        dup_resp["idempotent"].as_bool() == Some(true),
+                        "expected idempotent=true on duplicate offline replay"
+                    );
+                }
+                ensure!(
+                    cache.apply_delta_patch(
+                        MAIN_THREAD_ID,
+                        &ChatDeltaPatch::FullMessage { message: msg },
+                        world.now_ms(),
+                    ),
+                    "apply_delta_patch failed for confirmed offline message"
+                );
+                ensure!(offline_outbox.ack_sent(&item.client_request_key).is_some());
+            }
+            ensure!(
+                offline_outbox.is_empty() && replayed_second,
+                "offline outbox did not flush all 3 messages cleanly"
+            );
+
+            let db_after_offline_resp = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+            )?;
+            let db_after_offline: Vec<ChatMessage> =
+                serde_json::from_value(db_after_offline_resp["messages"].clone())
+                    .context("deserialize DB after offline flush")?;
+            ensure!(
+                cache.messages(MAIN_THREAD_ID) == db_after_offline,
+                "ChatHistoryCache diverged from AppServer DB after offline multi-send flush"
+            );
+            let offline_tail_keys: Vec<&str> = db_after_offline
+                .iter()
+                .filter_map(|m| m.client_request_key.as_deref())
+                .filter(|k| k.starts_with(&format!("offline-multi-{seed}-")))
+                .collect();
+            ensure!(
+                offline_tail_keys == offline_keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                "offline multi-send FIFO order/uniqueness mismatch: {offline_tail_keys:?}"
+            );
+
+            // Red-Team regression 1: When > MAX_MESSAGES_PER_THREAD new messages exist on the
+            // server, `plan_sync` must request `FullPage` instead of an ascending `Incremental`
+            // page that would truncate the newest messages.
+            let current_max = db_after_offline.last().map(|m| m.sequence).unwrap_or(0);
+            let huge_jump_plan = cache.plan_sync(
+                MAIN_THREAD_ID,
+                current_max + (MAX_MESSAGES_PER_THREAD as u64) + 50,
+                false,
+                false,
+            );
+            ensure!(
+                matches!(
+                    huge_jump_plan,
+                    ChatSyncPlan::FullPage {
+                        limit
+                    } if limit == MAX_MESSAGES_PER_THREAD
+                ),
+                "expected FullPage when > MAX_MESSAGES_PER_THREAD new messages exist, got {huge_jump_plan:?}"
+            );
+
+            // Red-Team regression 2: A `FullMessage` delta arriving across a sequence gap (e.g.
+            // remote message created while offline before outbox flush) must be rejected by
+            // `apply_delta_patch` so `max_sequence` does not jump past missed messages.
+            let mut gapped_msg = db_after_offline
+                .last()
+                .cloned()
+                .context("expected at least one message in DB")?;
+            gapped_msg.id = format!("msg-gapped-{seed}");
+            gapped_msg.sequence = current_max + 2;
+            ensure!(
+                !cache.apply_delta_patch(
+                    MAIN_THREAD_ID,
+                    &ChatDeltaPatch::FullMessage {
+                        message: gapped_msg,
+                    },
+                    world.now_ms(),
+                ),
+                "apply_delta_patch must reject FullMessage that skips intermediate sequences"
+            );
+            ensure!(
+                matches!(
+                    cache.plan_sync(MAIN_THREAD_ID, current_max + 2, false, false),
+                    ChatSyncPlan::Incremental {
+                        after_sequence,
+                        ..
+                    } if after_sequence == current_max
+                ),
+                "cache max_sequence must remain at {current_max} after rejecting gapped FullMessage"
+            );
+            world.hit("web_flaky.offline_outbox_reconnect_cache_parity_verified");
+
+            // 5.7 Load failure (injected `chat.messages.list` failpoint) -> explicit Retry -> clean recovery.
+            world.server_call(
+                "local-server",
+                "chat.send",
+                json!({
+                    "thread_id": MAIN_THREAD_ID,
+                    "client_request_key": format!("retry-after-err-{seed}"),
+                    "text": format!("Message awaiting retry recovery (seed={seed})"),
+                    "trigger_turn": false,
+                }),
+            )?;
+            let snap_retry = world
+                .server("local-server")
+                .context("local-server")?
+                .snapshot()?;
+            let server_last_seq_retry = snap_retry
+                .chat_threads
+                .iter()
+                .find(|t| t.id == MAIN_THREAD_ID)
+                .map(|t| t.last_sequence)
+                .context("MAIN_THREAD_ID missing before retry check")?;
+
+            world.failpoints("local-server").arm(
+                "chat.messages.list",
+                FailpointAction::FailOnce("injected storage.io_error".into()),
+            );
+            let retry_plan = cache.plan_sync(MAIN_THREAD_ID, server_last_seq_retry, false, false);
+            let ChatSyncPlan::Incremental {
+                after_sequence: retry_after_seq,
+                limit: retry_limit,
+            } = retry_plan
+            else {
+                bail!("expected Incremental plan before injected load failure, got {retry_plan:?}");
+            };
+            let failed_load = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({
+                    "thread_id": MAIN_THREAD_ID,
+                    "after_sequence": retry_after_seq,
+                    "limit": retry_limit,
+                }),
+            );
+            ensure!(
+                failed_load.is_err(),
+                "expected injected chat.messages.list failpoint to return error"
+            );
+            // User taps Retry -> re-plan sync -> RPC succeeds -> merge achieves exact DB parity.
+            let recovered_plan =
+                cache.plan_sync(MAIN_THREAD_ID, server_last_seq_retry, false, false);
+            ensure!(
+                recovered_plan == retry_plan,
+                "retry must re-plan the exact same Incremental fetch after failure"
+            );
+            let retry_resp = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({
+                    "thread_id": MAIN_THREAD_ID,
+                    "after_sequence": retry_after_seq,
+                    "limit": retry_limit,
+                }),
+            )?;
+            let retry_msgs: Vec<ChatMessage> =
+                serde_json::from_value(retry_resp["messages"].clone())
+                    .context("deserialize retry messages")?;
+            ensure!(
+                retry_msgs.len() == 1,
+                "retry incremental fetch should return only the 1 new message, got {}",
+                retry_msgs.len()
+            );
+            ensure!(
+                cache.merge_incremental_page(
+                    MAIN_THREAD_ID,
+                    retry_after_seq,
+                    retry_msgs,
+                    world.now_ms(),
+                ) == ChatCacheMergeOutcome::Merged {
+                    added: 1,
+                    updated: 0,
+                }
+            );
+            let final_db_resp = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+            )?;
+            let final_db_msgs: Vec<ChatMessage> =
+                serde_json::from_value(final_db_resp["messages"].clone())
+                    .context("deserialize final DB after retry")?;
+            ensure!(
+                cache.messages(MAIN_THREAD_ID) == final_db_msgs,
+                "cache did not reach exact DB parity after Retry recovery"
+            );
+            world.hit("web_flaky.chat_load_error_retry_recovery_verified");
         }
 
         oracle.check_quiescent_invariants(world)?;

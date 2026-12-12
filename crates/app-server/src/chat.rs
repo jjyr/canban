@@ -338,6 +338,7 @@ impl AppServer {
     }
 
     pub(super) fn chat_messages_list_rpc(&self, p: Value) -> Result<Value> {
+        self.check_failpoint("chat.messages.list")?;
         let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?);
         let before_sequence = p.get("before_sequence").and_then(Value::as_u64);
         let after_sequence = p.get("after_sequence").and_then(Value::as_u64);

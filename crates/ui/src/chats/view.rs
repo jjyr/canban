@@ -1710,9 +1710,16 @@ fn message_feed(ui: Ui) -> impl IntoElement {
     let last_thread = stored(String::new());
     effect(move || {
         let tid = ui.chats.selected_thread.get();
-        if last_thread.replace(tid) != ui.chats.selected_thread.get_untracked() {
+        let msg_count = ui
+            .chats
+            .threads
+            .with(|m| m.get(&tid).map(|st| st.messages.len()).unwrap_or(0));
+        if last_thread.replace(tid.clone()) != tid {
             follow.set(true);
             show_latest.set(false);
+        }
+        if msg_count > 0 && follow.get_untracked() {
+            scroll_ref.scroll_to_end(false);
         }
     });
 
@@ -1811,7 +1818,8 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 .min_w(px(0.))
                 .on_scroll(move |e: &ScrollEvent| {
                     let dist = e.content_size.height.0 - e.offset.y.0 - e.size.height.0;
-                    let near_bottom = dist <= 48.;
+                    let near_bottom =
+                        canban_types::next_chat_follow_state(follow.get_untracked(), dist, 48.);
                     follow.set(near_bottom);
                     show_latest
                         .set(!near_bottom && e.content_size.height.0 > e.size.height.0 + 48.);
@@ -1835,8 +1843,31 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                 .min_w(px(0.));
 
                             if !f.error.is_empty() {
-                                container =
-                                    container.child(notice(f.error.clone(), Tone::Attention));
+                                let retry_tid = f.thread_id.clone();
+                                container = container.child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .child(notice(f.error.clone(), Tone::Attention)),
+                                        )
+                                        .child(compact_action(
+                                            "Retry",
+                                            Variant::Secondary,
+                                            move |_| {
+                                                state::load_thread_messages(
+                                                    ui,
+                                                    retry_tid.clone(),
+                                                    false,
+                                                );
+                                            },
+                                        )),
+                                );
                             }
 
                             if f.messages.is_empty() {

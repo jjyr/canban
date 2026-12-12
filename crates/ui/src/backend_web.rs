@@ -9,8 +9,9 @@
 use crate::backend::BackendEvent;
 use anyhow::{Context, Result, anyhow};
 use canban_types::{
-    AppEvent, ChatDeltaPatch, ChatMessage, ChatOutboxQueue, Config, HostConnectionState,
-    HostSummary, QueuedChatSend, ReconnectCoalescer, RuntimeState, Snapshot,
+    AppEvent, ChatCacheMergeOutcome, ChatDeltaPatch, ChatHistoryCache, ChatMessage,
+    ChatOutboxQueue, ChatSyncPlan, Config, HostConnectionState, HostSummary, QueuedChatSend,
+    ReconnectCoalescer, RuntimeState, Snapshot,
 };
 use nsh_core::{
     platform::{HttpBody, HttpCache, HttpRequest},
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     rc::Rc,
     time::Duration,
 };
@@ -29,6 +31,7 @@ const DEFAULT_ORIGIN: &str = "http://127.0.0.1:7421";
 const INITIAL_RECONNECT_MS: u64 = 500;
 const MAX_RECONNECT_MS: u64 = 15_000;
 const CHAT_OUTBOX_STORAGE_KEY: &str = "canban_chat_outbox_v1";
+const CHAT_CACHE_STORAGE_KEY: &str = "canban_chat_cache_v1";
 
 #[derive(Clone, Debug)]
 pub struct WebChatDeltaEvent {
@@ -124,6 +127,9 @@ struct WebState {
     outbox_version: Option<Signal<u64>>,
     outbox_retry_timer_gen: u64,
     outbox_key_seq: u64,
+    chat_cache: ChatHistoryCache,
+    chat_cache_loaded: bool,
+    chat_cache_loading: bool,
     auth_checking: bool,
     auth_listener: Option<Box<dyn Fn()>>,
     push_installed: bool,
@@ -169,6 +175,9 @@ impl Default for WebState {
             outbox_version: None,
             outbox_retry_timer_gen: 0,
             outbox_key_seq: 0,
+            chat_cache: ChatHistoryCache::new(None),
+            chat_cache_loaded: false,
+            chat_cache_loading: false,
             auth_checking: false,
             auth_listener: None,
             push_installed: false,
@@ -211,6 +220,16 @@ fn clear_outbox_state(st: &mut WebState) {
     persist_outbox(None, &st.outbox);
 }
 
+fn clear_chat_cache_state(st: &mut WebState) {
+    st.chat_cache = ChatHistoryCache::new(st.session_id.clone());
+    st.chat_cache_loaded = false;
+    st.chat_cache_loading = false;
+    host_post(
+        "canban:storage:set",
+        json!({ "key": CHAT_CACHE_STORAGE_KEY, "value": Value::Null }),
+    );
+}
+
 fn notify_unauthorized() {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
@@ -219,6 +238,7 @@ fn notify_unauthorized() {
         st.ws_wanted = false;
         clear_cached_state(&mut st);
         clear_outbox_state(&mut st);
+        clear_chat_cache_state(&mut st);
     });
     bump_outbox_version();
     disconnect_events();
@@ -249,7 +269,10 @@ pub fn set_authenticated(status: &WebSessionStatus) {
         }
         if !status.authenticated || session_switched {
             clear_outbox_state(&mut st);
+            clear_chat_cache_state(&mut st);
             cleared_outbox = true;
+        } else if st.chat_cache.session_id != st.session_id {
+            st.chat_cache.session_id = st.session_id.clone();
         }
         if let Some(name) = status.host_name.clone().filter(|n| !n.trim().is_empty()) {
             st.host_name = Some(name);
@@ -257,6 +280,9 @@ pub fn set_authenticated(status: &WebSessionStatus) {
     });
     if cleared_outbox {
         bump_outbox_version();
+    }
+    if status.authenticated {
+        init_chat_cache();
     }
 }
 
@@ -580,6 +606,16 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             });
             st.cached_hosts = hosts;
+        }
+        if !snapshot.chat_threads.is_empty() {
+            let valid_ids: BTreeSet<String> =
+                snapshot.chat_threads.iter().map(|t| t.id.clone()).collect();
+            let before_len = st.chat_cache.threads.len();
+            st.chat_cache.retain_threads(&valid_ids);
+            if st.authenticated && st.chat_cache_loaded && st.chat_cache.threads.len() != before_len
+            {
+                persist_chat_cache(&mut st.chat_cache);
+            }
         }
     });
     Ok(Some(snapshot))
@@ -988,6 +1024,7 @@ pub fn install_ws_bridge() {
 pub fn connect_events() {
     install_ws_bridge();
     init_chat_outbox();
+    init_chat_cache();
     let already_connected = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.ws_wanted = true;
@@ -1310,10 +1347,12 @@ pub fn flush_chat_outbox() {
                         .get("message")
                         .and_then(|v| serde_json::from_value::<ChatMessage>(v.clone()).ok())
                     {
+                        let patch = ChatDeltaPatch::FullMessage { message };
+                        apply_cached_chat_delta(&item.thread_id, &patch);
                         broadcast_chat_delta(WebChatDeltaEvent {
                             seq: None,
                             thread_id: item.thread_id,
-                            patch: ChatDeltaPatch::FullMessage { message },
+                            patch,
                         });
                     }
                     flush_chat_outbox();
@@ -1353,6 +1392,165 @@ pub fn flush_chat_outbox() {
         });
     }
     schedule_outbox_retry();
+}
+
+fn persist_chat_cache(cache: &mut ChatHistoryCache) {
+    if cache.threads.is_empty() {
+        host_post(
+            "canban:storage:set",
+            json!({ "key": CHAT_CACHE_STORAGE_KEY, "value": Value::Null }),
+        );
+    } else {
+        let raw = cache.to_json_bounded();
+        host_post(
+            "canban:storage:set",
+            json!({ "key": CHAT_CACHE_STORAGE_KEY, "value": raw }),
+        );
+    }
+}
+
+pub fn init_chat_cache() {
+    let expected_session = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated || st.chat_cache_loaded || st.chat_cache_loading {
+            return None;
+        }
+        st.chat_cache_loading = true;
+        Some(st.session_id.clone())
+    });
+    let Some(expected_session) = expected_session else {
+        return;
+    };
+    spawn(async move {
+        let raw_opt = host_call(
+            "canban:storage:get",
+            json!({ "key": CHAT_CACHE_STORAGE_KEY }),
+        )
+        .await
+        .ok()
+        .and_then(|val| val.get("value").and_then(Value::as_str).map(str::to_owned));
+
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.chat_cache_loading = false;
+            if !st.authenticated || st.session_id != expected_session {
+                return;
+            }
+            st.chat_cache_loaded = true;
+            if let Some(raw) = raw_opt {
+                let mut loaded = ChatHistoryCache::from_json_lossy(&raw, st.session_id.as_deref());
+                // Preserve any newer in-memory entries populated while storage was loading.
+                let sid = st.session_id.clone();
+                let in_mem = std::mem::replace(&mut st.chat_cache, ChatHistoryCache::new(sid));
+                for (tid, entry) in in_mem.threads {
+                    let replace = loaded.threads.get(&tid).is_none_or(|existing| {
+                        entry.max_sequence >= existing.max_sequence
+                            && entry.last_accessed_ms >= existing.last_accessed_ms
+                    });
+                    if replace {
+                        loaded.threads.insert(tid, entry);
+                    }
+                }
+                st.chat_cache = loaded;
+            } else {
+                st.chat_cache.session_id = st.session_id.clone();
+            }
+            if !st.chat_cache.threads.is_empty() {
+                persist_chat_cache(&mut st.chat_cache);
+            }
+        });
+    });
+}
+
+pub fn cached_chat_messages(thread_id: &str) -> Vec<ChatMessage> {
+    init_chat_cache();
+    STATE.with(|s| s.borrow().chat_cache.messages(thread_id))
+}
+
+pub fn plan_chat_thread_sync(
+    thread_id: &str,
+    server_last_seq: u64,
+    open_actions_changed: bool,
+    force_full: bool,
+) -> ChatSyncPlan {
+    init_chat_cache();
+    STATE.with(|s| {
+        s.borrow().chat_cache.plan_sync(
+            thread_id,
+            server_last_seq,
+            open_actions_changed,
+            force_full,
+        )
+    })
+}
+
+pub fn store_chat_full_page(thread_id: &str, messages: Vec<ChatMessage>) {
+    let now = now_ms();
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.chat_cache.store_full_page(thread_id, messages, now);
+        if st.authenticated && st.chat_cache_loaded {
+            persist_chat_cache(&mut st.chat_cache);
+        }
+    });
+}
+
+pub fn merge_chat_incremental_page(
+    thread_id: &str,
+    after_sequence: u64,
+    fetched: Vec<ChatMessage>,
+) -> (ChatCacheMergeOutcome, Vec<ChatMessage>) {
+    let now = now_ms();
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let outcome = st
+            .chat_cache
+            .merge_incremental_page(thread_id, after_sequence, fetched, now);
+        let merged = st.chat_cache.messages(thread_id);
+        if matches!(outcome, ChatCacheMergeOutcome::Merged { .. })
+            && st.authenticated
+            && st.chat_cache_loaded
+        {
+            persist_chat_cache(&mut st.chat_cache);
+        }
+        (outcome, merged)
+    })
+}
+
+pub fn prepend_chat_earlier_page(thread_id: &str, fetched: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let now = now_ms();
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.chat_cache.prepend_earlier_page(thread_id, fetched, now);
+        let merged = st.chat_cache.messages(thread_id);
+        if st.authenticated && st.chat_cache_loaded {
+            persist_chat_cache(&mut st.chat_cache);
+        }
+        merged
+    })
+}
+
+pub fn apply_cached_chat_delta(thread_id: &str, patch: &ChatDeltaPatch) {
+    let now = now_ms();
+    let should_persist = matches!(patch, ChatDeltaPatch::FullMessage { .. });
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let applied = st.chat_cache.apply_delta_patch(thread_id, patch, now);
+        if applied && should_persist && st.authenticated && st.chat_cache_loaded {
+            persist_chat_cache(&mut st.chat_cache);
+        }
+    });
+}
+
+pub fn prune_chat_cache_threads(valid_ids: &BTreeSet<String>) {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let before = st.chat_cache.threads.len();
+        st.chat_cache.retain_threads(valid_ids);
+        if st.authenticated && st.chat_cache_loaded && st.chat_cache.threads.len() != before {
+            persist_chat_cache(&mut st.chat_cache);
+        }
+    });
 }
 
 fn set_push_status_val(status: WebPushStatus) {

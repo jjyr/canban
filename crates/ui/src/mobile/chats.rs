@@ -29,8 +29,10 @@ use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, BotSchedule,
     ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary,
     GLOBAL_PROJECT_ID, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus,
-    PermissionPolicy, PermissionPreset, RichEmbed, ThreadOwner,
+    PermissionPolicy, PermissionPreset, RichEmbed, ThreadOwner, next_chat_follow_state,
 };
+#[cfg(target_arch = "wasm32")]
+use canban_types::{ChatCacheMergeOutcome, ChatSyncPlan, MAX_MESSAGES_PER_THREAD};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::{MenuButtonItem, menu_button, nav_page};
 use nsh_core::{
@@ -2428,22 +2430,35 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     });
 
     let needs_you_expanded = signal(true);
-    let initial_msgs = if !crate::backend::is_connected() {
+    #[cfg(target_arch = "wasm32")]
+    let initial_msgs = if crate::backend::is_connected() {
+        crate::backend_web::cached_chat_messages(&thread_id)
+    } else {
         ui.chats.threads.with_untracked(|map| {
             map.get(&thread_id)
                 .map(|st| st.messages.clone())
                 .unwrap_or_default()
         })
-    } else {
-        Vec::new()
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let initial_msgs = ui.chats.threads.with_untracked(|map| {
+        map.get(&thread_id)
+            .map(|st| st.messages.clone())
+            .unwrap_or_default()
+    });
+    let initially_hydrated = !initial_msgs.is_empty();
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
     let visible_limit = signal(10_usize);
-    let hydrated = signal(false);
-    let hydrate_timer = set_timeout(Duration::from_millis(16), move || {
-        let _ = hydrated.try_set(true);
-    });
-    cleanup(move || drop(hydrate_timer));
+    let hydrated = signal(initially_hydrated);
+    if !initially_hydrated {
+        let hydrate_timer = set_timeout(Duration::from_millis(16), move || {
+            let _ = hydrated.try_set(true);
+        });
+        cleanup(move || drop(hydrate_timer));
+    }
+    let scroll_ref = element_ref();
+    let follow = signal(true);
+    let retry_tick = signal(0u64);
     let loading = signal(false);
     let load_error = signal(String::new());
     let draft = signal(String::new());
@@ -2467,15 +2482,32 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     let send_seq = stored(0u64);
     let queue_seq = stored(0u64);
     let last_marked_read: Signal<Option<(String, u64)>> = signal(None);
+    let last_scroll_tid = stored(String::new());
+    effect(move || {
+        let tid = model.with(|m| m.thread_id.clone());
+        let msg_len = messages.with(Vec::len);
+        #[cfg(target_arch = "wasm32")]
+        let pending_len = crate::backend_web::pending_chat_outbox_for_thread(&tid).len();
+        #[cfg(not(target_arch = "wasm32"))]
+        let pending_len = 0usize;
+        let is_hydrated = hydrated.get();
+        if last_scroll_tid.replace(tid.clone()) != tid {
+            follow.set(true);
+        }
+        if is_hydrated && (msg_len > 0 || pending_len > 0) && follow.get_untracked() {
+            scroll_ref.scroll_to_end(false);
+        }
+    });
     #[cfg(target_arch = "wasm32")]
     let delta_gap_tick = signal(0u64);
     #[cfg(target_arch = "wasm32")]
     let last_fetch_state =
-        stored(Option::<(String, u64, u64, Option<AcpSessionState>, usize)>::None);
+        stored(Option::<(String, u64, u64, u64, Option<AcpSessionState>, usize)>::None);
 
     #[cfg(target_arch = "wasm32")]
     {
         crate::backend_web::init_chat_outbox();
+        crate::backend_web::init_chat_cache();
         let mut delta_rx = crate::backend_web::subscribe_chat_deltas();
         let tid_delta = thread_id.clone();
         ui.spawn(async move {
@@ -2500,7 +2532,9 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 };
                 let mut needs_fallback = false;
                 for patch in matching {
-                    if !patch.apply_to(&mut list) {
+                    if patch.apply_to(&mut list) {
+                        crate::backend_web::apply_cached_chat_delta(&tid_delta, &patch);
+                    } else {
                         needs_fallback = true;
                     }
                 }
@@ -2548,26 +2582,41 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         let m = model.get();
         let tid = m.thread_id.clone();
         let seq = m.last_sequence;
+        let r_tick = retry_tick.get();
         #[cfg(target_arch = "wasm32")]
-        {
+        let sync_plan = {
             let gap_tick = delta_gap_tick.get();
             let fetch_key = (
                 tid.clone(),
                 gap_tick,
+                r_tick,
                 seq,
                 m.active_acp_state,
                 m.open_actions.len(),
             );
             let prev = last_fetch_state.with(|s| s.clone());
+            let open_actions_changed = prev.as_ref().is_some_and(|p| p.5 != m.open_actions.len());
+            let gap_tick_changed = prev.as_ref().is_some_and(|p| p.1 != gap_tick);
+            let retry_triggered = prev.as_ref().is_some_and(|p| p.2 != r_tick);
             let local_max_seq = messages
                 .with_untracked(|list| list.iter().map(|msg| msg.sequence).max().unwrap_or(0));
             let key_changed = prev.as_ref() != Some(&fetch_key);
             let seq_behind = seq > local_max_seq;
-            if !key_changed && !seq_behind {
+            let plan = crate::backend_web::plan_chat_thread_sync(
+                &tid,
+                seq,
+                open_actions_changed,
+                gap_tick_changed || retry_triggered,
+            );
+            if !key_changed && !seq_behind && matches!(plan, ChatSyncPlan::UpToDate) {
                 return;
             }
             last_fetch_state.replace(Some(fetch_key));
-        }
+            plan
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = r_tick;
+
         let ticket = fetch_epoch.get().wrapping_add(1);
         fetch_epoch.replace(ticket);
 
@@ -2582,32 +2631,149 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             }
             return;
         }
+
+        #[cfg(target_arch = "wasm32")]
+        if matches!(sync_plan, ChatSyncPlan::UpToDate) {
+            let cached = crate::backend_web::cached_chat_messages(&tid);
+            if !cached.is_empty() && messages.with_untracked(Vec::is_empty) {
+                messages.set(cached.clone());
+                hydrated.set(true);
+            }
+            loading.set(false);
+            load_error.set(String::new());
+            let last_seq = cached.last().map(|msg| msg.sequence).unwrap_or(seq);
+            let already_marked =
+                last_marked_read
+                    .get_untracked()
+                    .is_some_and(|(marked_tid, marked_seq)| {
+                        marked_tid == tid && marked_seq >= last_seq
+                    });
+            if last_seq > 0 && !already_marked {
+                last_marked_read.set(Some((tid.clone(), last_seq)));
+                ui.spawn(async move {
+                    let _ = crate::backend::call_routed_async(
+                        "chat.mark_read",
+                        json!({ "thread_id": tid, "sequence": last_seq }),
+                        None,
+                    )
+                    .await;
+                });
+            }
+            return;
+        }
+
         if messages.with_untracked(Vec::is_empty) {
             loading.set(true);
         }
         ui.spawn(async move {
-            let tid_req = tid.clone();
-            let res = crate::backend::call_routed_async(
+            #[cfg(target_arch = "wasm32")]
+            let res: anyhow::Result<Vec<ChatMessage>> = match sync_plan {
+                ChatSyncPlan::Incremental {
+                    after_sequence,
+                    limit,
+                } => {
+                    match crate::backend::call_routed_async(
+                        "chat.messages.list",
+                        json!({
+                            "thread_id": tid.clone(),
+                            "after_sequence": after_sequence,
+                            "limit": limit,
+                        }),
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            let fetched: Vec<ChatMessage> = val
+                                .get("messages")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_default();
+                            let (outcome, merged) = crate::backend_web::merge_chat_incremental_page(
+                                &tid,
+                                after_sequence,
+                                fetched,
+                            );
+                            if matches!(outcome, ChatCacheMergeOutcome::GapDetected) {
+                                match crate::backend::call_routed_async(
+                                    "chat.messages.list",
+                                    json!({
+                                        "thread_id": tid.clone(),
+                                        "limit": MAX_MESSAGES_PER_THREAD,
+                                    }),
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(full_val) => {
+                                        let full_msgs: Vec<ChatMessage> = full_val
+                                            .get("messages")
+                                            .cloned()
+                                            .and_then(|v| serde_json::from_value(v).ok())
+                                            .unwrap_or_default();
+                                        crate::backend_web::store_chat_full_page(
+                                            &tid,
+                                            full_msgs.clone(),
+                                        );
+                                        Ok(full_msgs)
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            } else {
+                                Ok(merged)
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                ChatSyncPlan::FullPage { limit } => {
+                    match crate::backend::call_routed_async(
+                        "chat.messages.list",
+                        json!({ "thread_id": tid.clone(), "limit": limit }),
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            let parsed: Vec<ChatMessage> = val
+                                .get("messages")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_default();
+                            crate::backend_web::store_chat_full_page(&tid, parsed.clone());
+                            Ok(parsed)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                ChatSyncPlan::UpToDate => Ok(crate::backend_web::cached_chat_messages(&tid)),
+            };
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let res: anyhow::Result<Vec<ChatMessage>> = crate::backend::call_routed_async(
                 "chat.messages.list",
-                json!({ "thread_id": tid_req, "limit": 200 }),
+                json!({ "thread_id": tid.clone(), "limit": 200 }),
                 None,
             )
-            .await;
+            .await
+            .map(|val| {
+                val.get("messages")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default()
+            });
+
             if fetch_epoch.try_with(|v| *v) != Some(ticket) {
                 return;
             }
             let _ = loading.try_set(false);
             match res {
-                Ok(val) => {
-                    let parsed: Vec<ChatMessage> = val
-                        .get("messages")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
+                Ok(parsed) => {
                     let last_seq = parsed.last().map(|msg| msg.sequence).unwrap_or(seq);
                     if !messages.try_set(parsed) {
                         return;
                     }
+                    let _ = hydrated.try_set(true);
                     let _ = load_error.try_set(String::new());
                     let already_marked = last_marked_read.try_get().flatten().is_some_and(
                         |(marked_tid, marked_seq)| marked_tid == tid && marked_seq >= last_seq,
@@ -2744,6 +2910,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             if text_val.trim().is_empty() && images.is_empty() {
                 return;
             }
+            follow.set(true);
             trigger_haptic(Haptic::Selection);
             let req_num = send_seq.get().wrapping_add(1);
             send_seq.replace(req_num);
@@ -3105,166 +3272,240 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             #[cfg(not(target_arch = "wasm32"))]
             let pending_outbox_memo = computed(Vec::<(canban_types::QueuedChatSend, bool)>::new);
 
-            scroll().w_full().flex_1().min_h(px(0.)).child(
-                view()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .child(when(
-                        move || !load_error.with(String::is_empty),
-                        move || notice(move || load_error.get(), Tone::Danger),
-                    ))
-                    .child(when(
-                        move || {
-                            (!hydrated.get() || (loading.get() && messages.with(Vec::is_empty)))
-                                && pending_outbox_memo.with(Vec::is_empty)
-                        },
-                        chat_thread_loading_skeleton,
-                    ))
-                    .child(when(
-                        move || {
-                            hydrated.get() && messages.with(|list| list.len() > visible_limit.get())
-                        },
-                        move || {
-                            press_target()
-                                .w_full()
-                                .min_h(px(44.))
-                                .rounded(px(10.))
-                                .bg(INSET)
-                                .items_center()
-                                .justify_center()
-                                .active(|s| s.opacity(0.72))
-                                .child(
-                                    text("Load earlier")
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ACCENT),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    visible_limit.update(|n| *n = n.saturating_add(20));
-                                })
-                        },
-                    ))
-                    .child(each(
-                        move || {
-                            if !hydrated.get() {
-                                return Vec::new();
+            scroll()
+                .element_ref(&scroll_ref)
+                .w_full()
+                .flex_1()
+                .min_h(px(0.))
+                .on_scroll(move |e: &ScrollEvent| {
+                    let dist = e.content_size.height.0 - e.offset.y.0 - e.size.height.0;
+                    follow.set(next_chat_follow_state(follow.get_untracked(), dist, 48.));
+                })
+                .child(
+                    view()
+                        .w_full()
+                        .px_4()
+                        .py_3()
+                        .gap_3()
+                        .on_layout(move |_: &Bounds<Points>| {
+                            if follow.get_untracked() {
+                                scroll_ref.scroll_to_end(false);
                             }
-                            let limit = visible_limit.get();
-                            messages.with(|list| {
-                                if list.len() > limit {
-                                    list[list.len() - limit..].to_vec()
-                                } else {
-                                    list.clone()
-                                }
-                            })
-                        },
-                        |msg: &ChatMessage| msg.id.clone(),
-                        move |msg_sig, idx_sig| {
-                            dynamic(move || {
-                                let msg = msg_sig.get();
-                                let is_first = idx_sig.get() == 0;
-                                let env = msg_env.get();
-                                let msg_ctx = MobileMessageCtx {
-                                    ui,
-                                    state,
-                                    now_ms: ui.now_ms(),
-                                    expanded_tools,
-                                };
-                                render_mobile_message(msg_ctx, &msg, is_first, &env)
-                            })
-                        },
-                    ))
-                    .child(each(
-                        move || pending_outbox_memo.get(),
-                        |(item, _): &(canban_types::QueuedChatSend, bool)| {
-                            item.client_request_key.clone()
-                        },
-                        move |item_sig, idx_sig| {
-                            dynamic(move || {
-                                let (item, in_flight) = item_sig.get();
-                                let is_first = messages.with(Vec::is_empty) && idx_sig.get() == 0;
-                                let mut row = view().w_full().min_w(px(0.)).gap_1p5().opacity(0.85);
-                                if !is_first {
-                                    row = row.pt_3().border_t_1().border_color(BORDER);
-                                }
-                                let (badge_label, badge_tone) = if in_flight {
-                                    ("Sending…", Tone::Info)
-                                } else {
-                                    ("Queued", Tone::Neutral)
-                                };
-                                row.child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            text("You")
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(ACCENT),
-                                        )
-                                        .child(status_pill(badge_label, badge_tone)),
-                                )
-                                .child(render_mobile_markdown(ui, &item.content))
-                            })
-                        },
-                    ))
-                    .child(when(
-                        move || {
-                            hydrated.get()
-                                && !loading.get()
-                                && messages.with(Vec::is_empty)
-                                && pending_outbox_memo.with(Vec::is_empty)
-                                && msg_env.with(|env| env.action_map.is_empty())
-                        },
-                        || empty_state(Icon::MessageSquare, Tone::Neutral, "No messages", "", None),
-                    ))
-                    .child(when(
-                        move || is_streaming.get(),
-                        move || {
-                            view()
-                                .w_full()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(BORDER)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(pulsing_dots())
-                                        .child(
-                                            text(move || {
-                                                let active_state =
-                                                    model.with(|m| m.active_acp_state);
-                                                messages.with(|msgs| {
-                                                    streaming_phase_label(active_state, msgs)
-                                                })
-                                            })
+                        })
+                        .child(when(
+                            move || !load_error.with(String::is_empty),
+                            move || {
+                                let (bg, fg) = tone_colors(Tone::Danger);
+                                view()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .bg(bg)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        text(move || load_error.get())
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(13.))
+                                            .text_color(fg),
+                                    )
+                                    .child(
+                                        press_target()
+                                            .min_h(px(44.))
+                                            .min_w(px(64.))
+                                            .px_3()
+                                            .rounded(px(8.))
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|s| s.opacity(0.72))
+                                            .child(
+                                                text("Retry")
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                load_error.set(String::new());
+                                                retry_tick.update(|n| *n = n.wrapping_add(1));
+                                            }),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                (!hydrated.get() || (loading.get() && messages.with(Vec::is_empty)))
+                                    && pending_outbox_memo.with(Vec::is_empty)
+                            },
+                            chat_thread_loading_skeleton,
+                        ))
+                        .child(when(
+                            move || {
+                                hydrated.get()
+                                    && messages.with(|list| list.len() > visible_limit.get())
+                            },
+                            move || {
+                                press_target()
+                                    .w_full()
+                                    .min_h(px(44.))
+                                    .rounded(px(10.))
+                                    .bg(INSET)
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|s| s.opacity(0.72))
+                                    .child(
+                                        text("Load earlier")
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(ACCENT),
-                                        ),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        visible_limit.update(|n| *n = n.saturating_add(20));
+                                    })
+                            },
+                        ))
+                        .child(each(
+                            move || {
+                                if !hydrated.get() {
+                                    return Vec::new();
+                                }
+                                let limit = visible_limit.get();
+                                messages.with(|list| {
+                                    if list.len() > limit {
+                                        list[list.len() - limit..].to_vec()
+                                    } else {
+                                        list.clone()
+                                    }
+                                })
+                            },
+                            |msg: &ChatMessage| msg.id.clone(),
+                            move |msg_sig, idx_sig| {
+                                dynamic(move || {
+                                    let msg = msg_sig.get();
+                                    let is_first = idx_sig.get() == 0;
+                                    let env = msg_env.get();
+                                    let msg_ctx = MobileMessageCtx {
+                                        ui,
+                                        state,
+                                        now_ms: ui.now_ms(),
+                                        expanded_tools,
+                                    };
+                                    render_mobile_message(msg_ctx, &msg, is_first, &env)
+                                })
+                            },
+                        ))
+                        .child(each(
+                            move || pending_outbox_memo.get(),
+                            |(item, _): &(canban_types::QueuedChatSend, bool)| {
+                                item.client_request_key.clone()
+                            },
+                            move |item_sig, idx_sig| {
+                                dynamic(move || {
+                                    let (item, in_flight) = item_sig.get();
+                                    let is_first =
+                                        messages.with(Vec::is_empty) && idx_sig.get() == 0;
+                                    let mut row =
+                                        view().w_full().min_w(px(0.)).gap_1p5().opacity(0.85);
+                                    if !is_first {
+                                        row = row.pt_3().border_t_1().border_color(BORDER);
+                                    }
+                                    let (badge_label, badge_tone) = if in_flight {
+                                        ("Sending…", Tone::Info)
+                                    } else {
+                                        ("Queued", Tone::Neutral)
+                                    };
+                                    row.child(
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                text("You")
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ACCENT),
+                                            )
+                                            .child(status_pill(badge_label, badge_tone)),
+                                    )
+                                    .child(render_mobile_markdown(ui, &item.content))
+                                })
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                hydrated.get()
+                                    && !loading.get()
+                                    && messages.with(Vec::is_empty)
+                                    && pending_outbox_memo.with(Vec::is_empty)
+                                    && msg_env.with(|env| env.action_map.is_empty())
+                            },
+                            || {
+                                empty_state(
+                                    Icon::MessageSquare,
+                                    Tone::Neutral,
+                                    "No messages",
+                                    "",
+                                    None,
                                 )
-                                .child(mobile_inline_button("Cancel", Variant::Quiet, move |_| {
-                                    let tid_cancel = model.with_untracked(|m| m.thread_id.clone());
-                                    ui.chats.cancelled_threads.update(|s| {
-                                        s.insert(tid_cancel.clone());
-                                    });
-                                    dispatch(ui, "chat.cancel", json!({ "thread_id": tid_cancel }));
-                                }))
-                        },
-                    )),
-            )
+                            },
+                        ))
+                        .child(when(
+                            move || is_streaming.get(),
+                            move || {
+                                view()
+                                    .w_full()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(BORDER)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(pulsing_dots())
+                                            .child(
+                                                text(move || {
+                                                    let active_state =
+                                                        model.with(|m| m.active_acp_state);
+                                                    messages.with(|msgs| {
+                                                        streaming_phase_label(active_state, msgs)
+                                                    })
+                                                })
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ACCENT),
+                                            ),
+                                    )
+                                    .child(mobile_inline_button(
+                                        "Cancel",
+                                        Variant::Quiet,
+                                        move |_| {
+                                            let tid_cancel =
+                                                model.with_untracked(|m| m.thread_id.clone());
+                                            ui.chats.cancelled_threads.update(|s| {
+                                                s.insert(tid_cancel.clone());
+                                            });
+                                            dispatch(
+                                                ui,
+                                                "chat.cancel",
+                                                json!({ "thread_id": tid_cancel }),
+                                            );
+                                        },
+                                    ))
+                            },
+                        )),
+                )
         })
         .child(dynamic({
             let steer_bar = steer_now.clone();
