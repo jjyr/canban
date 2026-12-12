@@ -3,9 +3,9 @@
 use super::*;
 use canban_bots::{
     Bot, BotMemory, BotSchedule, BotScope, ChatThread, ChiefExportBundle, DEFAULT_ACP_AGENT,
-    DEFAULT_PROJECT_TOOLSETS, MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID, PermissionPolicy,
-    PermissionPreset, ThreadOwner, allocate_project_bot_slug, bot_thread_id, is_reserved_bot_slug,
-    is_valid_bot_slug, sanitize_bot_slug,
+    MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID, PermissionPolicy, PermissionPreset, ThreadOwner,
+    allocate_project_bot_slug, bot_thread_id, is_reserved_bot_slug, is_valid_bot_slug,
+    sanitize_bot_slug,
 };
 
 /// Canonicalizes legacy `"chief"` bot ID / slug references to `"main"`.
@@ -74,7 +74,7 @@ pub(crate) fn resolve_default_acp_agent(
         .unwrap_or_else(|| DEFAULT_ACP_AGENT.to_owned())
 }
 
-fn normalize_acp_agent_from_input(raw: &str, config: &Config) -> Option<String> {
+pub(crate) fn normalize_acp_agent_from_input(raw: &str, config: &Config) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -101,8 +101,16 @@ pub(crate) fn ensure_main_bot_in_tx(
     let default_agent = resolve_default_acp_agent(config, exec_runner);
     let main_bot = match db.get_bot(MAIN_BOT_ID)? {
         Some(mut existing) => {
+            let mut changed = false;
             if !existing.enabled {
                 existing.enabled = true;
+                changed = true;
+            }
+            if existing.name == "Mentat" {
+                existing.name = "Bot".to_owned();
+                changed = true;
+            }
+            if changed {
                 existing.updated_at = now_ms;
                 db.save_bot(&existing)?;
             }
@@ -125,15 +133,23 @@ pub(crate) fn ensure_main_bot_in_tx(
     let owner = ThreadOwner::Bot {
         bot_id: MAIN_BOT_ID.to_owned(),
     };
-    if db.get_chat_thread_by_owner(&owner)?.is_none()
-        && db.get_chat_thread(MAIN_THREAD_ID)?.is_none()
+    if let Some(mut existing_thread) = db
+        .get_chat_thread_by_owner(&owner)?
+        .or(db.get_chat_thread(MAIN_THREAD_ID)?)
     {
+        if existing_thread.title == "Mentat" {
+            existing_thread.title = "Bot".to_owned();
+            db.save_chat_thread(&existing_thread)?;
+        }
+    } else {
         let thread = ChatThread {
             id: MAIN_THREAD_ID.to_owned(),
             owner,
             scope_id: None,
             bot_id: Some(MAIN_BOT_ID.to_owned()),
             title: main_bot.name,
+            acp_agent: None,
+            acp_model: None,
             pinned: true,
             last_message_at: now_ms,
             last_sequence: 0,
@@ -206,170 +222,8 @@ impl AppServer {
         }))
     }
 
-    pub(super) fn bot_create_rpc(&self, p: Value) -> Result<Value> {
-        let name = strp(&p, "name")?.trim().to_owned();
-        ensure!(!name.is_empty(), "Bot name is required");
-        let scope = p
-            .get("scope")
-            .and_then(Value::as_str)
-            .map(BotScope::from_str_lossy)
-            .unwrap_or(BotScope::Specialist);
-        ensure!(
-            scope != BotScope::Global,
-            "Cannot create additional global Main bots"
-        );
-        ensure!(
-            scope != BotScope::Project,
-            "Project-scoped bots are retired; create a Specialist bot instead"
-        );
-        let scope_id = p
-            .get("scope_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let cfg = self.config();
-        let default_agent = resolve_default_acp_agent(&cfg, self.exec_runner.as_ref());
-        let acp_agent = p
-            .get("acp_agent")
-            .and_then(Value::as_str)
-            .and_then(|s| normalize_acp_agent_from_input(s, &cfg))
-            .or_else(|| {
-                p.get("profile_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| normalize_acp_agent_from_input(s, &cfg))
-            })
-            .unwrap_or(default_agent);
-        let profile_id = p
-            .get("profile_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| acp_agent.clone());
-        let model = p
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let mode = p
-            .get("mode")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let role_instruction = p
-            .get("role_instruction")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let enabled_toolsets: Vec<String> = match p.get("enabled_toolsets") {
-            Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
-            _ => DEFAULT_PROJECT_TOOLSETS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-        };
-        let permission_policy: PermissionPolicy =
-            if let Some(raw_mode) = p.get("permission_mode").and_then(Value::as_str) {
-                let preset = PermissionPreset::parse(raw_mode).with_context(|| {
-                    format!("Invalid permission_mode '{raw_mode}'; expected 'strict' or 'auto'")
-                })?;
-                PermissionPolicy::from_preset(preset)
-            } else {
-                match p.get("permission_policy") {
-                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
-                    _ => PermissionPolicy::strict(),
-                }
-            };
-        let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        let initial_memory = p
-            .get("memory")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let explicit_slug = p
-            .get("slug")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-
-        let now_ms = self.now_ms();
-        let result = self.mutate("bot.create", &p, |db| {
-            let mut used_slugs = db.list_bot_slugs()?;
-            let bot_id = format!("bot-{}", self.next_id());
-            let slug = if let Some(ref s) = explicit_slug {
-                ensure!(
-                    is_valid_bot_slug(s),
-                    "Invalid bot slug '{s}': must be 1..=64 chars of [a-z0-9-]"
-                );
-                ensure!(!is_reserved_bot_slug(s), "Slug '{s}' is reserved");
-                ensure!(!used_slugs.contains(s), "Bot slug '{s}' is already in use");
-                s.clone()
-            } else {
-                let candidate = sanitize_bot_slug(&name);
-                if !candidate.is_empty()
-                    && !is_reserved_bot_slug(&candidate)
-                    && !used_slugs.contains(&candidate)
-                {
-                    candidate
-                } else {
-                    allocate_project_bot_slug(&name, &bot_id, &mut used_slugs)
-                }
-            };
-
-            let bot = Bot {
-                id: bot_id.clone(),
-                slug,
-                name: name.clone(),
-                scope,
-                scope_id: scope_id.clone(),
-                profile_id: profile_id.clone(),
-                acp_agent: acp_agent.clone(),
-                model: model.clone(),
-                mode: mode.clone(),
-                role_instruction: role_instruction.clone(),
-                enabled_toolsets: enabled_toolsets.clone(),
-                permission_policy: permission_policy.clone(),
-                external_bindings: Default::default(),
-                enabled,
-                created_at: now_ms,
-                updated_at: now_ms,
-            };
-            db.save_bot(&bot)?;
-            let memory = BotMemory {
-                bot_id: bot.id.clone(),
-                content: initial_memory.clone(),
-                revision: 1,
-                updated_at: now_ms,
-            };
-            db.save_bot_memory(&memory)?;
-            let thread = ChatThread {
-                id: bot_thread_id(&bot.id),
-                owner: ThreadOwner::Bot {
-                    bot_id: bot.id.clone(),
-                },
-                scope_id: bot.scope_id.clone(),
-                bot_id: Some(bot.id.clone()),
-                title: bot.name.clone(),
-                pinned: false,
-                last_message_at: now_ms,
-                last_sequence: 0,
-                archived: false,
-                created_at: now_ms,
-            };
-            db.save_chat_thread(&thread)?;
-            Ok(json!({
-                "bot": bot,
-                "memory": memory,
-                "thread": thread,
-            }))
-        })?;
-        self.emit("chat", None);
-        self.emit("schedules", None);
-        Ok(result)
+    pub(super) fn bot_create_rpc(&self, _p: Value) -> Result<Value> {
+        bail!("Custom bots are retired; create a conversation under General or a Project instead.")
     }
 
     pub(super) fn bot_update_rpc(&self, p: Value) -> Result<Value> {
@@ -739,12 +593,34 @@ impl AppServer {
             .and_then(Value::as_str)
             .map(canonical_bot_id)
             .filter(|s| !s.is_empty());
-        let schedules = self.store.lock().unwrap().db().list_bot_schedules(bot_id)?;
+        let scope_id = p
+            .get("project_id")
+            .or_else(|| p.get("scope_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut schedules = self.store.lock().unwrap().db().list_bot_schedules(bot_id)?;
+        if let Some(scope) = scope_id {
+            schedules.retain(|s| s.scope_id.as_deref().unwrap_or(GLOBAL_PROJECT_ID) == scope);
+        }
         Ok(json!({ "schedules": schedules }))
     }
 
     pub(super) fn bot_schedule_create_rpc(&self, p: Value) -> Result<Value> {
-        let bot_id = canonical_bot_id(strp(&p, "bot_id")?).to_owned();
+        let bot_id = p
+            .get("bot_id")
+            .and_then(Value::as_str)
+            .map(canonical_bot_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(MAIN_BOT_ID)
+            .to_owned();
+        let raw_scope = p
+            .get("project_id")
+            .or_else(|| p.get("scope_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let name = strp(&p, "name")?.trim().to_owned();
         if name.is_empty() {
             bail!("Schedule name must be non-empty");
@@ -783,9 +659,15 @@ impl AppServer {
             let bot = db
                 .get_bot(&bot_id)?
                 .with_context(|| format!("Bot not found: {bot_id}"))?;
+            let scope_id = match raw_scope.as_deref() {
+                None => GLOBAL_PROJECT_ID.to_owned(),
+                Some(raw) if is_global_project_id(raw) => GLOBAL_PROJECT_ID.to_owned(),
+                Some(raw) => super::resolve_project_id(db, raw).unwrap_or_else(|_| raw.to_owned()),
+            };
             let sched = BotSchedule {
                 id: format!("bsched-{}", self.next_id()),
                 bot_id: bot.id,
+                scope_id: Some(scope_id),
                 name,
                 cron,
                 timezone,
@@ -816,6 +698,20 @@ impl AppServer {
                 .with_context(|| format!("Bot schedule not found: {id}"))?;
             let was_enabled = sched.enabled;
             let mut timing_changed = false;
+
+            if let Some(scope_val) = p.get("project_id").or_else(|| p.get("scope_id")) {
+                if scope_val.is_null() {
+                    sched.scope_id = Some(GLOBAL_PROJECT_ID.to_owned());
+                } else if let Some(raw) = scope_val.as_str().map(str::trim) {
+                    if raw.is_empty() || is_global_project_id(raw) {
+                        sched.scope_id = Some(GLOBAL_PROJECT_ID.to_owned());
+                    } else {
+                        sched.scope_id = Some(
+                            super::resolve_project_id(db, raw).unwrap_or_else(|_| raw.to_owned()),
+                        );
+                    }
+                }
+            }
 
             if let Some(name) = p.get("name").and_then(Value::as_str) {
                 let trimmed = name.trim();

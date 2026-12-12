@@ -113,6 +113,18 @@ pub enum ThreadOwner {
 }
 
 impl ThreadOwner {
+    pub fn conversation(id: impl Into<String>, project_id: impl Into<String>) -> Self {
+        Self::Resource(ResourceRef::new(
+            "conversation",
+            id,
+            Some(project_id.into()),
+        ))
+    }
+
+    pub fn is_conversation(&self) -> bool {
+        matches!(self, Self::Resource(r) if r.kind == "conversation")
+    }
+
     pub fn owner_kind(&self) -> &str {
         match self {
             Self::Bot { .. } => "bot",
@@ -379,6 +391,8 @@ impl PermissionPolicy {
 pub struct BotSchedule {
     pub id: String,
     pub bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
     pub name: String,
     pub cron: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -450,14 +464,14 @@ impl Bot {
         Self {
             id: MAIN_BOT_ID.to_owned(),
             slug: MAIN_BOT_SLUG.to_owned(),
-            name: "Mentat".to_owned(),
+            name: "Bot".to_owned(),
             scope: BotScope::Global,
             scope_id: None,
             profile_id: agent.clone(),
             acp_agent: agent,
             model: None,
             mode: None,
-            role_instruction: "You are Mentat, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, coordinate bots, surface decisions cleanly, and respect approval gates.".to_owned(),
+            role_instruction: "You are Bot, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, manage work across projects, surface decisions cleanly, and respect approval gates.".to_owned(),
             enabled_toolsets: DEFAULT_MAIN_TOOLSETS.iter().map(|s| (*s).to_owned()).collect(),
             permission_policy: PermissionPolicy::strict(),
             external_bindings: BTreeMap::new(),
@@ -494,6 +508,10 @@ pub struct ChatThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -515,6 +533,10 @@ pub struct ChatThreadSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]

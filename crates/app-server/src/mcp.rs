@@ -110,32 +110,6 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
     let specs = vec![
         // --- core ---
         McpToolSpec {
-            name: "canban_read_memory".into(),
-            toolset: "core".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Read a Bot's persistent memory document.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": { "bot_id": { "type": "string" } }
-            }),
-            high_risk_write: false,
-        },
-        McpToolSpec {
-            name: "canban_update_memory".into(),
-            toolset: "core".into(),
-            domain: McpCapabilityDomain::Memory,
-            description: "Update a Bot's persistent memory document.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "bot_id": { "type": "string" },
-                    "content": { "type": "string" }
-                },
-                "required": ["content"]
-            }),
-            high_risk_write: false,
-        },
-        McpToolSpec {
             name: "canban_post_message".into(),
             toolset: "core".into(),
             domain: McpCapabilityDomain::Dispatch,
@@ -182,22 +156,6 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 }
             }),
             high_risk_write: false,
-        },
-        // --- bot_routing ---
-        McpToolSpec {
-            name: "canban_route_to_bot".into(),
-            toolset: "bot_routing".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Route a message or task to another Bot while propagating source_trust.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "target": { "type": "string" },
-                    "message": { "type": "string" }
-                },
-                "required": ["target", "message"]
-            }),
-            high_risk_write: true,
         },
         // --- schedule ---
         McpToolSpec {
@@ -649,6 +607,17 @@ impl AppMcpExecutor<'_> {
             .filter(|s| !s.is_empty())
         {
             return tid.to_owned();
+        }
+        if let Some(ref r) = claims.resource_ref
+            && r.kind == "conversation"
+        {
+            return if r.id.starts_with("thread:") {
+                r.id.clone()
+            } else if r.id.starts_with("conv-") {
+                format!("thread:{}", r.id)
+            } else {
+                format!("thread:conv-{}", r.id)
+            };
         }
         if let Some(bot_id) = claims.bot_id.as_deref() {
             return bot_thread_id(bot_id);
@@ -1533,7 +1502,7 @@ impl AppMcpExecutor<'_> {
                             .map(crate::bots::canonical_bot_id)
                             .map(str::to_owned)
                     })
-                    .context("bot_id is required to create a bot schedule")?;
+                    .unwrap_or_else(|| canban_bots::MAIN_BOT_ID.to_owned());
                 if claims.actor_kind != canban_mcp::McpActorKind::System {
                     let caller = claims
                         .bot_id
@@ -1781,9 +1750,32 @@ impl AppMcpExecutor<'_> {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .or_else(|| {
+                        let active_tid = self.resolve_thread_for_claims(&params, claims);
+                        self.server
+                            .store
+                            .lock()
+                            .unwrap()
+                            .db()
+                            .get_chat_thread(&active_tid)
+                            .ok()
+                            .flatten()
+                            .and_then(|th| th.scope_id)
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
                         claims
                             .scope_id
                             .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        claims
+                            .resource_ref
+                            .as_ref()
+                            .and_then(|r| r.scope_id.as_deref())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
@@ -2285,6 +2277,8 @@ impl AppServer {
                             scope_id: bot.scope_id.clone(),
                             bot_id: Some(bot.id.clone()),
                             title: bot.name.clone(),
+                            acp_agent: None,
+                            acp_model: None,
                             pinned: bot.is_chief(),
                             last_message_at: now_ms,
                             last_sequence: 0,
@@ -2552,17 +2546,35 @@ impl AppServer {
         Some((thread_id.to_owned(), msg_id.to_owned()))
     }
 
-    /// Attaches or updates a [`RichEmbed`] part on the calling Bot's active streaming message
-    /// (resolved via [`AcpRuntime::active_message_for_bot`]) and emits a live chat delta.
+    /// Attaches or updates a [`RichEmbed`] part on the calling Bot or Conversation's active
+    /// streaming message (preferring exact thread lookup for Conversations under concurrent turns)
+    /// and emits a live chat delta.
     pub(crate) fn attach_rich_embed_to_caller_message(
         &self,
         claims: &McpTokenClaims,
         embed: RichEmbed,
     ) -> Option<(String, String)> {
-        let caller_bot_id = claims.bot_id.as_deref()?;
-        let canonical_bot = crate::bots::canonical_bot_id(caller_bot_id);
-        let (caller_thread_id, caller_msg_id) =
-            self.acp_runtime.active_message_for_bot(canonical_bot)?;
+        let resolved = claims
+            .resource_ref
+            .as_ref()
+            .filter(|r| r.kind == "conversation" && !r.id.trim().is_empty())
+            .and_then(|r| {
+                let raw_id = r.id.trim();
+                let tid = if raw_id.starts_with("thread:") {
+                    raw_id.to_owned()
+                } else {
+                    format!("thread:{raw_id}")
+                };
+                self.acp_runtime
+                    .active_message_for_thread(&tid)
+                    .or_else(|| self.acp_runtime.active_message_for_thread(raw_id))
+            })
+            .or_else(|| {
+                let caller_bot_id = claims.bot_id.as_deref()?;
+                let canonical_bot = crate::bots::canonical_bot_id(caller_bot_id);
+                self.acp_runtime.active_message_for_bot(canonical_bot)
+            });
+        let (caller_thread_id, caller_msg_id) = resolved?;
         self.attach_rich_embed_to_message(&caller_thread_id, &caller_msg_id, embed)
     }
 

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 30;
+pub const CURRENT: u32 = 31;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -123,6 +123,11 @@ const STEPS: &[Migration] = &[
         version: 30,
         up: retire_project_bots_and_reenable_main_up,
         down: retire_project_bots_and_reenable_main_down,
+    },
+    Migration {
+        version: 31,
+        up: chat_thread_acp_overrides_up,
+        down: chat_thread_acp_overrides_down,
     },
 ];
 
@@ -1069,6 +1074,40 @@ fn retire_project_bots_and_reenable_main_up(tx: &Transaction<'_>) -> Result<()> 
 
 fn retire_project_bots_and_reenable_main_down(_tx: &Transaction<'_>) -> Result<()> {
     // Non-structural data cleanup (retired project bots and re-enabled main bot); safe no-op on downgrade.
+    Ok(())
+}
+
+fn chat_thread_acp_overrides_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "chat_threads", "acp_agent")? {
+        tx.execute("ALTER TABLE chat_threads ADD COLUMN acp_agent TEXT", [])?;
+    }
+    if !has_column(tx, "chat_threads", "acp_model")? {
+        tx.execute("ALTER TABLE chat_threads ADD COLUMN acp_model TEXT", [])?;
+    }
+    if !has_column(tx, "bot_schedules", "scope_id")? {
+        tx.execute("ALTER TABLE bot_schedules ADD COLUMN scope_id TEXT", [])?;
+    }
+    tx.execute(
+        "UPDATE bots SET name = 'Bot' WHERE id = 'main' AND name = 'Mentat'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE chat_threads SET title = 'Bot' WHERE id = 'thread:bot:main' AND title = 'Mentat'",
+        [],
+    )?;
+    Ok(())
+}
+
+fn chat_thread_acp_overrides_down(tx: &Transaction<'_>) -> Result<()> {
+    if has_column(tx, "bot_schedules", "scope_id")? {
+        tx.execute("ALTER TABLE bot_schedules DROP COLUMN scope_id", [])?;
+    }
+    if has_column(tx, "chat_threads", "acp_model")? {
+        tx.execute("ALTER TABLE chat_threads DROP COLUMN acp_model", [])?;
+    }
+    if has_column(tx, "chat_threads", "acp_agent")? {
+        tx.execute("ALTER TABLE chat_threads DROP COLUMN acp_agent", [])?;
+    }
     Ok(())
 }
 

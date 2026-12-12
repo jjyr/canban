@@ -1379,6 +1379,8 @@ pub(crate) fn new_bot_sheet_body(
                 unread_count: 0,
                 last_preview: None,
                 active_acp_state: None,
+                acp_agent: None,
+                acp_model: None,
                 archived: false,
                 created_at: now_ms,
             };

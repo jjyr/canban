@@ -65,22 +65,23 @@ fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
 }
 
 fn bot_schedule_from_row(row: &Row<'_>) -> rusqlite::Result<BotSchedule> {
-    let enabled_i: i64 = row.get(6)?;
-    let next_run_at: Option<i64> = row.get(7)?;
-    let last_run_at: Option<i64> = row.get(8)?;
-    let created_at: i64 = row.get(10)?;
-    let updated_at: i64 = row.get(11)?;
+    let enabled_i: i64 = row.get(7)?;
+    let next_run_at: Option<i64> = row.get(8)?;
+    let last_run_at: Option<i64> = row.get(9)?;
+    let created_at: i64 = row.get(11)?;
+    let updated_at: i64 = row.get(12)?;
     Ok(BotSchedule {
         id: row.get(0)?,
         bot_id: row.get(1)?,
-        name: row.get(2)?,
-        cron: row.get(3)?,
-        timezone: row.get(4)?,
-        prompt: row.get(5)?,
+        scope_id: row.get(2)?,
+        name: row.get(3)?,
+        cron: row.get(4)?,
+        timezone: row.get(5)?,
+        prompt: row.get(6)?,
         enabled: enabled_i != 0,
         next_run_at: next_run_at.map(|v| v.max(0) as u64),
         last_run_at: last_run_at.map(|v| v.max(0) as u64),
-        last_status: row.get(9)?,
+        last_status: row.get(10)?,
         created_at: created_at.max(0) as u64,
         updated_at: updated_at.max(0) as u64,
     })
@@ -101,17 +102,19 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
     let owner_kind: String = row.get(1)?;
     let owner_id: String = row.get(2)?;
     let scope_id: Option<String> = row.get(3)?;
-    let pinned_i: i64 = row.get(6)?;
-    let last_message_at: i64 = row.get(7)?;
-    let last_sequence: i64 = row.get(8)?;
-    let archived_i: i64 = row.get(9)?;
-    let created_at: i64 = row.get(10)?;
+    let pinned_i: i64 = row.get(8)?;
+    let last_message_at: i64 = row.get(9)?;
+    let last_sequence: i64 = row.get(10)?;
+    let archived_i: i64 = row.get(11)?;
+    let created_at: i64 = row.get(12)?;
     Ok(ChatThread {
         id: row.get(0)?,
         owner: ThreadOwner::from_parts(&owner_kind, &owner_id, scope_id.clone()),
         scope_id,
         bot_id: row.get(4)?,
         title: row.get(5)?,
+        acp_agent: row.get(6)?,
+        acp_model: row.get(7)?,
         pinned: pinned_i != 0,
         last_message_at: last_message_at.max(0) as u64,
         last_sequence: last_sequence.max(0) as u64,
@@ -229,11 +232,11 @@ const BOT_COLS: &str = "id, slug, name, scope, scope_id, profile_id, acp_agent, 
     role_instruction, enabled_toolsets_json, permission_policy_json, \
     external_bindings_json, enabled, created_at, updated_at";
 
-const BOT_SCHEDULE_COLS: &str = "id, bot_id, name, cron, timezone, prompt, enabled, \
+const BOT_SCHEDULE_COLS: &str = "id, bot_id, scope_id, name, cron, timezone, prompt, enabled, \
     next_run_at, last_run_at, last_status, created_at, updated_at";
 
-const THREAD_COLS: &str = "id, owner_kind, owner_id, scope_id, bot_id, title, pinned, \
-    last_message_at, last_sequence, archived, created_at";
+const THREAD_COLS: &str = "id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, \
+    pinned, last_message_at, last_sequence, archived, created_at";
 
 const MESSAGE_COLS: &str = "id, thread_id, sequence, client_request_key, sender_kind, \
     sender_id, profile_id, parts_json, status, created_at, updated_at";
@@ -417,11 +420,12 @@ impl Db<'_> {
     pub fn save_bot_schedule(&self, schedule: &BotSchedule) -> Result<()> {
         self.conn.execute(
             "INSERT INTO bot_schedules(\
-                id, bot_id, name, cron, timezone, prompt, enabled,\
+                id, bot_id, scope_id, name, cron, timezone, prompt, enabled,\
                 next_run_at, last_run_at, last_status, created_at, updated_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
              ON CONFLICT(id) DO UPDATE SET \
                 bot_id=excluded.bot_id,\
+                scope_id=excluded.scope_id,\
                 name=excluded.name,\
                 cron=excluded.cron,\
                 timezone=excluded.timezone,\
@@ -434,6 +438,7 @@ impl Db<'_> {
             params![
                 schedule.id,
                 schedule.bot_id,
+                schedule.scope_id,
                 schedule.name,
                 schedule.cron,
                 schedule.timezone,
@@ -528,7 +533,8 @@ impl Db<'_> {
     pub fn list_chat_thread_summaries(&self, limit: usize) -> Result<Vec<ChatThreadSummary>> {
         let capped = limit.clamp(1, 2000) as i64;
         let mut q = self.conn.prepare(
-            "SELECT t.id, t.owner_kind, t.owner_id, t.scope_id, t.bot_id, t.title, t.pinned, \
+            "SELECT t.id, t.owner_kind, t.owner_id, t.scope_id, t.bot_id, t.title, \
+                    t.acp_agent, t.acp_model, t.pinned, \
                     t.last_message_at, t.last_sequence, t.archived, t.created_at, \
                     COALESCE(r.last_read_sequence, 0) AS last_read_sequence, \
                     (SELECT m.parts_json FROM chat_messages m \
@@ -545,10 +551,10 @@ impl Db<'_> {
         )?;
         let rows = q.query_map([capped], |row| {
             let thread = thread_from_row(row)?;
-            let last_read_seq: i64 = row.get(11)?;
+            let last_read_seq: i64 = row.get(13)?;
             let last_read_sequence = last_read_seq.max(0) as u64;
-            let last_parts_raw: Option<String> = row.get(12)?;
-            let active_state_raw: Option<String> = row.get(13)?;
+            let last_parts_raw: Option<String> = row.get(14)?;
+            let active_state_raw: Option<String> = row.get(15)?;
 
             let last_preview = last_parts_raw.and_then(|raw| {
                 let parts: Vec<ChatContentPart> = serde_json::from_str(&raw).ok()?;
@@ -577,6 +583,8 @@ impl Db<'_> {
                 scope_id: thread.scope_id,
                 bot_id: thread.bot_id,
                 title: thread.title,
+                acp_agent: thread.acp_agent,
+                acp_model: thread.acp_model,
                 pinned: thread.pinned,
                 last_message_at: thread.last_message_at,
                 last_sequence: thread.last_sequence,
@@ -619,15 +627,17 @@ impl Db<'_> {
     pub fn save_chat_thread(&self, thread: &ChatThread) -> Result<()> {
         self.conn.execute(
             "INSERT INTO chat_threads(\
-                id, owner_kind, owner_id, scope_id, bot_id, title, pinned,\
+                id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, pinned,\
                 last_message_at, last_sequence, archived, created_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
              ON CONFLICT(id) DO UPDATE SET \
                 owner_kind=excluded.owner_kind,\
                 owner_id=excluded.owner_id,\
                 scope_id=excluded.scope_id,\
                 bot_id=excluded.bot_id,\
                 title=excluded.title,\
+                acp_agent=excluded.acp_agent,\
+                acp_model=excluded.acp_model,\
                 pinned=excluded.pinned,\
                 last_message_at=MAX(chat_threads.last_message_at, excluded.last_message_at),\
                 last_sequence=MAX(chat_threads.last_sequence, excluded.last_sequence),\
@@ -642,6 +652,8 @@ impl Db<'_> {
                     .or_else(|| thread.owner.scope_id()),
                 thread.bot_id,
                 thread.title,
+                thread.acp_agent,
+                thread.acp_model,
                 i64::from(thread.pinned),
                 thread.last_message_at as i64,
                 thread.last_sequence as i64,
@@ -653,6 +665,8 @@ impl Db<'_> {
     }
 
     pub fn delete_chat_thread(&self, id: &str) -> Result<bool> {
+        self.conn
+            .execute("DELETE FROM pending_actions WHERE thread_id = ?1", [id])?;
         let changed = self
             .conn
             .execute("DELETE FROM chat_threads WHERE id = ?1", [id])?;
@@ -1232,6 +1246,8 @@ impl Db<'_> {
             scope_id: None,
             bot_id: Some(MAIN_BOT_ID.to_owned()),
             title: bot.name.clone(),
+            acp_agent: None,
+            acp_model: None,
             pinned: true,
             last_message_at: bundle.exported_at,
             last_sequence: bundle.messages.last().map_or(0, |m| m.sequence),

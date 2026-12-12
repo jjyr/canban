@@ -251,38 +251,57 @@ pub(crate) fn resolve_effective_source_trust(
     }
 }
 
-/// Resolves a workflow `bot:` reference to a Bot and its primary `ChatThread`.
+/// Resolves a workflow `bot:` reference to `Bot` (`MAIN_BOT_ID`) and its target `ChatThread`.
 ///
-/// - Canonicalizes legacy `"chief"` references to `"main"`.
-/// - Resolves omitted `bot:`, legacy role aliases (`developer`, `reviewer`, `planner`, `merger`)
-///   when no custom Bot with that slug exists, or unknown targets cleanly to the Project's
-///   Project Bot (or `Main` when unscoped).
-pub(super) fn resolve_bot_and_thread(
+/// - When `card_id` is `Some` and the Card exists, routes to the Card's thread (`thread:card:<card_id>`).
+/// - Otherwise (cardless/global runs), routes cleanly to `MAIN_THREAD_ID` (`Bot`), even when
+///   `bot_ref` is omitted or refers to a retired custom bot.
+pub(super) fn resolve_card_or_bot_thread(
     db: Db<'_>,
-    bot_ref: Option<&str>,
+    _bot_ref: Option<&str>,
     project_id: Option<&str>,
+    card_id: Option<&str>,
     now_ms: u64,
 ) -> Result<(Bot, ChatThread)> {
-    let trimmed_ref = bot_ref
-        .map(|s| s.trim().trim_start_matches('@').trim())
-        .filter(|s| !s.is_empty())
-        .map(crate::bots::canonical_bot_id);
-    let bot = if let Some(raw) = trimmed_ref {
-        if let Some(found) = db.get_bot_by_slug(raw)? {
-            found
-        } else if let Some(found) = db.get_bot(raw)? {
-            found
+    let bot = resolve_default_project_or_main_bot(db, project_id, now_ms)?;
+    if let Some(cid) = card_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(card) = db.get::<Card>(cid)
+    {
+        let tid = canban_bots::resource_thread_id("card", &card.id);
+        let thread = if let Some(existing) = db.get_chat_thread(&tid)? {
+            existing
         } else {
-            resolve_default_project_or_main_bot(db, project_id, now_ms)?
-        }
-    } else {
-        resolve_default_project_or_main_bot(db, project_id, now_ms)?
-    };
+            let created = ChatThread {
+                id: tid,
+                owner: ThreadOwner::Resource(ResourceRef::new(
+                    "card",
+                    card.id.clone(),
+                    Some(card.project_id.clone()),
+                )),
+                scope_id: Some(card.project_id.clone()),
+                bot_id: Some(bot.id.clone()),
+                title: card.title.clone(),
+                acp_agent: None,
+                acp_model: None,
+                pinned: false,
+                last_message_at: now_ms,
+                last_sequence: 0,
+                archived: false,
+                created_at: now_ms,
+            };
+            db.save_chat_thread(&created)?;
+            created
+        };
+        return Ok((bot, thread));
+    }
 
     let owner = ThreadOwner::Bot {
         bot_id: bot.id.clone(),
     };
-    let thread = if let Some(existing) = db.get_chat_thread_by_owner(&owner)? {
+    let thread = if let Some(existing) = db
+        .get_chat_thread_by_owner(&owner)?
+        .or(db.get_chat_thread(canban_bots::MAIN_THREAD_ID)?)
+    {
         existing
     } else {
         let created = ChatThread {
@@ -291,6 +310,8 @@ pub(super) fn resolve_bot_and_thread(
             scope_id: bot.scope_id.clone(),
             bot_id: Some(bot.id.clone()),
             title: bot.name.clone(),
+            acp_agent: None,
+            acp_model: None,
             pinned: bot.is_main(),
             last_message_at: now_ms,
             last_sequence: 0,
@@ -303,12 +324,22 @@ pub(super) fn resolve_bot_and_thread(
     Ok((bot, thread))
 }
 
+pub(super) fn resolve_bot_and_thread(
+    db: Db<'_>,
+    bot_ref: Option<&str>,
+    project_id: Option<&str>,
+    now_ms: u64,
+) -> Result<(Bot, ChatThread)> {
+    resolve_card_or_bot_thread(db, bot_ref, project_id, None, now_ms)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn post_bot_message_db(
     db: Db<'_>,
     id_gen: &dyn canban_types::IdGen,
     bot_ref: Option<&str>,
     project_id: Option<&str>,
+    card_id: Option<&str>,
     title: Option<&str>,
     message: &str,
     embed: Option<&Value>,
@@ -316,7 +347,7 @@ pub(super) fn post_bot_message_db(
     client_request_key: Option<String>,
     now_ms: u64,
 ) -> Result<ChatMessage> {
-    let (bot, thread) = resolve_bot_and_thread(db, bot_ref, project_id, now_ms)?;
+    let (bot, thread) = resolve_card_or_bot_thread(db, bot_ref, project_id, card_id, now_ms)?;
     let mut parts = Vec::new();
     let trimmed_title = title.map(str::trim).filter(|s| !s.is_empty());
     let trimmed_msg = message.trim();
@@ -372,6 +403,7 @@ pub(super) fn create_bot_ask_action_db(
     action_id: String,
     bot_ref: Option<&str>,
     project_id: Option<&str>,
+    card_id: Option<&str>,
     title: &str,
     message: &str,
     options: &[BotAskOption],
@@ -382,7 +414,7 @@ pub(super) fn create_bot_ask_action_db(
     client_request_key: Option<String>,
     now_ms: u64,
 ) -> Result<(ChatMessage, PendingAction)> {
-    let (bot, thread) = resolve_bot_and_thread(db, bot_ref, project_id, now_ms)?;
+    let (bot, thread) = resolve_card_or_bot_thread(db, bot_ref, project_id, card_id, now_ms)?;
     let card_options: Vec<ActionCardOption> = options
         .iter()
         .map(|opt| ActionCardOption {
@@ -495,6 +527,7 @@ pub(super) fn materialize_workflow_run_bot_outputs(
                 id_gen,
                 bot,
                 Some(run.project_id.as_str()),
+                run.card_id.as_deref(),
                 title,
                 message,
                 embed,
@@ -559,6 +592,7 @@ pub(super) fn materialize_workflow_run_bot_outputs(
             action_id.clone(),
             bot.as_deref(),
             Some(run.project_id.as_str()),
+            run.card_id.as_deref(),
             &title,
             &message,
             &options,
@@ -828,6 +862,8 @@ impl AppServer {
                                 scope_id: Some(c.project_id.clone()),
                                 bot_id: None,
                                 title: c.title.clone(),
+                                acp_agent: None,
+                                acp_model: None,
                                 pinned: false,
                                 last_message_at: now_ms,
                                 last_sequence: 0,
@@ -886,6 +922,7 @@ impl AppServer {
                             self.id_gen.as_ref(),
                             Some(bot.id.as_str()),
                             Some(run.project_id.as_str()),
+                            None,
                             Some(&title),
                             &prompt_text,
                             None,

@@ -148,6 +148,13 @@ fn parse_chat_message_parts(
     Ok((text, parts, prompt_blocks))
 }
 
+fn derive_conversation_title(body: &str) -> Option<String> {
+    let first_line = body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let truncated: String = first_line.chars().take(60).collect();
+    let trimmed = truncated.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn derive_promoted_card_title(body: &str) -> String {
     let first_line = body
         .lines()
@@ -168,6 +175,145 @@ fn derive_promoted_card_title(body: &str) -> String {
 }
 
 impl AppServer {
+    pub(super) fn chat_thread_create_rpc(&self, p: Value) -> Result<Value> {
+        let raw_project_id = p
+            .get("project_id")
+            .or_else(|| p.get("scope_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let title = p
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("New conversation")
+            .to_owned();
+        let cfg = self.config();
+        let acp_agent = p
+            .get("acp_agent")
+            .and_then(Value::as_str)
+            .and_then(|s| crate::bots::normalize_acp_agent_from_input(s, &cfg));
+        let acp_model = p
+            .get("acp_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let now_ms = self.now_ms();
+        let thread = self.store.lock().unwrap().write_topic("chat", |db| {
+            let project_id = match raw_project_id.as_deref() {
+                None => GLOBAL_PROJECT_ID.to_owned(),
+                Some(raw) if is_global_project_id(raw) => GLOBAL_PROJECT_ID.to_owned(),
+                Some(raw) => super::resolve_project_id(db, raw)?,
+            };
+            let conv_id = format!("conv-{}", self.next_id());
+            let thread = canban_bots::ChatThread {
+                id: format!("thread:{conv_id}"),
+                owner: ThreadOwner::conversation(conv_id, project_id.clone()),
+                scope_id: Some(project_id),
+                bot_id: Some(canban_bots::MAIN_BOT_ID.to_owned()),
+                title,
+                acp_agent,
+                acp_model,
+                pinned: false,
+                last_message_at: now_ms,
+                last_sequence: 0,
+                archived: false,
+                created_at: now_ms,
+            };
+            db.save_chat_thread(&thread)?;
+            Ok(thread)
+        })?;
+        self.emit("chat", None);
+        Ok(json!({ "thread": thread }))
+    }
+
+    pub(super) fn chat_thread_update_rpc(&self, p: Value) -> Result<Value> {
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?).to_owned();
+        let cfg = self.config();
+        let thread = self.store.lock().unwrap().write_topic("chat", |db| {
+            let mut thread = db
+                .get_chat_thread(&thread_id)?
+                .with_context(|| format!("Chat thread not found: {thread_id}"))?;
+            if let Some(title) = p.get("title").and_then(Value::as_str) {
+                let trimmed = title.trim();
+                ensure!(!trimmed.is_empty(), "Thread title cannot be empty");
+                thread.title = trimmed.to_owned();
+            }
+            if let Some(archived) = p.get("archived").and_then(Value::as_bool) {
+                ensure!(
+                    !(archived && thread_id == canban_bots::MAIN_THREAD_ID),
+                    "Cannot archive the main Bot thread"
+                );
+                thread.archived = archived;
+            }
+            if let Some(agent_val) = p.get("acp_agent") {
+                if agent_val.is_null() {
+                    thread.acp_agent = None;
+                } else if let Some(s) = agent_val.as_str() {
+                    thread.acp_agent = crate::bots::normalize_acp_agent_from_input(s, &cfg);
+                }
+            }
+            if let Some(model_val) = p.get("acp_model") {
+                if model_val.is_null() {
+                    thread.acp_model = None;
+                } else if let Some(s) = model_val.as_str() {
+                    let trimmed = s.trim();
+                    thread.acp_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+            }
+            db.save_chat_thread(&thread)?;
+            Ok(thread)
+        })?;
+        self.emit("chat", None);
+        Ok(json!({ "thread": thread }))
+    }
+
+    pub(super) fn chat_thread_delete_rpc(&self, p: Value) -> Result<Value> {
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?).to_owned();
+        ensure!(
+            thread_id != canban_bots::MAIN_THREAD_ID,
+            "Cannot delete the main Bot thread"
+        );
+        ensure!(
+            !thread_id.starts_with("thread:card:"),
+            "Only conversation threads can be deleted"
+        );
+        let existing = {
+            let store = self.store.lock().unwrap();
+            store.db().get_chat_thread(&thread_id)?
+        };
+        if let Some(thread) = existing {
+            ensure!(
+                thread.owner.is_conversation(),
+                "Only conversation threads can be deleted"
+            );
+        } else {
+            return Ok(json!({
+                "deleted": false,
+                "thread_id": thread_id,
+            }));
+        }
+        let _ = self.cancel_acp_turn(&thread_id);
+        let deleted = self.store.lock().unwrap().write_topic("chat", |db| {
+            let Some(thread) = db.get_chat_thread(&thread_id)? else {
+                return Ok(false);
+            };
+            ensure!(
+                thread.owner.is_conversation(),
+                "Only conversation threads can be deleted"
+            );
+            db.delete_chat_thread(&thread_id)
+        })?;
+        self.emit("chat", None);
+        Ok(json!({
+            "deleted": deleted,
+            "thread_id": thread_id,
+        }))
+    }
+
     pub(super) fn chat_threads_list_rpc(&self, p: Value) -> Result<Value> {
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
         let scope_id = p
@@ -307,7 +453,7 @@ impl AppServer {
         let now_ms = self.now_ms();
         let (saved_msg, created, thread_bot_id, thread_scope_id, thread_owner) =
             self.store.lock().unwrap().write_topic("chat", |db| {
-                let thread = match db.get_chat_thread(&thread_id)? {
+                let mut thread = match db.get_chat_thread(&thread_id)? {
                     Some(th) => th,
                     None => {
                         if let Some(card_id) = thread_id.strip_prefix("thread:card:")
@@ -323,6 +469,8 @@ impl AppServer {
                                 scope_id: Some(card.project_id.clone()),
                                 bot_id: None,
                                 title: card.title.clone(),
+                                acp_agent: None,
+                                acp_model: None,
                                 pinned: false,
                                 last_message_at: now_ms,
                                 last_sequence: 0,
@@ -364,6 +512,26 @@ impl AppServer {
                 let (inserted, created) = db.append_chat_message(&msg)?;
                 if created && sender_kind == ChatSenderKind::User {
                     let _ = db.mark_chat_read(&thread.id, inserted.sequence, now_ms);
+                    if thread.owner.is_conversation()
+                        && (thread.title.trim().is_empty()
+                            || thread.title.trim() == "New conversation")
+                    {
+                        let title_source = if !text.trim().is_empty() {
+                            text.as_str()
+                        } else {
+                            ""
+                        };
+                        let derived = derive_conversation_title(title_source).or_else(|| {
+                            inserted
+                                .preview_text(120)
+                                .as_deref()
+                                .and_then(derive_conversation_title)
+                        });
+                        if let Some(new_title) = derived {
+                            thread.title = new_title;
+                            db.save_chat_thread(&thread)?;
+                        }
+                    }
                 }
                 Ok((
                     inserted,

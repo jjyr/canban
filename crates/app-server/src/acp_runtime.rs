@@ -430,6 +430,22 @@ impl AcpRuntime {
         self.active_turns.lock().unwrap().clear();
     }
 
+    pub fn active_message_for_thread(&self, thread_id: &str) -> Option<(String, String)> {
+        self.live_sessions
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .and_then(|sess| {
+                if sess.active_turn
+                    && let Some(msg_id) = sess.active_msg_id.as_ref()
+                {
+                    Some((thread_id.to_owned(), msg_id.clone()))
+                } else {
+                    None
+                }
+            })
+    }
+
     pub fn active_message_for_bot(&self, bot_id: &str) -> Option<(String, String)> {
         self.live_sessions
             .lock()
@@ -1702,6 +1718,7 @@ impl AppServer {
             return bot_dir.to_string_lossy().into_owned();
         }
         if let Some(scope_id) = thread.scope_id.as_deref()
+            && !is_global_project_id(scope_id)
             && let Ok(project) = db.get::<Project>(scope_id)
             && !project.directory.trim().is_empty()
         {
@@ -1989,35 +2006,46 @@ impl AppServer {
             let req_matches_bot_alias = bot_opt
                 .as_ref()
                 .is_some_and(|b| req_profile_id.is_some_and(|rp| rp == b.id || rp == b.slug));
+            let thread_acp_agent = thread
+                .acp_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let resolved_profile_id =
                 if matched_via_role_alias || req_matches_bot_alias || req_profile_id.is_none() {
-                    bot_opt
-                        .as_ref()
-                        .map(|b| {
-                            let agent = b.acp_agent.trim();
-                            if !agent.is_empty() {
-                                agent
-                            } else {
-                                b.profile_id.trim()
-                            }
+                    thread_acp_agent
+                        .or_else(|| {
+                            bot_opt
+                                .as_ref()
+                                .map(|b| {
+                                    let agent = b.acp_agent.trim();
+                                    if !agent.is_empty() {
+                                        agent
+                                    } else {
+                                        b.profile_id.trim()
+                                    }
+                                })
+                                .filter(|s| !s.is_empty())
                         })
-                        .filter(|s| !s.is_empty())
                         .or(req_profile_id)
                         .map(str::to_owned)
                         .unwrap_or_else(|| config.default_agent.clone())
                 } else {
                     req_profile_id
+                        .or(thread_acp_agent)
                         .or_else(|| {
-                            bot_opt.as_ref().map(|b| {
-                                let agent = b.acp_agent.trim();
-                                if !agent.is_empty() {
-                                    agent
-                                } else {
-                                    b.profile_id.trim()
-                                }
-                            })
+                            bot_opt
+                                .as_ref()
+                                .map(|b| {
+                                    let agent = b.acp_agent.trim();
+                                    if !agent.is_empty() {
+                                        agent
+                                    } else {
+                                        b.profile_id.trim()
+                                    }
+                                })
+                                .filter(|s| !s.is_empty())
                         })
-                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| config.default_agent.clone())
                 };
@@ -2224,11 +2252,18 @@ impl AppServer {
         let now_ms = self.now_ms();
 
         let turn_bot_id = bot_opt.as_ref().map(|b| b.id.clone());
-        let desired_model = bot_opt
-            .as_ref()
-            .and_then(|b| b.model.as_deref())
+        let desired_model = thread
+            .acp_model
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                bot_opt
+                    .as_ref()
+                    .and_then(|b| b.model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .map(str::to_owned);
         let desired_mode = bot_opt
             .as_ref()
@@ -2376,6 +2411,9 @@ impl AppServer {
                     });
                 let actor_kind = match &thread.owner {
                     canban_bots::ThreadOwner::Bot { .. } => McpActorKind::Bot,
+                    canban_bots::ThreadOwner::Resource(r) if r.kind == "conversation" => {
+                        McpActorKind::Bot
+                    }
                     canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => {
                         McpActorKind::CardAgent
                     }

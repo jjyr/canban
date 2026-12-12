@@ -436,6 +436,8 @@ impl AppServer {
                         scope_id: Some(c.project_id.clone()),
                         bot_id: None,
                         title: c.title.clone(),
+                        acp_agent: None,
+                        acp_model: None,
                         pinned: false,
                         last_message_at: now_ms,
                         last_sequence: 0,

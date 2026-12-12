@@ -2127,6 +2127,8 @@ pub fn create_new_bot(ui: Ui) {
                             unread_count: 0,
                             last_preview: None,
                             active_acp_state: None,
+                            acp_agent: th.acp_agent,
+                            acp_model: th.acp_model,
                             archived: th.archived,
                             created_at: th.created_at,
                         });
