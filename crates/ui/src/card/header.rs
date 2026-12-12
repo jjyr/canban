@@ -1030,6 +1030,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                 .gap_1p5()
                                 .bg(SELECTED)
                                 .hover(|st| st.bg(CARD_HOVER))
+                                .focus(|st| st.border_1().border_color(ACCENT))
+                                .accessibility_label(format!("@{profile} reviewing"))
                                 .on_press(move |_: &()| {
                                     if ui.page.get_untracked() == "card" {
                                         crate::card::terminal::toggle(ui);

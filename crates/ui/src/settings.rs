@@ -260,7 +260,7 @@ fn credit_card(
             }
 
             view()
-                .px_3p5()
+                .px_0()
                 .py_3()
                 .gap_1()
                 .min_w(px(0.))
@@ -823,8 +823,8 @@ fn storage_section(ui: Ui) -> impl IntoElement {
         .child(
             settings_group().title("Application Home").row(
                 view()
-                    .px_3p5()
-                    .py_2p5()
+                    .px_0()
+                    .py_3()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
@@ -1455,7 +1455,7 @@ pub fn archived_projects_section(ui: Ui) -> impl IntoElement {
                         crate::components::activity::age(item.archived_at),
                     );
                     view()
-                        .px_3p5()
+                        .px_0()
                         .py_3()
                         .min_w(px(0.))
                         .flex_row()

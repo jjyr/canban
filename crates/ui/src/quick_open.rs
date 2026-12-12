@@ -171,157 +171,158 @@ fn contextual_commands(ui: Ui, raw_query: &str) -> Vec<(usize, SearchChoice)> {
         }
     }
 
-    let snapshot = ui.snapshot.get();
     let pid = ui.project.get();
-    if !pid.is_empty() {
-        for (kind, title) in [
-            ("", "All cards"),
-            ("local", "Local cards"),
-            ("github", "GitHub cards"),
-            ("issue", "GitHub Issues"),
-            ("pr", "GitHub PRs"),
-        ] {
-            dynamic_cmds.push(DynamicCommand {
-                id: format!("cmd:filter-board-type:{kind}"),
-                title: format!("Filter Board Type: {title}"),
-                detail: "Board filter".into(),
-                icon: Icon::Board,
-                keywords: "type source filter".into(),
-            });
-        }
-        let authors: std::collections::BTreeSet<_> = snapshot
-            .cards
-            .iter()
-            .filter(|c| c.project_id == pid && c.github_issue().is_none())
-            .map(|c| c.created_by.clone())
-            .chain(
-                snapshot
-                    .github_issues
-                    .iter()
-                    .filter(|v| v.project_id == pid)
-                    .map(|v| v.author_login.clone()),
-            )
-            .filter(|a| !a.is_empty())
-            .chain(std::iter::once(String::new()))
-            .collect();
-        for author in authors {
-            dynamic_cmds.push(DynamicCommand {
-                id: format!("cmd:filter-board-author:{author}"),
-                title: format!(
-                    "Filter Board Author: {}",
-                    if author.is_empty() {
-                        "Anyone".into()
-                    } else {
-                        format!("@{author}")
-                    }
-                ),
-                detail: "Board filter".into(),
-                icon: Icon::Board,
-                keywords: "author filter".into(),
-            });
-        }
-        let active = crate::tags::active_board_tags(ui, &pid);
-        let project_name = snapshot
-            .projects
-            .iter()
-            .find(|p| p.id == pid)
-            .map(|p| p.name.as_str())
-            .unwrap_or("Project");
-        for tag in crate::tags::ordered_known(&snapshot, &ui.local_tags.get(), Some(&pid)) {
-            let is_active = active
+    ui.snapshot.with(|snapshot| {
+        if !pid.is_empty() {
+            for (kind, title) in [
+                ("", "All cards"),
+                ("local", "Local cards"),
+                ("github", "GitHub cards"),
+                ("issue", "GitHub Issues"),
+                ("pr", "GitHub PRs"),
+            ] {
+                dynamic_cmds.push(DynamicCommand {
+                    id: format!("cmd:filter-board-type:{kind}"),
+                    title: format!("Filter Board Type: {title}"),
+                    detail: "Board filter".into(),
+                    icon: Icon::Board,
+                    keywords: "type source filter".into(),
+                });
+            }
+            let authors: std::collections::BTreeSet<_> = snapshot
+                .cards
                 .iter()
-                .any(|t| t.to_lowercase() == tag.to_lowercase());
-            dynamic_cmds.push(DynamicCommand {
-                id: format!("cmd:filter-tag:{tag}"),
-                title: if is_active {
-                    format!("Clear #{tag} Board Filter")
-                } else {
-                    format!("Filter Board by #{tag}")
-                },
-                detail: format!("{project_name} · Board Tag Filter"),
-                icon: Icon::Board,
-                keywords: format!("tag filter board #{tag} {tag}"),
-            });
-        }
-    }
-    for wt in &snapshot.worktrees {
-        let project_name = snapshot
-            .projects
-            .iter()
-            .find(|p| p.id == wt.project_id)
-            .map(|p| p.name.as_str())
-            .unwrap_or("Project");
-        dynamic_cmds.push(DynamicCommand {
-            id: format!("cmd:worktree-shell:{}", wt.id),
-            title: format!("Open Shell in Worktree {}", wt.branch),
-            detail: format!("{project_name} · Worktrees"),
-            icon: Icon::Terminal,
-            keywords: format!("worktree shell terminal {}", wt.branch),
-        });
-        dynamic_cmds.push(DynamicCommand {
-            id: format!("cmd:worktree-promote:{}", wt.id),
-            title: format!("Promote Worktree {} to Board Card…", wt.branch),
-            detail: format!("{project_name} · Worktrees"),
-            icon: Icon::Board,
-            keywords: format!("worktree promote card {}", wt.branch),
-        });
-        dynamic_cmds.push(DynamicCommand {
-            id: format!("cmd:worktree-diff:{}", wt.id),
-            title: format!("Compare Worktree {} in Git", wt.branch),
-            detail: format!("{project_name} · Worktrees"),
-            icon: Icon::Compare,
-            keywords: format!("worktree git diff review compare {}", wt.branch),
-        });
-        dynamic_cmds.push(DynamicCommand {
-            id: format!("cmd:worktree-delete:{}", wt.id),
-            title: format!("Delete Worktree {}…", wt.branch),
-            detail: format!("{project_name} · Worktrees"),
-            icon: Icon::Branch,
-            keywords: format!("worktree delete remove {}", wt.branch),
-        });
-    }
-    for st in &snapshot.schedule_states {
-        let project_name = if canban_types::is_global_project_id(&st.project_id) {
-            "Global · Host"
-        } else {
-            snapshot
+                .filter(|c| c.project_id == pid && c.github_issue().is_none())
+                .map(|c| c.created_by.clone())
+                .chain(
+                    snapshot
+                        .github_issues
+                        .iter()
+                        .filter(|v| v.project_id == pid)
+                        .map(|v| v.author_login.clone()),
+                )
+                .filter(|a| !a.is_empty())
+                .chain(std::iter::once(String::new()))
+                .collect();
+            for author in authors {
+                dynamic_cmds.push(DynamicCommand {
+                    id: format!("cmd:filter-board-author:{author}"),
+                    title: format!(
+                        "Filter Board Author: {}",
+                        if author.is_empty() {
+                            "Anyone".into()
+                        } else {
+                            format!("@{author}")
+                        }
+                    ),
+                    detail: "Board filter".into(),
+                    icon: Icon::Board,
+                    keywords: "author filter".into(),
+                });
+            }
+            let active = crate::tags::active_board_tags(ui, &pid);
+            let project_name = snapshot
                 .projects
                 .iter()
-                .find(|p| p.id == st.project_id)
+                .find(|p| p.id == pid)
                 .map(|p| p.name.as_str())
-                .unwrap_or("Project")
-        };
-        let name = if st.rule_id == "schedule" {
-            st.workflow_name.clone()
-        } else {
-            format!("{} / {}", st.workflow_name, st.rule_id)
-        };
-        dynamic_cmds.push(DynamicCommand {
-            id: format!("cmd:schedule-open:{}", st.id),
-            title: format!("Open Schedule: {name}"),
-            detail: format!("{project_name} · {}", st.cron),
-            icon: Icon::Clock,
-            keywords: format!("schedule cron open history {} {}", name, st.filename),
-        });
-        dynamic_cmds.push(DynamicCommand {
-            id: format!("cmd:schedule-run:{}", st.id),
-            title: format!("Run Schedule Now: {name}"),
-            detail: format!("{project_name} · {}", st.cron),
-            icon: Icon::Clock,
-            keywords: format!("schedule cron run trigger now {} {}", name, st.filename),
-        });
-        dynamic_cmds.push(DynamicCommand {
-            id: format!("cmd:schedule-toggle:{}", st.id),
-            title: if st.enabled {
-                format!("Pause Schedule: {name}")
+                .unwrap_or("Project");
+            for tag in crate::tags::ordered_known(snapshot, &ui.local_tags.get(), Some(&pid)) {
+                let is_active = active
+                    .iter()
+                    .any(|t| t.to_lowercase() == tag.to_lowercase());
+                dynamic_cmds.push(DynamicCommand {
+                    id: format!("cmd:filter-tag:{tag}"),
+                    title: if is_active {
+                        format!("Clear #{tag} Board Filter")
+                    } else {
+                        format!("Filter Board by #{tag}")
+                    },
+                    detail: format!("{project_name} · Board Tag Filter"),
+                    icon: Icon::Board,
+                    keywords: format!("tag filter board #{tag} {tag}"),
+                });
+            }
+        }
+        for wt in &snapshot.worktrees {
+            let project_name = snapshot
+                .projects
+                .iter()
+                .find(|p| p.id == wt.project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("Project");
+            dynamic_cmds.push(DynamicCommand {
+                id: format!("cmd:worktree-shell:{}", wt.id),
+                title: format!("Open Shell in Worktree {}", wt.branch),
+                detail: format!("{project_name} · Worktrees"),
+                icon: Icon::Terminal,
+                keywords: format!("worktree shell terminal {}", wt.branch),
+            });
+            dynamic_cmds.push(DynamicCommand {
+                id: format!("cmd:worktree-promote:{}", wt.id),
+                title: format!("Promote Worktree {} to Board Card…", wt.branch),
+                detail: format!("{project_name} · Worktrees"),
+                icon: Icon::Board,
+                keywords: format!("worktree promote card {}", wt.branch),
+            });
+            dynamic_cmds.push(DynamicCommand {
+                id: format!("cmd:worktree-diff:{}", wt.id),
+                title: format!("Compare Worktree {} in Git", wt.branch),
+                detail: format!("{project_name} · Worktrees"),
+                icon: Icon::Compare,
+                keywords: format!("worktree git diff review compare {}", wt.branch),
+            });
+            dynamic_cmds.push(DynamicCommand {
+                id: format!("cmd:worktree-delete:{}", wt.id),
+                title: format!("Delete Worktree {}…", wt.branch),
+                detail: format!("{project_name} · Worktrees"),
+                icon: Icon::Branch,
+                keywords: format!("worktree delete remove {}", wt.branch),
+            });
+        }
+        for st in &snapshot.schedule_states {
+            let project_name = if canban_types::is_global_project_id(&st.project_id) {
+                "Global · Host"
             } else {
-                format!("Enable Schedule: {name}")
-            },
-            detail: format!("{project_name} · {}", st.cron),
-            icon: Icon::Clock,
-            keywords: format!("schedule cron toggle pause enable {} {}", name, st.filename),
-        });
-    }
+                snapshot
+                    .projects
+                    .iter()
+                    .find(|p| p.id == st.project_id)
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("Project")
+            };
+            let name = if st.rule_id == "schedule" {
+                st.workflow_name.clone()
+            } else {
+                format!("{} / {}", st.workflow_name, st.rule_id)
+            };
+            dynamic_cmds.push(DynamicCommand {
+                id: format!("cmd:schedule-open:{}", st.id),
+                title: format!("Open Schedule: {name}"),
+                detail: format!("{project_name} · {}", st.cron),
+                icon: Icon::Clock,
+                keywords: format!("schedule cron open history {} {}", name, st.filename),
+            });
+            dynamic_cmds.push(DynamicCommand {
+                id: format!("cmd:schedule-run:{}", st.id),
+                title: format!("Run Schedule Now: {name}"),
+                detail: format!("{project_name} · {}", st.cron),
+                icon: Icon::Clock,
+                keywords: format!("schedule cron run trigger now {} {}", name, st.filename),
+            });
+            dynamic_cmds.push(DynamicCommand {
+                id: format!("cmd:schedule-toggle:{}", st.id),
+                title: if st.enabled {
+                    format!("Pause Schedule: {name}")
+                } else {
+                    format!("Enable Schedule: {name}")
+                },
+                detail: format!("{project_name} · {}", st.cron),
+                icon: Icon::Clock,
+                keywords: format!("schedule cron toggle pause enable {} {}", name, st.filename),
+            });
+        }
+    });
 
     dynamic_cmds
         .into_iter()
@@ -414,11 +415,12 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
         move || {
             crate::files::watch_picker(ui);
             let projects =
-                computed(move || crate::board::activity::model::projects(&ui.snapshot.get()));
+                computed(move || ui.snapshot.with(crate::board::activity::model::projects));
             let all = computed(move || {
-                let snapshot = ui.snapshot.get();
                 let local_tags = ui.local_tags.get();
-                let mut rows = candidates_with_tags(&snapshot, &local_tags);
+                let mut rows = ui
+                    .snapshot
+                    .with(|snapshot| candidates_with_tags(snapshot, &local_tags));
                 if ui.project_picker.get() {
                     for row in &mut rows {
                         if let Target::Project(_) = &row.target {
@@ -516,22 +518,24 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         return;
                     }
                     // Resolve against fresh local state, rather than an obsolete retained attempt.
-                    if let Some(row) = candidates_with_tags(
-                        &ui.snapshot.get_untracked(),
-                        &ui.local_tags.get_untracked(),
-                    )
-                    .into_iter()
-                    .find(|r| r.id == id)
+                    let local_tags = ui.local_tags.get_untracked();
+                    if let Some(row) = ui
+                        .snapshot
+                        .with_untracked(|snapshot| candidates_with_tags(snapshot, &local_tags))
+                        .into_iter()
+                        .find(|r| r.id == id)
                     {
                         activate(ui, row);
                     } else {
                         ui.notify("This destination is no longer available");
                         ui.quick_open.set(false);
+                        ui.restore_active_surface_focus();
                     }
                 },
                 move || {
                     ui.files.leave_picker();
                     ui.quick_open.set(false);
+                    ui.restore_active_surface_focus();
                 },
                 move || {
                     if crate::files::in_picker(ui) {

@@ -151,7 +151,7 @@ pub fn render_bottom_bar(ui: Ui) -> impl IntoElement {
                                 )
                             });
                             if total == 0 {
-                                muted("No pending inline comments · click any diff line or send a summary review").into_element()
+                                muted("No pending inline comments").into_element()
                             } else {
                                 let label_txt = if agent_count > 0 {
                                     let user_count = total - agent_count;

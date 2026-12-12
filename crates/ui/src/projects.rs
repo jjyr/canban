@@ -404,85 +404,61 @@ pub fn project_location(ui: Ui) -> impl IntoElement {
     .width(340.)
     .list_height(260.);
 
-    view()
-        .flex_1()
-        .min_h(px(0.))
-        .p_5()
-        .gap_4()
-        .child(
-            scroll().flex_1().min_h(px(0.)).child(
-                view()
-                    .gap_5()
-                    .max_w(px(760.))
+    view().flex_1().min_h(px(0.)).p_5().gap_4().child(
+        scroll().flex_1().min_h(px(0.)).child(
+            view().gap_5().max_w(px(760.)).child(
+                settings_section("Work location", "")
+                    .trailing(badge(move || crate::hosts::host_name(ui, &host_id.get())))
+                    .child(settings_field(
+                        "Directory",
+                        "",
+                        directory_picker_for_host(ui, host_id, directory),
+                    ))
+                    .child(settings_field("Target branch", "", target_picker))
                     .child(
-                        settings_section(
-                            "Work location",
-                            "Changes affect new executions on this host. Resume, Review and code delivery stay on the original directory.",
-                        )
-                        .trailing(badge(move || crate::hosts::host_name(ui, &host_id.get())))
-                        .child(settings_field(
-                            "Directory",
-                            "Filter and select subdirectories inline or type an absolute/`~/` path. New directories are created on save.",
-                            directory_picker_for_host(ui, host_id, directory),
-                        ))
-                        .child(settings_field(
-                            "Target branch",
-                            "Default merge target for Board Cards and reviews. Standalone worktrees default to the repository's default branch.",
-                            target_picker,
-                        ))
-                        .child(
-                            view()
-                                .flex_row()
-                                .justify_end()
-                                .gap_2()
-                                .child(action("Cancel", Variant::Quiet, move |_| {
-                                    ui.navigate("board")
-                                }))
-                                .child(
-                                    action("Save changes", Variant::Primary, move |_| {
-                                        let id = id.clone();
-                                        let dir = directory.get_untracked().trim().to_owned();
-                                        let tb = target_branch.get_untracked().trim().to_owned();
-                                        let mut payload = json!({
-                                            "project_id": id,
-                                            "target_branch": tb,
-                                        });
-                                        let dir_changed = dir != expected;
+                        view()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(action("Cancel", Variant::Quiet, move |_| {
+                                ui.navigate("board")
+                            }))
+                            .child(
+                                action("Save changes", Variant::Primary, move |_| {
+                                    let id = id.clone();
+                                    let dir = directory.get_untracked().trim().to_owned();
+                                    let tb = target_branch.get_untracked().trim().to_owned();
+                                    let mut payload = json!({
+                                        "project_id": id,
+                                        "target_branch": tb,
+                                    });
+                                    let dir_changed = dir != expected;
+                                    if dir_changed {
+                                        payload["expected_directory"] = json!(expected);
+                                        payload["directory"] = json!(dir);
+                                    }
+                                    let inv_id = id.clone();
+                                    dispatch_then(ui, "project.update", payload, move |_| {
                                         if dir_changed {
-                                            payload["expected_directory"] = json!(expected);
-                                            payload["directory"] = json!(dir);
+                                            let host = ui.snapshot.with_untracked(|s| {
+                                                s.project_host(&inv_id).to_owned()
+                                            });
+                                            ui.review_state.read_cache.with(|c| {
+                                                c.invalidate_method(&host, &inv_id, "git.refs")
+                                            });
                                         }
-                                        let inv_id = id.clone();
-                                        dispatch_then(
-                                            ui,
-                                            "project.update",
-                                            payload,
-                                            move |_| {
-                                                if dir_changed {
-                                                    let host = ui.snapshot.with_untracked(|s| {
-                                                        s.project_host(&inv_id).to_owned()
-                                                    });
-                                                    ui.review_state.read_cache.with(|c| {
-                                                        c.invalidate_method(
-                                                            &host,
-                                                            &inv_id,
-                                                            "git.refs",
-                                                        )
-                                                    });
-                                                }
-                                                ui.navigate("board");
-                                            },
-                                        );
-                                    })
-                                    .disabled(move || {
-                                        ui.is_method_pending("project.update")
-                                            || directory.get().trim().is_empty()
-                                    }),
-                                ),
-                        ),
+                                        ui.navigate("board");
+                                    });
+                                })
+                                .disabled(move || {
+                                    ui.is_method_pending("project.update")
+                                        || directory.get().trim().is_empty()
+                                }),
+                            ),
                     ),
             ),
-        )
+        ),
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -872,7 +848,7 @@ pub fn restore_project_modal(ui: Ui) -> impl IntoElement {
                                 .child(label(meta_line).text_sm().text_color(MUTED))
                                 .child(settings_field(
                                     "Directory",
-                                    "Target repository directory on this host. Keep the original path or choose a new location.",
+                                    "",
                                     directory_picker_for_host(ui, host_signal, directory),
                                 ))
                                 .child(checkbox(

@@ -184,9 +184,9 @@ pub fn notice(message: impl IntoReactive<SharedString>, tone: Tone) -> impl Into
         .px_3()
         .py_2()
         .bg(bg)
-        .border_1()
+        .border_l(px(2.5))
         .border_color(border)
-        .rounded(px(RADIUS))
+        .rounded(px(4.))
         .child(
             text(message)
                 .text_size(px(BODY_SIZE))

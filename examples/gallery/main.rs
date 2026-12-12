@@ -923,6 +923,13 @@ fn controls() -> impl IntoElement {
                                             .border_1()
                                             .border_color(BORDER)
                                             .bg(INSET)
+                                            .focus(|s| s.border_1().border_color(ACCENT))
+                                            .accessibility_label(move || {
+                                                Some(
+                                                    format!("Select branch ({})", chosen_ref.get())
+                                                        .into(),
+                                                )
+                                            })
                                             .flex_row()
                                             .items_center()
                                             .gap_1p5()

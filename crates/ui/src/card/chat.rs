@@ -517,9 +517,12 @@ fn render_legacy_header(
                 press_target()
                     .w_full()
                     .py_1()
+                    .rounded(px(4.))
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .accessibility_label(format!("Historical comments ({count})"))
                     .child(
                         view()
                             .flex_row()
@@ -1031,9 +1034,12 @@ fn render_collapsible_tool_group(
         let mut trigger = press_target()
             .self_start()
             .py_0p5()
+            .rounded(px(4.))
             .flex_row()
             .items_center()
-            .gap_1p5();
+            .gap_1p5()
+            .focus(|s| s.border_1().border_color(ACCENT))
+            .accessibility_label(summary_label.clone());
         if is_running {
             trigger = trigger.child(streaming_pulse_dots());
         }
@@ -1095,9 +1101,12 @@ fn render_collapsible_thinking(
         let mut col = view().w_full().gap_1().child(
             press_target()
                 .py_0p5()
+                .rounded(px(4.))
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .accessibility_label("Thinking")
                 .child(
                     icon_tinted(
                         if open {
@@ -1157,10 +1166,13 @@ fn render_collapsible_tool_call(
             press_target()
                 .w_full()
                 .py_1()
+                .rounded(px(4.))
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap_2()
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .accessibility_label(name.clone())
                 .child(
                     view()
                         .flex_row()

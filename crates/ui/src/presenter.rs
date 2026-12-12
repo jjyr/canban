@@ -1190,6 +1190,31 @@ impl Ui {
             self.page.set("terminals".into());
         });
     }
+    pub(crate) fn restore_active_surface_focus(self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let focused = self.focused_pane();
+        #[cfg(target_arch = "wasm32")]
+        let focused = self;
+        match focused.page.get_untracked().as_str() {
+            "chats" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if focused.files.sidebar_focused.get_untracked() {
+                    return;
+                }
+                focused
+                    .chats
+                    .composer_focus
+                    .update(|n| *n = n.wrapping_add(1));
+            }
+            "card" | "new" => {
+                focused.editor_focus.update(|n| *n = n.wrapping_add(1));
+            }
+            "terminals" => {
+                focused.terminal_focus.update(|n| *n = n.wrapping_add(1));
+            }
+            _ => {}
+        }
+    }
     pub fn terminal_card(self, card: String, terminal: Option<String>) {
         #[cfg(not(target_arch = "wasm32"))]
         let target_terminal = terminal.or_else(|| {
@@ -1199,29 +1224,35 @@ impl Ui {
         });
         #[cfg(target_arch = "wasm32")]
         let target_terminal = terminal;
-        self.open_card_with_terminal(card, target_terminal);
-        self.card_standalone.set(true);
+        batch(move || {
+            self.open_card_with_terminal(card, target_terminal);
+            self.card_standalone.set(true);
+        });
     }
     pub fn show_search(self, projects: bool) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.files.leave_picker();
-        self.utility_popup.set(String::new());
-        #[cfg(not(target_arch = "wasm32"))]
-        self.agent_popover.close();
-        self.search_query.set(String::new());
-        self.project_picker.set(projects);
-        self.quick_open.set(true);
+        batch(move || {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.files.leave_picker();
+            self.utility_popup.set(String::new());
+            #[cfg(not(target_arch = "wasm32"))]
+            self.agent_popover.close();
+            self.search_query.set(String::new());
+            self.project_picker.set(projects);
+            self.quick_open.set(true);
+        });
     }
     pub fn open_tag_search(self, raw_tag: &str) {
         let Some(tag) = canban_types::normalize_tag(raw_tag) else {
             return;
         };
-        self.utility_popup.set(String::new());
-        #[cfg(not(target_arch = "wasm32"))]
-        self.agent_popover.close();
-        self.project_picker.set(false);
-        self.search_query.set(format!("#{tag}"));
-        self.quick_open.set(true);
+        batch(move || {
+            self.utility_popup.set(String::new());
+            #[cfg(not(target_arch = "wasm32"))]
+            self.agent_popover.close();
+            self.project_picker.set(false);
+            self.search_query.set(format!("#{tag}"));
+            self.quick_open.set(true);
+        });
     }
     pub fn select_project(self, id: String) {
         let previous = self.project.get_untracked();

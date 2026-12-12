@@ -1144,7 +1144,7 @@ fn sidebar_section_heading(
                 .min_w(px(0.)),
         )
         .child(
-            view().tooltip(hint_tooltip(add_tooltip)).child(
+            view().tooltip(hint_tooltip(add_tooltip.clone())).child(
                 press_target()
                     .w(px(20.))
                     .h(px(20.))
@@ -1152,6 +1152,8 @@ fn sidebar_section_heading(
                     .items_center()
                     .justify_center()
                     .hover(|s| s.bg(INSET))
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .accessibility_label(add_tooltip)
                     .on_press(on_add)
                     .child(icon_tinted(Icon::Plus, MUTED).w(px(12.)).h(px(12.))),
             ),
@@ -1182,6 +1184,7 @@ fn channel_item(
         .gap_1p5()
         .bg(if selected { INSET } else { CLEAR })
         .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
         .on_press(on_click)
         .child(
             view()
@@ -4306,6 +4309,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                                     .bg(DANGER)
                                     .hover(|s| s.opacity(0.9))
                                     .active(|s| s.opacity(0.6))
+                                    .focus(|s| s.border_1().border_color(ACCENT))
                                     .accessibility_label("Stop")
                                     .on_press(move |_: &()| {
                                         state::cancel_streaming(ui, tid_cancel.clone());
@@ -4328,6 +4332,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                                     .hover(|s| s.opacity(0.9))
                                     .active(|s| s.opacity(0.6))
                                     .disabled_style(|s| s.opacity(0.4))
+                                    .focus(|s| s.border_1().border_color(ACCENT))
                                     .accessibility_label("Send")
                                     .disabled(move || {
                                         !composer_non_empty.get()

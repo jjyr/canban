@@ -485,6 +485,7 @@ pub(super) fn render_file_row(
         .justify_between()
         .gap_1p5()
         .focus(|s| s.border_1().border_color(ACCENT))
+        .accessibility_label(format!("Select file {}", spec.path))
         .on_press(move |_: &()| on_select())
         .child(
             view()
@@ -967,32 +968,16 @@ fn code_content(
 
     if files.is_empty() {
         diff_column = diff_column.child(
-            view()
-                .p_6()
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(BORDER)
-                .bg(SURFACE)
-                .items_center()
-                .justify_center()
-                .gap_1p5()
-                .child(
-                    label(if is_workdir_mode {
-                        "Working tree is clean"
-                    } else if commit_detail.is_some() {
-                        "No file changes in this commit"
-                    } else {
-                        "No file changes"
-                    })
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(muted(if is_workdir_mode {
-                    "No modified or untracked files in this checkout. You can still pull, push, or amend the last commit."
+            view().p_6().items_center().justify_center().child(
+                label(if is_workdir_mode {
+                    "Working tree is clean"
                 } else if commit_detail.is_some() {
-                    "This commit did not introduce net file content changes relative to the selected parent."
+                    "No file changes in this commit"
                 } else {
-                    "The selected base and compare references have identical file contents."
-                })),
+                    "No file changes"
+                })
+                .font_weight(FontWeight::SEMIBOLD),
+            ),
         );
     }
 
@@ -1862,6 +1847,7 @@ fn render_diff_line_row(
     rows = rows.child(
         line_btn
             .hover(|s| s.bg(SELECTED))
+            .focus(|s| s.border_1().border_color(ACCENT))
             .accessibility_label(format!(
                 "Add review comment on {} line {comment_line}",
                 ctx.path

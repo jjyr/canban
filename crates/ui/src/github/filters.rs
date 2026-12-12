@@ -38,11 +38,10 @@ pub fn init(ui: Ui) {
         let ready = ui.snapshot_ready.get();
         let prefs = ui.utility.get();
         let gh = ui.github.gh_status.get();
-        let snapshot = ui.snapshot.get();
         if !ready || prefs.get("platform").is_none() || gh.get("state").is_none() {
             return;
         }
-        let login = active_login_from(&snapshot, &gh);
+        let login = ui.snapshot.with(|s| active_login_from(s, &gh));
         // Transport failures are not account changes. Keep the selected scope and
         // Mine visible; do not silently replace it with an unfiltered local scope.
         if login.is_none()
@@ -377,11 +376,10 @@ pub fn toolbar(ui: Ui) -> impl IntoElement {
                     ),
                     move || {
                         let f = current(ui, &tag_pid);
-                        let mut tags = crate::tags::ordered_known(
-                            &ui.snapshot.get(),
-                            &ui.local_tags.get(),
-                            Some(&tag_pid),
-                        );
+                        let local_tags = ui.local_tags.get();
+                        let mut tags = ui
+                            .snapshot
+                            .with(|s| crate::tags::ordered_known(s, &local_tags, Some(&tag_pid)));
                         for t in &f.tags {
                             if !tags.iter().any(|a| a.eq_ignore_ascii_case(t)) {
                                 tags.push(t.clone());
@@ -497,43 +495,45 @@ fn notice(ui: Ui, pid: String) -> impl IntoElement {
     }
     // Account checks can change independently of the project snapshot.
     let _ = ui.github.gh_status.get();
-    let s = ui.snapshot.get();
-    let mut messages = vec![];
-    if f.author_mode == "mine" {
-        if active_login_untracked(ui).is_none() {
-            messages.push(if ui.github.filter_account.with_untracked(|a| a.as_deref().is_some_and(|a| a != "local")) {
-                "GitHub identity is unavailable. Mine remains selected; sign in to confirm authorship."
-            } else {
-                "GitHub identity is unavailable. Mine matches only this server's Local creator until an account is available."
-            });
-        } else if s
-            .cards
-            .iter()
-            .any(|c| c.project_id == pid && c.github_issue().is_none() && c.created_by == "Local")
-        {
-            messages.push("Older Local cards have no account identity and are excluded from Mine while signed in.");
+    let (messages, no_matching_cards) = ui.snapshot.with(|s| {
+        let mut messages = vec![];
+        if f.author_mode == "mine" {
+            if active_login_untracked(ui).is_none() {
+                messages.push(if ui.github.filter_account.with_untracked(|a| a.as_deref().is_some_and(|a| a != "local")) {
+                    "GitHub identity is unavailable. Mine remains selected; sign in to confirm authorship."
+                } else {
+                    "GitHub identity is unavailable. Mine matches only this server's Local creator until an account is available."
+                });
+            } else if s
+                .cards
+                .iter()
+                .any(|c| c.project_id == pid && c.github_issue().is_none() && c.created_by == "Local")
+            {
+                messages.push("Older Local cards have no account identity and are excluded from Mine while signed in.");
+            }
         }
-    }
-    if (!f.author_mode.is_empty() || !f.state.is_empty())
-        && s.cards.iter().any(|c| {
-            c.project_id == pid
-                && c.active()
-                && c.github_issue().is_some()
-                && ui.index.with(|idx| source_snapshot(c, idx).is_none())
-        })
-    {
-        messages.push("Some GitHub source details are unavailable; authorship/state filters exclude those cards until details are available.");
-    }
+        if (!f.author_mode.is_empty() || !f.state.is_empty())
+            && s.cards.iter().any(|c| {
+                c.project_id == pid
+                    && c.active()
+                    && c.github_issue().is_some()
+                    && ui.index.with(|idx| source_snapshot(c, idx).is_none())
+            })
+        {
+            messages.push("Some GitHub source details are unavailable; authorship/state filters exclude those cards until details are available.");
+        }
+        let no_matching_cards = s.cards.iter().any(|c| c.project_id == pid && c.active())
+            && !s
+                .cards
+                .iter()
+                .any(|c| c.project_id == pid && c.active() && matches(ui, c));
+        (messages, no_matching_cards)
+    });
     let mut v = view().gap_2();
     for message in messages {
         v = v.child(muted(message));
     }
-    if s.cards.iter().any(|c| c.project_id == pid && c.active())
-        && !s
-            .cards
-            .iter()
-            .any(|c| c.project_id == pid && c.active() && matches(ui, c))
-    {
+    if no_matching_cards {
         v = v.child(
             view()
                 .flex_row()

@@ -3,7 +3,7 @@
 use crate::presenter::*;
 use canban_types::*;
 use canban_ui_kit::{tokens::*, *};
-use nsh_core::{element::ImageSrc, prelude::*};
+use nsh_core::{element::ImageSrc, keymap::When, prelude::*};
 use serde_json::json;
 use std::time::Duration;
 
@@ -131,6 +131,7 @@ pub fn close_overlays(ui: Ui) {
     let cur = ui.utility_popup.get_untracked();
     if cur == "hosts" || cur == "connect-host" || cur == "sync" {
         crate::utilities::close(ui);
+        ui.restore_active_surface_focus();
     }
 }
 
@@ -758,6 +759,14 @@ pub fn popover(ui: Ui) -> impl IntoElement {
             .map(PopoverHostRow::from_summary)
             .collect::<Vec<_>>()
     });
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| close_overlays(ui),
+    );
     nsh_base::dialog()
         .animation(canban_ui_kit::motion::modal)
         .close_on_escape(true)
@@ -1482,6 +1491,14 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
         refresh_discovery(ui);
     }
 
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| close_overlays(ui),
+    );
     nsh_base::dialog()
         .animation(canban_ui_kit::motion::modal)
         .close_on_escape(true)
@@ -2371,6 +2388,14 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
         });
     };
 
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| close_overlays(ui),
+    );
     nsh_base::dialog()
         .animation(canban_ui_kit::motion::modal)
         .close_on_escape(true)
@@ -2925,13 +2950,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
     };
     reload_saved();
 
-    settings_section(
-        "Hosts & Pairing",
-        format!(
-            "Connect Canban to remote Linux or macOS `canband` services over Tailscale or SSH while keeping {} active simultaneously.",
-            crate::platform::LOCAL_HOST_NAME
-        ),
-    )
+    settings_section("Hosts & Pairing", "")
     .trailing(
         view()
             .flex_row()

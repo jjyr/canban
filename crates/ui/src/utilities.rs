@@ -244,8 +244,8 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
     };
 
     let font_family_row = view()
-        .px_3p5()
-        .py_2p5()
+        .px_0()
+        .py_3()
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -260,13 +260,9 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
                 .child(label("Font family").font_weight(FontWeight::MEDIUM))
                 .child(dynamic(move || {
                     if let Some(catalog) = ui.installed_fonts.get() {
-                        muted(format!(
-                            "Choose from {} installed monospaced families {} (or System Mono).",
-                            catalog.monospaced.len(),
-                            crate::platform::ON_THIS_MACHINE
-                        ))
-                        .text_size(px(CAPTION_SIZE))
-                        .into_element()
+                        muted(format!("{} installed", catalog.monospaced.len()))
+                            .text_size(px(CAPTION_SIZE))
+                            .into_element()
                     } else {
                         loading_indicator("Scanning installed monospaced font families…")
                             .into_element()
@@ -408,7 +404,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
 
     let font_size_row = settings_row(
         "Font size",
-        "Applies live to open Terminals (9–32 pt).",
+        "",
         view()
             .flex_row()
             .items_center()
@@ -451,11 +447,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
 }
 
 pub fn terminal_settings(ui: Ui) -> impl IntoElement {
-    settings_section(
-        "Terminal",
-        "Font family and size apply immediately to open Terminals without reconnecting.",
-    )
-    .child(terminal_appearance_group(ui))
+    settings_section("Terminal", "").child(terminal_appearance_group(ui))
 }
 pub fn usage(ui: Ui, host_id: String, force: bool) {
     if !crate::backend::is_connected() {
@@ -782,101 +774,98 @@ pub(crate) fn theme_palette_grid(
 pub fn settings(ui: Ui) -> impl IntoElement {
     let sounds = signal(crate::reminders::sound_enabled(ui));
     effect(move || sounds.set(crate::reminders::sound_enabled(ui)));
-    settings_section(
-        "Appearance & General",
-        "Theme palette, notification sounds, shortcuts, and support.",
-    )
-    .trailing(badge(move || {
-        ui.utility.with(|v| {
-            canban_themes::resolve(
-                v["preferences"]["theme"]
-                    .as_str()
-                    .unwrap_or(canban_themes::DEFAULT),
-            )
-            .name
-            .to_owned()
-        })
-    }))
-    .child(
-        view()
-            .gap_2()
-            .min_w(px(0.))
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        label("Theme")
-                            .text_size(px(BODY_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(muted("Hover to preview, click to apply").text_size(px(CAPTION_SIZE))),
-            )
-            .child(dynamic(move || {
-                let w = if ui.narrow.get() {
-                    Percentage(0.48)
-                } else {
-                    Percentage(0.32)
-                };
-                theme_palette_grid(ui, w, move || {
-                    ui.page.get_untracked() == "settings"
-                        && crate::settings::SectionId::resolve(&ui.settings_section.get_untracked())
-                            == crate::settings::SectionId::Appearance
-                })
-                .into_element()
-            })),
-    )
-    .child(
-        settings_group()
-            .title("Preferences & Support")
-            .row(settings_row(
-                "Notification sounds",
-                "Play an audible alert when an Agent needs attention or completes a step.",
-                switch(
-                    "Notification sounds",
-                    move || sounds.get(),
-                    move |enabled| {
-                        sounds.set(enabled);
-                        configure_preferences(ui, json!({"notification_sound": enabled}));
-                    },
+    settings_section("Appearance & General", "")
+        .trailing(badge(move || {
+            ui.utility.with(|v| {
+                canban_themes::resolve(
+                    v["preferences"]["theme"]
+                        .as_str()
+                        .unwrap_or(canban_themes::DEFAULT),
                 )
-                .disabled(move || ui.is_method_pending("utilities.configure")),
-            ))
-            .row(settings_row(
-                "Commands & Shortcuts",
-                "Search keyboard shortcuts and invoke any workspace action.",
-                compact_action(
-                    format!(
-                        "Shortcuts · {}",
-                        crate::commands::shortcuts::COMMANDS_DISPLAY
-                    ),
-                    Variant::Secondary,
-                    move |_| crate::commands::execute(ui, "shortcuts"),
-                ),
-            ))
-            .row(settings_row(
-                "Support & Feedback",
-                "File a bug report or copy build diagnostics to clipboard.",
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .child(compact_action(
-                        "Report issue",
+                .name
+                .to_owned()
+            })
+        }))
+        .child(
+            view()
+                .gap_2()
+                .min_w(px(0.))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            label("Theme")
+                                .text_size(px(BODY_SIZE))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let w = if ui.narrow.get() {
+                        Percentage(0.48)
+                    } else {
+                        Percentage(0.32)
+                    };
+                    theme_palette_grid(ui, w, move || {
+                        ui.page.get_untracked() == "settings"
+                            && crate::settings::SectionId::resolve(
+                                &ui.settings_section.get_untracked(),
+                            ) == crate::settings::SectionId::Appearance
+                    })
+                    .into_element()
+                })),
+        )
+        .child(
+            settings_group()
+                .title("Preferences & Support")
+                .row(settings_row(
+                    "Notification sounds",
+                    "",
+                    switch(
+                        "Notification sounds",
+                        move || sounds.get(),
+                        move |enabled| {
+                            sounds.set(enabled);
+                            configure_preferences(ui, json!({"notification_sound": enabled}));
+                        },
+                    )
+                    .disabled(move || ui.is_method_pending("utilities.configure")),
+                ))
+                .row(settings_row(
+                    "Commands & Shortcuts",
+                    "",
+                    compact_action(
+                        format!(
+                            "Shortcuts · {}",
+                            crate::commands::shortcuts::COMMANDS_DISPLAY
+                        ),
                         Variant::Secondary,
-                        move |_| report::open(ui),
-                    ))
-                    .child(compact_action(
-                        "Copy diagnostics",
-                        Variant::Quiet,
-                        move |_| copy_text(ui, report::diagnostics()),
-                    )),
-            )),
-    )
+                        move |_| crate::commands::execute(ui, "shortcuts"),
+                    ),
+                ))
+                .row(settings_row(
+                    "Support & Feedback",
+                    "",
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(compact_action(
+                            "Report issue",
+                            Variant::Secondary,
+                            move |_| report::open(ui),
+                        ))
+                        .child(compact_action(
+                            "Copy diagnostics",
+                            Variant::Quiet,
+                            move |_| copy_text(ui, report::diagnostics()),
+                        )),
+                )),
+        )
 }
 
 /// Exact terminal theme background as an `AdaptiveColor` for seamless placeholder/viewer mounts.

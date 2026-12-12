@@ -294,30 +294,19 @@ pub fn settings(ui: Ui) -> impl IntoElement {
             .text_size(px(CAPTION_SIZE)),
         );
 
-    settings_section(
-        "Agent Scheduling",
-        "Shared execution limits and idle timeout across all Projects on this host. Changes save automatically.",
-    )
-    .trailing(when(
-        move || ui.is_method_pending("scheduler.configure"),
-        || status("Saving…", Tone::Info),
-    ))
-    .child(summary(ui))
-    .child(
-        settings_group()
-            .row(settings_row(
-                "Maximum executing Agents",
-                "Lowering the limit leaves running Agents alone. Later workflow stages run first; human review gates stay paused.",
-                max_stepper,
-            ))
-            .row(settings_row(
-                "Idle timeout (minutes)",
-                "Interactive Agents stay open during this interval; completed tasks reclaim after 30s of verified idle, and human input restarts the timer. Use 0 to disable.",
-                idle_stepper,
-            )),
-    )
-    .child(when(
-        move || !error.get().is_empty(),
-        move || notice(move || error.get(), Tone::Danger),
-    ))
+    settings_section("Agent Scheduling", "")
+        .trailing(when(
+            move || ui.is_method_pending("scheduler.configure"),
+            || status("Saving…", Tone::Info),
+        ))
+        .child(summary(ui))
+        .child(
+            settings_group()
+                .row(settings_row("Maximum executing Agents", "", max_stepper))
+                .row(settings_row("Idle timeout (minutes)", "", idle_stepper)),
+        )
+        .child(when(
+            move || !error.get().is_empty(),
+            move || notice(move || error.get(), Tone::Danger),
+        ))
 }

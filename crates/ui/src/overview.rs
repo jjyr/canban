@@ -6,7 +6,7 @@ use crate::{
 use canban_notifications::{OverviewRow, overview};
 pub use canban_ui_kit::{Icon, Tone};
 use canban_ui_kit::{tokens::*, *};
-use nsh_core::prelude::*;
+use nsh_core::{keymap::When, prelude::*};
 use serde_json::json;
 
 pub fn toggle(ui: Ui) {
@@ -16,6 +16,7 @@ pub fn toggle(ui: Ui) {
 pub fn close(ui: Ui) {
     if ui.utility_popup.get_untracked() == "notifications" {
         crate::utilities::close(ui);
+        ui.restore_active_surface_focus();
     }
 }
 
@@ -424,6 +425,14 @@ pub fn popover(ui: Ui) -> impl IntoElement {
         })
     });
 
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| close(ui),
+    );
     nsh_base::dialog()
         .animation(canban_ui_kit::motion::modal)
         .close_on_escape(true)

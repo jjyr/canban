@@ -4030,8 +4030,8 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
             .title("CLI Skill & Configuration")
             .row(
                 view()
-                    .px_3p5()
-                    .py_2p5()
+                    .px_0()
+                    .py_3()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
@@ -4078,8 +4078,8 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
             )
             .row(
                 view()
-                    .px_3p5()
-                    .py_2p5()
+                    .px_0()
+                    .py_3()
                     .flex_row()
                     .flex_wrap()
                     .items_center()

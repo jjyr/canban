@@ -521,7 +521,7 @@ pub fn settings(ui: Ui) -> impl IntoElement {
         let v = ui.update.get();
         v["disabled"] != true && !v["state"]["available"].is_null()
     });
-    settings_section("Updates", "Published desktop releases.")
+    settings_section("Updates", "")
         .trailing(dynamic(move || {
             let value = ui.update.get();
             if value["disabled"] == true {
@@ -581,8 +581,8 @@ pub fn settings(ui: Ui) -> impl IntoElement {
         ))
         .child(dynamic(move || {
             let version_row = view()
-                .px_3p5()
-                .py_2p5()
+                .px_0()
+                .py_3()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
@@ -619,8 +619,8 @@ pub fn settings(ui: Ui) -> impl IntoElement {
             let mut group = settings_group().row(version_row);
             if has_available.get() {
                 let available_row = view()
-                    .px_3p5()
-                    .py_2p5()
+                    .px_0()
+                    .py_3()
                     .flex_row()
                     .flex_wrap()
                     .items_center()

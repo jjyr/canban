@@ -170,6 +170,7 @@ pub fn diff_panel(p: ReviewPreview) -> impl IntoElement {
                         .bg(SURFACE)
                         .hover(|s| s.bg(CARD_HOVER))
                         .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label(format!("Toggle file diff {path}"))
                         .child(
                             view()
                                 .flex_row()

@@ -592,6 +592,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         .rounded(px(10.))
                         .bg(if default_task_bot { SELECTED } else { CLEAR })
                         .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label("Task Bot")
                         .child(
                             text("Task Bot")
                                 .text_size(px(11.5))
@@ -615,6 +617,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         .rounded(px(10.))
                         .bg(if is_note { SELECTED } else { CLEAR })
                         .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label("Note")
                         .child(
                             text("Note")
                                 .text_size(px(11.5))
@@ -641,6 +645,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         .rounded(px(10.))
                         .bg(if is_sel { SELECTED } else { CLEAR })
                         .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label(format!("@{}", opt.slug))
                         .child(
                             text(format!("@{}", opt.slug))
                                 .text_size(px(11.5))

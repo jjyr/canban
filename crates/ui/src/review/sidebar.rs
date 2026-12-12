@@ -323,6 +323,7 @@ fn sidebar_row(
         .gap_1p5()
         .bg(if selected { SELECTED } else { CLEAR })
         .hover(|s| s.bg(if selected { SELECTED } else { CARD_HOVER }))
+        .focus(|s| s.border_1().border_color(ACCENT))
         .on_press(move |_: &()| on_click())
         .child(
             label(title_str)
@@ -362,6 +363,7 @@ fn sidebar_commit_row(
                 .gap_1p5()
                 .bg(if selected { SELECTED } else { CLEAR })
                 .hover(|s| s.bg(if selected { SELECTED } else { CARD_HOVER }))
+                .focus(|s| s.border_1().border_color(ACCENT))
                 .on_press(move |_: &()| on_click())
                 .child(
                     label(short_sha)
@@ -885,6 +887,8 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                 .border_color(BORDER)
                                 .bg(INSET)
                                 .hover(|s| s.bg(CARD_HOVER))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .accessibility_label("Select project or repository")
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()

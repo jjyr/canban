@@ -22,8 +22,8 @@ pub fn settings_field(title: &str, description: &str, control: impl IntoElement)
     field
 }
 
-/// Single-boundary rounded settings group: optional borderless header above ONE
-/// `SURFACE` container with `1px` `BORDER` dividers between rows.
+/// Flat hairline-divided settings group: optional borderless header above rows
+/// sitting directly on the canvas with `1px` `BORDER` hairlines.
 pub struct SettingsGroup {
     title: Option<SharedString>,
     subtitle: Option<SharedString>,
@@ -86,21 +86,18 @@ impl Default for SettingsGroup {
 
 impl IntoElement for SettingsGroup {
     fn into_element(self) -> AnyElement {
-        let mut container = view()
-            .rounded(px(RADIUS))
-            .bg(SURFACE)
-            .border_1()
-            .border_color(BORDER)
-            .overflow_hidden()
-            .min_w(px(0.))
-            .gap_0();
-        let total = self.rows.len();
-        for (idx, row_el) in self.rows.into_iter().enumerate() {
-            let mut slot = view().min_w(px(0.)).child(row_el);
-            if idx + 1 < total {
-                slot = slot.border_b_1().border_color(BORDER);
-            }
-            container = container.child(slot);
+        let mut container = view().min_w(px(0.)).gap_0();
+        if !self.rows.is_empty() {
+            container = container.border_t_1().border_color(BORDER);
+        }
+        for row_el in self.rows {
+            container = container.child(
+                view()
+                    .min_w(px(0.))
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .child(row_el),
+            );
         }
 
         let has_header = self.title.is_some() || self.subtitle.is_some() || self.trailing.is_some();
@@ -141,7 +138,7 @@ impl IntoElement for SettingsGroup {
     }
 }
 
-/// Create a single-layer grouped settings container with `1px` internal row dividers.
+/// Create a flat hairline-divided settings group with `1px` row dividers.
 pub fn settings_group() -> SettingsGroup {
     SettingsGroup::new()
 }
@@ -162,8 +159,8 @@ pub fn settings_row(
         left = left.child(muted(desc).text_size(px(CAPTION_SIZE)));
     }
     view()
-        .px_3p5()
-        .py_2p5()
+        .px_0()
+        .py_3()
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -185,8 +182,8 @@ pub fn settings_row(
 /// Compact key/value inspection row for runtime & diagnostics groups.
 pub fn settings_kv_row(key: impl Into<SharedString>, value: impl IntoElement) -> View {
     view()
-        .px_3p5()
-        .py_2()
+        .px_0()
+        .py_2p5()
         .flex_row()
         .items_center()
         .justify_between()

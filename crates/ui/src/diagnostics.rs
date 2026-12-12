@@ -214,10 +214,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
         }
     });
 
-    settings_section(
-        "Diagnostics & Runtime",
-        "Transport, AppServer, SQLite, PTY runtime, toolchain, and daemon logs.",
-    )
+    settings_section("Diagnostics & Runtime", "")
     .trailing(
         view()
             .flex_row()
@@ -456,8 +453,8 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
             if let Some(err) = h.connection.error_detail() {
                 runtime_group = runtime_group.row(
                     view()
-                        .px_3p5()
-                        .py_2()
+                        .px_0()
+                        .py_2p5()
                         .child(text(err.to_owned()).text_size(px(12.)).text_color(ATTENTION)),
                 );
             }
@@ -566,8 +563,8 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 let resolved = p["resolved_path"].as_str().unwrap_or("missing in PATH");
                 tc_group = tc_group.row(
                     view()
-                        .px_3p5()
-                        .py_2()
+                        .px_0()
+                        .py_2p5()
                         .flex_row()
                         .items_center()
                         .justify_between()

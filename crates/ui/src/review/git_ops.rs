@@ -1624,10 +1624,12 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
             view()
                 .h(px(56.))
                 .min_w(px(0.))
+                .px_3()
+                .py_2()
                 .rounded(px(RADIUS))
                 .border_1()
                 .border_color(move || if desc_focused.get() { ACCENT } else { BORDER })
-                .bg(BACKGROUND)
+                .bg(SURFACE)
                 .overflow_hidden()
                 .child(
                     nsh_base::editor()
@@ -1647,8 +1649,6 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
                         .font_size(px(12.))
                         .line_height(px(17.))
                         .text_color(TEXT)
-                        .px_2()
-                        .py_1()
                         .size_full(),
                 ),
         )

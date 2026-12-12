@@ -54,11 +54,7 @@ pub fn active_recipients_with_assignee(
 }
 
 pub fn registry(profiles: Signal<Vec<Profile>>) -> SectionGroup {
-    settings_section(
-        "Agent profiles",
-        "Workflow stages and @mentions select a profile from agents.json.",
-    )
-    .child(registry_items(profiles))
+    settings_section("Agent profiles", "").child(registry_items(profiles))
 }
 /// Content-only projection for composition inside the screen's settings group.
 pub fn registry_items(profiles: Signal<Vec<Profile>>) -> impl IntoElement {
