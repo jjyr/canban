@@ -682,26 +682,38 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 6. Explicit `agy` profile resolution (zero silent fallback to `codex`) +
         //    native `codex app-server` wire framing, streaming, image input & env isolation.
-        // 6a. Unknown explicit profile_id MUST error cleanly instead of silently falling back.
-        let bad_bot = world.server_call(
+        // 6a. Retired `bot.create` must fail cleanly, and unknown explicit `profile_id` MUST error
+        //     cleanly instead of silently falling back.
+        let retired_create = world
+            .server_call(
+                "local-server",
+                "bot.create",
+                json!({
+                    "name": "RetiredCustomBot",
+                    "slug": format!("retired-bot-{seed}"),
+                    "scope": "specialist",
+                }),
+            )
+            .expect_err("bot.create must return retired error");
+        ensure!(
+            retired_create.to_string().contains("retired"),
+            "bot.create must report retired error, got: {retired_create:#}"
+        );
+        let bad_conv = world.server_call(
             "local-server",
-            "bot.create",
-            json!({
-                "name": "MissingProfileBot",
-                "slug": format!("missing-prof-{seed}"),
-                "scope": "specialist",
-                "profile_id": "nonexistent-profile-xyz",
-            }),
+            "chat.thread.create",
+            json!({ "title": "MissingProfileConv" }),
         )?;
-        let bad_thread_id = bad_bot["thread"]["id"]
+        let bad_thread_id = bad_conv["thread"]["id"]
             .as_str()
-            .context("bot.create must return thread.id")?
+            .context("chat.thread.create must return thread.id")?
             .to_owned();
         let bad_send = world.server_call(
             "local-server",
             "chat.send",
             json!({
                 "thread_id": bad_thread_id,
+                "profile_id": "nonexistent-profile-xyz",
                 "client_request_key": format!("acp-bad-prof-{seed}"),
                 "text": "Should fail with Profile not found",
             }),
@@ -713,20 +725,19 @@ pub fn run(seed: u64) -> Result<u64> {
             "unknown explicit profile_id must return Profile not found error, got: {bad_send:?}"
         );
 
-        // Explicit `profile_id = "agy"` must launch `AcpBackendKind::Agy` (never silently `codex`).
-        let agy_bot = world.server_call(
+        // Explicit `acp_agent = "agy"` on a Conversation must launch `AcpBackendKind::Agy`
+        // (never silently `codex`).
+        let agy_conv = world.server_call(
             "local-server",
-            "bot.create",
+            "chat.thread.create",
             json!({
-                "name": "AgyBot",
-                "slug": format!("agy-bot-{seed}"),
-                "scope": "specialist",
-                "profile_id": "agy",
+                "title": "AgyConv",
+                "acp_agent": "agy",
             }),
         )?;
-        let agy_thread_id = agy_bot["thread"]["id"]
+        let agy_thread_id = agy_conv["thread"]["id"]
             .as_str()
-            .context("agy bot.create must return thread.id")?
+            .context("agy chat.thread.create must return thread.id")?
             .to_owned();
         let launches_before_agy = acp.state().lock().unwrap().launched_configs.len();
         acp.enqueue_turn(SimAcpScriptedTurn {
@@ -768,25 +779,23 @@ pub fn run(seed: u64) -> Result<u64> {
                 .context("expected AcpLaunchConfig for explicit agy turn")?;
             ensure!(
                 agy_cfg.backend == AcpBackendKind::Agy && !agy_cfg.uses_codex_app_server(),
-                "explicit profile_id='agy' must launch AcpBackendKind::Agy, got: {agy_cfg:?}"
+                "explicit acp_agent='agy' must launch AcpBackendKind::Agy, got: {agy_cfg:?}"
             );
         }
         world.hit("acp.agy_profile_resolution_no_fallback");
 
         // 6b. Native `codex app-server` wire framing, streaming deltas, image input, and env stripping.
-        let codex_bot = world.server_call(
+        let codex_conv = world.server_call(
             "local-server",
-            "bot.create",
+            "chat.thread.create",
             json!({
-                "name": "CodexBot",
-                "slug": format!("codex-bot-{seed}"),
-                "scope": "specialist",
-                "profile_id": "codex",
+                "title": "CodexConv",
+                "acp_agent": "codex",
             }),
         )?;
-        let codex_thread_id = codex_bot["thread"]["id"]
+        let codex_thread_id = codex_conv["thread"]["id"]
             .as_str()
-            .context("codex bot.create must return thread.id")?
+            .context("codex chat.thread.create must return thread.id")?
             .to_owned();
         let launches_before_codex = acp.state().lock().unwrap().launched_configs.len();
         let reqs_before_codex = acp.state().lock().unwrap().received_requests.len();

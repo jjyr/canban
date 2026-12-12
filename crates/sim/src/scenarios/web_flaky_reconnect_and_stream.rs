@@ -30,8 +30,12 @@ use canban_app_server::PushEvent;
 use canban_bots::{
     ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatOutboxQueue,
     ChatSenderKind, DEFAULT_RECONNECT_BANNER_GRACE_MS, DEFAULT_RECONNECT_RESYNC_COOLDOWN_MS,
-    MAIN_THREAD_ID, QueuedChatSend, ReconnectCoalescer,
+    MAIN_BOT_ID, MAIN_THREAD_ID, QueuedChatSend, ReconnectCoalescer, ResourceRef, RichEmbed,
 };
+use canban_mcp::{
+    JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
+};
+use canban_types::{AppEvent, GLOBAL_PROJECT_ID};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -740,6 +744,207 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
         world.hit("web_flaky.outbox_queue_fifo_idempotent_verified");
+
+        // =====================================================================
+        // Test 4: Idle Thread (`has_streaming == false`) Completed Bot Message
+        //         with `RichEmbed(kind: "card")` -> `PushEvent::ChatDelta` +
+        //         `AppEvent::Changed { topic: "chat" }`
+        // =====================================================================
+        {
+            let snap_before_idle = world
+                .server("local-server")
+                .context("local-server")?
+                .snapshot()?;
+            let has_streaming_session = snap_before_idle
+                .acp_sessions
+                .iter()
+                .any(|s| s.thread_id == MAIN_THREAD_ID && s.state.is_active());
+            let has_streaming_msg = final_msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_streaming = has_streaming_session || has_streaming_msg;
+            ensure!(
+                !has_streaming,
+                "expected MAIN_THREAD_ID to be idle (has_streaming == false) before Test 4"
+            );
+
+            // Ensure `MAIN_BOT_ID` can post directly without approval gating.
+            world.server_call(
+                "local-server",
+                "bot.update",
+                json!({
+                    "bot_id": MAIN_BOT_ID,
+                    "permission_mode": "auto",
+                }),
+            )?;
+
+            let srv = world.server("local-server").context("local-server")?;
+            let now_ms = srv.now_ms() as i64;
+            let token = srv.mcp_registry().issue_token(
+                &format!("sess-flaky-idle-{seed}"),
+                McpTokenClaims {
+                    actor_kind: McpActorKind::Bot,
+                    bot_id: Some(MAIN_BOT_ID.to_owned()),
+                    scope_id: None,
+                    resource_ref: None,
+                    source_trust: McpSourceTrust::TrustedOwner,
+                    enabled_toolsets: vec!["core".into(), "kanban".into()],
+                    issued_at: now_ms,
+                    expires_at: now_ms + 60_000,
+                },
+            )?;
+
+            let dispatch_resp = srv
+                .mcp_call_in_process(
+                    &token,
+                    JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.to_owned(),
+                        id: Some(JsonRpcId::Number(1)),
+                        method: "tools/call".to_owned(),
+                        params: json!({
+                            "name": "canban_dispatch_card",
+                            "arguments": {
+                                "title": format!("Idle Thread Card Embed {seed}"),
+                                "body": "Card dispatched for idle-thread RichEmbed push check.",
+                            }
+                        }),
+                    },
+                )
+                .context("canban_dispatch_card response missing")?;
+            let dispatch_json: Value = serde_json::from_str(
+                dispatch_resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r["content"][0]["text"].as_str())
+                    .context("canban_dispatch_card text missing")?,
+            )?;
+            let idle_card_id = dispatch_json["id"]
+                .as_str()
+                .context("dispatched idle card id missing")?
+                .to_owned();
+
+            // Subscribe right before posting the completed Bot message to the idle thread.
+            let mut idle_push_rx = srv.subscribe_push();
+            let idle_app_rx = srv.subscribe();
+            let mut idle_client_msgs = final_msgs.clone();
+
+            let card_embed = RichEmbed {
+                kind: "card".to_owned(),
+                title: format!("Idle Thread Card Embed {seed}"),
+                subtitle: Some("General · #1".to_owned()),
+                status: Some("inbox".to_owned()),
+                resource_ref: Some(ResourceRef::new(
+                    "card",
+                    idle_card_id.clone(),
+                    Some(GLOBAL_PROJECT_ID.to_owned()),
+                )),
+                fields: Vec::new(),
+                payload: json!({
+                    "card_id": idle_card_id,
+                    "project_id": GLOBAL_PROJECT_ID,
+                }),
+            };
+            let post_resp = srv
+                .mcp_call_in_process(
+                    &token,
+                    JsonRpcRequest {
+                        jsonrpc: JSONRPC_VERSION.to_owned(),
+                        id: Some(JsonRpcId::Number(2)),
+                        method: "tools/call".to_owned(),
+                        params: json!({
+                            "name": "canban_post_message",
+                            "arguments": {
+                                "thread_id": MAIN_THREAD_ID,
+                                "text": "Dispatched card while thread was idle.",
+                                "embed": card_embed,
+                            }
+                        }),
+                    },
+                )
+                .context("canban_post_message response missing")?;
+            let post_json: Value = serde_json::from_str(
+                post_resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r["content"][0]["text"].as_str())
+                    .context("canban_post_message text missing")?,
+            )?;
+            let posted_msg_id = post_json["id"]
+                .as_str()
+                .context("posted completed bot message id missing")?
+                .to_owned();
+
+            // Verify `PushEvent::ChatDelta` was emitted and applies cleanly to idle client state.
+            let mut saw_idle_chat_delta = false;
+            loop {
+                match idle_push_rx.try_recv() {
+                    Ok(PushEvent::ChatDelta {
+                        thread_id, patch, ..
+                    }) if thread_id == MAIN_THREAD_ID => {
+                        let patch_val = patch.context("idle PushEvent::ChatDelta missing patch")?;
+                        let parsed: ChatDeltaPatch = serde_json::from_value(patch_val)
+                            .context("deserialize idle ChatDeltaPatch")?;
+                        ensure!(
+                            parsed.apply_to(&mut idle_client_msgs),
+                            "ChatDeltaPatch::apply_to returned false on idle thread"
+                        );
+                        if parsed.message_id() == posted_msg_id {
+                            saw_idle_chat_delta = true;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+                    Err(TryRecvError::Lagged(skipped)) => {
+                        bail!("idle push_rx lagged by {skipped} events");
+                    }
+                }
+            }
+            ensure!(
+                saw_idle_chat_delta,
+                "expected PushEvent::ChatDelta for completed Bot message '{posted_msg_id}' on idle thread"
+            );
+
+            let applied_msg = idle_client_msgs
+                .iter()
+                .find(|m| m.id == posted_msg_id)
+                .context("applied completed Bot message missing from idle client state")?;
+            ensure!(
+                applied_msg.status == ChatMessageStatus::Completed
+                    && applied_msg.sender_kind == ChatSenderKind::Bot,
+                "unexpected applied idle message metadata: {applied_msg:?}"
+            );
+            let has_card_embed = applied_msg.parts.iter().any(|p| {
+                matches!(
+                    p,
+                    ChatContentPart::RichEmbed(e)
+                        if e.kind == "card"
+                            && e.payload.get("card_id").and_then(Value::as_str)
+                                == Some(idle_card_id.as_str())
+                )
+            });
+            ensure!(
+                has_card_embed,
+                "applied idle message missing RichEmbed(kind='card') for {idle_card_id}: {:?}",
+                applied_msg.parts
+            );
+
+            // Verify `AppEvent::Changed { topic: "chat", .. }` was emitted.
+            let mut saw_chat_app_event = false;
+            while let Ok(ev) = idle_app_rx.try_recv() {
+                if matches!(ev, AppEvent::Changed { topic: "chat", .. }) {
+                    saw_chat_app_event = true;
+                }
+            }
+            ensure!(
+                saw_chat_app_event,
+                "expected AppEvent::Changed {{ topic: \"chat\" }} after posting completed Bot message on idle thread"
+            );
+
+            let _ = srv
+                .mcp_registry()
+                .revoke_session(&format!("sess-flaky-idle-{seed}"));
+            world.hit("web_flaky.idle_completed_card_embed_push_verified");
+        }
 
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))

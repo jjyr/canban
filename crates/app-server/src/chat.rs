@@ -854,7 +854,7 @@ impl AppServer {
         });
         let now_ms = self.now_ms();
 
-        let outcome = self.store.lock().unwrap().write_topic("chat", |db| {
+        let (outcome, updated_card_msg) = self.store.lock().unwrap().write_topic("chat", |db| {
             let outcome = db.resolve_pending_action(
                 &action_id,
                 now_ms,
@@ -862,7 +862,14 @@ impl AppServer {
                 &request_key,
                 &resolution,
             )?;
+            let mut updated_card_msg = None;
             if let ResolvePendingActionOutcome::Resolved(ref act) = outcome {
+                if let Some(msg_id) = act.message_id.as_deref() {
+                    let _ = super::workflow::mark_action_card_status(
+                        db, msg_id, &act.id, "resolved", now_ms,
+                    );
+                    updated_card_msg = db.get_chat_message(msg_id).ok().flatten();
+                }
                 // Append a durable `bot.action_resolved` event for workflow/event subscribers.
                 let mut ev = canban_timeline::event_at(
                     act.scope_id.as_deref().unwrap_or(GLOBAL_PROJECT_ID),
@@ -887,7 +894,7 @@ impl AppServer {
                 ev.id = self.next_id();
                 let _ = db.append(ev);
             }
-            Ok(outcome)
+            Ok((outcome, updated_card_msg))
         })?;
 
         match outcome {
@@ -921,15 +928,37 @@ impl AppServer {
                                 reopened.resolved_by = None;
                                 reopened.resolution_request_key = None;
                                 reopened.resolution = None;
-                                let _ =
-                                    self.store.lock().unwrap().write_topic("chat", |db| {
-                                        db.save_pending_action(&reopened)
-                                    });
+                                let reverted_msg = self
+                                    .store
+                                    .lock()
+                                    .unwrap()
+                                    .write_topic("chat", |db| {
+                                        db.save_pending_action(&reopened)?;
+                                        if let Some(msg_id) = reopened.message_id.as_deref() {
+                                            let _ = super::workflow::mark_action_card_status(
+                                                db,
+                                                msg_id,
+                                                &reopened.id,
+                                                "open",
+                                                now_ms,
+                                            );
+                                            return Ok(db.get_chat_message(msg_id).ok().flatten());
+                                        }
+                                        Ok(None)
+                                    })
+                                    .ok()
+                                    .flatten();
+                                if let Some(msg) = reverted_msg {
+                                    self.emit_chat_delta(&reopened.thread_id, &msg);
+                                }
                                 self.emit("chat", None);
                             }
                             return Err(err);
                         }
                     };
+                if let Some(msg) = updated_card_msg {
+                    self.emit_chat_delta(&action.thread_id, &msg);
+                }
                 self.emit("chat", None);
                 Ok(json!({
                     "resolved": true,

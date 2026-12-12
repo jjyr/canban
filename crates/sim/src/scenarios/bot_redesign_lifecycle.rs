@@ -26,7 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use canban_bots::{
     BotSchedule, ChatContentPart, ChatMessage, ChatMessageStatus, MAIN_BOT_ID, MAIN_BOT_SLUG,
-    MAIN_THREAD_ID, bot_thread_id,
+    MAIN_THREAD_ID,
 };
 use canban_mcp::{
     ERR_UNAUTHORIZED, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust,
@@ -38,8 +38,8 @@ use serde_json::{Value, json};
 
 use crate::{
     acp_fake::{
-        FP_ACP_MID_STREAM_EOF, FP_ACP_SET_MODE_UNSUPPORTED, FP_ACP_SET_MODEL_UNSUPPORTED,
-        SimAcpPermissionSpec, SimAcpScriptedTurn,
+        FP_ACP_SET_MODE_UNSUPPORTED, FP_ACP_SET_MODEL_UNSUPPORTED, SimAcpPermissionSpec,
+        SimAcpScriptedTurn,
     },
     oracle::InvariantOracle,
     scenarios::finalize_digest,
@@ -338,7 +338,7 @@ fn verify_sqlite_v27_migration(seed: u64) -> Result<()> {
     let main_bot = db
         .get_bot(MAIN_BOT_ID)?
         .context("migrated 'main' bot missing")?;
-    ensure!(main_bot.slug == MAIN_BOT_SLUG && main_bot.name == "Mentat");
+    ensure!(main_bot.slug == MAIN_BOT_SLUG && main_bot.name == "Bot");
     ensure!(
         main_bot.acp_agent == "codex",
         "expected legacy profile_id='codex' to backfill acp_agent='codex', got '{}'",
@@ -368,7 +368,7 @@ fn verify_sqlite_v27_migration(seed: u64) -> Result<()> {
     let main_thread = db
         .get_chat_thread(MAIN_THREAD_ID)?
         .context("migrated main thread missing")?;
-    ensure!(main_thread.title == "Mentat" && main_thread.last_sequence == 2);
+    ensure!(main_thread.title == "Bot" && main_thread.last_sequence == 2);
     let msgs = db.list_chat_messages_page(MAIN_THREAD_ID, None, None, 50)?;
     ensure!(
         msgs.len() == 2,
@@ -439,24 +439,44 @@ pub fn run(seed: u64) -> Result<u64> {
         // -------------------------------------------------------------------------
         // Part 2: ACP `model`/`mode` live switching, `Some -> None` rotation, & -32601 fallback
         // -------------------------------------------------------------------------
-        let model_bot_res = world.server_call(
+        // Verify retired `bot.create` is rejected cleanly.
+        let retired_create_err = world
+            .server_call(
+                "local-server",
+                "bot.create",
+                json!({
+                    "name": "Retired Custom Bot",
+                    "slug": "retired-custom-bot",
+                    "scope": "specialist",
+                }),
+            )
+            .expect_err("bot.create must be rejected as retired");
+        ensure!(
+            retired_create_err.to_string().contains("retired"),
+            "unexpected bot.create error: {retired_create_err:#}"
+        );
+
+        let model_bot_id = MAIN_BOT_ID.to_owned();
+        world.server_call(
             "local-server",
-            "bot.create",
+            "bot.update",
             json!({
-                "name": "Model Switch Bot",
-                "slug": "model-bot",
-                "scope": "specialist",
+                "bot_id": model_bot_id,
                 "acp_agent": "agy",
                 "model": "gemini-2.5-pro",
                 "mode": "plan",
                 "role_instruction": "Initial model bot instruction",
             }),
         )?;
-        let model_bot_id = model_bot_res["bot"]["id"]
-            .as_str()
-            .context("model_bot_id")?
-            .to_owned();
-        let model_thread_id = model_bot_res["thread"]["id"]
+        let model_conv = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "title": "Model Switch Conversation",
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
+            }),
+        )?;
+        let model_thread_id = model_conv["thread"]["id"]
             .as_str()
             .context("model_thread_id")?
             .to_owned();
@@ -651,7 +671,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .unwrap()
             .mcp_call_in_process(
                 &old_mcp_token,
-                mcp_tool_call(1, "canban_read_memory", json!({})),
+                mcp_tool_call(1, "canban_list_needs_you", json!({})),
             )
             .context("expected revoked token response")?;
         ensure!(
@@ -752,7 +772,7 @@ pub fn run(seed: u64) -> Result<u64> {
         }
         world.hit("bot_redesign.warm_session_invalidation_and_deferred_eviction");
 
-        // `bot.enabled = false` rejection & Main bot disable protection.
+        // Main bot disable protection (`enabled = false` rejected).
         let disable_main_err = world
             .server_call(
                 "local-server",
@@ -764,35 +784,6 @@ pub fn run(seed: u64) -> Result<u64> {
             disable_main_err.to_string().contains("Main"),
             "unexpected error disabling Main: {disable_main_err:#}"
         );
-        world.server_call(
-            "local-server",
-            "bot.update",
-            json!({ "bot_id": model_bot_id, "enabled": false }),
-        )?;
-        let disabled_send_err = world
-            .server_call(
-                "local-server",
-                "chat.send",
-                json!({
-                    "thread_id": model_thread_id,
-                    "client_request_key": format!("ms-disabled-{seed}"),
-                    "text": "Should be rejected while disabled",
-                    "trigger_turn": true,
-                }),
-            )
-            .expect_err("chat.send on disabled bot must fail");
-        ensure!(
-            disabled_send_err
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("disabled"),
-            "expected disabled bot error, got: {disabled_send_err:#}"
-        );
-        world.server_call(
-            "local-server",
-            "bot.update",
-            json!({ "bot_id": model_bot_id, "enabled": true }),
-        )?;
         world.hit("bot_redesign.disabled_bot_rejected");
         oracle.check_step_invariants(world)?;
 
@@ -805,7 +796,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "bot_id": model_bot_id,
                 "permission_mode": "strict",
-                "enabled_toolsets": ["core", "bot_routing", "workflow"],
+                "enabled_toolsets": ["core", "schedule", "workflow"],
             }),
         )?;
         let srv = world.server("local-server").unwrap();
@@ -818,25 +809,25 @@ pub fn run(seed: u64) -> Result<u64> {
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
-                enabled_toolsets: vec!["core".into(), "bot_routing".into(), "schedule".into()],
+                enabled_toolsets: vec!["core".into(), "schedule".into(), "workflow".into()],
                 issued_at: now_ms,
                 expires_at: now_ms + 600_000,
             },
         )?;
-        let strict_route = parse_mcp_json(
+        let strict_post = parse_mcp_json(
             &srv.mcp_call_in_process(
                 &strict_tok,
                 mcp_tool_call(
                     10,
-                    "canban_route_to_bot",
-                    json!({ "target": MAIN_BOT_SLUG, "message": "Strict dispatch probe" }),
+                    "canban_post_message",
+                    json!({ "thread_id": MAIN_THREAD_ID, "text": "Strict dispatch probe" }),
                 ),
             )
-            .context("strict route response")?,
+            .context("strict post response")?,
         )?;
         ensure!(
-            strict_route["status"].as_str() == Some("pending_approval"),
-            "PermissionPreset::Strict must require approval for dispatch, got: {strict_route}"
+            strict_post["status"].as_str() == Some("pending_approval"),
+            "PermissionPreset::Strict must require approval for dispatch, got: {strict_post}"
         );
 
         // Switch to `PermissionPreset::Auto`: TrustedOwner auto-executes, UntrustedExternal hits hard wall!
@@ -856,26 +847,26 @@ pub fn run(seed: u64) -> Result<u64> {
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
-                enabled_toolsets: vec!["core".into(), "bot_routing".into(), "schedule".into()],
+                enabled_toolsets: vec!["core".into(), "schedule".into(), "workflow".into()],
                 issued_at: srv.now_ms() as i64,
                 expires_at: srv.now_ms() as i64 + 600_000,
             },
         )?;
-        let expected_auto_mem = format!("Auto preset trusted write seed={seed}");
-        let auto_mem_ok = parse_mcp_json(
+        let expected_auto_post = format!("Auto preset trusted post seed={seed}");
+        let auto_post_ok = parse_mcp_json(
             &srv.mcp_call_in_process(
                 &auto_trusted_tok,
                 mcp_tool_call(
                     11,
-                    "canban_update_memory",
-                    json!({ "content": expected_auto_mem }),
+                    "canban_post_message",
+                    json!({ "thread_id": MAIN_THREAD_ID, "text": expected_auto_post }),
                 ),
             )
-            .context("auto trusted memory response")?,
+            .context("auto trusted post response")?,
         )?;
         ensure!(
-            auto_mem_ok["content"].as_str() == Some(expected_auto_mem.as_str()),
-            "PermissionPreset::Auto + TrustedOwner must auto-approve memory write: {auto_mem_ok}"
+            auto_post_ok["id"].as_str().is_some(),
+            "PermissionPreset::Auto + TrustedOwner must auto-approve post: {auto_post_ok}"
         );
 
         let auto_untrusted_tok = srv.mcp_registry().issue_token(
@@ -886,354 +877,78 @@ pub fn run(seed: u64) -> Result<u64> {
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::UntrustedExternal,
-                enabled_toolsets: vec!["core".into(), "bot_routing".into(), "schedule".into()],
+                enabled_toolsets: vec!["core".into(), "schedule".into(), "workflow".into()],
                 issued_at: srv.now_ms() as i64,
                 expires_at: srv.now_ms() as i64 + 600_000,
             },
         )?;
-        let untrusted_mem = parse_mcp_json(
+        let untrusted_sched = parse_mcp_json(
             &srv.mcp_call_in_process(
                 &auto_untrusted_tok,
                 mcp_tool_call(
                     12,
-                    "canban_update_memory",
-                    json!({ "content": "Injected untrusted memory" }),
+                    "canban_bot_schedule_create",
+                    json!({
+                        "name": "Untrusted Schedule",
+                        "cron": "0 8 * * *",
+                        "prompt": "Injected untrusted schedule",
+                    }),
                 ),
             )
-            .context("auto untrusted memory response")?,
+            .context("auto untrusted schedule response")?,
         )?;
         ensure!(
-            untrusted_mem["status"].as_str() == Some("pending_approval"),
-            "UntrustedExternal MUST hit hard wall even under PermissionPreset::Auto, got: {untrusted_mem}"
+            untrusted_sched["status"].as_str() == Some("pending_approval"),
+            "UntrustedExternal MUST hit hard wall even under PermissionPreset::Auto, got: {untrusted_sched}"
         );
         world.hit("bot_redesign.permission_preset_strict_auto_hard_wall");
         oracle.check_step_invariants(world)?;
 
         // -------------------------------------------------------------------------
-        // Part 5: `canban_route_to_bot` wakeup, Subagent writeback, cycle/depth/busy guards
+        // Part 5: Retired `canban_route_to_bot` rejection
         // -------------------------------------------------------------------------
-        let mut del_ids = Vec::new();
-        let mut del_threads = Vec::new();
-        for slug in ["del-a", "del-b", "del-c", "del-d", "del-e"] {
-            let created = world.server_call(
-                "local-server",
-                "bot.create",
-                json!({
-                    "name": format!("Delegate {slug}"),
-                    "slug": slug,
-                    "scope": "specialist",
-                    "permission_mode": "auto",
-                    "enabled_toolsets": ["core", "bot_routing"],
-                }),
-            )?;
-            del_ids.push(created["bot"]["id"].as_str().context("del id")?.to_owned());
-            del_threads.push(
-                created["thread"]["id"]
-                    .as_str()
-                    .context("del thread")?
-                    .to_owned(),
-            );
-        }
-        let tok_a = issue_bot_tok(world, &del_ids[0], "sess-del-a")?;
-        let tok_b = issue_bot_tok(world, &del_ids[1], "sess-del-b")?;
-        let tok_c = issue_bot_tok(world, &del_ids[2], "sess-del-c")?;
-        let tok_d = issue_bot_tok(world, &del_ids[3], "sess-del-d")?;
-
-        // 5a. Self-route rejection.
-        let self_route_err = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_a,
-                    mcp_tool_call(
-                        20,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-a", "message": "loop" }),
-                    ),
-                )
-                .context("self-route resp")?,
-        )
-        .expect_err("self-route must be rejected");
+        let retired_route_resp = srv
+            .mcp_call_in_process(
+                &auto_trusted_tok,
+                mcp_tool_call(
+                    20,
+                    "canban_route_to_bot",
+                    json!({ "target": MAIN_BOT_SLUG, "message": "Retired route attempt" }),
+                ),
+            )
+            .context("retired route response")?;
         ensure!(
-            self_route_err
-                .to_string()
-                .contains("cannot delegate to itself"),
-            "unexpected self-route error: {self_route_err:#}"
+            retired_route_resp.error.is_some()
+                || retired_route_resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r["isError"].as_bool())
+                    == Some(true),
+            "retired canban_route_to_bot must be rejected, got: {retired_route_resp:?}"
         );
-
-        // 5b. Start an active streaming turn on `del-a` (held on a permission prompt) so we can
-        // observe `Subagent` writebacks (`delegated` -> `completed` / `failed` / `interrupted`)
-        // AND exercise cycle, busy-target, and depth-cap guards while active turns exist!
-        acp.enqueue_turn(SimAcpScriptedTurn {
-            permission_request: Some(SimAcpPermissionSpec::default()),
-            ..SimAcpScriptedTurn::default()
-        });
-        let del_a_send = world.server_call(
-            "local-server",
-            "chat.send",
-            json!({
-                "thread_id": del_threads[0],
-                "client_request_key": format!("del-a-parent-{seed}"),
-                "text": "Coordinate delegates",
-            }),
-        )?;
-        let del_a_aid = del_a_send["assistant_message_id"]
-            .as_str()
-            .context("del_a_aid")?
-            .to_owned();
-        let del_a_perm = wait_for_open_permission(world, &del_threads[0])?;
-
-        // 5c. Delegated -> Completed writeback (`del-a` -> `del-b`).
-        acp.enqueue_turn(SimAcpScriptedTurn {
-            updates: vec![json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Telemetry from del-b is green." }
-            })],
-            ..SimAcpScriptedTurn::default()
-        });
-        let route_ok = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_a,
-                    mcp_tool_call(
-                        21,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-b", "message": "Check telemetry" }),
-                    ),
-                )
-                .context("route a->b resp")?,
-        )?;
-        ensure!(
-            route_ok["assistant_message_id"].as_str().is_some(),
-            "route_to_bot must auto-wake target bot turn, got: {route_ok}"
-        );
-        world.wait_until(10_000, |w| {
-            let list = w.server("local-server").unwrap().call(
-                "chat.messages.list",
-                json!({ "thread_id": del_threads[0], "limit": 50 }),
-            )?;
-            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-            Ok(msgs.iter().any(|m| {
-                m.id == del_a_aid
-                    && m.parts.iter().any(|p| {
-                        matches!(
-                            p,
-                            ChatContentPart::Subagent { status, summary, .. }
-                                if status == "completed"
-                                    && summary.as_deref().is_some_and(|s| s.contains("Telemetry from del-b is green"))
-                        )
-                    })
-            }))
-        })?;
-
-        // 5d. Delegated -> Failed writeback (`del-a` -> `del-c` with mid-stream EOF).
-        world.failpoints("local-server").arm(
-            FP_ACP_MID_STREAM_EOF,
-            FailpointAction::FailOnce("fail delegated turn mid-stream".into()),
-        );
-        acp.enqueue_turn(SimAcpScriptedTurn::default());
-        let _route_fail = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_a,
-                    mcp_tool_call(
-                        22,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-c", "message": "Trigger EOF failure" }),
-                    ),
-                )
-                .context("route a->c resp")?,
-        )?;
-        world.wait_until(10_000, |w| {
-            let list = w.server("local-server").unwrap().call(
-                "chat.messages.list",
-                json!({ "thread_id": del_threads[0], "limit": 50 }),
-            )?;
-            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-            Ok(msgs.iter().any(|m| {
-                m.id == del_a_aid
-                    && m.parts.iter().any(|p| {
-                        matches!(p, ChatContentPart::Subagent { status, .. } if status == "failed")
-                    })
-            }))
-        })?;
-        world.failpoints("local-server").clear();
-
-        // 5e. Busy target protection + Cycle (`del-a -> del-b -> del-a`) + Depth-cap (`a->b->c->d->e`)
-        //     + Interrupted writeback (`chat.cancel` on `del-b`).
-        acp.enqueue_turn(SimAcpScriptedTurn {
-            permission_request: Some(SimAcpPermissionSpec::default()),
-            ..SimAcpScriptedTurn::default()
-        });
-        let _route_ab = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_a,
-                    mcp_tool_call(
-                        23,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-b", "message": "Hold open for chain" }),
-                    ),
-                )
-                .context("route a->b hold")?,
-        )?;
-        let _del_b_perm = wait_for_open_permission(world, &del_threads[1])?;
-
-        // Busy target protection: routing to `del-b` again while it has an active turn must NOT
-        // clobber its active turn (`assistant_message_id: null` + `wakeup_error`).
-        let busy_res = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_c,
-                    mcp_tool_call(
-                        24,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-b", "message": "Busy target probe" }),
-                    ),
-                )
-                .context("busy route resp")?,
-        )?;
-        ensure!(
-            busy_res["assistant_message_id"].is_null()
-                && busy_res["wakeup_error"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("active ACP turn")),
-            "expected busy target protection (null assistant_message_id + wakeup_error), got: {busy_res}"
-        );
-
-        // Cycle detection: `del-b` routing back to `del-a` must fail!
-        let cycle_err = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_b,
-                    mcp_tool_call(
-                        25,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-a", "message": "Cycle back to a" }),
-                    ),
-                )
-                .context("cycle route resp")?,
-        )
-        .expect_err("cycle a -> b -> a must be rejected");
-        ensure!(
-            cycle_err.to_string().contains("cycle detected"),
-            "expected delegation cycle error, got: {cycle_err:#}"
-        );
-
-        // Depth-cap (`MAX_DELEGATION_DEPTH = 4`): chain `a -> b -> c -> d`, then `d -> e` must fail!
-        acp.enqueue_turn(SimAcpScriptedTurn {
-            permission_request: Some(SimAcpPermissionSpec::default()),
-            ..SimAcpScriptedTurn::default()
-        });
-        let _route_bc = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_b,
-                    mcp_tool_call(
-                        26,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-c", "message": "Hop 3" }),
-                    ),
-                )
-                .context("route b->c")?,
-        )?;
-        let del_c_perm = wait_for_open_permission(world, &del_threads[2])?;
-
-        acp.enqueue_turn(SimAcpScriptedTurn {
-            permission_request: Some(SimAcpPermissionSpec::default()),
-            ..SimAcpScriptedTurn::default()
-        });
-        let _route_cd = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_c,
-                    mcp_tool_call(
-                        27,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-d", "message": "Hop 4" }),
-                    ),
-                )
-                .context("route c->d")?,
-        )?;
-        let del_d_perm = wait_for_open_permission(world, &del_threads[3])?;
-
-        let depth_err = parse_mcp_json(
-            &world
-                .server("local-server")
-                .unwrap()
-                .mcp_call_in_process(
-                    &tok_d,
-                    mcp_tool_call(
-                        28,
-                        "canban_route_to_bot",
-                        json!({ "target": "del-e", "message": "Hop 5" }),
-                    ),
-                )
-                .context("route d->e")?,
-        )
-        .expect_err("hop 5 must exceed MAX_DELEGATION_DEPTH");
-        ensure!(
-            depth_err.to_string().contains("depth limit"),
-            "expected depth limit error, got: {depth_err:#}"
-        );
-
-        // Unwind `del-d` and `del-c` cleanly, then cancel `del-b` to verify `interrupted` writeback on `del-a`!
-        resolve_permission_allow(world, &del_d_perm, &format!("del-d-allow-{seed}"))?;
-        resolve_permission_allow(world, &del_c_perm, &format!("del-c-allow-{seed}"))?;
-        world.server_call(
-            "local-server",
-            "chat.cancel",
-            json!({ "thread_id": del_threads[1] }),
-        )?;
-        world.wait_until(10_000, |w| {
-            let list = w.server("local-server").unwrap().call(
-                "chat.messages.list",
-                json!({ "thread_id": del_threads[0], "limit": 50 }),
-            )?;
-            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-            Ok(msgs.iter().any(|m| {
-                m.id == del_a_aid
-                    && m.parts.iter().any(|p| {
-                        matches!(p, ChatContentPart::Subagent { status, .. } if status == "interrupted")
-                    })
-            }))
-        })?;
-        // Complete parent `del-a` turn cleanly.
-        resolve_permission_allow(world, &del_a_perm, &format!("del-a-allow-{seed}"))?;
-        let del_a_final = wait_for_msg_terminal(world, &del_threads[0], &del_a_aid)?;
-        ensure!(del_a_final.status == ChatMessageStatus::Completed);
         world.hit("bot_redesign.delegation_wakeup_writeback_and_guards");
         oracle.check_step_invariants(world)?;
 
         // -------------------------------------------------------------------------
-        // Part 6: Deterministic `BotSchedule` cron firing, restart recovery, & MCP ownership isolation
+        // Part 6: Deterministic `BotSchedule` cron firing, restart recovery, & omitted `bot_id` + `scope_id`
         // -------------------------------------------------------------------------
         let sched_created = world.server_call(
             "local-server",
             "bot.schedule.create",
             json!({
-                "bot_id": del_ids[0],
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
                 "name": "Five Minute Health Check",
                 "cron": "*/5 * * * *",
                 "prompt": format!("Scheduled health check seed={seed}"),
                 "enabled": true,
             }),
         )?;
+        ensure!(
+            sched_created["schedule"]["bot_id"].as_str() == Some(MAIN_BOT_ID)
+                && sched_created["schedule"]["scope_id"].as_str()
+                    == Some(canban_types::GLOBAL_PROJECT_ID),
+            "bot.schedule.create with omitted bot_id + __global__ must default to MAIN_BOT_ID and preserve scope_id: {sched_created}"
+        );
         let sched_id = sched_created["schedule"]["id"]
             .as_str()
             .context("schedule id")?
@@ -1259,7 +974,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let list = w
                 .server("local-server")
                 .unwrap()
-                .call("bot.schedule.list", json!({ "bot_id": del_ids[0] }))?;
+                .call("bot.schedule.list", json!({ "bot_id": MAIN_BOT_ID }))?;
             let scheds: Vec<BotSchedule> = serde_json::from_value(list["schedules"].clone())?;
             Ok(scheds.iter().any(|s| {
                 s.id == sched_id
@@ -1271,7 +986,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.wait_until(10_000, |w| {
             let list = w.server("local-server").unwrap().call(
                 "chat.messages.list",
-                json!({ "thread_id": del_threads[0], "limit": 50 }),
+                json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs.iter().any(|m| {
@@ -1290,7 +1005,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let list = world.server_call(
                 "local-server",
                 "bot.schedule.list",
-                json!({ "bot_id": del_ids[0] }),
+                json!({ "bot_id": MAIN_BOT_ID }),
             )?;
             let scheds: Vec<BotSchedule> = serde_json::from_value(list["schedules"].clone())?;
             scheds
@@ -1307,7 +1022,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let post_bounce_list = world.server_call(
             "local-server",
             "bot.schedule.list",
-            json!({ "bot_id": del_ids[0] }),
+            json!({ "bot_id": MAIN_BOT_ID }),
         )?;
         let post_bounce_scheds: Vec<BotSchedule> =
             serde_json::from_value(post_bounce_list["schedules"].clone())?;
@@ -1327,49 +1042,14 @@ pub fn run(seed: u64) -> Result<u64> {
             "missed offline ticks must not be replayed on restart"
         );
 
-        // MCP schedule ownership isolation: non-Main bot (`del-b`) CANNOT read/create/update/delete `del-a`'s schedules!
-        let tok_b_after = issue_bot_tok(world, &del_ids[1], "sess-sched-iso-b")?;
+        // Main bot CAN list its schedules via MCP.
         let tok_main_after = issue_bot_tok(world, MAIN_BOT_ID, "sess-sched-iso-main")?;
         let srv_post = world.server("local-server").unwrap();
-        for (req_id, tool, args) in [
-            (
-                30,
-                "canban_bot_schedule_list",
-                json!({ "bot_id": del_ids[0] }),
-            ),
-            (
-                31,
-                "canban_bot_schedule_create",
-                json!({ "bot_id": del_ids[0], "name": "Hijack", "cron": "0 * * * *", "prompt": "hijack" }),
-            ),
-            (
-                32,
-                "canban_bot_schedule_update",
-                json!({ "id": sched_id, "enabled": false }),
-            ),
-            (33, "canban_bot_schedule_delete", json!({ "id": sched_id })),
-        ] {
-            let err = parse_mcp_json(
-                &srv_post
-                    .mcp_call_in_process(&tok_b_after, mcp_tool_call(req_id, tool, args))
-                    .with_context(|| format!("expected response for {tool}"))?,
-            )
-            .expect_err("non-Main bot must not access another bot's schedules");
-            ensure!(
-                err.to_string().contains("not permitted"),
-                "expected 'not permitted' for {tool}, got: {err:#}"
-            );
-        }
-        // Main bot CAN list `del-a`'s schedules via MCP.
         let main_sched_list = parse_mcp_json(
             &srv_post
                 .mcp_call_in_process(
                     &tok_main_after,
-                    mcp_tool_call(
-                        34,
-                        "canban_bot_schedule_list",
-                        json!({ "bot_id": del_ids[0] }),
-                    ),
+                    mcp_tool_call(34, "canban_bot_schedule_list", json!({})),
                 )
                 .context("main schedule list resp")?,
         )?;
@@ -1379,13 +1059,13 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|arr| arr
                     .iter()
                     .any(|s| s["id"].as_str() == Some(sched_id.as_str()))),
-            "Main bot must be able to list other bots' schedules via MCP, got: {main_sched_list}"
+            "Main bot must be able to list schedules via MCP, got: {main_sched_list}"
         );
         world.hit("bot_redesign.bot_schedules_and_mcp_isolation");
         oracle.check_step_invariants(world)?;
 
         // -------------------------------------------------------------------------
-        // Part 7: `acp.runtimes.list` / `set_default` & Workflow omitted `bot:` / legacy alias fallback
+        // Part 7: `acp.runtimes.list` / `set_default`, project-scoped schedule, & Workflow fallback
         // -------------------------------------------------------------------------
         let runtimes = world.server_call("local-server", "acp.runtimes.list", json!({}))?;
         let rt_ids: Vec<&str> = runtimes["runtimes"]
@@ -1404,26 +1084,14 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({ "agent": "codex" }),
         )?;
         ensure!(set_def["default_acp_agent"].as_str() == Some("codex"));
-        let created_with_default = world.server_call(
-            "local-server",
-            "bot.create",
-            json!({
-                "name": "Default Agent Bot",
-                "slug": "default-agent-bot",
-                "scope": "specialist",
-            }),
-        )?;
-        ensure!(
-            created_with_default["bot"]["acp_agent"].as_str() == Some("codex"),
-            "new bot without explicit acp_agent must inherit default_acp_agent='codex', got: {created_with_default}"
-        );
         world.server_call(
             "local-server",
             "acp.runtimes.set_default",
             json!({ "agent": "agy" }),
         )?;
 
-        // Workflow omitted `bot:` and legacy `bot: reviewer` both fall back cleanly to Main Bot.
+        // Create a project, verify project-scoped `bot.schedule.create` with omitted `bot_id`,
+        // and verify Workflow omitted `bot:` and legacy `bot: reviewer` route to Card thread.
         let dir = world.project_dir("bot-fallback-proj")?;
         world
             .exec_runner("local-server")
@@ -1435,37 +1103,38 @@ pub fn run(seed: u64) -> Result<u64> {
             None,
         )?;
         let pid = proj["id"].as_str().context("pid")?.to_owned();
-        // Retired `scope: "project"` must be rejected by `bot.create`.
-        let retired_proj_bot_err = world
-            .server_call(
-                "local-server",
-                "bot.create",
-                json!({
-                    "name": "Retired Project Bot",
-                    "scope": "project",
-                    "scope_id": pid,
-                }),
-            )
-            .expect_err("bot.create with scope=project must be rejected");
-        ensure!(
-            retired_proj_bot_err.to_string().contains("retired")
-                || retired_proj_bot_err.to_string().contains("Project"),
-            "unexpected error for retired scope=project: {retired_proj_bot_err:#}"
-        );
-        let created_proj_bot = world.server_call(
+
+        let proj_sched = world.server_call(
             "local-server",
-            "bot.create",
+            "bot.schedule.create",
             json!({
-                "name": "Fallback Specialist Bot",
-                "scope": "specialist",
                 "scope_id": pid,
+                "name": "Project Daily Digest",
+                "cron": "0 9 * * *",
+                "prompt": "Summarize project progress",
+                "enabled": false,
             }),
         )?;
-        let proj_bot_id = created_proj_bot["bot"]["id"]
+        ensure!(
+            proj_sched["schedule"]["bot_id"].as_str() == Some(MAIN_BOT_ID)
+                && proj_sched["schedule"]["scope_id"].as_str() == Some(pid.as_str()),
+            "project-scoped bot.schedule.create with omitted bot_id must bind to MAIN_BOT_ID and project scope_id: {proj_sched}"
+        );
+        world.hit("bot_schedules.omitted_bot_id_and_scope_verified");
+
+        let proj_conv = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "project_id": pid,
+                "title": "Fallback Project Conversation",
+            }),
+        )?;
+        let proj_bot_id = MAIN_BOT_ID.to_owned();
+        let proj_thread_id = proj_conv["thread"]["id"]
             .as_str()
-            .context("proj_bot_id")?
+            .context("proj_thread_id")?
             .to_owned();
-        let proj_thread_id = bot_thread_id(&proj_bot_id);
 
         let wf_sources = world.server_call(
             "local-server",
@@ -1495,6 +1164,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         let card_id = card["id"].as_str().context("card_id")?.to_owned();
+        let card_thread_id = canban_bots::resource_thread_id("card", &card_id);
         let run_val = world.server_call(
             "local-server",
             "workflow.start",
@@ -1515,14 +1185,14 @@ pub fn run(seed: u64) -> Result<u64> {
             {
                 return Ok(false);
             }
-            let main_msgs = srv.call(
+            let card_msgs = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
+                json!({ "thread_id": card_thread_id, "limit": 50 }),
             )?;
-            let main_msgs_str = serde_json::to_string(&main_msgs)?;
+            let card_msgs_str = serde_json::to_string(&card_msgs)?;
             Ok(
-                main_msgs_str.contains("Posted with omitted bot field to default Project Bot.")
-                    && main_msgs_str
+                card_msgs_str.contains("Posted with omitted bot field to default Project Bot.")
+                    && card_msgs_str
                         .contains("Posted with legacy reviewer alias to default Project Bot."),
             )
         })?;
@@ -2063,29 +1733,32 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // -------------------------------------------------------------------------
         // Part 10: ACP `available_commands_update` caching, `bot.commands.list` RPC,
-        // runtime cache fallback for new bots, and cache invalidation on `acp_agent` switch
+        // cache invalidation on `acp_agent` switch, and Codex `/compact` + `skills/list`
         // -------------------------------------------------------------------------
-        let cmd_bot_a_res = world.server_call(
+        let cmd_bot_a_id = MAIN_BOT_ID.to_owned();
+        world.server_call(
             "local-server",
-            "bot.create",
+            "bot.update",
             json!({
-                "name": "Command Bot A",
-                "slug": "cmd-bot-a",
-                "scope": "specialist",
+                "bot_id": cmd_bot_a_id,
                 "acp_agent": "agy",
                 "role_instruction": "Test ACP slash commands and skills",
             }),
         )?;
-        let cmd_bot_a_id = cmd_bot_a_res["bot"]["id"]
-            .as_str()
-            .context("cmd_bot_a_id")?
-            .to_owned();
-        let cmd_bot_a_thread = cmd_bot_a_res["thread"]["id"]
+        let cmd_conv_a = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "title": "Command Conv A",
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
+            }),
+        )?;
+        let cmd_bot_a_thread = cmd_conv_a["thread"]["id"]
             .as_str()
             .context("cmd_bot_a_thread")?
             .to_owned();
 
-        // Turn 1 on `cmd-bot-a` (`agy`): `SimAcpTransport` emits `available_commands_update` on `session/new`.
+        // Turn 1 on `MAIN_BOT_ID` (`agy`): `SimAcpTransport` emits `available_commands_update` on `session/new`.
         world
             .acp("local-server")
             .unwrap()
@@ -2116,7 +1789,7 @@ pub fn run(seed: u64) -> Result<u64> {
             cmds_a["bot_id"].as_str() == Some(cmd_bot_a_id.as_str())
                 && cmds_a["acp_agent"].as_str() == Some("agy")
                 && cmds_a["source"].as_str() == Some("session"),
-            "expected session-backed commands for cmd-bot-a, got: {cmds_a}"
+            "expected session-backed commands for main bot (agy), got: {cmds_a}"
         );
         let cmds_a_list: Vec<canban_bots::BotCommandInfo> =
             serde_json::from_value(cmds_a["commands"].clone())?;
@@ -2135,41 +1808,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected input.hint on 'plan' command: {cmds_a_list:?}"
         );
 
-        // Brand-new Bot on the SAME `acp_agent` ("agy") with zero turns must hit `"runtime_cache"`.
-        let cmd_bot_b_res = world.server_call(
-            "local-server",
-            "bot.create",
-            json!({
-                "name": "Command Bot B",
-                "slug": "cmd-bot-b",
-                "scope": "specialist",
-                "acp_agent": "agy",
-                "role_instruction": "Fresh bot exercising runtime command cache",
-            }),
-        )?;
-        let cmd_bot_b_id = cmd_bot_b_res["bot"]["id"]
-            .as_str()
-            .context("cmd_bot_b_id")?
-            .to_owned();
-        let cmds_b = world.server_call(
-            "local-server",
-            "bot.commands.list",
-            json!({ "bot_id": cmd_bot_b_id }),
-        )?;
-        ensure!(
-            cmds_b["bot_id"].as_str() == Some(cmd_bot_b_id.as_str())
-                && cmds_b["acp_agent"].as_str() == Some("agy")
-                && cmds_b["source"].as_str() == Some("runtime_cache"),
-            "expected runtime_cache fallback for brand-new agy bot, got: {cmds_b}"
-        );
-        let cmds_b_list: Vec<canban_bots::BotCommandInfo> =
-            serde_json::from_value(cmds_b["commands"].clone())?;
-        ensure!(
-            cmds_b_list == cmds_a_list,
-            "runtime_cache commands must match discovered agy commands: {cmds_b_list:?}"
-        );
-
-        // Switching `cmd-bot-a` to an uncached runtime ("pi") must clear stale per-bot "agy" commands!
+        // Switching `MAIN_BOT_ID` to an uncached runtime ("pi") must clear stale per-bot "agy" commands!
         world.server_call(
             "local-server",
             "bot.update",
@@ -2255,22 +1894,28 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         // Codex runtime: verify `skills/list` discovery (filtering `enabled: false`), plus `/compact`
         // working even on Turn 1 when `[System Context]` preamble is prepended!
-        let codex_cmd_bot = world.server_call(
+        world.server_call(
             "local-server",
-            "bot.create",
+            "bot.update",
             json!({
-                "name": "Codex Cmd Bot",
-                "slug": "codex-cmd-bot",
-                "scope": "specialist",
+                "bot_id": MAIN_BOT_ID,
                 "acp_agent": "codex",
                 "role_instruction": "Codex slash command probe",
             }),
         )?;
-        let codex_bot_id = codex_cmd_bot["bot"]["id"]
+        let codex_conv = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "title": "Codex Cmd Conv",
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                "acp_agent": "codex",
+            }),
+        )?;
+        let codex_thread_id = codex_conv["thread"]["id"]
             .as_str()
-            .context("codex_bot_id")?
+            .context("codex_thread_id")?
             .to_owned();
-        let codex_thread_id = canban_bots::bot_thread_id(&codex_bot_id);
         let codex_compact_send = world.server_call(
             "local-server",
             "chat.send",
@@ -2299,7 +1944,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let codex_cmds = world.server_call(
             "local-server",
             "bot.commands.list",
-            json!({ "bot_id": codex_bot_id }),
+            json!({ "bot_id": MAIN_BOT_ID }),
         )?;
         let codex_cmds_list: Vec<canban_bots::BotCommandInfo> =
             serde_json::from_value(codex_cmds["commands"].clone())?;

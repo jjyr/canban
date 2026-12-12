@@ -927,6 +927,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.mobile_terminal_ui_checked",
     "client_pages.comment_draft_survives_sync",
     "client_pages.mobile_terminal_keyboard_enter",
+    "client_pages.mobile_chat_embed_and_refresh_checked",
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
     "review_events.git_client_rpcs",
@@ -955,6 +956,8 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "github.notification.targeted_pr_refresh",
     // Card #191 Option C: Bots, Chat, Pure ACP, Built-in MCP & Multi-Host Chief
     "oracle.bots_invariants_checked",
+    "oracle.bots_action_card_sync_checked",
+    "oracle.bots_card_embed_checked",
     "acp.partial_chunks_and_tool_call",
     "acp.cancel_race_handled",
     "acp.mid_stream_eof_handled",
@@ -979,7 +982,10 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_decoupling.bot_ask_on_timeout_branch",
     "bot_decoupling.bot_ask_expired_cleanly",
     "bot_decoupling.zero_projects_and_cards",
+    "workflow.bot_post_ask_main_thread_without_custom_bots",
     "chat_delivery.proposal_dispatched_to_card",
+    "chat_delivery.direct_dispatch_card_and_live_embed",
+    "chat_delivery.conversation_lifecycle_verified",
     "chat_delivery.live_status_embed_posted",
     "chat_delivery.card_subconv_inline_permission",
     "chat_delivery.concurrent_action_resolve_cas",
@@ -1005,6 +1011,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.permission_preset_strict_auto_hard_wall",
     "bot_redesign.delegation_wakeup_writeback_and_guards",
     "bot_redesign.bot_schedules_and_mcp_isolation",
+    "bot_schedules.omitted_bot_id_and_scope_verified",
     "bot_redesign.workflow_fallback_and_acp_runtimes",
     "bot_redesign.worktree_mcp_and_rich_embed",
     "bot_redesign.git_observe_milestone_dedup_and_global_skip",
@@ -1023,6 +1030,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.incremental_chat_delta_verified",
     "web_flaky.reconnect_coalesced_verified",
     "web_flaky.outbox_queue_fifo_idempotent_verified",
+    "web_flaky.idle_completed_card_embed_push_verified",
     "workflow_bot_acp.completed_verified",
     "workflow_bot_acp.retry_verified",
     "workflow_bot_acp.cancel_verified",
@@ -1115,11 +1123,16 @@ const BOT_DECOUPLING_REQUIRED_COVERAGE: &[&str] = &[
     "bot_decoupling.bot_ask_on_timeout_branch",
     "bot_decoupling.bot_ask_expired_cleanly",
     "bot_decoupling.zero_projects_and_cards",
+    "workflow.bot_post_ask_main_thread_without_custom_bots",
 ];
 
 const CHAT_DELIVERY_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_invariants_checked",
+    "oracle.bots_action_card_sync_checked",
+    "oracle.bots_card_embed_checked",
     "chat_delivery.proposal_dispatched_to_card",
+    "chat_delivery.direct_dispatch_card_and_live_embed",
+    "chat_delivery.conversation_lifecycle_verified",
     "chat_delivery.live_status_embed_posted",
     "chat_delivery.card_subconv_inline_permission",
     "chat_delivery.concurrent_action_resolve_cas",
@@ -1152,6 +1165,7 @@ const BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.permission_preset_strict_auto_hard_wall",
     "bot_redesign.delegation_wakeup_writeback_and_guards",
     "bot_redesign.bot_schedules_and_mcp_isolation",
+    "bot_schedules.omitted_bot_id_and_scope_verified",
     "bot_redesign.workflow_fallback_and_acp_runtimes",
     "bot_redesign.worktree_mcp_and_rich_embed",
     "bot_redesign.git_observe_milestone_dedup_and_global_skip",
@@ -1179,6 +1193,7 @@ const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.incremental_chat_delta_verified",
     "web_flaky.reconnect_coalesced_verified",
     "web_flaky.outbox_queue_fifo_idempotent_verified",
+    "web_flaky.idle_completed_card_embed_push_verified",
 ];
 
 const WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1228,6 +1243,8 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.no_zombie_replaced_schedules_checked",
     "oracle.github_polling_checked",
     "oracle.bots_invariants_checked",
+    "chaos.bots.conversation_lifecycle",
+    "chaos.bots.dispatch_card_mcp",
     "chaos.bots.chat_send_idempotent",
     "chaos.bots.mcp_tool_call",
     "chaos.bots.config_updated",

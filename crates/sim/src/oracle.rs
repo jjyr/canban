@@ -1664,7 +1664,10 @@ impl InvariantOracle {
                     c.stage
                 );
                 ensure!(
-                    seen_projects.contains(&c.project_id),
+                    seen_projects.contains(&c.project_id)
+                        || canban_types::is_global_project_id(canban_types::unqualified_entity_id(
+                            &c.project_id
+                        )),
                     "[{client_name}] Card {} references missing project_id {} in merged_snapshot",
                     c.id,
                     c.project_id
@@ -2166,7 +2169,9 @@ impl InvariantOracle {
                     sr.state
                 );
                 ensure!(
-                    proj_ids.contains(sr.project_id.as_str()),
+                    proj_ids.contains(sr.project_id.as_str())
+                        || sr.project_id == "__global"
+                        || canban_types::is_global_project_id(&sr.project_id),
                     "[{host_name}] ScheduledRun {} references missing project {}",
                     sr.id,
                     sr.project_id

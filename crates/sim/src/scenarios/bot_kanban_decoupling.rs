@@ -1,9 +1,11 @@
 //! Named DST scenario: `bot_kanban_decoupling`.
 //!
-//! Proves complete decoupling between Bots/Chat/Workflows and Kanban Boards/Cards:
+//! Proves complete decoupling between Bot/Conversations/Workflows and Kanban Boards/Cards:
 //! 1. Zero Projects and zero Cards exist for the entire lifetime of the scenario.
-//! 2. Cardless Specialist Bot creation, `BotMemory` read/update, and live ACP chat turn.
-//! 3. Cardless global `bot.post` + `bot.ask` Workflow YAML (schema 14) triggered by `bot.message`:
+//! 2. Retired `bot.create` is rejected; General (`__global__`) Conversation + live ACP chat turn
+//!    works cleanly without any Project or Card.
+//! 3. Cardless global `bot.post` + `bot.ask` Workflow YAML (schema 14) with omitted `bot:`
+//!    routes cleanly to `MAIN_THREAD_ID` without custom bots:
 //!    - `default_choice` timeout across abrupt server crash/bounce (`waiting_bot_ask` -> restart ->
 //!      auto-resolved with `default_choice` -> follow-up `bot.post`).
 //!    - `on_timeout` step jump (`waiting_bot_ask` -> `fallback_post` `bot.post` -> `completed`).
@@ -11,10 +13,10 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use canban_bots::{ChatMessage, ChatMessageStatus, PendingAction, PendingActionStatus};
-use canban_mcp::{
-    JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
+use canban_bots::{
+    ChatMessage, ChatMessageStatus, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus,
 };
+use canban_types::GLOBAL_PROJECT_ID;
 use serde_json::json;
 
 use crate::{
@@ -33,32 +35,27 @@ workspace:
   sync_base: false
 on:
   ask_default_rule:
-    event: bot.message
-    match:
-      bot: ops-default
+    event: schedule
+    cron: "0 3 * * *"
     start_at: post_intro
   ask_ontimeout_rule:
-    event: bot.message
-    match:
-      bot: ops-ontimeout
+    event: schedule
+    cron: "0 4 * * *"
     start_at: ask_ontimeout
   ask_expire_rule:
-    event: bot.message
-    match:
-      bot: ops-expire
+    event: schedule
+    cron: "0 5 * * *"
     start_at: ask_expire
 steps:
   - id: post_intro
     uses: bot.post
     with:
-      bot: ops-default
       title: Triage Started
       message: Starting cardless triage with zero Kanban boards.
     next: ask_default
   - id: ask_default
     uses: bot.ask
     with:
-      bot: ops-default
       title: Proceed with default?
       message: Confirm rollout or wait for default_choice timeout.
       timeout_seconds: 5
@@ -72,14 +69,12 @@ steps:
   - id: post_after_default
     uses: bot.post
     with:
-      bot: ops-default
       title: Default Choice Applied
       message: Workflow continued after restart timeout with default_choice.
     next: done_step
   - id: ask_ontimeout
     uses: bot.ask
     with:
-      bot: ops-ontimeout
       title: Escalate on timeout?
       message: Will jump to on_timeout fallback step if unanswered.
       timeout_seconds: 5
@@ -91,14 +86,12 @@ steps:
   - id: post_timeout_fallback
     uses: bot.post
     with:
-      bot: ops-ontimeout
       title: Timeout Fallback Executed
       message: Transitioned cleanly via on_timeout branch.
     next: done_step
   - id: ask_expire
     uses: bot.ask
     with:
-      bot: ops-expire
       title: Unanswered expiry check
       message: No default_choice or on_timeout; must expire cleanly.
       timeout_seconds: 5
@@ -122,59 +115,55 @@ pub fn run(seed: u64) -> Result<u64> {
             "bot_kanban_decoupling must start with zero projects and zero cards"
         );
 
-        // 1. Create 3 cardless Specialist Bots (`ops-default`, `ops-ontimeout`, `ops-expire`).
-        let mut bot_threads = std::collections::BTreeMap::new();
-        let mut bot_ids = std::collections::BTreeMap::new();
-        for (slug, name) in [
-            ("ops-default", "Ops Default Bot"),
-            ("ops-ontimeout", "Ops Timeout Bot"),
-            ("ops-expire", "Ops Expire Bot"),
-        ] {
-            let res = world.server_call(
+        // 1. Verify retired `bot.create` is rejected cleanly, and create a General (`__global__`)
+        //    Conversation backed by `MAIN_BOT_ID`.
+        let retired_err = world
+            .server_call(
                 "local-server",
                 "bot.create",
                 json!({
-                    "name": name,
-                    "slug": slug,
+                    "name": "Retired Specialist",
+                    "slug": "retired-specialist",
                     "scope": "specialist",
-                    "role_instruction": format!("Cardless specialist {slug}"),
                 }),
-            )?;
-            let bid = res["bot"]["id"].as_str().context("bot id")?.to_owned();
-            let tid = res["thread"]["id"]
-                .as_str()
-                .context("thread id")?
-                .to_owned();
-            bot_ids.insert(slug.to_owned(), bid);
-            bot_threads.insert(slug.to_owned(), tid);
-        }
+            )
+            .expect_err("bot.create must be rejected as retired");
+        ensure!(
+            retired_err.to_string().contains("retired"),
+            "bot.create must return retired error, got: {retired_err:#}"
+        );
 
-        // 2. Cardless BotMemory update + direct ACP chat turn on `ops-default`.
-        let ops_default_id = bot_ids["ops-default"].clone();
-        let ops_default_thread = bot_threads["ops-default"].clone();
-        let mem_update = world.server_call(
+        let conv = world.server_call(
             "local-server",
-            "bot.memory.update",
+            "chat.thread.create",
             json!({
-                "bot_id": ops_default_id,
-                "content": format!("Cardless memory seed={seed}"),
+                "scope_id": GLOBAL_PROJECT_ID,
+                "title": "Cardless General Chat",
             }),
         )?;
-        let expected_mem = format!("Cardless memory seed={seed}");
-        ensure!(mem_update["memory"]["content"].as_str() == Some(expected_mem.as_str()));
+        let conv_thread = conv["thread"]["id"]
+            .as_str()
+            .context("conversation thread id")?
+            .to_owned();
+        ensure!(
+            conv["thread"]["bot_id"].as_str() == Some(MAIN_BOT_ID)
+                && conv["thread"]["scope_id"].as_str() == Some(GLOBAL_PROJECT_ID),
+            "General conversation must bind to MAIN_BOT_ID and __global__, got: {conv}"
+        );
 
+        // 2. Direct ACP chat turn on the cardless General Conversation.
         let acp = world.acp("local-server").unwrap();
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
                 "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Cardless specialist chat reply complete." }
+                "content": { "type": "text", "text": "Cardless general chat reply complete." }
             })],
             ..SimAcpScriptedTurn::default()
         });
         let chat_send = world.client_call(
             "chat.send",
             json!({
-                "thread_id": ops_default_thread,
+                "thread_id": conv_thread,
                 "client_request_key": format!("cardless-chat-{seed}"),
                 "text": "Check system status without any board",
             }),
@@ -188,7 +177,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let srv = w.server("local-server").unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": ops_default_thread, "limit": 50 }),
+                json!({ "thread_id": conv_thread, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
@@ -197,7 +186,8 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
         world.hit("bot_decoupling.cardless_chat_and_memory");
 
-        // 3. Apply the cardless global workflow (`__global`) with `bot.post` + `bot.ask`.
+        // 3. Apply the cardless global workflow (`__global`) with `bot.post` + `bot.ask`
+        //    (omitting `bot:` so all posts/asks route to `MAIN_THREAD_ID` without custom bots).
         let sources = world.server_call(
             "local-server",
             "workflow.sources",
@@ -217,63 +207,17 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
 
-        // Allow Chief to auto-dispatch trusted `canban_route_to_bot` messages in this scenario.
-        world.server_call(
-            "local-server",
-            "bot.update",
-            json!({
-                "bot_id": canban_bots::CHIEF_BOT_ID,
-                "permission_policy": {
-                    "read": "auto_approve",
-                    "memory": "auto_approve",
-                    "dispatch": "auto_approve",
-                    "decision": "require_approval",
-                    "config": "require_approval",
-                }
-            }),
-        )?;
-
-        // Issue a trusted MCP token for `* Chief` so we can route `bot.message` events to each bot.
-        let srv = world.server("local-server").unwrap();
-        let now_ms = srv.now_ms() as i64;
-        let chief_token = srv.mcp_registry().issue_token(
-            "sess-chief-decouple",
-            McpTokenClaims {
-                actor_kind: McpActorKind::Bot,
-                bot_id: Some(canban_bots::CHIEF_BOT_ID.to_owned()),
-                scope_id: None,
-                resource_ref: None,
-                source_trust: McpSourceTrust::TrustedOwner,
-                enabled_toolsets: vec!["core".into(), "bot_routing".into()],
-                issued_at: now_ms,
-                expires_at: now_ms + 600_000,
-            },
-        )?;
-
-        // Trigger all 3 cardless workflow rules by routing trusted `bot.message` events.
-        for (idx, slug) in ["ops-default", "ops-ontimeout", "ops-expire"]
-            .iter()
-            .enumerate()
-        {
-            let req = JsonRpcRequest {
-                jsonrpc: JSONRPC_VERSION.to_owned(),
-                id: Some(JsonRpcId::Number((idx + 1) as i64)),
-                method: "tools/call".to_owned(),
-                params: json!({
-                    "name": "canban_route_to_bot",
-                    "arguments": {
-                        "target": slug,
-                        "message": format!("Trigger cardless workflow for {slug}"),
-                    }
+        // Trigger all 3 cardless global workflow rules via `schedule.trigger`.
+        for rule_id in ["ask_default_rule", "ask_ontimeout_rule", "ask_expire_rule"] {
+            world.server_call(
+                "local-server",
+                "schedule.trigger",
+                json!({
+                    "project_id": "__global",
+                    "workflow_id": "cardless-bot-ops",
+                    "rule_id": rule_id,
                 }),
-            };
-            let resp = srv
-                .mcp_call_in_process(&chief_token, req)
-                .context("expected route_to_bot response")?;
-            ensure!(
-                resp.error.is_none(),
-                "trusted route_to_bot failed for {slug}: {resp:?}"
-            );
+            )?;
         }
 
         // Wait until all 3 cardless workflows enter `waiting_bot_ask` and create open `bot_ask` actions.
@@ -287,15 +231,15 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(open_asks == 3)
         })?;
 
-        // Verify `ops-default` received its `bot.post` ("Triage Started") before pausing at `bot.ask`.
+        // Verify `MAIN_THREAD_ID` received `bot.post` ("Starting cardless triage") before pausing at `bot.ask`.
         let default_msgs = world.server_call(
             "local-server",
             "chat.messages.list",
-            json!({ "thread_id": bot_threads["ops-default"], "limit": 50 }),
+            json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
         )?;
         ensure!(
             serde_json::to_string(&default_msgs)?.contains("Starting cardless triage"),
-            "expected bot.post message in ops-default thread"
+            "expected bot.post message in MAIN_THREAD_ID"
         );
         world.hit("bot_decoupling.cardless_bot_post_and_ask_entered");
         oracle.check_step_invariants(world)?;
@@ -314,32 +258,28 @@ pub fn run(seed: u64) -> Result<u64> {
                 .filter(|a| a.kind == "bot_ask" && a.status.is_open())
                 .count();
             let active_runs = snap
-                .workflow_runs
+                .scheduled_runs
                 .iter()
                 .filter(|r| r.state == "waiting_bot_ask")
                 .count();
             Ok(open_asks == 0 && active_runs == 0)
         })?;
 
-        // Verify all 3 timeout outcomes!
-        let after_default = world.server_call(
+        // Verify all 3 timeout outcomes routed to `MAIN_THREAD_ID`!
+        let after_main = world.server_call(
             "local-server",
             "chat.messages.list",
-            json!({ "thread_id": bot_threads["ops-default"], "limit": 50 }),
+            json!({ "thread_id": MAIN_THREAD_ID, "limit": 100 }),
         )?;
+        let after_main_str = serde_json::to_string(&after_main)?;
         ensure!(
-            serde_json::to_string(&after_default)?.contains("Default Choice Applied"),
+            after_main_str.contains("Default Choice Applied"),
             "expected default_choice branch to run post_after_default after restart"
         );
         world.hit("bot_decoupling.bot_ask_default_choice_across_restart");
 
-        let after_ontimeout = world.server_call(
-            "local-server",
-            "chat.messages.list",
-            json!({ "thread_id": bot_threads["ops-ontimeout"], "limit": 50 }),
-        )?;
         ensure!(
-            serde_json::to_string(&after_ontimeout)?.contains("Timeout Fallback Executed"),
+            after_main_str.contains("Timeout Fallback Executed"),
             "expected on_timeout branch to run post_timeout_fallback"
         );
         world.hit("bot_decoupling.bot_ask_on_timeout_branch");
@@ -358,12 +298,13 @@ pub fn run(seed: u64) -> Result<u64> {
         let final_snap = world.server("local-server").unwrap().snapshot()?;
         ensure!(
             final_snap
-                .workflow_runs
+                .scheduled_runs
                 .iter()
                 .any(|r| r.card_id.is_none() && r.state == "failed"),
-            "expected bare bot.ask workflow run to fail cleanly on expiry"
+            "expected bare bot.ask scheduled run to fail cleanly on expiry"
         );
         world.hit("bot_decoupling.bot_ask_expired_cleanly");
+        world.hit("workflow.bot_post_ask_main_thread_without_custom_bots");
 
         // Final check: STILL ZERO Projects and ZERO Cards!
         ensure!(

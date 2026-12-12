@@ -299,65 +299,56 @@ pub fn run(seed: u64) -> Result<u64> {
             "unexpected error rejecting scope=project: {rejected_proj_bot:#}"
         );
 
-        // Create a Specialist Bot on `remote-a` via `MultiHostClient` `host_id` routing.
-        let remote_a_bot = world.client_call(
-            "bot.create",
+        // Create a Project Conversation on `remote-a` via `MultiHostClient` `host_id` routing.
+        let remote_a_conv = world.client_call(
+            "chat.thread.create",
             json!({
                 "host_id": "remote-a",
-                "name": "Remote A Specialist",
-                "slug": "remote-a-spec",
-                "scope": "specialist",
-                "scope_id": pid_a_raw,
-                "permission_mode": "auto",
+                "project_id": pid_a_raw,
+                "title": "Remote A Conversation",
             }),
             None,
         )?;
-        let remote_a_bot_id_raw = remote_a_bot["bot"]["id"]
+        let remote_a_thread_id_raw = remote_a_conv["thread"]["id"]
             .as_str()
-            .context("remote-a specialist bot missing")?
+            .context("remote-a conversation thread id missing")?
             .to_owned();
-        let remote_a_bot_id_qual = canban_types::qualify_host_id("remote-a", &remote_a_bot_id_raw);
         let remote_a_thread_id_qual =
-            canban_types::qualify_host_id("remote-a", &bot_thread_id(&remote_a_bot_id_raw));
+            canban_types::qualify_host_id("remote-a", &remote_a_thread_id_raw);
 
-        // Verify the bot landed on `remote-a` and NOT on `local-server`.
+        // Verify the conversation landed on `remote-a` and NOT on `local-server`.
         ensure!(
             world
                 .server("remote-a")
                 .unwrap()
                 .snapshot()?
-                .bots
+                .chat_threads
                 .iter()
-                .any(|b| b.id == remote_a_bot_id_raw),
-            "host-routed bot.create did not persist on remote-a"
+                .any(|t| t.id == remote_a_thread_id_raw
+                    && t.scope_id.as_deref() == Some(pid_a_raw.as_str())),
+            "host-routed chat.thread.create did not persist on remote-a"
         );
         ensure!(
             !world
                 .server("local-server")
                 .unwrap()
                 .snapshot()?
-                .bots
+                .chat_threads
                 .iter()
-                .any(|b| b.id == remote_a_bot_id_raw),
-            "remote-a bot must not leak onto local-server"
+                .any(|t| t.id == remote_a_thread_id_raw),
+            "remote-a conversation must not leak onto local-server"
         );
 
-        // Route `bot.memory.update`, `bot.memory.get`, and `chat.send` via `MultiHostClient` to `remote-a`.
-        let routed_mem = format!("REMOTE-A-ROUTED-MEMORY-{seed}");
+        // Route `chat.thread.update` and `chat.send` via `MultiHostClient` to `remote-a`.
+        let renamed_conv_title = format!("Remote A Conv Updated {seed}");
         world.client_call(
-            "bot.memory.update",
-            json!({ "bot_id": remote_a_bot_id_qual, "content": routed_mem }),
+            "chat.thread.update",
+            json!({
+                "thread_id": remote_a_thread_id_qual,
+                "title": renamed_conv_title,
+            }),
             None,
         )?;
-        let mem_readback = world.client_call(
-            "bot.memory.get",
-            json!({ "bot_id": remote_a_bot_id_qual }),
-            None,
-        )?;
-        ensure!(
-            mem_readback["memory"]["content"].as_str() == Some(routed_mem.as_str()),
-            "host-routed bot.memory.get mismatch: {mem_readback}"
-        );
         let routed_msg_text = format!("Host-routed chat message seed={seed}");
         world.client_call(
             "chat.send",
@@ -372,7 +363,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let remote_a_msgs = world.server_call(
             "remote-a",
             "chat.messages.list",
-            json!({ "thread_id": bot_thread_id(&remote_a_bot_id_raw), "limit": 50 }),
+            json!({ "thread_id": remote_a_thread_id_raw, "limit": 50 }),
         )?;
         ensure!(
             serde_json::to_string(&remote_a_msgs)?.contains(&routed_msg_text),
@@ -380,13 +371,21 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("multihost_chief.host_routed_bot_crud");
 
-        // 3. Cross-host proposal & approval/dispatch on `remote-a`.
+        // 3. Cross-host direct `canban_dispatch_card` on `remote-a` via `MAIN_BOT_ID`.
+        world.server_call(
+            "remote-a",
+            "bot.update",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "permission_mode": "auto",
+            }),
+        )?;
         let srv_a = world.server("remote-a").unwrap();
         let tok_a = srv_a.mcp_registry().issue_token(
             "sess-remote-a",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(remote_a_bot_id_raw.clone()),
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
                 scope_id: Some(pid_a_raw.clone()),
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
@@ -395,7 +394,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 expires_at: srv_a.now_ms() as i64 + 600_000,
             },
         )?;
-        let prop_a_resp = srv_a
+        let disp_a_resp = srv_a
             .mcp_call_in_process(
                 &tok_a,
                 JsonRpcRequest {
@@ -403,56 +402,19 @@ pub fn run(seed: u64) -> Result<u64> {
                     id: Some(JsonRpcId::Number(1)),
                     method: "tools/call".to_owned(),
                     params: json!({
-                        "name": "canban_propose_card",
+                        "name": "canban_dispatch_card",
                         "arguments": {
                             "project_id": pid_a_raw,
                             "title": "Cross-Host Dispatched Card",
-                            "body": "Proposed on remote-a, dispatched from client.",
+                            "body": "Dispatched directly on remote-a via MAIN_BOT_ID.",
                         }
                     }),
                 },
             )
-            .context("propose_card on remote-a")?;
-        let prop_a_json: Value = serde_json::from_str(
-            prop_a_resp
-                .result
-                .as_ref()
-                .and_then(|r| r["content"][0]["text"].as_str())
-                .context("propose_card text")?,
-        )?;
-        let act_a_raw = prop_a_json["action"]["id"]
-            .as_str()
-            .context("act_a id")?
-            .to_owned();
-
-        // Wait for the qualified remote action to appear in MultiHostClient's merged snapshot.
-        let mut act_a_qual = String::new();
-        world.wait_until(10_000, |w| {
-            let merged = w.client_merged_snapshot()?;
-            if let Some(a) = merged
-                .pending_actions
-                .iter()
-                .find(|a| a.title.contains("Cross-Host Dispatched Card") && a.status.is_open())
-            {
-                act_a_qual = a.id.clone();
-                return Ok(true);
-            }
-            Ok(false)
-        })?;
-
-        // Dispatch via `MultiHostClient` (routed to `remote-a`).
-        let dispatch_a = world.client_call(
-            "action.resolve",
-            json!({
-                "action_id": act_a_qual,
-                "resolution_request_key": format!("mh-dispatch-{seed}"),
-                "decision": "dispatch",
-            }),
-            Some(&pid_a_qual),
-        )?;
+            .context("canban_dispatch_card on remote-a")?;
         ensure!(
-            dispatch_a["side_effect"]["dispatched"].as_bool() == Some(true),
-            "expected cross-host dispatch to succeed, got: {dispatch_a}"
+            disp_a_resp.error.is_none(),
+            "canban_dispatch_card on remote-a failed: {disp_a_resp:?}"
         );
         let snap_a = world.server("remote-a").unwrap().snapshot()?;
         ensure!(
@@ -460,8 +422,15 @@ pub fn run(seed: u64) -> Result<u64> {
                 .cards
                 .iter()
                 .any(|c| c.title == "Cross-Host Dispatched Card"),
-            "dispatched card missing on remote-a (act_a_raw={act_a_raw})"
+            "dispatched card missing on remote-a"
         );
+        world.wait_until(10_000, |w| {
+            let merged = w.client_merged_snapshot()?;
+            Ok(merged
+                .cards
+                .iter()
+                .any(|c| c.title == "Cross-Host Dispatched Card"))
+        })?;
         world.hit("multihost_chief.cross_host_dispatch_verified");
 
         // 3b. Verify `canban_list_hosts` and `canban_remote_call` end-to-end on `local-server`
@@ -560,35 +529,27 @@ pub fn run(seed: u64) -> Result<u64> {
                 "canban_remote_call to an already-paired peer must execute directly without approval: {remote_call_text}"
             );
             ensure!(
-                remote_call_text.contains(&remote_a_bot_id_raw),
+                remote_call_text.contains(MAIN_BOT_ID),
                 "canban_remote_call(bot.list) must return remote-a bots: {remote_call_text}"
             );
             local_srv.set_peer_forwarder(None);
         }
 
         // 4. Host disconnect (`host_offline == true`) & reconnect idempotency on `remote-b`.
-        let remote_b_bot = world.client_call(
-            "bot.create",
+        world.server_call(
+            "remote-b",
+            "bot.update",
             json!({
-                "host_id": "remote-b",
-                "name": "Remote B Ops",
-                "slug": "remote-b-ops",
-                "scope": "specialist",
+                "bot_id": MAIN_BOT_ID,
                 "permission_mode": "auto",
-                "enabled_toolsets": ["core"],
             }),
-            None,
         )?;
-        let remote_b_bot_id = remote_b_bot["bot"]["id"]
-            .as_str()
-            .context("remote-b bot id missing")?
-            .to_owned();
         let srv_b = world.server("remote-b").unwrap();
         let tok_b = srv_b.mcp_registry().issue_token(
             "sess-remote-b",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(remote_b_bot_id),
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
@@ -734,11 +695,11 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .filter(|b| canban_types::unqualified_entity_id(&b.id) == MAIN_BOT_ID && b.enabled)
                 .count();
-            let has_spec = merged.bots.iter().any(|b| {
-                canban_types::unqualified_entity_id(&b.id) == remote_a_bot_id_raw
-                    && merged.entity_hosts.get(&b.id).map(String::as_str) == Some("remote-a")
+            let has_conv = merged.chat_threads.iter().any(|t| {
+                canban_types::unqualified_entity_id(&t.id) == remote_a_thread_id_raw
+                    && merged.entity_hosts.get(&t.id).map(String::as_str) == Some("remote-a")
             });
-            Ok(enabled_mains == 3 && has_spec)
+            Ok(enabled_mains == 3 && has_conv)
         })?;
         world.hit("multihost_chief.reconnect_autonomous_recovery");
 

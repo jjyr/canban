@@ -1,8 +1,12 @@
 use crate::world::{PRIMARY_CLIENT, SimWorld};
 use anyhow::{Context, Result, ensure};
 use canban_terminal::{AccessoryKey, MobileTerminalSink, mobile_bar::encode_accessory_key};
-use canban_types::Snapshot;
+use canban_types::{
+    ActionCard, ActionCardOption, AppEvent, ChatContentPart, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, ResourceRef, RichEmbed, Snapshot,
+};
 use canban_ui::{
+    chats::state::ThreadMessagesState,
     mobile::{self, MobileState},
     presenter::Ui,
 };
@@ -24,6 +28,10 @@ use std::{
 const APPLY: &str = "Apply simulated snapshot";
 const OPEN: &str = "Open standalone terminal";
 const OPEN_CARD_SHELL: &str = "Open card shell";
+const LONG_UNBROKEN_ACTION_TITLE: &str = "ApproveVeryLongUnbrokenActionCardTitleWithoutSpacesToVerifyMobileWrappingAndNoOverflow1234567890";
+const LONG_UNBROKEN_ACTION_BODY: &str = "https://example.invalid/very/long/unbroken/path/segment/without/spaces/that/must/wrap/cleanly/on/mobile/viewport/width_412px_without_overflow_0123456789abcdef";
+const BACKGROUND_NON_STREAMING_MSG: &str =
+    "Background non-streaming bot reply delivered after mount";
 
 #[derive(Clone, PartialEq, Props)]
 struct MobileProbeProps {
@@ -87,10 +95,73 @@ fn MobileProbe(props: MobileProbeProps) -> impl IntoElement {
         .child(mobile::screen(ui, state))
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct MobileChatProbeProps {
+    #[prop(default)]
+    frames: Prop<Value>,
+    #[prop(default)]
+    message_frames: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    thread_id: Prop<String>,
+}
+
+#[component]
+fn MobileChatProbe(props: MobileChatProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    let state = MobileState::new();
+    let frames: Vec<Snapshot> =
+        serde_json::from_value(props.frames.get_untracked()).expect("simulated chat snapshots");
+    let message_frames: Vec<Vec<ChatMessage>> =
+        serde_json::from_value(props.message_frames.get_untracked())
+            .expect("simulated chat message frames");
+    let thread_id = props.thread_id.get_untracked();
+    let index = stored(0_usize);
+    let apply = move |idx: usize| {
+        let snapshot = frames[idx].clone();
+        let hosts = snapshot.host_summaries.values().cloned().collect();
+        let msgs = message_frames[idx].clone();
+        let tid = thread_id.clone();
+        let highwater = msgs.iter().map(|m| m.sequence).max().unwrap_or(0);
+        batch(move || {
+            ui.runtime_clock.set(now_ms);
+            ui.apply_hosts(hosts);
+            ui.snapshot.set(snapshot);
+            ui.chats.threads.update(|map| {
+                map.insert(
+                    tid,
+                    ThreadMessagesState {
+                        messages: msgs,
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: highwater,
+                        error: String::new(),
+                    },
+                );
+            });
+        });
+    };
+    apply(0);
+    state.push_chat(props.thread_id.get_untracked());
+
+    view()
+        .size_full()
+        .child(view().absolute().label(APPLY).on_press(move |_: &()| {
+            let next = index.get() + 1;
+            index.replace(next);
+            apply(next);
+        }))
+        .child(mobile::screen(ui, state))
+}
+
 #[derive(Default)]
 pub(super) struct Mounted {
     pub(super) keymap: std::sync::Arc<nsh_core::keymap::Keymap>,
     labels: HashMap<NodeId, String>,
+    texts: HashMap<NodeId, String>,
     kinds: HashMap<NodeId, ViewKind>,
     pub(super) input_configs: HashMap<NodeId, InputConfig>,
     events: HashMap<NodeId, EventMask>,
@@ -104,13 +175,19 @@ pub(super) struct Mounted {
 
 impl Mounted {
     pub(super) fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) {
-        for _ in 0..8 {
+        let mut quiet = 0;
+        for _ in 0..16 {
             clock.advance_to(clock.now() + Duration::from_millis(16));
             core.run_frame(clock.now());
             core.run_component_tasks();
             let Some(batch) = core.commit() else {
-                return;
+                quiet += 1;
+                if quiet >= 3 && !core.wants_frame() {
+                    return;
+                }
+                continue;
             };
+            quiet = 0;
             for item in batch.items {
                 match item {
                     MountItem::Keymap(keys) => self.keymap = keys,
@@ -119,10 +196,14 @@ impl Mounted {
                     }
                     MountItem::Delete { id } => {
                         self.labels.remove(&id);
+                        self.texts.remove(&id);
                         self.kinds.remove(&id);
                         self.input_configs.remove(&id);
                         self.events.remove(&id);
                         self.input_values.remove(&id);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        self.texts.insert(id, text.text.clone());
                     }
                     MountItem::Input { id, config } => {
                         self.input_configs.insert(id, *config);
@@ -175,6 +256,10 @@ impl Mounted {
         self.labels
             .iter()
             .find_map(|(id, found)| (found == label).then_some(*id))
+    }
+
+    fn contains_text(&self, needle: &str) -> bool {
+        self.texts.values().any(|t| t.contains(needle))
     }
 
     pub(super) fn focus_changes(&self) -> (usize, usize) {
@@ -272,6 +357,8 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     verify_comment(now_ms, card_id, &frames, &[Some(1), None, Some(2), None])?;
     world.hit("client_pages.comment_draft_survives_sync");
     verify_standalone(now_ms, &terminal_id, &frames)?;
+    verify_mobile_chat_refresh_and_embeds(now_ms, card_id, project_id, &frames[0])?;
+    world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
     verify_mobile_keyboard_sink()?;
     let mut output = super::terminal_reading::TerminalReading::new();
     output.output(true, 5)?;
@@ -506,6 +593,213 @@ fn verify_mounted_terminal_sink(
         mounted.focus_requests == 2 && mounted.last_focus_node == Some(terminal),
         "Show Keyboard must re-focus mobile Terminal sink after keyboard collapses"
     );
+    Ok(())
+}
+
+fn verify_mobile_chat_refresh_and_embeds(
+    now_ms: u64,
+    card_id: &str,
+    project_id: &str,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    // 1. Verify `should_refresh_chat_on_events` predicate directly.
+    ensure!(
+        mobile::chats::should_refresh_chat_on_events(&[AppEvent::Changed {
+            topic: "chat",
+            card_id: None,
+        }]),
+        "should_refresh_chat_on_events must return true for topic='chat'"
+    );
+    ensure!(
+        mobile::chats::should_refresh_chat_on_events(&[AppEvent::Changed {
+            topic: "resync",
+            card_id: None,
+        }]),
+        "should_refresh_chat_on_events must return true for topic='resync'"
+    );
+    ensure!(
+        !mobile::chats::should_refresh_chat_on_events(&[AppEvent::Changed {
+            topic: "terminals",
+            card_id: None,
+        }]),
+        "should_refresh_chat_on_events must return false for unrelated topic='terminals'"
+    );
+    ensure!(
+        !mobile::chats::should_refresh_chat_on_events(&[]),
+        "should_refresh_chat_on_events must return false for empty event batch"
+    );
+    ensure!(
+        mobile::chats::should_refresh_chat_on_events(&[
+            AppEvent::Changed {
+                topic: "terminals",
+                card_id: None,
+            },
+            AppEvent::Changed {
+                topic: "chat",
+                card_id: None,
+            },
+        ]),
+        "should_refresh_chat_on_events must return true when any event in batch is topic='chat'"
+    );
+
+    // 2. Mount Mobile Chat thread with:
+    //    - a long-unbroken-text `ActionCard`,
+    //    - a live `RichEmbed(kind: "card")` whose backing Card transitions stage across frames,
+    //    - a non-streaming background message arriving after mount.
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut frame_0 = base_snapshot.clone();
+    if let Some(card) = frame_0.cards.iter_mut().find(|c| c.id == card_id) {
+        card.stage = "develop".to_owned();
+    }
+    if let Some(t) = frame_0.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.last_sequence = 1;
+    }
+
+    let mut frame_1 = frame_0.clone();
+    if let Some(card) = frame_1.cards.iter_mut().find(|c| c.id == card_id) {
+        card.stage = "review".to_owned();
+    }
+    if let Some(t) = frame_1.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.last_sequence = 2;
+    }
+
+    let mut frame_2 = frame_1.clone();
+    if let Some(card) = frame_2.cards.iter_mut().find(|c| c.id == card_id) {
+        card.stage = "done".to_owned();
+    }
+
+    let initial_msg = ChatMessage {
+        id: "mob-chat-msg-1".to_owned(),
+        thread_id: thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.to_owned(),
+        profile_id: None,
+        parts: vec![
+            ChatContentPart::ActionCard(ActionCard {
+                action_id: "mob-action-long-1".to_owned(),
+                kind: "permission".to_owned(),
+                title: LONG_UNBROKEN_ACTION_TITLE.to_owned(),
+                body: LONG_UNBROKEN_ACTION_BODY.to_owned(),
+                status: "open".to_owned(),
+                options: vec![
+                    ActionCardOption {
+                        id: "allow_once".to_owned(),
+                        label: "Allow".to_owned(),
+                        style: Some("primary".to_owned()),
+                    },
+                    ActionCardOption {
+                        id: "reject_once".to_owned(),
+                        label: "Reject".to_owned(),
+                        style: Some("danger".to_owned()),
+                    },
+                ],
+                resource_ref: None,
+                payload: Value::Null,
+            }),
+            ChatContentPart::RichEmbed(RichEmbed {
+                kind: "card".to_owned(),
+                title: "Dispatched Mobile Card".to_owned(),
+                subtitle: Some("Fallback".to_owned()),
+                status: Some("develop".to_owned()),
+                resource_ref: Some(ResourceRef::new(
+                    "card",
+                    card_id.to_owned(),
+                    Some(project_id.to_owned()),
+                )),
+                fields: Vec::new(),
+                payload: json!({
+                    "card_id": card_id,
+                    "title": "Dispatched Mobile Card",
+                    "stage": "develop",
+                }),
+            }),
+        ],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+
+    let bg_msg = ChatMessage {
+        id: "mob-chat-msg-2".to_owned(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.to_owned(),
+        profile_id: None,
+        parts: vec![ChatContentPart::Text {
+            text: BACKGROUND_NON_STREAMING_MSG.to_owned(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms + 1_000,
+        updated_at: now_ms + 1_000,
+    };
+
+    let frames = vec![frame_0, frame_1, frame_2];
+    let message_frames = vec![
+        vec![initial_msg.clone()],
+        vec![initial_msg.clone(), bg_msg.clone()],
+        vec![initial_msg, bg_msg],
+    ];
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(412.), px(915.)));
+    core.set_components(nsh_base::registry());
+    let frames_val = json!(frames);
+    let msg_frames_val = json!(message_frames);
+    let tid_prop = thread_id.clone();
+    core.mount_root(&Root::new::<MobileChatProbe>(move || {
+        MobileChatProbeProps {
+            frames: frames_val.clone().into(),
+            message_frames: msg_frames_val.clone().into(),
+            now_ms: now_ms.into(),
+            thread_id: tid_prop.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    ensure!(
+        mounted.contains_text(LONG_UNBROKEN_ACTION_TITLE)
+            && mounted.contains_text(LONG_UNBROKEN_ACTION_BODY),
+        "mobile chat thread failed to render long-unbroken-text ActionCard"
+    );
+    ensure!(
+        mounted.contains_text("Develop"),
+        "mobile chat live RichEmbed(kind='card') did not render initial 'Develop' stage"
+    );
+    ensure!(
+        !mounted.contains_text(BACKGROUND_NON_STREAMING_MSG),
+        "background message should not appear before frame 1 arrives"
+    );
+
+    // Frame 1: Card transitions to `review` and non-streaming background Bot message arrives.
+    mounted.press(&mut core, &clock, APPLY)?;
+    ensure!(
+        mounted.contains_text("Review"),
+        "mobile chat live RichEmbed(kind='card') did not update to 'Review' stage on snapshot transition"
+    );
+    ensure!(
+        mounted.contains_text(BACKGROUND_NON_STREAMING_MSG),
+        "mobile chat did not render non-streaming background message arriving after mount"
+    );
+
+    // Frame 2: Card transitions to `done`.
+    mounted.press(&mut core, &clock, APPLY)?;
+    ensure!(
+        mounted.contains_text("Done"),
+        "mobile chat live RichEmbed(kind='card') did not update to 'Done' stage on snapshot transition"
+    );
+
     Ok(())
 }
 

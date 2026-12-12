@@ -14,7 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
-use canban_bots::{BotScope, ChatMessage, PendingAction, PendingActionStatus, SourceTrust};
+use canban_bots::{
+    BotScope, ChatContentPart, ChatMessage, PendingAction, PendingActionStatus, SourceTrust,
+};
 use canban_mcp::{
     McpActorKind, McpCapabilityDomain, McpPermissionPolicy, McpSourceTrust, McpTokenClaims,
     McpToolSpec, PermissionDecision, PermissionEvaluator,
@@ -121,7 +123,20 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
             }
         }
 
-        // 3. Zero `ChatMessage` sequence gaps and valid read cursors across all threads.
+        // Fetch all persisted actions up front so we can cross-check `ChatContentPart::ActionCard`
+        // status against `PendingAction.status` while scanning thread messages.
+        let all_actions_val = server.call("action.list", json!({ "limit": 1000 }))?;
+        let all_actions: Vec<PendingAction> = serde_json::from_value(
+            all_actions_val
+                .get("actions")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )?;
+        let actions_by_id: BTreeMap<&str, &PendingAction> =
+            all_actions.iter().map(|a| (a.id.as_str(), a)).collect();
+
+        // 3. Zero `ChatMessage` sequence gaps, valid read cursors, `ActionCard` status sync,
+        //    and valid `RichEmbed(kind: "card")` payloads across all threads.
         for thread in &snap.chat_threads {
             let page = server.call(
                 "chat.messages.list",
@@ -156,6 +171,63 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
                     thread.last_sequence,
                     last_msg_seq
                 );
+            }
+            for msg in &messages {
+                for part in &msg.parts {
+                    match part {
+                        ChatContentPart::ActionCard(card) => {
+                            if let Some(action) = actions_by_id.get(card.action_id.as_str()) {
+                                match action.status {
+                                    PendingActionStatus::Open => {
+                                        ensure!(
+                                            card.status == "open",
+                                            "[{host_name}] ACTION CARD STATUS MISMATCH: PendingAction '{}' is Open but ChatContentPart::ActionCard in thread '{}' message '{}' has status='{}'",
+                                            card.action_id,
+                                            thread.id,
+                                            msg.id,
+                                            card.status
+                                        );
+                                    }
+                                    PendingActionStatus::Resolved => {
+                                        ensure!(
+                                            card.status != "open",
+                                            "[{host_name}] STALE ACTION CARD STATUS: PendingAction '{}' is Resolved but ChatContentPart::ActionCard in thread '{}' message '{}' still has status='open'",
+                                            card.action_id,
+                                            thread.id,
+                                            msg.id
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                                world.hit("oracle.bots_action_card_sync_checked");
+                            }
+                        }
+                        ChatContentPart::RichEmbed(embed) if embed.kind == "card" => {
+                            let card_id = embed
+                                .payload
+                                .get("card_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    embed
+                                        .resource_ref
+                                        .as_ref()
+                                        .filter(|r| r.kind == "card")
+                                        .map(|r| r.id.trim())
+                                        .filter(|s| !s.is_empty())
+                                });
+                            ensure!(
+                                card_id.is_some(),
+                                "[{host_name}] INVALID CARD RICH EMBED: RichEmbed(kind='card') in thread '{}' message '{}' is missing a non-empty card_id: {embed:?}",
+                                thread.id,
+                                msg.id
+                            );
+                            world.hit("oracle.bots_card_embed_checked");
+                        }
+                        _ => {}
+                    }
+                }
             }
             let read_seq = page
                 .get("read_cursor")
@@ -203,13 +275,6 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
 
         // 5. All persisted actions: unique IDs, valid resolution fields, and untrusted actions
         //    never auto-resolved by `"system"`/`"auto"`.
-        let all_actions_val = server.call("action.list", json!({ "limit": 1000 }))?;
-        let all_actions: Vec<PendingAction> = serde_json::from_value(
-            all_actions_val
-                .get("actions")
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        )?;
         let mut seen_action_ids = BTreeSet::new();
         for action in &all_actions {
             ensure!(

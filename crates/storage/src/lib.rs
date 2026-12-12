@@ -46,7 +46,8 @@ macro_rules! record {
                 &self.id
             }
             fn project(&self) -> Option<&str> {
-                Some(&self.project_id)
+                (!self.project_id.is_empty() && self.project_id != GLOBAL_PROJECT_ID)
+                    .then_some(self.project_id.as_str())
             }
         }
     };
@@ -57,7 +58,8 @@ macro_rules! record {
                 &self.id
             }
             fn project(&self) -> Option<&str> {
-                Some(&self.project_id)
+                (!self.project_id.is_empty() && self.project_id != GLOBAL_PROJECT_ID)
+                    .then_some(self.project_id.as_str())
             }
             fn card(&self) -> Option<&str> {
                 Some(&self.card_id)

@@ -7,13 +7,14 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 use canban_bots::{
-    BotScope, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatDeltaPatch, ChatMessage,
-    ChatMessageStatus, ChatOutboxQueue, ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction,
+    CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
+    ChatOutboxQueue, ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction,
     PendingActionStatus, QueuedChatSend, ReconnectCoalescer,
 };
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
+use canban_types::GLOBAL_PROJECT_ID;
 use rand::{Rng, rngs::StdRng};
 use serde_json::{Value, json};
 
@@ -32,11 +33,14 @@ use canban_app_server::WebPushSendOutcome;
 /// Materialized deterministic Bot/Chat/ACP/MCP operation for Chaos DST replay & shrinking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BotChaosOp {
-    CreateSpecialistBot {
+    ConversationLifecycleOp {
+        op_pick: u8,
+        thread_pick: usize,
+        project_scoped: bool,
         tag: u32,
     },
-    UpdateBotMemory {
-        bot_pick: usize,
+    DispatchCardMcp {
+        project_scoped: bool,
         tag: u32,
     },
     ChatSendIdempotent {
@@ -98,9 +102,14 @@ pub enum BotChaosOp {
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
     match rng.random_range(0..22) {
-        0 => BotChaosOp::CreateSpecialistBot { tag },
-        1 => BotChaosOp::UpdateBotMemory {
-            bot_pick: rng.random_range(0..16),
+        0 | 15 => BotChaosOp::ConversationLifecycleOp {
+            op_pick: rng.random_range(0..3),
+            thread_pick: rng.random_range(0..16),
+            project_scoped: rng.random_bool(0.50),
+            tag,
+        },
+        1 | 17 => BotChaosOp::DispatchCardMcp {
+            project_scoped: rng.random_bool(0.50),
             tag,
         },
         2 | 3 => BotChaosOp::ChatSendIdempotent {
@@ -145,11 +154,11 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
         13 => BotChaosOp::ListBotCommands {
             bot_pick: rng.random_range(0..16),
         },
-        14 | 15 => BotChaosOp::WebGatewayOp {
+        14 => BotChaosOp::WebGatewayOp {
             op_pick: rng.random_range(0..4),
             tag,
         },
-        16 | 17 => BotChaosOp::WebMobilePayloadProbe {
+        16 => BotChaosOp::WebMobilePayloadProbe {
             host_pick: rng.random_range(0..8),
             tag,
         },
@@ -268,45 +277,182 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
     };
 
     match op {
-        BotChaosOp::CreateSpecialistBot { tag } => {
-            // Cap total specialist bots to keep snapshot bounded under long chaos runs.
-            if snap.bots.len() >= 10 {
-                return Ok(());
-            }
-            let slug = format!("chaos-bot-{tag}");
-            match world.server_call(
-                &host,
-                "bot.create",
-                json!({
-                    "name": format!("Chaos Bot {tag}"),
-                    "slug": slug,
-                    "scope": "specialist",
-                    "role_instruction": format!("Chaos specialist {tag}"),
-                }),
-            ) {
-                Ok(_) => world.hit("chaos.bots.bot_created"),
-                Err(err) if is_transient_chaos_err(&err) => {}
-                Err(err) if format!("{err:#}").contains("already in use") => {}
-                Err(err) => return Err(err),
+        BotChaosOp::ConversationLifecycleOp {
+            op_pick,
+            thread_pick,
+            project_scoped,
+            tag,
+        } => {
+            let convs: Vec<_> = snap
+                .chat_threads
+                .iter()
+                .filter(|t| t.owner.is_conversation())
+                .collect();
+            match op_pick % 3 {
+                0 if snap.chat_threads.len() < 16 => {
+                    let params = if *project_scoped
+                        && let Some(proj) = snap
+                            .projects
+                            .iter()
+                            .find(|p| p.id != GLOBAL_PROJECT_ID && !p.id.is_empty())
+                    {
+                        json!({
+                            "project_id": proj.id,
+                            "title": format!("Chaos Project Conv {tag}"),
+                        })
+                    } else {
+                        json!({
+                            "scope_id": GLOBAL_PROJECT_ID,
+                            "title": format!("Chaos General Conv {tag}"),
+                        })
+                    };
+                    match world.server_call(&host, "chat.thread.create", params) {
+                        Ok(_) => world.hit("chaos.bots.conversation_lifecycle"),
+                        Err(err) if is_transient_chaos_err(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                1 if !convs.is_empty() => {
+                    let conv = convs[*thread_pick % convs.len()];
+                    match world.server_call(
+                        &host,
+                        "chat.thread.update",
+                        json!({
+                            "thread_id": conv.id,
+                            "title": format!("Chaos Renamed Conv {tag}"),
+                            "archived": tag % 4 == 0,
+                        }),
+                    ) {
+                        Ok(_) => world.hit("chaos.bots.conversation_lifecycle"),
+                        Err(err) if is_transient_chaos_err(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                _ if convs.len() > 1 => {
+                    let conv = convs[*thread_pick % convs.len()];
+                    match world.server_call(
+                        &host,
+                        "chat.thread.delete",
+                        json!({ "thread_id": conv.id }),
+                    ) {
+                        Ok(_) => world.hit("chaos.bots.conversation_lifecycle"),
+                        Err(err) if is_transient_chaos_err(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                _ => {
+                    // Fallback to creating a General conversation so the op always exercises lifecycle.
+                    if snap.chat_threads.len() < 16 {
+                        match world.server_call(
+                            &host,
+                            "chat.thread.create",
+                            json!({
+                                "scope_id": GLOBAL_PROJECT_ID,
+                                "title": format!("Chaos General Conv {tag}"),
+                            }),
+                        ) {
+                            Ok(_) => world.hit("chaos.bots.conversation_lifecycle"),
+                            Err(err) if is_transient_chaos_err(&err) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
             }
         }
-        BotChaosOp::UpdateBotMemory { bot_pick, tag } => {
-            if snap.bots.is_empty() {
+        BotChaosOp::DispatchCardMcp {
+            project_scoped,
+            tag,
+        } => {
+            // Cap total cards to keep snapshot bounded under long chaos runs.
+            if snap.cards.len() >= 32 {
                 return Ok(());
             }
-            let bot = &snap.bots[*bot_pick % snap.bots.len()];
-            match world.server_call(
-                &host,
-                "bot.memory.update",
-                json!({
-                    "bot_id": bot.id,
-                    "content": format!("Chaos memory tag={tag} bot={}", bot.slug),
-                }),
-            ) {
-                Ok(_) => world.hit("chaos.bots.memory_updated"),
-                Err(err) if is_transient_chaos_err(&err) => {}
-                Err(err) => return Err(err),
+            // Ensure MAIN_BOT_ID is not left in "strict" mode by an earlier chaos op
+            // so direct `canban_dispatch_card` executes without pending_approval gating.
+            if snap
+                .bots
+                .iter()
+                .find(|b| b.id == MAIN_BOT_ID)
+                .is_some_and(|b| {
+                    b.permission_policy.dispatch != canban_bots::PermissionMode::AutoApprove
+                })
+            {
+                let _ = world.server_call(
+                    &host,
+                    "bot.update",
+                    json!({ "bot_id": MAIN_BOT_ID, "permission_mode": "auto" }),
+                );
             }
+            let Some(srv) = world.server(&host) else {
+                return Ok(());
+            };
+            let target_pid = if *project_scoped {
+                snap.projects
+                    .iter()
+                    .find(|p| p.id != GLOBAL_PROJECT_ID && !p.id.is_empty())
+                    .map(|p| p.id.clone())
+            } else {
+                None
+            };
+            let now_ms = srv.now_ms() as i64;
+            let session_id = format!("chaos-dispatch-mcp-{tag}");
+            let Ok(token) = srv.mcp_registry().issue_token(
+                &session_id,
+                McpTokenClaims {
+                    actor_kind: McpActorKind::Bot,
+                    bot_id: Some(MAIN_BOT_ID.to_owned()),
+                    scope_id: target_pid.clone(),
+                    resource_ref: None,
+                    source_trust: McpSourceTrust::TrustedOwner,
+                    enabled_toolsets: vec!["core".into(), "kanban".into()],
+                    issued_at: now_ms,
+                    expires_at: now_ms + 60_000,
+                },
+            ) else {
+                return Ok(());
+            };
+            let mut args = json!({
+                "title": format!("Chaos Dispatched Card {tag}"),
+                "body": format!("Direct chaos dispatch tag={tag}"),
+            });
+            if let Some(ref pid) = target_pid {
+                args["project_id"] = json!(pid);
+            }
+            let req = JsonRpcRequest {
+                jsonrpc: JSONRPC_VERSION.to_owned(),
+                id: Some(JsonRpcId::Number(i64::from(*tag) + 10)),
+                method: "tools/call".to_owned(),
+                params: json!({
+                    "name": "canban_dispatch_card",
+                    "arguments": args,
+                }),
+            };
+            if let Some(resp) = srv.mcp_call_in_process(&token, req)
+                && resp.error.is_none()
+                && resp.result.as_ref().and_then(|r| r["isError"].as_bool()) != Some(true)
+            {
+                let text = resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r["content"][0]["text"].as_str())
+                    .unwrap_or("");
+                if let Ok(parsed) = serde_json::from_str::<Value>(text)
+                    && let Some(cid) = parsed.get("id").and_then(Value::as_str)
+                {
+                    let expected_pid = target_pid.as_deref().unwrap_or(GLOBAL_PROJECT_ID);
+                    if let Ok(post_snap) = srv.snapshot() {
+                        ensure!(
+                            post_snap
+                                .cards
+                                .iter()
+                                .any(|c| c.id == cid && c.project_id == expected_pid),
+                            "CHAOS DISPATCH CARD: card '{cid}' expected in project_id={expected_pid} (receipt={parsed})"
+                        );
+                        world.hit("chaos.bots.dispatch_card_mcp");
+                    }
+                }
+            }
+            let _ = srv.mcp_registry().revoke_session(&session_id);
         }
         BotChaosOp::ChatSendIdempotent {
             thread_pick,
@@ -449,7 +595,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     scope_id: None,
                     resource_ref: None,
                     source_trust: trust,
-                    enabled_toolsets: vec!["core".into(), "bot_routing".into()],
+                    enabled_toolsets: vec!["core".into(), "kanban".into(), "schedule".into()],
                     issued_at: now_ms,
                     expires_at: now_ms + 60_000,
                 },
@@ -458,10 +604,14 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             };
 
             let (tool_name, args) = match tool_pick % 4 {
-                0 => ("canban_read_memory", json!({})),
+                0 => ("canban_list_needs_you", json!({})),
                 1 => (
-                    "canban_update_memory",
-                    json!({ "content": format!("Chaos MCP memory {tag}") }),
+                    "canban_bot_schedule_create",
+                    json!({
+                        "name": format!("Chaos MCP Sched {tag}"),
+                        "cron": "0 9 * * *",
+                        "prompt": format!("Chaos MCP schedule {tag}"),
+                    }),
                 ),
                 2 => (
                     "canban_ask_user",
@@ -472,10 +622,10 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     }),
                 ),
                 _ => (
-                    "canban_route_to_bot",
+                    "canban_dispatch_card",
                     json!({
-                        "target": "chief",
-                        "message": format!("Chaos routed message {tag}"),
+                        "title": format!("Chaos MCP Card {tag}"),
+                        "body": format!("Chaos MCP dispatch {tag}"),
                     }),
                 ),
             };
@@ -489,7 +639,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 }),
             };
             if let Some(resp) = srv.mcp_call_in_process(&token, req) {
-                if *untrusted && tool_name == "canban_update_memory" {
+                if *untrusted && tool_name == "canban_bot_schedule_create" {
                     let text = resp
                         .result
                         .as_ref()
@@ -501,7 +651,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                             || resp.error.is_some()
                             || resp.result.as_ref().and_then(|r| r["isError"].as_bool())
                                 == Some(true),
-                        "CHAOS SECURITY VIOLATION: UntrustedExternal canban_update_memory auto-executed! resp={resp:?}"
+                        "CHAOS SECURITY VIOLATION: UntrustedExternal canban_bot_schedule_create auto-executed! resp={resp:?}"
                     );
                     world.hit("chaos.bots.mcp_untrusted_gated");
                 }
@@ -615,17 +765,22 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             op_pick,
             tag,
         } => {
-            if snap.bots.is_empty() {
-                return Ok(());
-            }
-            let bot = &snap.bots[*bot_pick % snap.bots.len()];
+            let scope_id = if tag % 2 == 0 {
+                snap.projects
+                    .iter()
+                    .find(|p| p.id != GLOBAL_PROJECT_ID && !p.id.is_empty())
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| GLOBAL_PROJECT_ID.to_owned())
+            } else {
+                GLOBAL_PROJECT_ID.to_owned()
+            };
             match op_pick % 3 {
                 0 if snap.bot_schedules.len() < 6 => {
                     match world.server_call(
                         &host,
                         "bot.schedule.create",
                         json!({
-                            "bot_id": bot.id,
+                            "scope_id": scope_id,
                             "name": format!("Chaos Sched {tag}"),
                             "cron": "*/15 * * * *",
                             "prompt": format!("Chaos periodic check {tag}"),
@@ -680,55 +835,44 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             let Ok(tsnap) = tsrv.snapshot() else {
                 return Ok(());
             };
-            let (proj_bot_id, project) = if let Some(proj_bot) = tsnap
-                .bots
+            let Some(project) = tsnap
+                .projects
                 .iter()
-                .find(|b| b.scope == BotScope::Specialist && b.enabled && b.scope_id.is_some())
-            {
-                let Some(project_id) = proj_bot.scope_id.clone() else {
-                    return Ok(());
-                };
-                let Some(project) = tsnap.projects.iter().find(|p| p.id == project_id).cloned()
-                else {
-                    return Ok(());
-                };
-                (proj_bot.id.clone(), project)
+                .find(|p| !p.directory.trim().is_empty() && Path::new(&p.directory).exists())
+                .cloned()
+            else {
+                return Ok(());
+            };
+            let proj_bot_id = MAIN_BOT_ID.to_owned();
+            let project_id = project.id.clone();
+            let proj_thread_id = if let Some(conv) = tsnap.chat_threads.iter().find(|t| {
+                t.owner.is_conversation()
+                    && !t.archived
+                    && t.scope_id.as_deref() == Some(project_id.as_str())
+            }) {
+                conv.id.clone()
             } else {
-                let Some(project) = tsnap
-                    .projects
-                    .iter()
-                    .find(|p| !p.directory.trim().is_empty() && Path::new(&p.directory).exists())
-                    .cloned()
-                else {
-                    return Ok(());
-                };
                 let Ok(created) = world.server_call(
                     &target_host,
-                    "bot.create",
+                    "chat.thread.create",
                     json!({
-                        "name": format!("Chaos Specialist Bot {tag}"),
-                        "scope": "specialist",
-                        "scope_id": project.id,
+                        "project_id": project_id,
+                        "title": format!("Chaos Project Git Conv {tag}"),
                     }),
                 ) else {
                     return Ok(());
                 };
-                let Some(id) = created["bot"]["id"].as_str().map(str::to_owned) else {
+                let Some(tid) = created["thread"]["id"].as_str().map(str::to_owned) else {
                     return Ok(());
                 };
-                (id, project)
+                tid
             };
-            let project_id = project.id.clone();
-            if project.directory.trim().is_empty() || !Path::new(&project.directory).exists() {
-                return Ok(());
-            }
             // Lazily ensure this non-workflow host project has a registered SimGitRepo.
             if let Some(exec) = world.exec_runner(&target_host)
                 && exec.head_sha(&project.directory).is_none()
             {
                 exec.register_git_repo(&project.directory, SimGitRepo::default());
             }
-            let proj_thread_id = canban_bots::bot_thread_id(&proj_bot_id);
 
             // Always exercise fast in-process Project Bot `canban_worktree_list` + `canban_worktree_status` MCP.
             if let Some(tsrv) = world.server(&target_host) {

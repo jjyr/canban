@@ -15,14 +15,17 @@
 //! 8. `project.export` -> `project.import` bundle round-trip preserving project-scoped `bots`,
 //!    `bot_memories`, `chat_threads`, and `chat_messages`.
 use anyhow::{Context, Result, ensure};
+use canban_app_server::PushEvent;
 use canban_bots::{
-    ChatContentPart, ChatMessage, ChatMessageStatus, EmbedField, PendingAction, ResourceRef,
-    RichEmbed, bot_thread_id, resource_thread_id,
+    ChatContentPart, ChatMessage, ChatMessageStatus, EmbedField, MAIN_BOT_ID, MAIN_THREAD_ID,
+    PendingAction, ResourceRef, RichEmbed, resource_thread_id,
 };
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
+use canban_types::GLOBAL_PROJECT_ID;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
@@ -117,9 +120,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("project id missing")?
             .to_owned();
 
-        // Confirm project.create does not auto-provision a Project Bot, and bot.create rejects
-        // retired `scope: "project"`. Then create a project-associated Specialist Bot to exercise
-        // scoped memory, promotion, and bundle sync.
+        // Confirm project.create does not auto-provision a Project Bot, and bot.create is retired.
         let initial_bots_val = world.server_call(
             "local-server",
             "bot.list",
@@ -141,14 +142,13 @@ pub fn run(seed: u64) -> Result<u64> {
                     "scope_id": pid,
                 }),
             )
-            .expect_err("bot.create must reject retired scope=project");
+            .expect_err("bot.create must reject retired custom/project bots");
         ensure!(
-            rejected_proj_bot.to_string().contains("retired")
-                || rejected_proj_bot.to_string().contains("Project"),
-            "unexpected error rejecting scope=project: {rejected_proj_bot:#}"
+            rejected_proj_bot.to_string().contains("retired"),
+            "unexpected error rejecting bot.create: {rejected_proj_bot:#}"
         );
         // Verify zero legacy engineering role bots (`developer`, `reviewer`, `planner`, `merger`)
-        // are auto-seeded on fresh startup under the Bot Redesign.
+        // are auto-seeded on fresh startup.
         let specialist_bots =
             world.server_call("local-server", "bot.list", json!({ "scope": "specialist" }))?;
         let specialist_ids: Vec<&str> = specialist_bots["bots"]
@@ -162,32 +162,151 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected zero auto-seeded specialist/role bots on fresh startup, got: {specialist_ids:?}"
         );
 
-        let created_proj_bot = world.server_call(
+        // 1b. Conversation Lifecycle (`General (__global__)` & `Project` conversations):
+        //     - Create General & Project conversations via `chat.thread.create`.
+        //     - Send a >60-char first message and assert auto-titling (`<= 60` chars).
+        //     - Update `title`, `acp_agent`, `acp_model`, and `archived` via `chat.thread.update`.
+        //     - Assert `MAIN_THREAD_ID` archive and delete are rejected.
+        //     - Delete the temporary General conversation cleanly.
+        let general_conv = world.server_call(
             "local-server",
-            "bot.create",
+            "chat.thread.create",
+            json!({ "scope_id": GLOBAL_PROJECT_ID }),
+        )?;
+        let general_thread_id = general_conv["thread"]["id"]
+            .as_str()
+            .context("general conversation thread id missing")?
+            .to_owned();
+        ensure!(
+            general_conv["thread"]["scope_id"].as_str() == Some(GLOBAL_PROJECT_ID)
+                && general_conv["thread"]["title"].as_str() == Some("New conversation"),
+            "expected General conversation with default title, got: {general_conv}"
+        );
+        let long_first_msg = "Investigate deterministic simulation auto-titling truncation boundary beyond sixty characters";
+        world.server_call(
+            "local-server",
+            "chat.send",
             json!({
-                "name": "Delivery Specialist Bot",
-                "scope": "specialist",
-                "scope_id": pid,
+                "thread_id": general_thread_id,
+                "client_request_key": format!("conv-autotitle-{seed}"),
+                "text": long_first_msg,
+                "trigger_turn": false,
             }),
         )?;
-        let proj_bot_id = created_proj_bot["bot"]["id"]
+        let auto_titled_thread = world
+            .server("local-server")
+            .unwrap()
+            .snapshot()?
+            .chat_threads
+            .into_iter()
+            .find(|t| t.id == general_thread_id)
+            .context("general conversation missing from snapshot after first message")?;
+        ensure!(
+            auto_titled_thread.title != "New conversation"
+                && !auto_titled_thread.title.is_empty()
+                && auto_titled_thread.title.chars().count() <= 60
+                && long_first_msg.starts_with(&auto_titled_thread.title),
+            "expected auto-titled conversation <= 60 chars, got: {:?}",
+            auto_titled_thread.title
+        );
+
+        let updated_general = world.server_call(
+            "local-server",
+            "chat.thread.update",
+            json!({
+                "thread_id": general_thread_id,
+                "title": "Renamed General Conv",
+                "acp_agent": "codex",
+                "acp_model": "gpt-5.4",
+                "archived": true,
+            }),
+        )?;
+        ensure!(
+            updated_general["thread"]["title"].as_str() == Some("Renamed General Conv")
+                && updated_general["thread"]["acp_agent"].as_str() == Some("codex")
+                && updated_general["thread"]["acp_model"].as_str() == Some("gpt-5.4")
+                && updated_general["thread"]["archived"].as_bool() == Some(true),
+            "chat.thread.update did not apply all fields: {updated_general}"
+        );
+        // Archiving `MAIN_THREAD_ID` must be rejected.
+        let main_archive_err = world
+            .server_call(
+                "local-server",
+                "chat.thread.update",
+                json!({ "thread_id": MAIN_THREAD_ID, "archived": true }),
+            )
+            .expect_err("archiving MAIN_THREAD_ID must be rejected");
+        ensure!(
+            main_archive_err.to_string().contains("archive")
+                || main_archive_err.to_string().contains("main"),
+            "unexpected error archiving MAIN_THREAD_ID: {main_archive_err:#}"
+        );
+        // Deleting `MAIN_THREAD_ID` must be rejected.
+        let main_delete_err = world
+            .server_call(
+                "local-server",
+                "chat.thread.delete",
+                json!({ "thread_id": MAIN_THREAD_ID }),
+            )
+            .expect_err("deleting MAIN_THREAD_ID must be rejected");
+        ensure!(
+            main_delete_err.to_string().contains("delete")
+                || main_delete_err.to_string().contains("main"),
+            "unexpected error deleting MAIN_THREAD_ID: {main_delete_err:#}"
+        );
+        // Deleting the temporary General conversation must succeed cleanly.
+        let del_general = world.server_call(
+            "local-server",
+            "chat.thread.delete",
+            json!({ "thread_id": general_thread_id }),
+        )?;
+        ensure!(
+            del_general["deleted"].as_bool() == Some(true),
+            "expected general conversation delete to succeed, got: {del_general}"
+        );
+        ensure!(
+            !world
+                .server("local-server")
+                .unwrap()
+                .snapshot()?
+                .chat_threads
+                .iter()
+                .any(|t| t.id == general_thread_id),
+            "deleted general conversation still present in snapshot"
+        );
+
+        // Create a Project Conversation under `pid` for direct Card dispatch & delivery checks.
+        let proj_conv = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "project_id": pid,
+                "title": "Delivery Project Conversation",
+                "acp_agent": "agy",
+            }),
+        )?;
+        let proj_bot_id = MAIN_BOT_ID.to_owned();
+        let proj_thread_id = proj_conv["thread"]["id"]
             .as_str()
-            .context("created specialist bot missing")?
+            .context("project conversation thread id missing")?
             .to_owned();
-        let proj_thread_id = bot_thread_id(&proj_bot_id);
+        let proj_conv_id = proj_thread_id
+            .strip_prefix("thread:")
+            .unwrap_or(&proj_thread_id)
+            .to_owned();
         let mem_note = format!("Delivery Bot Memory seed={seed}");
         world.server_call(
             "local-server",
             "bot.memory.update",
             json!({ "bot_id": proj_bot_id, "content": mem_note }),
         )?;
-        // Allow the Project Bot to post proposals and live status embeds directly.
+        // Allow `MAIN_BOT_ID` (`Bot`) to dispatch cards and post embeds directly, using `agy`.
         world.server_call(
             "local-server",
             "bot.update",
             json!({
                 "bot_id": proj_bot_id,
+                "acp_agent": "agy",
                 "permission_policy": {
                     "read": "auto_approve",
                     "memory": "auto_approve",
@@ -196,13 +315,6 @@ pub fn run(seed: u64) -> Result<u64> {
                     "config": "require_approval",
                 }
             }),
-        )?;
-
-        // Configure the Specialist Bot's ACP agent (`agy`).
-        world.server_call(
-            "local-server",
-            "bot.update",
-            json!({ "bot_id": proj_bot_id, "acp_agent": "agy" }),
         )?;
 
         // Apply the review-gate + delivery workflow and the `uses: agent` (`with: { bot: developer }`)
@@ -232,71 +344,359 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
 
-        // 2. Bot proposes a Card via `canban_propose_card` MCP tool.
+        // 2. Direct `canban_dispatch_card` + Live `RichEmbed(kind: "card")` Push:
+        //    Start an active streaming ACP turn on `proj_thread_id` (paused on a permission prompt),
+        //    subscribe to `PushEvent::ChatDelta`, and invoke `canban_dispatch_card` with:
+        //    (a) explicit `project_id`,
+        //    (b) inherited conversation `scope_id`, and
+        //    (c) `GLOBAL_PROJECT_ID` (`"__global__"`) from `MAIN_BOT_ID`.
+        let acp = world.acp("local-server").unwrap();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Dispatching cards directly from conversation." }
+            })],
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        let active_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": proj_thread_id,
+                "client_request_key": format!("dispatch-turn-{seed}"),
+                "text": "Create cards for this delivery flow",
+            }),
+        )?;
+        let active_aid = active_send["assistant_message_id"]
+            .as_str()
+            .context("active assistant_message_id missing")?
+            .to_owned();
+        let mut active_perm_id = String::new();
+        world.wait_until(10_000, |w| {
+            let snap = w.server("local-server").unwrap().snapshot()?;
+            if let Some(act) = snap.pending_actions.iter().find(|a| {
+                a.kind == "permission" && a.status.is_open() && a.thread_id == proj_thread_id
+            }) {
+                active_perm_id = act.id.clone();
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+
         let srv = world.server("local-server").unwrap();
+        let mut push_rx = srv.subscribe_push();
         let now_ms = srv.now_ms() as i64;
-        let bot_token = srv.mcp_registry().issue_token(
-            "sess-proj-bot",
+        let conv_token = srv.mcp_registry().issue_token(
+            "sess-proj-conv",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
                 bot_id: Some(proj_bot_id.clone()),
                 scope_id: Some(pid.clone()),
-                resource_ref: None,
+                resource_ref: Some(canban_mcp::McpResourceRef {
+                    kind: "conversation".to_owned(),
+                    id: proj_conv_id.clone(),
+                    scope_id: Some(pid.clone()),
+                }),
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into(), "kanban".into(), "workflow".into()],
                 issued_at: now_ms,
                 expires_at: now_ms + 600_000,
             },
         )?;
-        let propose_resp = srv
+        let global_token = srv.mcp_registry().issue_token(
+            "sess-global-bot",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
+                scope_id: None,
+                resource_ref: Some(canban_mcp::McpResourceRef {
+                    kind: "conversation".to_owned(),
+                    id: proj_conv_id.clone(),
+                    scope_id: None,
+                }),
+                source_trust: McpSourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into(), "kanban".into()],
+                issued_at: now_ms,
+                expires_at: now_ms + 600_000,
+            },
+        )?;
+
+        // (a) Explicit `project_id`
+        let disp_explicit_resp = srv
             .mcp_call_in_process(
-                &bot_token,
+                &conv_token,
                 JsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION.to_owned(),
                     id: Some(JsonRpcId::Number(1)),
                     method: "tools/call".to_owned(),
                     params: json!({
-                        "name": "canban_propose_card",
+                        "name": "canban_dispatch_card",
                         "arguments": {
                             "project_id": pid,
                             "title": "Implement Chat-First Delivery",
-                            "body": "Proposed from Project Bot thread.",
-                            "thread_id": proj_thread_id,
+                            "body": "Dispatched directly with explicit project_id.",
                         }
                     }),
                 },
             )
-            .context("expected propose_card response")?;
-        let propose_text = propose_resp
-            .result
-            .as_ref()
-            .and_then(|r| r["content"][0]["text"].as_str())
-            .context("missing propose_card text")?;
-        let propose_json: Value = serde_json::from_str(propose_text)?;
-        let proposal_action_id = propose_json["action"]["id"]
-            .as_str()
-            .context("proposal action id missing")?
-            .to_owned();
-
-        // 3. Human clicks `[Dispatch]` -> creates real Card in Kanban.
-        let dispatch_res = world.client_call(
-            "action.resolve",
-            json!({
-                "action_id": proposal_action_id,
-                "resolution_request_key": format!("dispatch-proposal-{seed}"),
-                "decision": "dispatch",
-            }),
-            None,
+            .context("expected explicit dispatch_card response")?;
+        let disp_explicit_json: Value = serde_json::from_str(
+            disp_explicit_resp
+                .result
+                .as_ref()
+                .and_then(|r| r["content"][0]["text"].as_str())
+                .context("missing explicit dispatch_card text")?,
         )?;
         ensure!(
-            dispatch_res["side_effect"]["dispatched"].as_bool() == Some(true),
-            "expected proposal dispatch to create card, got: {dispatch_res}"
+            disp_explicit_json.get("status").and_then(Value::as_str) != Some("pending_approval"),
+            "canban_dispatch_card must create Card directly without approval gate: {disp_explicit_json}"
         );
-        let card_id = dispatch_res["side_effect"]["card"]["id"]
+        let card_id = disp_explicit_json["id"]
             .as_str()
-            .context("dispatched card id missing")?
+            .context("explicit dispatched card id missing")?
             .to_owned();
+        ensure!(
+            srv.snapshot()?
+                .cards
+                .iter()
+                .any(|c| c.id == card_id && c.project_id == pid),
+            "explicit dispatched card '{card_id}' not found in project '{pid}' (receipt={disp_explicit_json})"
+        );
+
+        // (b) Inherited conversation `scope_id` (project_id omitted in tool arguments)
+        let disp_inherited_resp = srv
+            .mcp_call_in_process(
+                &conv_token,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_owned(),
+                    id: Some(JsonRpcId::Number(2)),
+                    method: "tools/call".to_owned(),
+                    params: json!({
+                        "name": "canban_dispatch_card",
+                        "arguments": {
+                            "title": "Inherited Scope Task",
+                            "body": "Dispatched with inherited conversation scope_id.",
+                        }
+                    }),
+                },
+            )
+            .context("expected inherited dispatch_card response")?;
+        let disp_inherited_json: Value = serde_json::from_str(
+            disp_inherited_resp
+                .result
+                .as_ref()
+                .and_then(|r| r["content"][0]["text"].as_str())
+                .context("missing inherited dispatch_card text")?,
+        )?;
+        let inherited_card_id = disp_inherited_json["id"]
+            .as_str()
+            .context("inherited dispatched card id missing")?
+            .to_owned();
+        ensure!(
+            srv.snapshot()?
+                .cards
+                .iter()
+                .any(|c| c.id == inherited_card_id && c.project_id == pid),
+            "inherited scope dispatch_card '{inherited_card_id}' must inherit pid={pid} (receipt={disp_inherited_json})"
+        );
+
+        // (c) `GLOBAL_PROJECT_ID` (`"__global__"`) explicit override inside the active turn
+        //     so its live `RichEmbed(kind: "card")` attaches to `active_aid` with `"General"`,
+        //     plus a standalone `MAIN_BOT_ID` call with `resource_ref: None` & omitted `project_id`
+        //     confirming default fallback to `GLOBAL_PROJECT_ID`.
+        let disp_global_resp = srv
+            .mcp_call_in_process(
+                &global_token,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_owned(),
+                    id: Some(JsonRpcId::Number(3)),
+                    method: "tools/call".to_owned(),
+                    params: json!({
+                        "name": "canban_dispatch_card",
+                        "arguments": {
+                            "project_id": GLOBAL_PROJECT_ID,
+                            "title": "General Repo-Less Task",
+                            "body": "Dispatched directly to __global__.",
+                        }
+                    }),
+                },
+            )
+            .context("expected global dispatch_card response")?;
+        let disp_global_json: Value = serde_json::from_str(
+            disp_global_resp
+                .result
+                .as_ref()
+                .and_then(|r| r["content"][0]["text"].as_str())
+                .context("missing global dispatch_card text")?,
+        )?;
+        let global_card_id = disp_global_json["id"]
+            .as_str()
+            .context("global dispatched card id missing")?
+            .to_owned();
+        ensure!(
+            srv.snapshot()?
+                .cards
+                .iter()
+                .any(|c| c.id == global_card_id && c.project_id == GLOBAL_PROJECT_ID),
+            "global dispatch_card '{global_card_id}' must land in __global__ (receipt={disp_global_json})"
+        );
+        let main_fallback_token = srv.mcp_registry().issue_token(
+            "sess-main-fallback",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
+                scope_id: None,
+                resource_ref: None,
+                source_trust: McpSourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into(), "kanban".into()],
+                issued_at: now_ms,
+                expires_at: now_ms + 600_000,
+            },
+        )?;
+        let disp_default_global_resp = srv
+            .mcp_call_in_process(
+                &main_fallback_token,
+                JsonRpcRequest {
+                    jsonrpc: JSONRPC_VERSION.to_owned(),
+                    id: Some(JsonRpcId::Number(4)),
+                    method: "tools/call".to_owned(),
+                    params: json!({
+                        "name": "canban_dispatch_card",
+                        "arguments": {
+                            "title": "Default Global Fallback Task",
+                            "body": "Dispatched from MAIN_BOT_ID with omitted project_id.",
+                        }
+                    }),
+                },
+            )
+            .context("expected default-global dispatch_card response")?;
+        let disp_default_global_json: Value = serde_json::from_str(
+            disp_default_global_resp
+                .result
+                .as_ref()
+                .and_then(|r| r["content"][0]["text"].as_str())
+                .context("missing default-global dispatch_card text")?,
+        )?;
+        let default_global_card_id = disp_default_global_json["id"]
+            .as_str()
+            .context("default-global dispatched card id missing")?
+            .to_owned();
+        ensure!(
+            srv.snapshot()?
+                .cards
+                .iter()
+                .any(|c| c.id == default_global_card_id && c.project_id == GLOBAL_PROJECT_ID),
+            "omitted project_id from MAIN_BOT_ID must default to __global__ (receipt={disp_default_global_json})"
+        );
+
+        // Drain PushEvents and verify `PushEvent::ChatDelta` was emitted for `proj_thread_id`.
+        let mut saw_card_embed_deltas = 0usize;
+        loop {
+            match push_rx.try_recv() {
+                Ok(PushEvent::ChatDelta { thread_id, .. }) if thread_id == proj_thread_id => {
+                    saw_card_embed_deltas += 1;
+                }
+                Ok(_) => {}
+                Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+                Err(TryRecvError::Lagged(_)) => continue,
+            }
+        }
+        ensure!(
+            saw_card_embed_deltas >= 3,
+            "expected >= 3 PushEvent::ChatDelta emissions for 3 dispatched card embeds, got {saw_card_embed_deltas}"
+        );
+
+        // Complete the active conversation turn cleanly.
+        world.server_call(
+            "local-server",
+            "action.resolve",
+            json!({
+                "action_id": active_perm_id,
+                "resolution_request_key": format!("active-turn-allow-{seed}"),
+                "option_id": "allow_once",
+            }),
+        )?;
+        world.wait_until(10_000, |w| {
+            let list = w.server("local-server").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": proj_thread_id, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == active_aid && m.status == ChatMessageStatus::Completed))
+        })?;
+
+        // Verify all 3 `RichEmbed(kind: "card")` parts were attached to `active_aid` with valid
+        // `card_id`s and `"General"` for the `__global__` card.
+        let msgs_after_dispatch: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": proj_thread_id, "limit": 50 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let active_msg = msgs_after_dispatch
+            .iter()
+            .find(|m| m.id == active_aid)
+            .context("active assistant message missing after dispatch")?;
+        let card_embeds: Vec<&RichEmbed> = active_msg
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::RichEmbed(e) if e.kind == "card" => Some(e),
+                _ => None,
+            })
+            .collect();
+        for expected_cid in [&card_id, &inherited_card_id, &global_card_id] {
+            ensure!(
+                card_embeds.iter().any(|e| {
+                    e.payload.get("card_id").and_then(Value::as_str) == Some(expected_cid.as_str())
+                        && e.resource_ref
+                            .as_ref()
+                            .is_some_and(|r| r.kind == "card" && r.id == *expected_cid)
+                }),
+                "missing live RichEmbed(kind='card') for dispatched card {expected_cid} in {card_embeds:?}"
+            );
+        }
+        let global_embed = card_embeds
+            .iter()
+            .find(|e| {
+                e.payload.get("card_id").and_then(Value::as_str) == Some(global_card_id.as_str())
+            })
+            .context("global card RichEmbed missing")?;
+        ensure!(
+            global_embed
+                .subtitle
+                .as_deref()
+                .is_some_and(|s| s.contains("General"))
+                && global_embed
+                    .fields
+                    .iter()
+                    .any(|f| f.label == "Project" && f.value == "General"),
+            "expected 'General' label on __global__ card RichEmbed, got: {global_embed:?}"
+        );
         world.hit("chat_delivery.proposal_dispatched_to_card");
+        world.hit("chat_delivery.direct_dispatch_card_and_live_embed");
+
+        // Deleting a card thread (`thread:card:<card_id>`) must be rejected.
+        let card_thread_del_err = world
+            .server_call(
+                "local-server",
+                "chat.thread.delete",
+                json!({ "thread_id": resource_thread_id("card", &card_id) }),
+            )
+            .expect_err("deleting thread:card:* must be rejected");
+        ensure!(
+            card_thread_del_err.to_string().contains("conversation")
+                || card_thread_del_err.to_string().contains("delete"),
+            "unexpected error deleting card thread: {card_thread_del_err:#}"
+        );
+        world.hit("chat_delivery.conversation_lifecycle_verified");
+
+        let bot_token = conv_token;
 
         // 4. Bot posts a live status `RichEmbed` referencing the dispatched Card.
         let embed = RichEmbed {
@@ -372,10 +772,9 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "thread_id": card_thread,
                 "client_request_key": format!("card-subconv-{seed}"),
-                "bot_id": proj_bot_id,
                 "text": "Implement the feature in this card sub-conversation",
             }),
-            None,
+            Some(&pid),
         )?;
         let card_aid = card_send["assistant_message_id"]
             .as_str()
@@ -514,9 +913,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|m| m.id == card_aid)
             .context("assistant card message missing")?;
         ensure!(
-            assistant_card_msg.sender_id == proj_bot_id
-                && assistant_card_msg.profile_id.as_deref() == Some("agy"),
-            "expected assistant card message to attribute sender={proj_bot_id} and profile=agy, got: {assistant_card_msg:?}"
+            assistant_card_msg.sender_id == "developer"
+                && assistant_card_msg.profile_id.as_deref() == Some("developer"),
+            "expected assistant card message to attribute specialist profile developer, got: {assistant_card_msg:?}"
         );
         world.hit("chat_delivery.unified_role_bot_card_turn");
 

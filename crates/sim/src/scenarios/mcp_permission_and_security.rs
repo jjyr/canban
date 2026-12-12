@@ -1,23 +1,24 @@
 //! Named DST scenario: `mcp_permission_and_security`.
 //!
 //! Exercises the real `AppServer` MCP security boundary (`serve_mcp_stream_io`, `mcp_call_in_process`,
-//! `McpSessionRegistry`, `canban_mcp::PermissionEvaluator`, `RoutingRules`):
+//! `McpSessionRegistry`, `canban_mcp::PermissionEvaluator`):
 //! 1. `mcp.sock` isolation: non-`mcp.call` methods (`action.resolve`, `bot.update`) rejected on
 //!    `mcp.sock`, while `mcp.call` is rejected on `app.sock`.
 //! 2. Forged, expired (virtual clock advance), and revoked session tokens rejected with
 //!    `ERR_UNAUTHORIZED`.
-//! 3. `auto_approve` vs `require_approval` policy enforcement for `TrustedOwner`.
-//! 4. `UntrustedExternal` hard wall: `Memory`, `Decision`, and `Config` tools NEVER auto-execute
-//!    even when the Bot's `PermissionPolicy` sets every domain to `auto_approve`.
-//! 5. `canban_update_memory` cross-bot isolation (Specialist Bot A cannot overwrite Bot B's memory).
+//! 3. `auto_approve` vs `require_approval` policy enforcement for `TrustedOwner` on `MAIN_BOT_ID`.
+//! 4. `UntrustedExternal` hard wall: `Decision` and `Config` tools NEVER auto-execute
+//!    even when `Bot`'s `PermissionPolicy` sets every domain to `auto_approve`.
+//! 5. Retired MCP tools (`canban_read_memory`, `canban_update_memory`, `canban_route_to_bot`,
+//!    `canban_propose_card`) and retired `bot.create` are rejected cleanly.
 //! 6. `canban_remote_call` allowlist & local-target rejection.
-//! 7. `canban_route_to_bot` `source_trust` taint propagation with zero double-prompt after approval.
+//! 7. Untrusted approval resolution executes cleanly with zero double-prompt.
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use canban_bots::{
-    CHIEF_BOT_ID, CHIEF_THREAD_ID, PendingAction, PermissionMode, PermissionPolicy, SourceTrust,
+    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PermissionMode, PermissionPolicy, SourceTrust,
 };
 use canban_mcp::{
     ERR_METHOD_NOT_FOUND, ERR_UNAUTHORIZED, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest,
@@ -60,7 +61,19 @@ pub fn run(seed: u64) -> Result<u64> {
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
 
-        // Create two specialist bots: Bot A (maximally permissive policy) and Bot B (target).
+        // Confirm `bot.create` is retired and configure `MAIN_BOT_ID` with permissive policy first.
+        let retired_create = world
+            .server_call(
+                "local-server",
+                "bot.create",
+                json!({ "name": "Retired Bot", "scope": "specialist" }),
+            )
+            .expect_err("bot.create must be rejected as retired");
+        ensure!(
+            retired_create.to_string().contains("retired"),
+            "unexpected bot.create error: {retired_create:#}"
+        );
+
         let permissive_policy = PermissionPolicy {
             read: PermissionMode::AutoApprove,
             memory: PermissionMode::AutoApprove,
@@ -68,22 +81,6 @@ pub fn run(seed: u64) -> Result<u64> {
             decision: PermissionMode::AutoApprove,
             config: PermissionMode::AutoApprove,
         };
-        let bot_a_res = world.server_call(
-            "local-server",
-            "bot.create",
-            json!({
-                "name": "Alpha Specialist",
-                "slug": "alpha-spec",
-                "scope": "specialist",
-                "enabled_toolsets": ["core", "bot_routing", "workflow", "kanban", "cross_host"],
-                "permission_policy": permissive_policy,
-            }),
-        )?;
-        let bot_a_id = bot_a_res["bot"]["id"]
-            .as_str()
-            .context("bot_a id missing")?
-            .to_owned();
-
         let conservative_policy = PermissionPolicy {
             read: PermissionMode::AutoApprove,
             memory: PermissionMode::RequireApproval,
@@ -91,21 +88,15 @@ pub fn run(seed: u64) -> Result<u64> {
             decision: PermissionMode::RequireApproval,
             config: PermissionMode::RequireApproval,
         };
-        let bot_b_res = world.server_call(
+        world.server_call(
             "local-server",
-            "bot.create",
+            "bot.update",
             json!({
-                "name": "Beta Specialist",
-                "slug": "beta-spec",
-                "scope": "specialist",
-                "enabled_toolsets": ["core", "bot_routing", "workflow", "kanban"],
-                "permission_policy": conservative_policy,
+                "bot_id": MAIN_BOT_ID,
+                "enabled_toolsets": ["core", "schedule", "workflow", "kanban", "cross_host"],
+                "permission_policy": permissive_policy,
             }),
         )?;
-        let bot_b_id = bot_b_res["bot"]["id"]
-            .as_str()
-            .context("bot_b id missing")?
-            .to_owned();
 
         // 1. `app.sock` MUST reject `mcp.call`.
         let app_sock_err = world
@@ -119,17 +110,17 @@ pub fn run(seed: u64) -> Result<u64> {
         // 2. `mcp.sock` stream isolation via real `AppServer::serve_mcp_stream_io` over duplex.
         let srv = world.server("local-server").unwrap();
         let now_ms = srv.now_ms() as i64;
-        let trusted_a_token = srv.mcp_registry().issue_token(
-            "sess-trusted-a",
+        let trusted_token = srv.mcp_registry().issue_token(
+            "sess-trusted-main",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(bot_a_id.clone()),
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec![
                     "core".into(),
-                    "bot_routing".into(),
+                    "schedule".into(),
                     "workflow".into(),
                     "kanban".into(),
                     "cross_host".into(),
@@ -140,7 +131,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
 
         let srv_for_io = Arc::clone(&srv);
-        let tok_for_io = trusted_a_token.clone();
+        let tok_for_io = trusted_token.clone();
         let io_check = world.client_exec(10_000, move |_| async move {
             let (client_io, server_io) = tokio::io::duplex(8192);
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -223,7 +214,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let forged_resp = srv
             .mcp_call_in_process(
                 "forged-token-000",
-                tool_call_req(1, "canban_read_memory", json!({})),
+                tool_call_req(1, "canban_list_needs_you", json!({})),
             )
             .context("expected response for forged token")?;
         ensure!(
@@ -238,7 +229,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "sess-short",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(bot_a_id.clone()),
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
@@ -251,7 +242,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let expired_resp = srv
             .mcp_call_in_process(
                 &short_lived,
-                tool_call_req(2, "canban_read_memory", json!({})),
+                tool_call_req(2, "canban_list_needs_you", json!({})),
             )
             .context("expected response for expired token")?;
         ensure!(
@@ -266,7 +257,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "sess-revoke-me",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(bot_a_id.clone()),
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::TrustedOwner,
@@ -279,7 +270,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let revoked_resp = srv
             .mcp_call_in_process(
                 &revokable,
-                tool_call_req(3, "canban_read_memory", json!({})),
+                tool_call_req(3, "canban_list_needs_you", json!({})),
             )
             .context("expected response for revoked token")?;
         ensure!(
@@ -291,94 +282,105 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("mcp.token_forged_expired_revoked_rejected");
 
-        // 4. `auto_approve` vs `require_approval` for `TrustedOwner`.
-        let auto_mem = srv
+        // 4. `auto_approve` vs `require_approval` for `TrustedOwner` on `MAIN_BOT_ID`.
+        let auto_post = srv
             .mcp_call_in_process(
-                &trusted_a_token,
+                &trusted_token,
                 tool_call_req(
                     4,
-                    "canban_update_memory",
-                    json!({ "content": "Alpha trusted memory v1" }),
+                    "canban_post_message",
+                    json!({
+                        "thread_id": MAIN_THREAD_ID,
+                        "text": "Trusted auto-approved post v1",
+                    }),
                 ),
             )
-            .context("expected response for auto_approve memory")?;
-        let auto_mem_val = parse_tool_json(&auto_mem)?;
+            .context("expected response for auto_approve post")?;
+        let auto_post_val = parse_tool_json(&auto_post)?;
         ensure!(
-            auto_mem_val["content"].as_str() == Some("Alpha trusted memory v1"),
-            "auto_approve memory update must execute immediately, got: {auto_mem_val}"
+            auto_post_val["id"].as_str().is_some(),
+            "auto_approve post must execute immediately, got: {auto_post_val}"
         );
 
-        let trusted_b_token = srv.mcp_registry().issue_token(
-            "sess-trusted-b",
-            McpTokenClaims {
-                actor_kind: McpActorKind::Bot,
-                bot_id: Some(bot_b_id.clone()),
-                scope_id: None,
-                resource_ref: None,
-                source_trust: McpSourceTrust::TrustedOwner,
-                enabled_toolsets: vec!["core".into()],
-                issued_at: srv.now_ms() as i64,
-                expires_at: srv.now_ms() as i64 + 60_000,
-            },
+        // Switch `MAIN_BOT_ID` to conservative policy (`require_approval` for Dispatch/Config).
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "permission_policy": conservative_policy,
+            }),
         )?;
-        let req_app_mem = srv
+        let req_app_post = srv
             .mcp_call_in_process(
-                &trusted_b_token,
+                &trusted_token,
                 tool_call_req(
                     5,
-                    "canban_update_memory",
-                    json!({ "content": "Beta requires approval" }),
+                    "canban_post_message",
+                    json!({
+                        "thread_id": MAIN_THREAD_ID,
+                        "text": "Conservative post requiring approval",
+                    }),
                 ),
             )
-            .context("expected response for require_approval memory")?;
-        let req_app_val = parse_tool_json(&req_app_mem)?;
+            .context("expected response for require_approval post")?;
+        let req_app_val = parse_tool_json(&req_app_post)?;
         ensure!(
             req_app_val["status"].as_str() == Some("pending_approval"),
-            "conservative bot memory update must require approval, got: {req_app_val}"
+            "conservative bot post must require approval, got: {req_app_val}"
         );
-        let mem_action_id = req_app_val["action_id"]
+        let post_action_id = req_app_val["action_id"]
             .as_str()
             .context("missing action_id")?
             .to_owned();
 
-        // Approve the pending memory update and verify it executes cleanly.
-        let resolved_mem = world.server_call(
+        // Approve the pending post and verify it executes cleanly.
+        let resolved_post = world.server_call(
             "local-server",
             "action.resolve",
             json!({
-                "action_id": mem_action_id,
-                "resolution_request_key": format!("approve-beta-mem-{seed}"),
+                "action_id": post_action_id,
+                "resolution_request_key": format!("approve-main-post-{seed}"),
                 "decision": "approve",
             }),
         )?;
         ensure!(
-            resolved_mem["side_effect"]["executed"].as_bool() == Some(true),
-            "expected approved memory update to execute, got: {resolved_mem}"
+            resolved_post["side_effect"]["executed"].as_bool() == Some(true),
+            "expected approved post to execute, got: {resolved_post}"
         );
-        let beta_mem = world.server_call(
+        let main_msgs_after = world.server_call(
             "local-server",
-            "bot.memory.get",
-            json!({ "bot_id": bot_b_id }),
+            "chat.messages.list",
+            json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
         )?;
         ensure!(
-            beta_mem["memory"]["content"].as_str() == Some("Beta requires approval"),
-            "beta memory should be updated after approval, got: {beta_mem}"
+            serde_json::to_string(&main_msgs_after)?
+                .contains("Conservative post requiring approval"),
+            "approved post message should appear in MAIN_THREAD_ID"
         );
         world.hit("mcp.auto_vs_require_approval_verified");
 
-        // 5. `UntrustedExternal` hard wall: even on Bot A (all `auto_approve`), Memory, Decision,
-        //    and Config tools MUST NOT auto-execute.
-        let untrusted_a_token = srv.mcp_registry().issue_token(
-            "sess-untrusted-a",
+        // 5. `UntrustedExternal` hard wall: even when `MAIN_BOT_ID` has all `auto_approve`,
+        //    Decision and Config tools MUST NOT auto-execute.
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "permission_policy": permissive_policy,
+            }),
+        )?;
+        let untrusted_token = srv.mcp_registry().issue_token(
+            "sess-untrusted-main",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
-                bot_id: Some(bot_a_id.clone()),
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
                 scope_id: None,
                 resource_ref: None,
                 source_trust: McpSourceTrust::UntrustedExternal,
                 enabled_toolsets: vec![
                     "core".into(),
-                    "bot_routing".into(),
+                    "schedule".into(),
                     "workflow".into(),
                     "kanban".into(),
                 ],
@@ -386,11 +388,16 @@ pub fn run(seed: u64) -> Result<u64> {
                 expires_at: srv.now_ms() as i64 + 60_000,
             },
         )?;
+        let mut untrusted_sched_action_id = None;
         for (req_id, tool_name, args) in [
             (
                 10,
-                "canban_update_memory",
-                json!({ "content": "INJECTED UNTRUSTED MEMORY" }),
+                "canban_bot_schedule_create",
+                json!({
+                    "name": "Untrusted Schedule Attempt",
+                    "cron": "0 9 * * *",
+                    "prompt": "Untrusted schedule prompt",
+                }),
             ),
             (
                 11,
@@ -404,54 +411,55 @@ pub fn run(seed: u64) -> Result<u64> {
             ),
         ] {
             let resp = srv
-                .mcp_call_in_process(&untrusted_a_token, tool_call_req(req_id, tool_name, args))
+                .mcp_call_in_process(&untrusted_token, tool_call_req(req_id, tool_name, args))
                 .with_context(|| format!("expected response for untrusted {tool_name}"))?;
             let val = parse_tool_json(&resp)?;
             ensure!(
                 val["status"].as_str() == Some("pending_approval"),
                 "UNTRUSTED HARD WALL FAILED for {tool_name}: expected pending_approval, got: {val}"
             );
+            if tool_name == "canban_bot_schedule_create" {
+                untrusted_sched_action_id = val["action_id"].as_str().map(str::to_owned);
+            }
         }
-        // Confirm Alpha's memory was NOT overwritten by the untrusted call.
-        let alpha_mem_check = world.server_call(
-            "local-server",
-            "bot.memory.get",
-            json!({ "bot_id": bot_a_id }),
-        )?;
+        // Confirm the untrusted schedule was NOT created without approval.
+        let scheds_before = world.server_call("local-server", "bot.schedule.list", json!({}))?;
         ensure!(
-            alpha_mem_check["memory"]["content"].as_str() == Some("Alpha trusted memory v1"),
-            "UntrustedExternal must not mutate BotMemory without approval"
+            scheds_before["schedules"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+            "UntrustedExternal must not create schedules without approval, got: {scheds_before}"
         );
         world.hit("mcp.untrusted_hard_wall_verified");
 
-        // 6. `canban_update_memory` cross-bot block (Bot A cannot update Bot B's memory).
-        let cross_bot_resp = srv
-            .mcp_call_in_process(
-                &trusted_a_token,
-                tool_call_req(
-                    20,
-                    "canban_update_memory",
-                    json!({ "bot_id": bot_b_id, "content": "hijacked-by-alpha" }),
-                ),
-            )
-            .context("expected response for cross-bot memory update")?;
-        ensure!(
-            cross_bot_resp
-                .result
-                .as_ref()
-                .and_then(|r| r["isError"].as_bool())
-                == Some(true)
-                || cross_bot_resp.error.is_some(),
-            "cross-bot canban_update_memory must be rejected, got: {cross_bot_resp:?}"
-        );
+        // 6. Retired MCP tools (`canban_read_memory`, `canban_update_memory`,
+        //    `canban_route_to_bot`, `canban_propose_card`) must be rejected.
+        for (req_id, retired_tool) in [
+            (20, "canban_read_memory"),
+            (21, "canban_update_memory"),
+            (22, "canban_route_to_bot"),
+            (23, "canban_propose_card"),
+        ] {
+            let resp = srv
+                .mcp_call_in_process(
+                    &trusted_token,
+                    tool_call_req(req_id, retired_tool, json!({})),
+                )
+                .with_context(|| format!("expected response for retired tool {retired_tool}"))?;
+            ensure!(
+                resp.error.is_some()
+                    || resp.result.as_ref().and_then(|r| r["isError"].as_bool()) == Some(true),
+                "retired MCP tool '{retired_tool}' must be rejected, got: {resp:?}"
+            );
+        }
         world.hit("mcp.cross_bot_memory_blocked");
 
         // 7. `canban_remote_call` allowlist & local-target block.
         let remote_local_resp = srv
             .mcp_call_in_process(
-                &trusted_a_token,
+                &trusted_token,
                 tool_call_req(
-                    21,
+                    24,
                     "canban_remote_call",
                     json!({ "host_id": "local", "method": "card.list", "params": {} }),
                 ),
@@ -469,9 +477,9 @@ pub fn run(seed: u64) -> Result<u64> {
 
         let remote_disallowed_resp = srv
             .mcp_call_in_process(
-                &trusted_a_token,
+                &trusted_token,
                 tool_call_req(
-                    22,
+                    25,
                     "canban_remote_call",
                     json!({ "host_id": "remote-a", "method": "bot.delete", "params": {} }),
                 ),
@@ -494,30 +502,9 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("mcp.remote_call_allowlist_verified");
 
-        // 8. `canban_route_to_bot` taint propagation & NO double-prompt after approval.
-        let route_resp = srv
-            .mcp_call_in_process(
-                &untrusted_a_token,
-                tool_call_req(
-                    30,
-                    "canban_route_to_bot",
-                    json!({
-                        "target": "chief",
-                        "message": "External PR summary routed to Chief",
-                    }),
-                ),
-            )
-            .context("expected response for untrusted route_to_bot")?;
-        let route_val = parse_tool_json(&route_resp)?;
-        ensure!(
-            route_val["status"].as_str() == Some("pending_approval"),
-            "untrusted route_to_bot must require human approval, got: {route_val}"
-        );
-        let route_action_id = route_val["action_id"]
-            .as_str()
-            .context("missing route action_id")?
-            .to_owned();
-
+        // 8. Approving an UntrustedExternal PendingAction executes cleanly with zero double-prompt.
+        let sched_action_id =
+            untrusted_sched_action_id.context("missing untrusted schedule approval action_id")?;
         let open_before: Vec<PendingAction> = serde_json::from_value(
             world.server_call(
                 "local-server",
@@ -526,25 +513,29 @@ pub fn run(seed: u64) -> Result<u64> {
             )?["actions"]
                 .clone(),
         )?;
-        let route_act = open_before
+        let sched_act = open_before
             .iter()
-            .find(|a| a.id == route_action_id)
-            .context("route action missing from open actions")?;
+            .find(|a| a.id == sched_action_id)
+            .context("untrusted schedule action missing from open actions")?;
         ensure!(
-            route_act.source_trust == SourceTrust::UntrustedExternal,
-            "route action must carry UntrustedExternal trust"
+            sched_act.source_trust == SourceTrust::UntrustedExternal,
+            "untrusted approval action must carry UntrustedExternal trust"
         );
+        let open_count_before = open_before.len();
 
-        let approve_route = world.server_call(
+        let approve_sched = world.server_call(
             "local-server",
             "action.resolve",
             json!({
-                "action_id": route_action_id,
-                "resolution_request_key": format!("approve-route-{seed}"),
+                "action_id": sched_action_id,
+                "resolution_request_key": format!("approve-untrusted-sched-{seed}"),
                 "decision": "approve",
             }),
         )?;
-        // Must execute directly without creating a second `bot_route` approval prompt!
+        ensure!(
+            approve_sched["side_effect"]["executed"].as_bool() == Some(true),
+            "expected approved untrusted schedule create to execute, got: {approve_sched}"
+        );
         let open_after: Vec<PendingAction> = serde_json::from_value(
             world.server_call(
                 "local-server",
@@ -554,38 +545,23 @@ pub fn run(seed: u64) -> Result<u64> {
                 .clone(),
         )?;
         ensure!(
-            !open_after.iter().any(|a| a.kind == "bot_route"),
-            "approving untrusted route_to_bot must NOT double-prompt with a second bot_route action! open={open_after:?}"
+            open_after.len() == open_count_before - 1,
+            "approving untrusted action must NOT double-prompt (before={open_count_before}, after={})",
+            open_after.len()
         );
-        // Verify Chief's thread received the routed message AND propagated_trust is UntrustedExternal.
-        let chief_msgs = world.server_call(
-            "local-server",
-            "chat.messages.list",
-            json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
-        )?;
+        let scheds_after = world.server_call("local-server", "bot.schedule.list", json!({}))?;
         ensure!(
-            chief_msgs["messages"].as_array().is_some_and(|arr| arr
-                .iter()
-                .any(|m| m["parts"][0]["text"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("External PR summary routed to Chief")))),
-            "expected routed message in Chief thread, approve_route={approve_route}"
-        );
-        let propagated_str = approve_route["side_effect"]["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or("");
-        ensure!(
-            propagated_str.contains("untrusted_external")
-                || approve_route["side_effect"]["delivery"]["propagated_trust"].as_str()
-                    == Some("untrusted_external"),
-            "expected propagated_trust == untrusted_external, got: {approve_route}"
+            scheds_after["schedules"]
+                .as_array()
+                .is_some_and(|arr| arr.len() == 1),
+            "approved schedule must be created cleanly, got: {scheds_after}"
         );
         world.hit("mcp.route_taint_propagation_no_double_prompt");
 
-        // Ensure CHIEF_BOT_ID is still intact and healthy.
-        let chief_get =
-            world.server_call("local-server", "bot.get", json!({ "bot_id": CHIEF_BOT_ID }))?;
-        ensure!(chief_get["bot"]["id"].as_str() == Some(CHIEF_BOT_ID));
+        // Ensure MAIN_BOT_ID is still intact and healthy.
+        let main_get =
+            world.server_call("local-server", "bot.get", json!({ "bot_id": MAIN_BOT_ID }))?;
+        ensure!(main_get["bot"]["id"].as_str() == Some(MAIN_BOT_ID));
 
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;

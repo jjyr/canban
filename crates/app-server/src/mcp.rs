@@ -632,16 +632,11 @@ impl AppMcpExecutor<'_> {
         if claims.actor_kind == canban_mcp::McpActorKind::System {
             return Ok(());
         }
-        let is_main = claims.bot_id.as_deref().map(crate::bots::canonical_bot_id)
-            == Some(canban_bots::MAIN_BOT_ID);
-        if is_main {
-            return Ok(());
-        }
         if let Some(scoped) = claims
             .scope_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != canban_types::GLOBAL_PROJECT_ID)
         {
             ensure!(
                 project_id == scoped,
