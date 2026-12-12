@@ -405,6 +405,8 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         press_target()
                                             .flex_1()
                                             .min_w(px(0.))
+                                            .min_h(px(44.))
+                                            .justify_center()
                                             .overflow_hidden()
                                             .gap_0p5()
                                             .active(|s| s.opacity(0.7))

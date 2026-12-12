@@ -1229,7 +1229,7 @@ fn conversation_view(
                                 .min_w(px(0.))
                                 .min_h(px(44.))
                                 .max_h(px(110.))
-                                .py_2p5()
+                                .py_0()
                                 .text_size(px(MOBILE_BODY))
                                 .line_height(px(21.))
                                 .text_color(TEXT),

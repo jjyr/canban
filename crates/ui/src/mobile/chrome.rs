@@ -392,9 +392,9 @@ pub(crate) fn mobile_field(value: Signal<String>, placeholder: &str) -> nsh_core
         .value(move || value.get())
         .on_change(move |v: &str| value.set(v.to_owned()))
         .placeholder(placeholder.to_owned())
-        .min_h(px(48.))
+        .min_h(px(44.))
         .px_3p5()
-        .py_2p5()
+        .py_0()
         .rounded(px(12.))
         .bg(INSET)
         .border_1()
@@ -825,17 +825,67 @@ pub(crate) fn mobile_segmented_control(
         }))
 }
 
-/// Platform-consistent switch control with haptic feedback on mobile targets.
+/// Platform-consistent switch control with haptic feedback and a >=44x44px touch target.
 pub(crate) fn mobile_switch(
     checked: impl Fn() -> bool + Copy + 'static,
     a11y_label: &'static str,
     on_change: impl Fn(bool) + Clone + 'static,
 ) -> View {
     let cb = on_change;
-    view().child(switch(a11y_label, checked, move |next| {
-        trigger_haptic(Haptic::Selection);
-        cb(next);
-    }))
+    view().child(
+        press_target()
+            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+            .min_w(px(44.))
+            .min_h(px(44.))
+            .items_center()
+            .justify_center()
+            .active(|s| s.opacity(0.75).scale(0.94))
+            .accessibility_label(move || {
+                Some(SharedString::from(format!(
+                    "{a11y_label}: {}",
+                    if checked() { "on" } else { "off" }
+                )))
+            })
+            .child(
+                view()
+                    .w(px(44.))
+                    .h(px(26.))
+                    .p_0p5()
+                    .rounded_full()
+                    .border_1()
+                    .flex_row()
+                    .items_center()
+                    .pointer_events(PointerEvents::None)
+                    .bg(move || {
+                        if checked() {
+                            ACCENT_FILL.resolve()
+                        } else {
+                            INSET.resolve()
+                        }
+                    })
+                    .border_color(move || {
+                        if checked() {
+                            ACCENT_FILL.resolve()
+                        } else {
+                            BORDER.resolve()
+                        }
+                    })
+                    .style_when(checked, |s| s.justify_end())
+                    .style_when(move || !checked(), |s| s.justify_start())
+                    .child(
+                        view()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded_full()
+                            .bg(ON_ACCENT)
+                            .pointer_events(PointerEvents::None),
+                    ),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                cb(!checked());
+            }),
+    )
 }
 
 /// Native mobile `PageSheet` (`UISheetPresentationController` on iOS, ModalBottomSheet on Android,

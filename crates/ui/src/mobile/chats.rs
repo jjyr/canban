@@ -1530,7 +1530,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .min_h(px(44.))
-                                    .py_2p5()
+                                    .py_0()
                                     .text_size(px(MOBILE_BODY))
                                     .text_color(TEXT),
                             )
@@ -1621,7 +1621,9 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             )
                             .on_press(move |_: &()| {
                                 trigger_haptic(Haptic::Selection);
-                                chat_state::refresh_acp_runtimes(ui);
+                                if !ui.chats.acp_runtimes.with_untracked(|r| r.loaded) {
+                                    chat_state::refresh_acp_runtimes(ui);
+                                }
                                 state.open_sheet(MobileSheet::NewBot {
                                     host_id: target_hid.clone(),
                                 });
@@ -3663,9 +3665,9 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                     .placeholder("Message…")
                                     .w_full()
                                     .min_w(px(0.))
-                                    .min_h(px(42.))
+                                    .min_h(px(44.))
                                     .max_h(px(110.))
-                                    .py_2p5()
+                                    .py_0()
                                     .text_size(px(MOBILE_BODY))
                                     .line_height(px(21.))
                                     .text_color(TEXT),
