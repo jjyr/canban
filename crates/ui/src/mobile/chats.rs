@@ -2583,10 +2583,10 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 None,
             )
             .await;
-            if fetch_epoch.get() != ticket {
+            if fetch_epoch.try_with(|v| *v) != Some(ticket) {
                 return;
             }
-            loading.set(false);
+            let _ = loading.try_set(false);
             match res {
                 Ok(val) => {
                     let parsed: Vec<ChatMessage> = val
@@ -2595,8 +2595,10 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         .and_then(|v| serde_json::from_value(v).ok())
                         .unwrap_or_default();
                     let last_seq = parsed.last().map(|msg| msg.sequence).unwrap_or(seq);
-                    messages.set(parsed);
-                    load_error.set(String::new());
+                    if !messages.try_set(parsed) {
+                        return;
+                    }
+                    let _ = load_error.try_set(String::new());
                     if last_seq > 0 {
                         let tid_read = tid.clone();
                         let _ = crate::backend::call_routed_async(
@@ -2610,7 +2612,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 Err(err) => {
                     let msg = err.to_string();
                     if !msg.contains("Chat thread not found") {
-                        load_error.set(msg);
+                        let _ = load_error.try_set(msg);
                     }
                 }
             }
@@ -2628,7 +2630,11 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 let Some(cur_tick) = commands_event_tick.try_get() else {
                     break;
                 };
-                let active_bot_id = commands_key.with(|k| k.as_ref().map(|(id, _)| id.clone()));
+                let Some(active_bot_id) =
+                    commands_key.try_with(|k| k.as_ref().map(|(id, _)| id.clone()))
+                else {
+                    break;
+                };
                 let matched = batch.iter().any(|ev| {
                     matches!(
                         ev.app_event(),
@@ -2714,7 +2720,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 None,
             )
             .await;
-            if commands_epoch.get() != ticket {
+            if commands_epoch.try_with(|v| *v) != Some(ticket) {
                 return;
             }
             if let Ok(val) = res {
