@@ -544,7 +544,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 scroll().horizontal().scrollbar(false).w_full().child(
                     view()
                         .px_4()
-                        .py_2()
+                        .py_1p5()
                         .flex_row()
                         .items_center()
                         .gap_1p5()
@@ -555,8 +555,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             let id_count_style = id.clone();
                             let next_id = id;
                             press_target()
-                                .h(px(32.))
-                                .px_3()
+                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                .min_h(px(44.))
+                                .px_3p5()
+                                .py_2p5()
                                 .rounded_full()
                                 .bg(SURFACE)
                                 .style_when(
@@ -567,7 +569,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .items_center()
                                 .gap_1p5()
                                 .cursor_pointer()
-                                .active(|s| s.opacity(0.75))
+                                .active(|s| s.opacity(0.75).scale(0.96))
                                 .child(
                                     text(name)
                                         .text_size(px(13.5))

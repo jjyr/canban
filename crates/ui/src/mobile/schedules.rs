@@ -226,11 +226,14 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                 .gap_2()
                 .child(
                     press_target()
-                        .min_h(px(40.))
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .min_h(px(44.))
+                        .min_w(px(44.))
                         .px_2()
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .active(|s| s.opacity(0.65).scale(0.96))
                         .child(icon_tinted(Icon::Back, ACCENT).w(px(18.)).h(px(18.)))
                         .child(
                             text("Settings")
@@ -252,15 +255,29 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                 )
                 .child(
                     press_target()
-                        .w(px(34.))
-                        .h(px(34.))
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .w(px(44.))
+                        .h(px(44.))
                         .rounded_full()
-                        .bg(INSET)
                         .items_center()
                         .justify_center()
+                        .active(|s| s.opacity(0.65).scale(0.94))
                         .accessibility_label(Some(SharedString::from("Refresh Schedules")))
-                        .child(icon_tinted(Icon::Refresh, ACCENT).w(px(16.)).h(px(16.)))
-                        .on_press(move |_: &()| crate::presenter::refresh(ui)),
+                        .child(
+                            view()
+                                .w(px(34.))
+                                .h(px(34.))
+                                .rounded_full()
+                                .bg(INSET)
+                                .items_center()
+                                .justify_center()
+                                .pointer_events(PointerEvents::None)
+                                .child(icon_tinted(Icon::Refresh, ACCENT).w(px(16.)).h(px(16.))),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            crate::presenter::refresh(ui);
+                        }),
                 ),
         );
     }

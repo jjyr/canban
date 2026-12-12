@@ -35,6 +35,14 @@
     left: var(--sal);
     overflow: hidden;
   }
+  #app.kb-transition {
+    transition: bottom 180ms cubic-bezier(.2, .8, .2, 1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #app.kb-transition {
+      transition: none;
+    }
+  }
   #status {
     position: fixed;
     inset: 0;
@@ -193,15 +201,30 @@
     });
   }
 
+  let lastKbOpen = false;
+  let kbTransitionTimer = 0;
   function syncVisualViewport() {
     const vv = window.visualViewport;
     if (!vv || !appEl) return;
+    const notZoomed = vv.scale <= 1.01;
     const kbHeight = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
-    const kbOpen = kbHeight > 60 && vv.scale <= 1.01;
-    appEl.style.top = vv.offsetTop > 0 ? `${Math.round(vv.offsetTop)}px` : "var(--sat)";
+    const kbOpen = kbHeight > 60 && notZoomed;
+    if (kbOpen !== lastKbOpen) {
+      lastKbOpen = kbOpen;
+      appEl.classList.add("kb-transition");
+      if (kbTransitionTimer) clearTimeout(kbTransitionTimer);
+      kbTransitionTimer = setTimeout(() => {
+        appEl.classList.remove("kb-transition");
+        kbTransitionTimer = 0;
+      }, 220);
+    }
+    const rightOffset = notZoomed
+      ? Math.max(0, Math.round(window.innerWidth - (vv.offsetLeft + vv.width)))
+      : 0;
+    appEl.style.top = notZoomed && vv.offsetTop > 0 ? `${Math.round(vv.offsetTop)}px` : "var(--sat)";
     appEl.style.bottom = kbOpen ? `${kbHeight}px` : "var(--sab)";
-    appEl.style.left = vv.offsetLeft > 0 ? `${Math.round(vv.offsetLeft)}px` : "var(--sal)";
-    appEl.style.right = "var(--sar)";
+    appEl.style.left = notZoomed && vv.offsetLeft > 0 ? `${Math.round(vv.offsetLeft)}px` : "var(--sal)";
+    appEl.style.right = rightOffset > 0 ? `${rightOffset}px` : "var(--sar)";
     if (window.scrollY !== 0 || window.scrollX !== 0) {
       window.scrollTo(0, 0);
     }

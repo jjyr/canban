@@ -27,7 +27,7 @@ pub(crate) const MOBILE_CODE: f32 = 12.5;
 
 pub(crate) const MOBILE_RADIUS: f32 = 14.0;
 pub(crate) const MOBILE_BTN_H: f32 = 48.0;
-pub(crate) const MOBILE_INLINE_BTN_H: f32 = 42.0;
+pub(crate) const MOBILE_INLINE_BTN_H: f32 = 44.0;
 
 /// Returns `true` when compiled for iOS.
 pub(crate) fn is_ios() -> bool {
@@ -337,7 +337,7 @@ pub(crate) fn mobile_button(
         .border_color(border)
         .justify_center()
         .items_center()
-        .active(|s| s.opacity(0.75))
+        .active(|s| s.opacity(0.75).scale(0.97))
         .focus(|s| s.border_color(ACCENT))
         .disabled_style(|s| s.opacity(0.42))
         .child(
@@ -353,7 +353,7 @@ pub(crate) fn mobile_button(
         })
 }
 
-/// Inline card/bar action button (`42pt` height, `14.5pt` Semibold).
+/// Inline card/bar action button (`44pt` height, `14.5pt` Semibold).
 pub(crate) fn mobile_inline_button(
     label_text: impl IntoReactive<SharedString>,
     variant: Variant,
@@ -362,6 +362,7 @@ pub(crate) fn mobile_inline_button(
     let (bg, border, fg) = button_colors(variant);
     press_target()
         .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .min_w(px(44.))
         .h(px(MOBILE_INLINE_BTN_H))
         .px_3p5()
         .rounded(px(11.))
@@ -370,7 +371,7 @@ pub(crate) fn mobile_inline_button(
         .border_color(border)
         .justify_center()
         .items_center()
-        .active(|s| s.opacity(0.75))
+        .active(|s| s.opacity(0.75).scale(0.97))
         .focus(|s| s.border_color(ACCENT))
         .disabled_style(|s| s.opacity(0.42))
         .child(
@@ -705,6 +706,7 @@ pub(crate) fn mobile_tab_bar(
                         let on_sel = value.clone();
                         let is_badge_tab = t == super::MobileTab::Chats;
                         press_target()
+                            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
                             .flex_1()
                             .h_full()
                             .flex_col()
@@ -712,11 +714,13 @@ pub(crate) fn mobile_tab_bar(
                             .justify_center()
                             .gap_0p5()
                             .cursor_pointer()
+                            .active(|s| s.opacity(0.65).scale(0.95))
                             .accessibility_label(Some(SharedString::from(title)))
                             .child(
                                 view()
                                     .relative()
-                                    .flex_row()
+                                    .w(px(22.))
+                                    .h(px(22.))
                                     .items_center()
                                     .justify_center()
                                     .child(dynamic(move || {
@@ -730,13 +734,21 @@ pub(crate) fn mobile_tab_bar(
                                             move || chats_badge() > 0,
                                             move || {
                                                 view()
-                                                    .ml_1()
-                                                    .px_1p5()
+                                                    .absolute()
+                                                    .top(px(-4.))
+                                                    .right(px(-10.))
+                                                    .min_w(px(16.))
+                                                    .h(px(16.))
+                                                    .px_1()
                                                     .rounded_full()
                                                     .bg(ACCENT)
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .pointer_events(PointerEvents::None)
                                                     .child(
                                                         text(move || chats_badge().to_string())
                                                             .text_size(px(10.))
+                                                            .line_height(px(12.))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(ON_ACCENT)
                                                             .tabular_nums(),
@@ -768,17 +780,19 @@ pub(crate) fn mobile_segmented_control(
 ) -> View {
     view()
         .w_full()
-        .h(px(38.))
-        .p_1()
+        .min_h(px(48.))
+        .p_0p5()
         .rounded(px(10.))
         .bg(INSET)
         .flex_row()
         .items_center()
-        .gap_1()
+        .gap_0p5()
         .children(titles.iter().enumerate().map(move |(idx, title)| {
             let active = move || selected_index() == idx;
             press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
                 .flex_1()
+                .min_h(px(44.))
                 .h_full()
                 .accessibility_label(format!("Show {title}"))
                 .rounded(px(8.))
@@ -791,7 +805,7 @@ pub(crate) fn mobile_segmented_control(
                         CLEAR.resolve()
                     }
                 })
-                .active(|s| s.opacity(0.75))
+                .active(|s| s.opacity(0.72).scale(0.97))
                 .child(
                     text(*title)
                         .text_size(px(14.))

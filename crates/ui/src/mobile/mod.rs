@@ -717,17 +717,31 @@ fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> imp
                 let pid = m.active_project_id.clone();
                 let has_proj = !pid.is_empty();
                 press_target()
-                    .w(px(34.))
-                    .h(px(34.))
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .w(px(44.))
+                    .h(px(44.))
+                    .flex_shrink_0()
                     .rounded_full()
-                    .bg(ACCENT_FILL)
                     .items_center()
                     .justify_center()
+                    .active(|s| s.opacity(0.72).scale(0.94))
                     .disabled(move || !has_proj)
                     .disabled_style(|s| s.opacity(0.4))
-                    .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(17.)).h(px(17.)))
+                    .accessibility_label(Some(SharedString::from("New Card")))
+                    .child(
+                        view()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded_full()
+                            .bg(ACCENT_FILL)
+                            .items_center()
+                            .justify_center()
+                            .pointer_events(PointerEvents::None)
+                            .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(17.)).h(px(17.))),
+                    )
                     .on_press(move |_: &()| {
                         if has_proj {
+                            chrome::trigger_haptic(Haptic::Selection);
                             state.open_sheet(MobileSheet::CreateCard(pid.clone()));
                         }
                     })
@@ -735,13 +749,17 @@ fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> imp
             }
             #[cfg(not(target_arch = "wasm32"))]
             MobileTab::Settings => press_target()
-                .min_h(px(34.))
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .min_h(px(44.))
+                .min_w(px(44.))
                 .px_3()
-                .rounded(px(9.))
+                .rounded(px(10.))
                 .bg(ACCENT_FILL)
                 .flex_row()
                 .items_center()
+                .justify_center()
                 .gap_1()
+                .active(|s| s.opacity(0.75).scale(0.97))
                 .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(14.)).h(px(14.)))
                 .child(
                     text("Pair")
@@ -749,7 +767,10 @@ fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> imp
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ON_ACCENT),
                 )
-                .on_press(move |_: &()| state.open_pairing(None))
+                .on_press(move |_: &()| {
+                    chrome::trigger_haptic(Haptic::Selection);
+                    state.open_pairing(None);
+                })
                 .into_element(),
             #[cfg(target_arch = "wasm32")]
             MobileTab::Settings => view().into_element(),
@@ -757,22 +778,35 @@ fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> imp
 
         let left: AnyElement = if m.tab == MobileTab::Board {
             press_target()
-                .h(px(36.))
-                .px_2p5()
-                .rounded(px(8.))
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .min_h(px(44.))
+                .min_w(px(0.))
+                .max_w(px(260.))
+                .px_3()
+                .rounded(px(10.))
                 .bg(INSET)
                 .flex_row()
                 .items_center()
                 .gap_1p5()
+                .active(|s| s.opacity(0.72).scale(0.97))
                 .child(
                     text(m.active_project_name.clone())
                         .text_size(px(15.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT)
-                        .truncate(),
+                        .truncate()
+                        .min_w(px(0.)),
                 )
-                .child(icon_tinted(Icon::ChevronDown, MUTED).w(px(14.)).h(px(14.)))
-                .on_press(move |_: &()| state.open_sheet(MobileSheet::ProjectPicker))
+                .child(
+                    icon_tinted(Icon::ChevronDown, MUTED)
+                        .w(px(14.))
+                        .h(px(14.))
+                        .flex_shrink_0(),
+                )
+                .on_press(move |_: &()| {
+                    chrome::trigger_haptic(Haptic::Selection);
+                    state.open_sheet(MobileSheet::ProjectPicker);
+                })
                 .into_element()
         } else {
             text(root_title(&m))

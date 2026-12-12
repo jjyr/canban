@@ -347,8 +347,9 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
                     .child(
                         view()
                             .w_full()
-                            .px_3()
-                            .py_1p5()
+                            .min_h(px(44.))
+                            .pl_3()
+                            .pr_1()
                             .border_b_1()
                             .border_color(BORDER)
                             .flex_row()
@@ -364,20 +365,14 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
                             )
                             .child(
                                 press_target()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .flex_row()
+                                    .w(px(44.))
+                                    .h(px(44.))
+                                    .rounded(px(8.))
                                     .items_center()
-                                    .gap_1()
-                                    .active(|s| s.bg(INSET))
-                                    .child(icon_tinted(Icon::Copy, MUTED).w(px(12.)).h(px(12.)))
-                                    .child(
-                                        text("Copy")
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(MUTED),
-                                    )
+                                    .justify_center()
+                                    .active(|s| s.bg(INSET).opacity(0.72))
+                                    .accessibility_label(Some(SharedString::from("Copy code")))
+                                    .child(icon_tinted(Icon::Copy, MUTED).w(px(15.)).h(px(15.)))
                                     .on_press(move |_: &()| {
                                         trigger_haptic(Haptic::Selection);
                                         drop(set_clipboard_text(&copy_code));
@@ -516,6 +511,64 @@ fn pulsing_dots() -> View {
         .child(dot(1.0))
         .child(dot(0.65))
         .child(dot(0.35))
+}
+
+fn chat_thread_loading_skeleton() -> View {
+    let bar = |width_pct: f32, height: f32| {
+        view()
+            .w(Percentage(width_pct))
+            .h(px(height))
+            .rounded(px(6.))
+            .bg(INSET)
+    };
+    let assistant_block_one = view()
+        .w_full()
+        .gap_2()
+        .animate_pulse()
+        .child(view().w(px(68.)).h(px(12.)).rounded_full().bg(INSET))
+        .child(bar(0.88, 14.))
+        .child(bar(0.64, 14.));
+    let user_block = view()
+        .w_full()
+        .flex_row()
+        .justify_end()
+        .animate_pulse()
+        .child(
+            view()
+                .w(Percentage(0.62))
+                .h(px(44.))
+                .rounded(px(12.))
+                .bg(INSET),
+        );
+    let assistant_block_two = view()
+        .w_full()
+        .gap_2()
+        .animate_pulse()
+        .child(view().w(px(76.)).h(px(12.)).rounded_full().bg(INSET))
+        .child(bar(0.92, 14.))
+        .child(bar(0.76, 14.))
+        .child(bar(0.48, 14.));
+
+    view()
+        .w_full()
+        .py_1()
+        .gap_5()
+        .child(assistant_block_one)
+        .child(user_block)
+        .child(assistant_block_two)
+}
+
+fn mobile_chip(
+    title: impl Into<String>,
+    mark: Option<Icon>,
+    selected: impl Fn() -> bool + 'static,
+    press: impl Fn(&()) + 'static,
+) -> nsh_base::ButtonElement {
+    compact_segment(title, mark, selected, press)
+        .min_h(px(44.))
+        .px_3()
+        .rounded(px(8.))
+        .active(|s| s.opacity(0.72))
 }
 
 fn images_json(images: &[MobileImageAttachment]) -> Vec<Value> {
@@ -895,7 +948,7 @@ fn channel_row(row: BotChannelRow, state: MobileState) -> AnyElement {
         .items_center()
         .justify_between()
         .gap_3()
-        .active(|s| s.bg(INSET))
+        .active(|s| s.bg(INSET).opacity(0.72))
         .child(
             view()
                 .flex_1()
@@ -1015,7 +1068,7 @@ fn acp_runtime_picker_list(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .active(|s| s.bg(INSET))
+                    .active(|s| s.bg(INSET).opacity(0.72))
                     .child(
                         view()
                             .flex_row()
@@ -1073,12 +1126,12 @@ fn acp_runtime_picker_list(
         let open_settings_cb = on_open_settings.clone();
         let manage_row = press_target()
             .w_full()
-            .min_h(px(40.))
+            .min_h(px(44.))
             .py_1p5()
             .flex_row()
             .items_center()
             .justify_between()
-            .active(|s| s.opacity(0.65))
+            .active(|s| s.opacity(0.72))
             .child(
                 text("ACP Runtimes…")
                     .text_size(px(13.5))
@@ -1127,7 +1180,7 @@ fn acp_capability_selectors(
         let mut sec = view().w_full().gap_3();
         if !c.models.is_empty() {
             let mut chips = view().flex_row().flex_wrap().gap_1p5();
-            chips = chips.child(compact_segment(
+            chips = chips.child(mobile_chip(
                 "Default",
                 None,
                 move || model_sig.with(String::is_empty),
@@ -1141,7 +1194,7 @@ fn acp_capability_selectors(
                 } else {
                     opt.name.clone()
                 };
-                chips = chips.child(compact_segment(
+                chips = chips.child(mobile_chip(
                     lbl,
                     None,
                     move || model_sig.with(|v| v == &id_cmp),
@@ -1158,7 +1211,7 @@ fn acp_capability_selectors(
         }
         if !c.modes.is_empty() {
             let mut chips = view().flex_row().flex_wrap().gap_1p5();
-            chips = chips.child(compact_segment(
+            chips = chips.child(mobile_chip(
                 "Default",
                 None,
                 move || mode_sig.with(String::is_empty),
@@ -1172,7 +1225,7 @@ fn acp_capability_selectors(
                 } else {
                     opt.name.clone()
                 };
-                chips = chips.child(compact_segment(
+                chips = chips.child(mobile_chip(
                     lbl,
                     None,
                     move || mode_sig.with(|v| v == &id_cmp),
@@ -1354,7 +1407,7 @@ pub(crate) fn new_bot_sheet_body(
                     format!("{} (offline)", host.name)
                 };
                 chips = chips.child(
-                    compact_segment(
+                    mobile_chip(
                         lbl,
                         None,
                         move || host_sig.with(|v| v == &hid_cmp),
@@ -1413,14 +1466,14 @@ pub(crate) fn new_bot_sheet_body(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_1()
-                        .child(compact_segment(
+                        .gap_1p5()
+                        .child(mobile_chip(
                             "Strict",
                             None,
                             move || preset_sig.get() == PermissionPreset::Strict,
                             move |_| preset_sig.set(PermissionPreset::Strict),
                         ))
-                        .child(compact_segment(
+                        .child(mobile_chip(
                             "Auto",
                             None,
                             move || preset_sig.get() == PermissionPreset::Auto,
@@ -1452,8 +1505,58 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .child(offline_sync_banner(ui, state, None))
                 .child(
                     view().w_full().px_4().child(
-                        mobile_field(ui.chats.bot_search, "Search bots…")
-                            .return_key_type(ReturnKeyType::Search),
+                        view()
+                            .w_full()
+                            .min_h(px(44.))
+                            .pl_3()
+                            .pr_1()
+                            .rounded(px(12.))
+                            .bg(INSET)
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                icon_tinted(Icon::Search, MUTED)
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                nsh_base::input()
+                                    .value(move || ui.chats.bot_search.get())
+                                    .on_change(move |v: &str| ui.chats.bot_search.set(v.to_owned()))
+                                    .placeholder("Search bots…")
+                                    .return_key_type(ReturnKeyType::Search)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .min_h(px(44.))
+                                    .py_2p5()
+                                    .text_size(px(MOBILE_BODY))
+                                    .text_color(TEXT),
+                            )
+                            .child(when(
+                                move || !ui.chats.bot_search.with(String::is_empty),
+                                move || {
+                                    press_target()
+                                        .w(px(44.))
+                                        .h(px(44.))
+                                        .rounded(px(8.))
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .active(|s| s.opacity(0.72))
+                                        .accessibility_label(Some(SharedString::from(
+                                            "Clear search",
+                                        )))
+                                        .child(
+                                            icon_tinted(Icon::Close, MUTED).w(px(16.)).h(px(16.)),
+                                        )
+                                        .on_press(move |_: &()| {
+                                            trigger_haptic(Haptic::Selection);
+                                            ui.chats.bot_search.set(String::new());
+                                        })
+                                },
+                            )),
                     ),
                 )
                 .child(dynamic(move || {
@@ -1501,16 +1604,18 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             None
                         };
                         let new_bot_btn = press_target()
-                            .px_2()
-                            .py_1()
+                            .min_h(px(44.))
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
                             .flex_row()
                             .items_center()
-                            .gap_1()
-                            .active(|s| s.opacity(0.65))
-                            .child(icon_tinted(Icon::Plus, ACCENT).w(px(13.)).h(px(13.)))
+                            .gap_1p5()
+                            .active(|s| s.opacity(0.72))
+                            .child(icon_tinted(Icon::Plus, ACCENT).w(px(14.)).h(px(14.)))
                             .child(
                                 text("New Bot")
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ACCENT),
                             )
@@ -1900,13 +2005,13 @@ fn bot_settings_sheet_body(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .child(compact_segment(
+                .child(mobile_chip(
                     "Settings",
                     None,
                     move || tab_sig.get() == 0,
                     move |_| tab_sig.set(0),
                 ))
-                .child(compact_segment(
+                .child(mobile_chip(
                     "Memory",
                     None,
                     move || tab_sig.get() == 1,
@@ -2048,14 +2153,14 @@ fn bot_settings_sheet_body(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap_1()
-                                .child(compact_segment(
+                                .gap_1p5()
+                                .child(mobile_chip(
                                     "Strict",
                                     None,
                                     move || preset_sig.get() == PermissionPreset::Strict,
                                     move |_| preset_sig.set(PermissionPreset::Strict),
                                 ))
-                                .child(compact_segment(
+                                .child(mobile_chip(
                                     "Auto",
                                     None,
                                     move || preset_sig.get() == PermissionPreset::Auto,
@@ -2211,7 +2316,7 @@ fn bot_settings_sheet_body(
                                                 .items_center()
                                                 .gap_1()
                                                 .flex_shrink_0()
-                                                .child(compact_segment(
+                                                .child(mobile_chip(
                                                     if sc.enabled { "On" } else { "Off" },
                                                     None,
                                                     move || sc.enabled,
@@ -2223,16 +2328,21 @@ fn bot_settings_sheet_body(
                                                         );
                                                     },
                                                 ))
-                                                .child(compact_action(
-                                                    "×",
-                                                    Variant::Quiet,
-                                                    move |_| {
-                                                        chat_state::delete_bot_schedule(
-                                                            ui,
-                                                            sid_d.clone(),
-                                                        );
-                                                    },
-                                                )),
+                                                .child(
+                                                    compact_action(
+                                                        "×",
+                                                        Variant::Quiet,
+                                                        move |_| {
+                                                            chat_state::delete_bot_schedule(
+                                                                ui,
+                                                                sid_d.clone(),
+                                                            );
+                                                        },
+                                                    )
+                                                    .min_w(px(44.))
+                                                    .min_h(px(44.))
+                                                    .active(|s| s.opacity(0.72)),
+                                                ),
                                         )
                                         .into_element()
                                 })
@@ -2898,61 +3008,76 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(dynamic(move || {
-                    let m = model.get();
-                    let ic = crate::profiles::agent_icon(&m.bot_acp_agent);
-                    let (pill_bg, pill_fg) = tone_colors(Tone::Neutral);
-                    press_target()
-                        .px_2()
-                        .py_1()
-                        .rounded_full()
-                        .bg(pill_bg)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .child(dynamic(move || {
+                            let m = model.get();
+                            let ic = crate::profiles::agent_icon(&m.bot_acp_agent);
+                            let (pill_bg, pill_fg) = tone_colors(Tone::Neutral);
+                            press_target()
+                                .min_h(px(44.))
+                                .min_w(px(0.))
+                                .px_3()
+                                .py_2()
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .active(|s| s.opacity(0.72))
+                                .child(
+                                    icon_tinted(ic, pill_fg)
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    text(m.acp_label)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pill_fg)
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                )
+                                .child(
+                                    icon_tinted(Icon::ChevronDown, pill_fg)
+                                        .w(px(12.))
+                                        .h(px(12.))
+                                        .flex_shrink_0(),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    chat_state::refresh_acp_runtimes(ui);
+                                    bot_settings_open.set(true);
+                                })
+                                .into_element()
+                        })),
+                )
+                .child(
+                    view()
                         .flex_row()
                         .items_center()
-                        .gap_1()
-                        .active(|s| s.opacity(0.65))
+                        .gap_1p5()
+                        .flex_shrink_0()
                         .child(
-                            icon_tinted(ic, pill_fg)
-                                .w(px(13.))
-                                .h(px(13.))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            text(m.acp_label)
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pill_fg)
-                                .truncate(),
-                        )
-                        .child(
-                            icon_tinted(Icon::ChevronDown, pill_fg)
-                                .w(px(12.))
-                                .h(px(12.))
-                                .flex_shrink_0(),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            chat_state::refresh_acp_runtimes(ui);
-                            bot_settings_open.set(true);
-                        })
-                        .into_element()
-                }))
-                .child(
-                    view().flex_row().items_center().gap_1p5().child(
-                        press_target()
-                            .w(px(28.))
-                            .h(px(28.))
-                            .rounded(px(6.))
-                            .items_center()
-                            .justify_center()
-                            .active(|s| s.bg(INSET))
-                            .child(icon_tinted(Icon::Settings, MUTED).w(px(14.)).h(px(14.)))
-                            .on_press(move |_: &()| {
-                                trigger_haptic(Haptic::Selection);
-                                chat_state::refresh_acp_runtimes(ui);
-                                bot_settings_open.set(true);
-                            }),
-                    ),
+                            press_target()
+                                .w(px(44.))
+                                .h(px(44.))
+                                .rounded(px(8.))
+                                .items_center()
+                                .justify_center()
+                                .active(|s| s.bg(INSET).opacity(0.72))
+                                .accessibility_label(Some(SharedString::from("Bot Settings")))
+                                .child(icon_tinted(Icon::Settings, MUTED).w(px(18.)).h(px(18.)))
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    chat_state::refresh_acp_runtimes(ui);
+                                    bot_settings_open.set(true);
+                                }),
+                        ),
                 ),
         )
         .child(dynamic(move || {
@@ -2970,13 +3095,14 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 .child(
                     press_target()
                         .w_full()
+                        .min_h(px(44.))
                         .px_4()
                         .py_2()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .active(|s| s.bg(INSET))
+                        .active(|s| s.bg(INSET).opacity(0.72))
                         .child(
                             view()
                                 .flex_row()
@@ -3066,7 +3192,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 && messages.with(Vec::is_empty)
                                 && pending_outbox_memo.with(Vec::is_empty)
                         },
-                        || mobile_footnote("Loading…"),
+                        chat_thread_loading_skeleton,
                     ))
                     .child(each(
                         move || messages.get(),
@@ -3226,13 +3352,16 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                             }))
                             .child(
                                 press_target()
-                                    .w(px(32.))
-                                    .h(px(32.))
+                                    .w(px(44.))
+                                    .h(px(44.))
                                     .rounded(px(8.))
                                     .items_center()
                                     .justify_center()
-                                    .active(|s| s.bg(INSET))
-                                    .child(icon_tinted(Icon::Close, MUTED).w(px(14.)).h(px(14.)))
+                                    .active(|s| s.bg(INSET).opacity(0.72))
+                                    .accessibility_label(Some(SharedString::from(
+                                        "Remove queued message",
+                                    )))
+                                    .child(icon_tinted(Icon::Close, MUTED).w(px(16.)).h(px(16.)))
                                     .on_press(move |_: &()| {
                                         trigger_haptic(Haptic::Selection);
                                         queued.update(|list| list.retain(|q| q.id != first_id));
@@ -3266,27 +3395,31 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 };
                 row = row.child(
                     view()
-                        .px_2()
-                        .py_1()
+                        .min_h(px(44.))
+                        .pl_3()
+                        .pr_0()
                         .rounded_full()
                         .bg(SURFACE)
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .child(icon_tinted(Icon::Paperclip, ACCENT).w(px(12.)).h(px(12.)))
+                        .child(icon_tinted(Icon::Paperclip, ACCENT).w(px(13.)).h(px(13.)))
                         .child(
                             text(chip_name)
-                                .text_size(px(12.))
+                                .text_size(px(12.5))
                                 .text_color(TEXT)
                                 .truncate(),
                         )
                         .child(
                             press_target()
-                                .w(px(18.))
-                                .h(px(18.))
+                                .w(px(44.))
+                                .h(px(44.))
+                                .rounded_full()
                                 .items_center()
                                 .justify_center()
-                                .child(icon_tinted(Icon::Close, MUTED).w(px(11.)).h(px(11.)))
+                                .active(|s| s.opacity(0.72))
+                                .accessibility_label(Some(SharedString::from("Remove image")))
+                                .child(icon_tinted(Icon::Close, MUTED).w(px(13.)).h(px(13.)))
                                 .on_press(move |_: &()| {
                                     attached_images.update(|list| {
                                         if idx < list.len() {
@@ -3333,13 +3466,13 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     .map(ToOwned::to_owned);
                 let mut row = press_target()
                     .w_full()
-                    .min_h(px(40.))
+                    .min_h(px(44.))
                     .px_3()
                     .py_2()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .active(|s| s.bg(INSET))
+                    .active(|s| s.bg(INSET).opacity(0.72))
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
                         let cur = draft.get_untracked();
@@ -3482,13 +3615,13 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 #[cfg(not(target_arch = "wasm32"))]
                 let attach_btn = supports_image.then(|| {
                     press_target()
-                        .w(px(38.))
-                        .h(px(38.))
+                        .w(px(44.))
+                        .h(px(44.))
                         .rounded_full()
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .active(|s| s.bg(INSET))
+                        .active(|s| s.bg(INSET).opacity(0.72))
                         .accessibility_label(Some(SharedString::from("Attach images")))
                         .child(icon_tinted(Icon::Paperclip, MUTED).w(px(18.)).h(px(18.)))
                         .on_press(move |_: &()| {
@@ -3515,12 +3648,13 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         view()
                             .flex_1()
                             .min_w(px(0.))
+                            .min_h(px(44.))
+                            .justify_center()
                             .rounded(px(12.))
                             .bg(INSET)
                             .border_1()
                             .border_color(BORDER)
                             .px_3p5()
-                            .py_1()
                             .child(
                                 nsh_base::input()
                                     .value(move || draft.get())
@@ -3529,9 +3663,9 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                     .placeholder("Message…")
                                     .w_full()
                                     .min_w(px(0.))
-                                    .min_h(px(34.))
+                                    .min_h(px(42.))
                                     .max_h(px(110.))
-                                    .py_1p5()
+                                    .py_2p5()
                                     .text_size(px(MOBILE_BODY))
                                     .line_height(px(21.))
                                     .text_color(TEXT),
@@ -3554,12 +3688,14 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                     move || {
                                         let send_q = send_cb.clone();
                                         press_target()
-                                            .h(px(38.))
-                                            .px_3()
+                                            .h(px(44.))
+                                            .min_w(px(44.))
+                                            .px_3p5()
                                             .rounded_full()
                                             .bg(SURFACE)
                                             .items_center()
                                             .justify_center()
+                                            .active(|s| s.opacity(0.72))
                                             .disabled(move || sending.get())
                                             .disabled_style(|s| s.opacity(0.4))
                                             .child(
@@ -3573,13 +3709,13 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 ))
                                 .child(
                                     press_target()
-                                        .w(px(38.))
-                                        .h(px(38.))
+                                        .w(px(44.))
+                                        .h(px(44.))
                                         .rounded_full()
                                         .bg(DANGER)
                                         .items_center()
                                         .justify_center()
-                                        .active(|s| s.opacity(0.75))
+                                        .active(|s| s.opacity(0.72))
                                         .accessibility_label(Some(SharedString::from("Stop")))
                                         .child(
                                             icon_tinted(Icon::Stop, ON_ACCENT)
@@ -3606,8 +3742,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                         || !attached_images.with(Vec::is_empty))
                             };
                             press_target()
-                                .w(px(38.))
-                                .h(px(38.))
+                                .w(px(44.))
+                                .h(px(44.))
                                 .rounded_full()
                                 .bg(move || {
                                     if can_send() {
@@ -3619,7 +3755,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 .items_center()
                                 .justify_center()
                                 .flex_shrink_0()
-                                .active(|s| s.opacity(0.75))
+                                .active(|s| s.opacity(0.72))
                                 .disabled(move || !can_send())
                                 .accessibility_label(Some(SharedString::from("Send")))
                                 .child(
@@ -3776,11 +3912,14 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 .gap_2()
                 .child(
                     press_target()
-                        .h(px(36.))
+                        .min_h(px(44.))
                         .px_2()
+                        .rounded(px(8.))
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .flex_shrink_0()
+                        .active(|s| s.opacity(0.72))
                         .child(icon_tinted(Icon::Back, ACCENT).w(px(16.)).h(px(16.)))
                         .child(
                             text("Chats")
@@ -3791,36 +3930,46 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         .on_press(move |_: &()| state.pop()),
                 )
                 .child(
-                    text(move || model.get().title)
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
-                        .truncate(),
+                    view().flex_1().min_w(px(0.)).items_center().child(
+                        text(move || model.get().title)
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .truncate(),
+                    ),
                 )
                 .child(
-                    menu_button()
-                        .title("Workspace")
-                        .accessibility_label(Some(SharedString::from("Workspace menu")))
-                        .items(vec![
-                            MenuButtonItem::new("bot_settings", "Bot Settings"),
-                            MenuButtonItem::new("board", "Board"),
-                            MenuButtonItem::new("diff", "Diff"),
-                            MenuButtonItem::new("files", "Files"),
-                            #[cfg(not(target_arch = "wasm32"))]
-                            MenuButtonItem::new("shell", "Shell"),
-                        ])
-                        .on_select(move |id: &SharedString| {
-                            let m = model.get_untracked();
-                            handle_workbench_action(ui, state, &m, id.as_ref(), bot_settings_open);
-                        })
-                        .child(
-                            view()
-                                .w(px(36.))
-                                .h(px(36.))
-                                .items_center()
-                                .justify_center()
-                                .child(icon_tinted(Icon::More, ACCENT).w(px(18.)).h(px(18.))),
-                        ),
+                    view().flex_shrink_0().child(
+                        menu_button()
+                            .title("Workspace")
+                            .accessibility_label(Some(SharedString::from("Workspace menu")))
+                            .items(vec![
+                                MenuButtonItem::new("bot_settings", "Bot Settings"),
+                                MenuButtonItem::new("board", "Board"),
+                                MenuButtonItem::new("diff", "Diff"),
+                                MenuButtonItem::new("files", "Files"),
+                                #[cfg(not(target_arch = "wasm32"))]
+                                MenuButtonItem::new("shell", "Shell"),
+                            ])
+                            .on_select(move |id: &SharedString| {
+                                let m = model.get_untracked();
+                                handle_workbench_action(
+                                    ui,
+                                    state,
+                                    &m,
+                                    id.as_ref(),
+                                    bot_settings_open,
+                                );
+                            })
+                            .child(
+                                view()
+                                    .w(px(44.))
+                                    .h(px(44.))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon_tinted(Icon::More, ACCENT).w(px(20.)).h(px(20.))),
+                            ),
+                    ),
                 ),
         );
     }
@@ -3874,6 +4023,8 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
             mobile_inline_button(opt.label, variant, move |_| {
                 dispatch_action_resolve(ui, aid.clone(), opt_id.clone());
             })
+            .min_h(px(44.))
+            .active(|s| s.opacity(0.72))
             .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
         );
     }
@@ -4313,12 +4464,17 @@ fn render_mobile_message(
                     if let Some(pr_url) = url {
                         block = block.child(
                             press_target()
-                                .py_0p5()
-                                .active(|s| s.opacity(0.6))
+                                .self_start()
+                                .min_h(px(44.))
+                                .px_2()
+                                .rounded(px(8.))
+                                .items_center()
+                                .justify_center()
+                                .active(|s| s.opacity(0.72))
                                 .on_press(move || crate::github::open_url(ui, pr_url.clone()))
                                 .child(
                                     text("Open PR")
-                                        .text_size(px(12.5))
+                                        .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ACCENT),
                                 ),
@@ -4395,29 +4551,30 @@ fn render_mobile_message(
         );
     }
 
-    if !copy_text.is_empty() && msg.status == ChatMessageStatus::Completed {
+    if !is_user && !copy_text.is_empty() && msg.status == ChatMessageStatus::Completed {
         let copy_val = copy_text.clone();
         row = row.child(
-            view().flex_row().items_center().gap_3().pt_0p5().child(
-                press_target()
-                    .py_0p5()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .active(|s| s.opacity(0.6))
-                    .child(icon_tinted(Icon::Copy, MUTED).w(px(12.)).h(px(12.)))
-                    .child(
-                        text("Copy")
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(MUTED),
-                    )
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        drop(set_clipboard_text(&copy_val));
-                        ui.notify("Copied");
-                    }),
-            ),
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(
+                    press_target()
+                        .w(px(44.))
+                        .h(px(44.))
+                        .rounded(px(8.))
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.bg(INSET).opacity(0.72))
+                        .accessibility_label(Some(SharedString::from("Copy message")))
+                        .child(icon_tinted(Icon::Copy, MUTED).w(px(15.)).h(px(15.)))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            drop(set_clipboard_text(&copy_val));
+                            ui.notify("Copied");
+                        }),
+                ),
         );
     }
 
@@ -4597,11 +4754,12 @@ fn render_mobile_subagent_group(
         .child(
             press_target()
                 .self_start()
-                .py_0p5()
+                .min_h(px(44.))
+                .py_1()
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .active(|s| s.opacity(0.6))
+                .active(|s| s.opacity(0.72))
                 .child(mobile_subagent_indicator(group_state))
                 .child(
                     text(header_label)
@@ -4800,9 +4958,11 @@ fn render_mobile_single_subagent(
     let mut header_press = press_target()
         .flex_1()
         .min_w(px(0.))
-        .py_0p5()
+        .min_h(px(44.))
+        .py_1()
+        .justify_center()
         .gap_0p5()
-        .active(|s| s.opacity(0.6))
+        .active(|s| s.opacity(0.72))
         .on_press(move |_: &()| {
             trigger_haptic(Haptic::Selection);
             toggle_mobile_key(expanded_tools, toggle_row_key.clone());
@@ -4835,14 +4995,16 @@ fn render_mobile_single_subagent(
         let open_tid = tid.to_owned();
         header_row = header_row.child(
             press_target()
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(4.))
+                .min_h(px(44.))
+                .px_2p5()
+                .rounded(px(8.))
+                .items_center()
+                .justify_center()
                 .flex_shrink_0()
-                .active(|s| s.opacity(0.6))
+                .active(|s| s.opacity(0.72))
                 .child(
                     text("Open →")
-                        .text_size(px(12.))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ACCENT),
                 )
@@ -4895,11 +5057,12 @@ fn render_mobile_single_subagent(
                         .child(
                             press_target()
                                 .self_start()
-                                .py_0p5()
+                                .min_h(px(44.))
+                                .py_1()
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .active(|s| s.opacity(0.6))
+                                .active(|s| s.opacity(0.72))
                                 .child(
                                     text(steps_label)
                                         .text_size(px(12.))
@@ -5109,6 +5272,8 @@ pub(crate) fn render_mobile_action_card(
             mobile_inline_button(opt.label.clone(), variant, move |_| {
                 dispatch_action_resolve(ui, aid.clone(), opt_id.clone());
             })
+            .min_h(px(44.))
+            .active(|s| s.opacity(0.72))
             .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
         );
     }
@@ -5216,11 +5381,12 @@ fn render_mobile_tool_group(
         let toggle_key = group_key.clone();
         let mut header = press_target()
             .self_start()
+            .min_h(px(44.))
             .py_1()
             .flex_row()
             .items_center()
             .gap_1p5()
-            .active(|s| s.opacity(0.6))
+            .active(|s| s.opacity(0.72))
             .on_press(move |_: &()| {
                 expanded_tools.update(|set| {
                     if !set.remove(&toggle_key) {
@@ -5320,10 +5486,12 @@ fn render_mobile_tool_group(
                                 .child(
                                     press_target()
                                         .w_full()
-                                        .py_0p5()
+                                        .min_h(px(44.))
+                                        .py_1()
                                         .flex_row()
                                         .items_center()
                                         .gap_1p5()
+                                        .active(|s| s.opacity(0.72))
                                         .child(
                                             text(move || if t_open.get() { "▾" } else { "▸" })
                                                 .text_size(px(11.))
@@ -5398,10 +5566,12 @@ fn render_mobile_tool_group(
                                 .child(
                                     press_target()
                                         .w_full()
-                                        .py_0p5()
+                                        .min_h(px(44.))
+                                        .py_1()
                                         .flex_row()
                                         .items_center()
                                         .gap_1p5()
+                                        .active(|s| s.opacity(0.72))
                                         .child(
                                             text(glyph).text_size(px(11.5)).text_color(glyph_color),
                                         )

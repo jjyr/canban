@@ -3,6 +3,8 @@
 //! pushed `HostDetail` page, Offline Sync Queue sheet, and Host Diagnostics sheet.
 #[cfg(not(target_arch = "wasm32"))]
 use super::chrome::confirm_destructive;
+#[cfg(target_arch = "wasm32")]
+use super::chrome::hairline_divider;
 use super::{
     MobileSheet, MobileState,
     chrome::{
@@ -375,10 +377,12 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     }
                 }
 
-                let hosts_section = view()
-                    .w_full()
-                    .child(view().px_4().child(section_header("HOSTS", None)))
-                    .child(hairline_list_inset(host_rows, 44.0));
+                let hosts_section = (!host_rows.is_empty()).then(|| {
+                    view()
+                        .w_full()
+                        .child(view().px_4().child(section_header("HOSTS", None)))
+                        .child(hairline_list_inset(host_rows, 44.0))
+                });
 
                 let theme_row = press_target()
                     .w_full()
@@ -420,12 +424,17 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         rt_state.runtimes
                     };
                     let refresh_btn = press_target()
-                        .px_2()
-                        .py_1()
-                        .active(|s| s.opacity(0.65))
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .min_h(px(44.))
+                        .min_w(px(44.))
+                        .px_2p5()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.65).scale(0.96))
                         .child(
                             text("Refresh")
-                                .text_size(px(12.5))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ACCENT),
                         )
@@ -589,11 +598,16 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     })
                     .into_element();
 
-                #[allow(unused_mut)]
-                let mut pref_rows: Vec<AnyElement> = vec![theme_row.into_element(), schedules_row];
+                let pref_rows: Vec<AnyElement> = vec![theme_row.into_element(), schedules_row];
+                let prefs_section = view()
+                    .w_full()
+                    .child(view().px_4().child(section_header("PREFERENCES", None)))
+                    .child(hairline_list_inset(pref_rows, 44.0));
+
                 #[cfg(target_arch = "wasm32")]
-                {
+                let account_section: Option<View> = {
                     let sign_out_row = press_target()
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
                         .w_full()
                         .min_h(px(50.))
                         .px_4()
@@ -601,7 +615,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .active(|s| s.bg(CARD_HOVER))
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.72).scale(0.99))
                         .child(
                             text("Sign Out")
                                 .text_size(px(15.5))
@@ -609,17 +624,22 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .text_color(DANGER),
                         )
                         .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
                             ui.spawn(async move {
                                 let _ = crate::backend_web::auth_logout().await;
                             });
-                        })
-                        .into_element();
-                    pref_rows.push(sign_out_row);
-                }
-                let prefs_section = view()
-                    .w_full()
-                    .child(view().px_4().child(section_header("PREFERENCES", None)))
-                    .child(hairline_list_inset(pref_rows, 44.0));
+                        });
+                    Some(
+                        view()
+                            .w_full()
+                            .child(view().px_4().child(section_header("ACCOUNT", None)))
+                            .child(hairline_divider())
+                            .child(sign_out_row)
+                            .child(hairline_divider()),
+                    )
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let account_section: Option<View> = None;
 
                 #[cfg(target_arch = "wasm32")]
                 let notifications_section = {
@@ -843,11 +863,12 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 view()
                     .w_full()
                     .gap_6()
-                    .child(hosts_section)
+                    .children(hosts_section)
                     .child(acp_runtimes_section)
                     .child(prefs_section)
                     .children(notifications_section)
                     .children(sync_section)
+                    .children(account_section)
                     .into_element()
             })),
     )
@@ -960,11 +981,14 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
         .gap_2()
         .child(
             press_target()
-                .min_h(px(40.))
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .min_h(px(44.))
+                .min_w(px(44.))
                 .px_2()
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .active(|s| s.opacity(0.65).scale(0.96))
                 .child(icon_tinted(Icon::Back, ACCENT).w(px(18.)).h(px(18.)))
                 .child(
                     text("Settings")
@@ -1422,10 +1446,14 @@ pub(crate) fn diagnostics_sheet_body(ui: Ui, host_id: String) -> impl IntoElemen
         let log_text = logs["text"].as_str().unwrap_or("No logs");
 
         let refresh_btn = press_target()
-            .min_h(px(32.))
-            .px_2()
+            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+            .min_h(px(44.))
+            .min_w(px(44.))
+            .px_2p5()
             .items_center()
             .justify_center()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.65).scale(0.96))
             .child(
                 text("Refresh")
                     .text_size(px(13.5))
