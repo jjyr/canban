@@ -263,6 +263,8 @@ pub struct NewBotDraft {
     pub slug: String,
     pub host_id: Option<String>,
     pub acp_agent: String,
+    pub model: Option<String>,
+    pub mode: Option<String>,
     pub role_instruction: String,
     pub permission_preset: PermissionPreset,
     pub saving: bool,
@@ -1929,6 +1931,13 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
     };
     let bot_id = bot.id.clone();
     let is_main = is_main_bot(&bot);
+    let loaded = ui
+        .chats
+        .acp_runtimes
+        .with_untracked(|s| s.loaded || s.loading);
+    if !loaded {
+        refresh_acp_runtimes(ui);
+    }
     batch(move || {
         // Mutual exclusion: opening Bot Drawer closes right Workbench.
         ui.files.sidebar_open.set(false);
@@ -1990,6 +1999,8 @@ pub fn open_new_bot_modal(ui: Ui, host_id: Option<String>) {
             slug: String::new(),
             host_id: resolved_host,
             acp_agent: default_agent,
+            model: None,
+            mode: None,
             role_instruction: String::new(),
             permission_preset: PermissionPreset::Strict,
             saving: false,
@@ -2041,6 +2052,22 @@ pub fn create_new_bot(ui: Ui) {
     let acp_agent = draft.acp_agent.trim();
     if !acp_agent.is_empty() {
         params["acp_agent"] = json!(acp_agent);
+    }
+    if let Some(model) = draft
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params["model"] = json!(model);
+    }
+    if let Some(mode) = draft
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params["mode"] = json!(mode);
     }
     dispatch_complete(ui, "bot.create", params, move |res| match res {
         Ok(val) => {

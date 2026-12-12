@@ -196,6 +196,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .count();
         (items.len(), conflicts, failed)
     });
+    let schedule_count_memo = computed(move || {
+        ui.snapshot
+            .with(|s| s.schedule_states.len() + s.bot_schedules.len())
+    });
 
     scroll().size_full().bg(BACKGROUND).child(
         view()
@@ -434,23 +438,35 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .into_iter()
                         .map(|rt| {
                             let rid = rt.id.clone();
-                            let icon_kind = match rt.id.as_str() {
-                                "agy" => Icon::Agy,
-                                "codex" => Icon::Codex,
-                                "pi" => Icon::Pi,
-                                _ => Icon::Agent,
-                            };
+                            let icon_kind = crate::profiles::agent_icon(&rt.id);
                             let title = if rt.name.trim().is_empty() {
                                 rt.id.clone()
                             } else {
                                 rt.name.clone()
                             };
-                            let subtitle = rt
+                            let base_subtitle = rt
                                 .path
                                 .as_deref()
                                 .filter(|p| !p.is_empty())
                                 .unwrap_or(&rt.binary)
                                 .to_owned();
+                            let mut meta_parts = Vec::new();
+                            if let Some(caps) = &rt.capabilities {
+                                if !caps.models.is_empty() {
+                                    meta_parts.push(format!("{} models", caps.models.len()));
+                                }
+                                if !caps.modes.is_empty() {
+                                    meta_parts.push(format!("{} modes", caps.modes.len()));
+                                }
+                                if caps.supports_image {
+                                    meta_parts.push("images".to_owned());
+                                }
+                            }
+                            let subtitle = if meta_parts.is_empty() {
+                                base_subtitle
+                            } else {
+                                format!("{base_subtitle} · {}", meta_parts.join(" · "))
+                            };
                             let mut trailing =
                                 view().flex_row().items_center().gap_1p5().flex_shrink_0();
                             trailing = trailing.child(status(
@@ -528,7 +544,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .child(hairline_list_inset(rt_rows, 44.0))
                 };
 
-                let schedule_count = ui.snapshot.with(|s| s.schedule_states.len());
+                let schedule_count = schedule_count_memo.get();
                 let schedules_row = press_target()
                     .w_full()
                     .min_h(px(50.))

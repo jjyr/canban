@@ -1193,12 +1193,7 @@ fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
             };
             for rt in entries {
                 let rid = rt.id.clone();
-                let icon_kind = match rt.id.as_str() {
-                    "agy" => Icon::Agy,
-                    "codex" => Icon::Codex,
-                    "pi" => Icon::Pi,
-                    _ => Icon::Agent,
-                };
+                let icon_kind = crate::profiles::agent_icon(&rt.id.trim().to_ascii_lowercase());
                 let subtitle = if let Some(path) = rt.path.as_deref().filter(|p| !p.is_empty()) {
                     path.to_owned()
                 } else {

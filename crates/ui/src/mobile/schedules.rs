@@ -24,6 +24,16 @@ struct ScheduleRowModel {
 }
 
 #[derive(Clone, PartialEq)]
+struct BotScheduleRowModel {
+    id: String,
+    thread_id: String,
+    bot_name: String,
+    name: String,
+    cron: String,
+    enabled: bool,
+}
+
+#[derive(Clone, PartialEq)]
 struct ScheduledRunRowModel {
     id: String,
     workflow_name: String,
@@ -36,6 +46,7 @@ struct ScheduledRunRowModel {
 #[derive(Clone, PartialEq)]
 struct SchedulesModel {
     schedules: Vec<ScheduleRowModel>,
+    bot_schedules: Vec<BotScheduleRowModel>,
     recent_runs: Vec<ScheduledRunRowModel>,
 }
 
@@ -69,6 +80,54 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
                 .then_with(|| a.rule_id.cmp(&b.rule_id))
         });
 
+        let mut bot_schedules: Vec<BotScheduleRowModel> = s
+            .bot_schedules
+            .iter()
+            .map(|sc| {
+                let bare = crate::chats::state::strip_host_prefix(&sc.bot_id);
+                let bot = s.bots.iter().find(|b| b.id == sc.bot_id).or_else(|| {
+                    s.bots
+                        .iter()
+                        .find(|b| crate::chats::state::strip_host_prefix(&b.id) == bare)
+                });
+                let bot_name = bot
+                    .map(crate::chats::state::bot_display_name)
+                    .unwrap_or_else(|| bare.to_owned());
+                let thread_id = s
+                    .chat_threads
+                    .iter()
+                    .find(|t| t.bot_id.as_deref() == Some(sc.bot_id.as_str()))
+                    .or_else(|| {
+                        bot.and_then(|b| {
+                            s.chat_threads
+                                .iter()
+                                .find(|t| t.bot_id.as_deref() == Some(b.id.as_str()))
+                        })
+                    })
+                    .map(|t| t.id.clone())
+                    .unwrap_or_else(|| crate::chats::state::fallback_bot_thread_id(&sc.bot_id));
+                let name = if sc.name.trim().is_empty() {
+                    "Schedule".to_owned()
+                } else {
+                    sc.name.clone()
+                };
+                BotScheduleRowModel {
+                    id: sc.id.clone(),
+                    thread_id,
+                    bot_name,
+                    name,
+                    cron: sc.cron.clone(),
+                    enabled: sc.enabled,
+                }
+            })
+            .collect();
+        bot_schedules.sort_by(|a, b| {
+            b.enabled
+                .cmp(&a.enabled)
+                .then_with(|| a.bot_name.cmp(&b.bot_name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
         let mut recent_runs: Vec<ScheduledRunRowModel> = s
             .scheduled_runs
             .iter()
@@ -86,6 +145,7 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
 
         SchedulesModel {
             schedules,
+            bot_schedules,
             recent_runs,
         }
     })
@@ -215,7 +275,10 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .child(offline_sync_banner(ui, state, None))
                 .child(dynamic(move || {
                     let m = model.get();
-                    if m.schedules.is_empty() && m.recent_runs.is_empty() {
+                    if m.schedules.is_empty()
+                        && m.bot_schedules.is_empty()
+                        && m.recent_runs.is_empty()
+                    {
                         return empty_state(Icon::Clock, Tone::Neutral, "No schedules", "", None)
                             .into_element();
                     }
@@ -280,6 +343,93 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .w_full()
                                 .gap_1()
                                 .child(view().px_3().child(section_header("SCHEDULES", None)))
+                                .child(hairline_divider())
+                                .child(hairline_list_inset(rows, 16.0))
+                                .child(hairline_divider()),
+                        );
+                    }
+
+                    if !m.bot_schedules.is_empty() {
+                        let count = m.bot_schedules.len();
+                        let rows: Vec<AnyElement> = m
+                            .bot_schedules
+                            .into_iter()
+                            .map(|row| {
+                                let tid = row.thread_id.clone();
+                                let sid = row.id.clone();
+                                let next_enabled = !row.enabled;
+                                view()
+                                    .w_full()
+                                    .px_4()
+                                    .py_2p5()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        press_target()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .gap_0p5()
+                                            .active(|s| s.opacity(0.7))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        view()
+                                                            .w(px(7.))
+                                                            .h(px(7.))
+                                                            .rounded_full()
+                                                            .flex_shrink_0()
+                                                            .bg(if row.enabled {
+                                                                SUCCESS
+                                                            } else {
+                                                                MUTED
+                                                            }),
+                                                    )
+                                                    .child(mobile_title(row.name).truncate())
+                                                    .child(
+                                                        mobile_footnote(row.bot_name)
+                                                            .flex_shrink_0(),
+                                                    ),
+                                            )
+                                            .child(
+                                                mobile_footnote(row.cron)
+                                                    .font_family(MONO_FONT)
+                                                    .truncate(),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                ui.chats.drawer_open.set(true);
+                                                state.push_chat(tid.clone());
+                                            }),
+                                    )
+                                    .child(mobile_inline_button(
+                                        if row.enabled { "On" } else { "Off" },
+                                        Variant::Quiet,
+                                        move |_| {
+                                            trigger_haptic(Haptic::Selection);
+                                            crate::chats::state::toggle_bot_schedule(
+                                                ui,
+                                                sid.clone(),
+                                                next_enabled,
+                                            );
+                                        },
+                                    ))
+                                    .into_element()
+                            })
+                            .collect();
+
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .gap_1()
+                                .child(view().px_3().child(section_header(
+                                    format!("BOT SCHEDULES · {count}"),
+                                    None,
+                                )))
                                 .child(hairline_divider())
                                 .child(hairline_list_inset(rows, 16.0))
                                 .child(hairline_divider()),

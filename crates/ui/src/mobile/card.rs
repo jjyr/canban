@@ -53,17 +53,17 @@ struct CardHeaderModel {
     retry_info: Option<(WorkflowRetryKind, String)>,
     stages: Vec<(String, String)>,
     assignee: Option<String>,
+    assignee_icon: Option<Icon>,
     active: bool,
-    profiles: Vec<String>,
+    profiles: Vec<(String, Icon)>,
 }
 
 fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
-    let profiles: Vec<String> = ui
-        .profiles
-        .get()
-        .into_iter()
+    let all_profiles = ui.profiles.get();
+    let profiles: Vec<(String, Icon)> = all_profiles
+        .iter()
         .filter(|p| p.enabled)
-        .map(|p| p.id)
+        .map(|p| (p.id.clone(), crate::profiles::provider(p).0))
         .collect();
     ui.snapshot.with(|s| {
         let card: &Card = s.cards.iter().find(|c| c.id == card_id)?;
@@ -166,6 +166,13 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
                     .collect()
             })
             .unwrap_or_default();
+        let assignee_icon = card.assignee.as_deref().map(|aid| {
+            all_profiles
+                .iter()
+                .find(|p| p.id == aid)
+                .map(|p| crate::profiles::provider(p).0)
+                .unwrap_or_else(|| crate::profiles::agent_icon(aid))
+        });
         Some(CardHeaderModel {
             id: card.id.clone(),
             number: card.number,
@@ -183,6 +190,7 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
             retry_info,
             stages,
             assignee: card.assignee.clone(),
+            assignee_icon,
             active: card.active(),
             profiles,
         })
@@ -449,10 +457,27 @@ fn conversation_view(
                         let (lbl, tone) = crate::hosts::sync_chip_spec(mark);
                         status(lbl, tone)
                     });
-                    let assignee_chip = m
-                        .assignee
-                        .as_ref()
-                        .map(|a| status(format!("@{a}"), Tone::Neutral));
+                    let assignee_chip = m.assignee.as_ref().map(|a| {
+                        let ic = m
+                            .assignee_icon
+                            .unwrap_or_else(|| crate::profiles::agent_icon(a));
+                        let (bg, fg) = tone_colors(Tone::Neutral);
+                        view()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(bg)
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
+                            .child(
+                                text(format!("@{a}"))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg),
+                            )
+                    });
                     let context_body = m.body.clone();
                     let has_body = !context_body.trim().is_empty();
                     let branch_label = m.branch.clone();
@@ -618,16 +643,24 @@ fn conversation_view(
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
-                                .children(profiles.into_iter().map(|pid| {
+                                .children(profiles.into_iter().map(|(pid, ic)| {
                                     let insert = pid.clone();
                                     press_target()
                                         .h(px(30.))
                                         .px_2p5()
                                         .rounded_full()
                                         .bg(SELECTED)
+                                        .flex_row()
                                         .items_center()
                                         .justify_center()
+                                        .gap_1()
                                         .active(|s| s.opacity(0.7))
+                                        .child(
+                                            icon_tinted(ic, ACCENT)
+                                                .w(px(13.))
+                                                .h(px(13.))
+                                                .flex_shrink_0(),
+                                        )
                                         .child(
                                             text(format!("@{pid}"))
                                                 .text_size(px(13.))
@@ -1049,7 +1082,7 @@ pub(crate) fn pushed_page(
                 let mut assign_items: Vec<MenuItem> = m
                     .profiles
                     .iter()
-                    .map(|pid| {
+                    .map(|(pid, _)| {
                         let cid_assign = cid_m.clone();
                         let assign_pid = pid.clone();
                         MenuItem::new(format!("@{pid}"))
@@ -1116,7 +1149,7 @@ pub(crate) fn pushed_page(
                 let mut assign_items: Vec<MenuButtonItem> = m
                     .profiles
                     .iter()
-                    .map(|pid| {
+                    .map(|(pid, _)| {
                         MenuButtonItem::new(format!("assign:{pid}"), format!("@{pid}"))
                             .checked(m.assignee.as_deref() == Some(pid.as_str()))
                     })

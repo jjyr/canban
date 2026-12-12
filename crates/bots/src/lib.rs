@@ -762,66 +762,118 @@ pub struct ChatMessage {
     pub updated_at: u64,
 }
 
+fn normalize_preview_text(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for line in raw.lines() {
+        let mut s = line.trim();
+        if s.is_empty() || s.starts_with("```") || s.starts_with("~~~") {
+            continue;
+        }
+        loop {
+            let trimmed = s.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                s = rest.trim_start();
+            } else if trimmed.starts_with('#') {
+                let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+                let after = &trimmed[hashes..];
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    s = after.trim_start();
+                } else {
+                    s = trimmed;
+                    break;
+                }
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("+ "))
+            {
+                s = rest.trim_start();
+            } else {
+                s = trimmed;
+                break;
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        let cleaned = s.replace("**", "").replace("__", "").replace('`', "");
+        for word in cleaned.split_whitespace() {
+            parts.push(word.to_owned());
+        }
+    }
+    parts.join(" ")
+}
+
 impl ChatMessage {
     /// Extract a bounded single-line text preview from message parts for thread summaries and compaction.
     pub fn preview_text(&self, max_chars: usize) -> Option<String> {
         if max_chars == 0 {
             return None;
         }
-        let raw: std::borrow::Cow<'_, str> = self.parts.iter().find_map(|part| match part {
-            ChatContentPart::Text { text } if !text.trim().is_empty() => {
-                Some(std::borrow::Cow::Borrowed(text.trim()))
-            }
-            ChatContentPart::Image { name, .. } => {
-                let trimmed = name.trim();
-                let preview = if trimmed.is_empty() {
-                    "[Image]".to_owned()
-                } else {
-                    format!("[Image: {trimmed}]")
-                };
-                Some(std::borrow::Cow::Owned(preview))
-            }
-            ChatContentPart::ActionCard(card) if !card.title.trim().is_empty() => {
-                Some(std::borrow::Cow::Borrowed(card.title.trim()))
-            }
-            ChatContentPart::RichEmbed(embed) if !embed.title.trim().is_empty() => {
-                Some(std::borrow::Cow::Borrowed(embed.title.trim()))
-            }
-            ChatContentPart::DiffSummary { summary, .. } if !summary.trim().is_empty() => {
-                Some(std::borrow::Cow::Borrowed(summary.trim()))
-            }
-            ChatContentPart::ToolCall { name, .. } if !name.trim().is_empty() => {
-                Some(std::borrow::Cow::Borrowed(name.trim()))
-            }
-            ChatContentPart::Subagent {
-                role,
-                task,
-                summary,
-                ..
-            } => {
-                let role_trimmed = role.trim();
-                let detail = summary
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        let t = task.trim();
-                        (!t.is_empty()).then_some(t)
-                    });
-                let preview = match (role_trimmed.is_empty(), detail) {
-                    (false, Some(d)) => format!("[Subagent: {role_trimmed}] {d}"),
-                    (false, None) => format!("[Subagent: {role_trimmed}]"),
-                    (true, Some(d)) => format!("[Subagent] {d}"),
-                    (true, None) => "[Subagent]".to_owned(),
-                };
-                Some(std::borrow::Cow::Owned(preview))
-            }
-            _ => None,
-        })?;
-        let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        if single_line.is_empty() {
-            return None;
-        }
+        let single_line = self
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                ChatContentPart::Text { text } => {
+                    let normalized = normalize_preview_text(text);
+                    (!normalized.is_empty()).then_some(normalized)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                let raw: std::borrow::Cow<'_, str> =
+                    self.parts.iter().find_map(|part| match part {
+                        ChatContentPart::Image { name, .. } => {
+                            let trimmed = name.trim();
+                            let preview = if trimmed.is_empty() {
+                                "[Image]".to_owned()
+                            } else {
+                                format!("[Image: {trimmed}]")
+                            };
+                            Some(std::borrow::Cow::Owned(preview))
+                        }
+                        ChatContentPart::ActionCard(card) if !card.title.trim().is_empty() => {
+                            Some(std::borrow::Cow::Borrowed(card.title.trim()))
+                        }
+                        ChatContentPart::RichEmbed(embed) if !embed.title.trim().is_empty() => {
+                            Some(std::borrow::Cow::Borrowed(embed.title.trim()))
+                        }
+                        ChatContentPart::DiffSummary { summary, .. }
+                            if !summary.trim().is_empty() =>
+                        {
+                            Some(std::borrow::Cow::Borrowed(summary.trim()))
+                        }
+                        ChatContentPart::ToolCall { name, .. } if !name.trim().is_empty() => {
+                            Some(std::borrow::Cow::Borrowed(name.trim()))
+                        }
+                        ChatContentPart::Subagent {
+                            role,
+                            task,
+                            summary,
+                            ..
+                        } => {
+                            let role_trimmed = role.trim();
+                            let detail = summary
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    let t = task.trim();
+                                    (!t.is_empty()).then_some(t)
+                                });
+                            let preview = match (role_trimmed.is_empty(), detail) {
+                                (false, Some(d)) => format!("[Subagent: {role_trimmed}] {d}"),
+                                (false, None) => format!("[Subagent: {role_trimmed}]"),
+                                (true, Some(d)) => format!("[Subagent] {d}"),
+                                (true, None) => "[Subagent]".to_owned(),
+                            };
+                            Some(std::borrow::Cow::Owned(preview))
+                        }
+                        _ => None,
+                    })?;
+                let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                (!normalized.is_empty()).then_some(normalized)
+            })?;
         let count = single_line.chars().count();
         if count <= max_chars {
             Some(single_line)
@@ -830,7 +882,7 @@ impl ChatMessage {
                 .chars()
                 .take(max_chars.saturating_sub(1))
                 .collect();
-            Some(format!("{truncated}…"))
+            Some(format!("{}…", truncated.trim_end()))
         }
     }
 }

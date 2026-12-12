@@ -125,7 +125,8 @@ pub fn registry_items(profiles: Signal<Vec<Profile>>) -> impl IntoElement {
 
 /// Canonical icon for any Herdr built-in agent / binary / template key.
 pub fn agent_icon(key: &str) -> Icon {
-    let clean = key.strip_prefix("herdr:").unwrap_or(key);
+    let normalized = key.trim().to_ascii_lowercase();
+    let clean = normalized.strip_prefix("herdr:").unwrap_or(&normalized);
     match clean {
         "codex" => Icon::Codex,
         "claude" => Icon::Claude,

@@ -79,6 +79,26 @@ fn card_excerpt(body: &str) -> &str {
         .unwrap_or("")
 }
 
+fn actor_pill(ic: Icon, label_text: impl Into<SharedString>, tone: Tone, live: bool) -> View {
+    let (bg, fg) = tone_colors(tone);
+    view()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(bg)
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .children(live.then(|| live_dot(fg)))
+        .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
+        .child(
+            text(label_text.into())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg),
+        )
+}
+
 fn mobile_card_row(
     ui: Ui,
     state: MobileState,
@@ -131,18 +151,34 @@ fn mobile_card_row(
         } else {
             Tone::Info
         };
-        Some(live_status(format!("@{}", badge.profile_id), tone).into_element())
+        Some(
+            actor_pill(
+                badge.provider_icon,
+                format!("@{}", badge.profile_id),
+                tone,
+                true,
+            )
+            .into_element(),
+        )
     } else if let Some(badge) = ephemeral_agents.first() {
         let tone = if badge.herdr_status == canban_types::HerdrStatus::Blocked {
             Tone::Attention
         } else {
             Tone::Info
         };
-        Some(live_status(badge.provider_name.clone(), tone).into_element())
+        Some(
+            actor_pill(badge.provider_icon, badge.provider_name.clone(), tone, true).into_element(),
+        )
     } else {
-        card.assignee
-            .as_deref()
-            .map(|aid| status(format!("@{aid}"), Tone::Neutral).into_element())
+        card.assignee.as_deref().map(|aid| {
+            let ic = ui.profiles.with_untracked(|ps| {
+                ps.iter()
+                    .find(|p| p.id == aid)
+                    .map(|p| crate::profiles::provider(p).0)
+                    .unwrap_or_else(|| crate::profiles::agent_icon(aid))
+            });
+            actor_pill(ic, format!("@{aid}"), Tone::Neutral, false).into_element()
+        })
     };
 
     let top_row = view()
@@ -806,12 +842,15 @@ pub(crate) fn create_card_sheet_body(
                 .unwrap_or_default()
         })
     });
-    let profiles: Vec<String> = untracked(|| {
+    let profiles: Vec<(String, Icon)> = untracked(|| {
         ui.profiles
             .get_untracked()
             .into_iter()
             .filter(|p| p.enabled)
-            .map(|p| p.id)
+            .map(|p| {
+                let ic = crate::profiles::provider(&p).0;
+                (p.id, ic)
+            })
             .collect()
     });
     let initial_stage = stages
@@ -940,8 +979,9 @@ pub(crate) fn create_card_sheet_body(
                                     assignee.set(None);
                                 }),
                         )
-                        .children(profiles.into_iter().map(move |pid| {
+                        .children(profiles.into_iter().map(move |(pid, ic)| {
                             let pid_bg = pid.clone();
+                            let pid_ic = pid.clone();
                             let pid_fg = pid.clone();
                             let pid_press = pid.clone();
                             press_target()
@@ -955,9 +995,24 @@ pub(crate) fn create_card_sheet_body(
                                         SURFACE
                                     }
                                 })
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap_1p5()
                                 .active(|s| s.opacity(0.75))
+                                .child(
+                                    icon_tinted(ic, move || {
+                                        if assignee.with(|a| a.as_deref() == Some(pid_ic.as_str()))
+                                        {
+                                            ACCENT.resolve()
+                                        } else {
+                                            MUTED.resolve()
+                                        }
+                                    })
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .flex_shrink_0(),
+                                )
                                 .child(
                                     text(format!("@{pid}"))
                                         .text_size(px(14.))

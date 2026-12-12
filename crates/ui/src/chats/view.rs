@@ -53,6 +53,7 @@ struct ChannelRow {
     bot_id: String,
     slug: String,
     display_name: String,
+    acp_agent: String,
     host_id: String,
     host_name: String,
     enabled: bool,
@@ -120,12 +121,7 @@ struct ComposerFooterModel {
 }
 
 fn acp_runtime_icon(agent_id: &str) -> Icon {
-    match agent_id.trim().to_ascii_lowercase().as_str() {
-        "agy" => Icon::Agy,
-        "codex" => Icon::Codex,
-        "pi" => Icon::Pi,
-        _ => Icon::Agent,
-    }
+    crate::profiles::agent_icon(&agent_id.trim().to_ascii_lowercase())
 }
 
 fn bot_matches_query(row: &ChannelRow, query: &str) -> bool {
@@ -149,6 +145,7 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
     let query = ui.chats.bot_search.get().trim().to_owned();
     let search_active = !query.is_empty();
     let hosts = ui.hosts.get();
+    let runtimes = ui.chats.acp_runtimes.get();
     ui.snapshot.with(|snap| {
         let needs_you = state::needs_you_count(snap);
         let operating_host = state::operating_host_id(&hosts, snap);
@@ -209,6 +206,7 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
                 bot_id: bot.id.clone(),
                 slug: bot.slug.clone(),
                 display_name: state::bot_display_name(bot),
+                acp_agent: state::bot_effective_acp_agent(bot, &runtimes),
                 host_id: host_id.clone(),
                 host_name,
                 enabled: bot.enabled,
@@ -1049,6 +1047,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                 let tid = main.thread_id.clone();
                 col = col.child(channel_item(
                     main.display_name,
+                    acp_runtime_icon(&main.acp_agent),
                     selected,
                     m.needs_you,
                     main.active_state.is_some_and(AcpSessionState::is_active),
@@ -1061,6 +1060,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                 let selected = state::is_main_thread_id(&m.selected_thread);
                 col = col.child(channel_item(
                     "Mentat",
+                    Icon::MessageSquare,
                     selected,
                     m.needs_you,
                     false,
@@ -1095,6 +1095,7 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                     let tid = row.thread_id.clone();
                     col = col.child(channel_item(
                         row.display_name,
+                        acp_runtime_icon(&row.acp_agent),
                         selected,
                         row.unread_count as usize,
                         row.active_state.is_some_and(AcpSessionState::is_active),
@@ -1160,6 +1161,7 @@ fn sidebar_section_heading(
 #[allow(clippy::too_many_arguments)]
 fn channel_item(
     title: impl Into<SharedString>,
+    leading_icon: Icon,
     selected: bool,
     badge_count: usize,
     streaming: bool,
@@ -1168,11 +1170,6 @@ fn channel_item(
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
     let title: SharedString = title.into();
-    let leading_icon = if is_main {
-        Icon::MessageSquare
-    } else {
-        Icon::Agent
-    };
     let mut row = press_target()
         .w_full()
         .min_h(px(30.))
@@ -4463,6 +4460,108 @@ fn acp_agent_selector_list(
         }))
 }
 
+fn acp_model_mode_selectors(
+    ui: Ui,
+    selected_agent: impl Fn() -> String + Copy + 'static,
+    selected_model: impl Fn() -> Option<String> + Copy + 'static,
+    on_select_model: impl Fn(Option<String>) + Copy + 'static,
+    selected_mode: impl Fn() -> Option<String> + Copy + 'static,
+    on_select_mode: impl Fn(Option<String>) + Copy + 'static,
+) -> impl IntoElement {
+    dynamic(move || {
+        let agent = selected_agent();
+        let raw_rt = ui.chats.acp_runtimes.get();
+        let rt_state = if raw_rt.loaded || !raw_rt.runtimes.is_empty() {
+            raw_rt
+        } else {
+            AcpRuntimesState::fallback_preview()
+        };
+        let Some(caps) = rt_state
+            .runtime(&agent)
+            .and_then(|r| r.capabilities.as_ref())
+        else {
+            return view().into_element();
+        };
+        if caps.models.is_empty() && caps.modes.is_empty() {
+            return view().into_element();
+        }
+        let mut col = view().gap_2p5().min_w(px(0.));
+        if !caps.models.is_empty() {
+            let mut chips = view().flex_row().flex_wrap().items_center().gap_1();
+            chips = chips.child(compact_segment(
+                "Default",
+                None,
+                move || {
+                    selected_model()
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                },
+                move |_| on_select_model(None),
+            ));
+            for opt in &caps.models {
+                let id_active = opt.id.clone();
+                let id_click = opt.id.clone();
+                let display = if opt.name.trim().is_empty() {
+                    opt.id.clone()
+                } else {
+                    opt.name.clone()
+                };
+                chips = chips.child(compact_segment(
+                    display,
+                    None,
+                    move || selected_model().as_deref().map(str::trim) == Some(id_active.as_str()),
+                    move |_| on_select_model(Some(id_click.clone())),
+                ));
+            }
+            col = col.child(
+                view()
+                    .gap_1()
+                    .min_w(px(0.))
+                    .child(muted("Model").text_size(px(11.5)))
+                    .child(chips),
+            );
+        }
+        if !caps.modes.is_empty() {
+            let mut chips = view().flex_row().flex_wrap().items_center().gap_1();
+            chips = chips.child(compact_segment(
+                "Default",
+                None,
+                move || {
+                    selected_mode()
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                },
+                move |_| on_select_mode(None),
+            ));
+            for opt in &caps.modes {
+                let id_active = opt.id.clone();
+                let id_click = opt.id.clone();
+                let display = if opt.name.trim().is_empty() {
+                    opt.id.clone()
+                } else {
+                    opt.name.clone()
+                };
+                chips = chips.child(compact_segment(
+                    display,
+                    None,
+                    move || selected_mode().as_deref().map(str::trim) == Some(id_active.as_str()),
+                    move |_| on_select_mode(Some(id_click.clone())),
+                ));
+            }
+            col = col.child(
+                view()
+                    .gap_1()
+                    .min_w(px(0.))
+                    .child(muted("Mode").text_size(px(11.5)))
+                    .child(chips),
+            );
+        }
+        col.into_element()
+    })
+}
+
 fn bot_drawer(ui: Ui) -> impl IntoElement {
     let tab = computed(move || ui.chats.drawer_tab.get());
     let saving = computed(move || ui.chats.bot_settings.with(|s| s.saving));
@@ -4548,6 +4647,11 @@ fn bot_settings_panel(ui: Ui) -> impl IntoElement {
     let new_schedule_open = computed(move || ui.chats.bot_settings.with(|s| s.new_schedule_open));
     let schedule_busy = computed(move || ui.chats.bot_settings.with(|s| s.schedule_busy));
     let schedule_err = computed(move || ui.chats.bot_settings.with(|s| s.schedule_error.clone()));
+    let active_bot = computed(move || {
+        let bot_id = ui.chats.bot_settings.with(|s| s.bot_id.clone());
+        ui.snapshot
+            .with(|snap| snap.bots.iter().find(|b| b.id == bot_id).cloned())
+    });
     let schedules = computed(move || {
         let bot_id = ui.chats.bot_settings.with(|s| s.bot_id.clone());
         let bare = state::strip_host_prefix(&bot_id);
@@ -4583,6 +4687,54 @@ fn bot_settings_panel(ui: Ui) -> impl IntoElement {
                     "Bot name",
                 )),
         )
+        .child(acp_agent_selector_list(
+            ui,
+            move || {
+                ui.chats.acp_runtimes.with(|rt| {
+                    active_bot
+                        .get()
+                        .map(|b| state::bot_effective_acp_agent(&b, rt))
+                        .unwrap_or_else(|| {
+                            if rt.default_acp_agent.trim().is_empty() {
+                                "agy".to_owned()
+                            } else {
+                                rt.default_acp_agent.clone()
+                            }
+                        })
+                })
+            },
+            move |agent| {
+                let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                state::update_bot_acp_config(ui, bot_id, Some(agent), None, None);
+            },
+        ))
+        .child(acp_model_mode_selectors(
+            ui,
+            move || {
+                ui.chats.acp_runtimes.with(|rt| {
+                    active_bot
+                        .get()
+                        .map(|b| state::bot_effective_acp_agent(&b, rt))
+                        .unwrap_or_else(|| {
+                            if rt.default_acp_agent.trim().is_empty() {
+                                "agy".to_owned()
+                            } else {
+                                rt.default_acp_agent.clone()
+                            }
+                        })
+                })
+            },
+            move || active_bot.get().and_then(|b| b.model),
+            move |model| {
+                let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                state::update_bot_acp_config(ui, bot_id, None, Some(model), None);
+            },
+            move || active_bot.get().and_then(|b| b.mode),
+            move |mode| {
+                let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                state::update_bot_acp_config(ui, bot_id, None, None, Some(mode));
+            },
+        ))
         .child(
             view()
                 .gap_1()
@@ -5058,7 +5210,27 @@ fn new_bot_modal(ui: Ui) -> impl IntoElement {
                                         move || ui.chats.new_bot.with(|d| d.acp_agent.clone()),
                                         move |agent| {
                                             ui.chats.new_bot.update(|d| {
+                                                if !d.acp_agent.eq_ignore_ascii_case(&agent) {
+                                                    d.model = None;
+                                                    d.mode = None;
+                                                }
                                                 d.acp_agent = agent;
+                                            });
+                                        },
+                                    ))
+                                    .child(acp_model_mode_selectors(
+                                        ui,
+                                        move || ui.chats.new_bot.with(|d| d.acp_agent.clone()),
+                                        move || ui.chats.new_bot.with(|d| d.model.clone()),
+                                        move |model| {
+                                            ui.chats.new_bot.update(|d| {
+                                                d.model = model;
+                                            });
+                                        },
+                                        move || ui.chats.new_bot.with(|d| d.mode.clone()),
+                                        move |mode| {
+                                            ui.chats.new_bot.update(|d| {
+                                                d.mode = mode;
                                             });
                                         },
                                     ))
