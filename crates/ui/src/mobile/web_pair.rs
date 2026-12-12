@@ -97,30 +97,33 @@ pub fn CanbanWeb() -> impl IntoElement {
         });
     }
 
-    set_interval(Duration::from_secs(5), move || {
-        if phase.get_untracked() != AuthPhase::Authenticated {
+    let runtime_timer = set_interval(Duration::from_secs(5), move || {
+        if phase.try_get() != Some(AuthPhase::Authenticated) {
             return;
         }
-        let has_active_runtime = ui.snapshot.with_untracked(|s| {
-            s.workflow_runs.iter().any(|r| {
-                r.active()
-                    && matches!(
-                        r.state.as_str(),
-                        "waiting_agent" | "running" | "waiting_script"
-                    )
-            }) || s.acp_sessions.iter().any(|a| a.state.is_active())
-        });
+        let Some(snap) = ui.snapshot.try_get() else {
+            return;
+        };
+        let has_active_runtime = snap.workflow_runs.iter().any(|r| {
+            r.active()
+                && matches!(
+                    r.state.as_str(),
+                    "waiting_agent" | "running" | "waiting_script"
+                )
+        }) || snap.acp_sessions.iter().any(|a| a.state.is_active());
         if has_active_runtime {
-            ui.runtime_clock.set(ui.now_ms());
+            let _ = ui.runtime_clock.try_set(ui.now_ms());
         }
     });
+    cleanup(move || drop(runtime_timer));
 
     // Presence heartbeat + lifecycle transitions.
-    set_interval(Duration::from_secs(25), move || {
-        if phase.get_untracked() == AuthPhase::Authenticated {
+    let presence_timer = set_interval(Duration::from_secs(25), move || {
+        if phase.try_get() == Some(AuthPhase::Authenticated) {
             backend_web::send_presence(untracked(lifecycle) == Lifecycle::Active);
         }
     });
+    cleanup(move || drop(presence_timer));
 
     let prev_lifecycle = stored(untracked(lifecycle));
     effect(move || {
@@ -139,7 +142,9 @@ pub fn CanbanWeb() -> impl IntoElement {
     });
 
     let enter_authenticated = move || {
-        phase.set(AuthPhase::Authenticated);
+        if !phase.try_set(AuthPhase::Authenticated) {
+            return;
+        }
         backend_web::connect_events();
         backend_web::request_push_status();
         crate::presenter::refresh(ui);
@@ -150,7 +155,7 @@ pub fn CanbanWeb() -> impl IntoElement {
         if let Some(initial_url) = backend_web::current_app_url().await
             && let Some(target) = DeepLinkTarget::parse_url(&initial_url)
         {
-            pending_deep_link.set(Some(target));
+            let _ = pending_deep_link.try_set(Some(target));
         }
         let pair_code = backend_web::current_pair_query_param().await;
         match backend_web::auth_session().await {
@@ -165,57 +170,59 @@ pub fn CanbanWeb() -> impl IntoElement {
         }
 
         if let Some(code) = pair_code {
-            code_input.set(code.clone());
-            busy.set(true);
+            let _ = code_input.try_set(code.clone());
+            let _ = busy.try_set(true);
             match backend_web::auth_pair(&code, "Mobile Web").await {
                 Ok(session) if session.authenticated => {
                     backend_web::clear_pair_query_param();
-                    busy.set(false);
-                    error.set(String::new());
+                    let _ = busy.try_set(false);
+                    let _ = error.try_set(String::new());
                     enter_authenticated();
                     return;
                 }
                 Ok(_) => {
-                    busy.set(false);
-                    error.set("Pairing failed".into());
+                    let _ = busy.try_set(false);
+                    let _ = error.try_set("Pairing failed".into());
                 }
                 Err(err) => {
-                    busy.set(false);
-                    error.set(err.to_string());
+                    let _ = busy.try_set(false);
+                    let _ = error.try_set(err.to_string());
                 }
             }
         }
 
-        phase.set(AuthPhase::Unauthenticated);
+        let _ = phase.try_set(AuthPhase::Unauthenticated);
     });
 
     let submit_pair = move || {
-        if busy.get_untracked() {
+        if busy.try_get() == Some(true) {
             return;
         }
-        let code = code_input.get_untracked().trim().to_owned();
+        let Some(code) = code_input.try_get().map(|s| s.trim().to_owned()) else {
+            return;
+        };
         if code.is_empty() {
-            error.set("Pairing code required".into());
+            let _ = error.try_set("Pairing code required".into());
             return;
         }
-        busy.set(true);
-        error.set(String::new());
+        let _ = busy.try_set(true);
+        let _ = error.try_set(String::new());
         ui.spawn(async move {
             match backend_web::auth_pair(&code, "Mobile Web").await {
                 Ok(session) if session.authenticated => {
                     backend_web::clear_pair_query_param();
-                    busy.set(false);
-                    code_input.set(String::new());
-                    error.set(String::new());
+                    let _ = busy.try_set(false);
+                    let _ = code_input.try_set(String::new());
+                    let _ = error.try_set(String::new());
                     enter_authenticated();
                 }
                 Ok(_) => {
-                    busy.set(false);
-                    error.set("Pairing failed".into());
+                    let _ = busy.try_set(false);
+                    let _ = error.try_set("Pairing failed".into());
                 }
                 Err(err) => {
-                    busy.set(false);
-                    error.set(err.to_string());
+                    let _ = busy.try_set(false);
+                    let _ = error.try_set(err.to_string());
                 }
             }
         });

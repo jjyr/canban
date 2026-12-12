@@ -129,6 +129,7 @@ pub enum MobileSheet {
     ProjectPicker,
     Rework(String),
     ThemePicker,
+    NewBot { host_id: Option<String> },
 }
 
 impl MobileSheet {
@@ -296,8 +297,8 @@ impl MobileState {
 
     pub fn close_sheet(self) {
         batch(move || {
-            self.pairing_busy.set(false);
-            self.sheet.set(None);
+            let _ = self.pairing_busy.try_set(false);
+            let _ = self.sheet.try_set(None);
         });
     }
 
@@ -601,6 +602,10 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
         MobileSheet::ThemePicker => (
             "Theme".into(),
             settings::theme_picker_sheet_body(ui, state).into_element(),
+        ),
+        MobileSheet::NewBot { host_id } => (
+            "New Bot".into(),
+            chats::new_bot_sheet_body(ui, state, host_id).into_element(),
         ),
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()
@@ -943,6 +948,21 @@ fn ios_retained_tab_stack(
 }
 
 #[cfg(target_arch = "wasm32")]
+fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
+    view()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .flex_col()
+        .min_h(px(0.))
+        .style_when(
+            move || state.tab.get() != tab,
+            |s| s.invisible().pointer_events(PointerEvents::None),
+        )
+        .child(tab_root_content(ui, state, tab))
+}
+
+#[cfg(target_arch = "wasm32")]
 fn ws_reconnect_banner() -> impl IntoElement {
     when(crate::backend_web::ws_banner_visible, move || {
         let label = move || match crate::backend_web::ws_connection_state() {
@@ -1039,6 +1059,24 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             ))
             .child(tab_bar_el)
     } else {
+        #[cfg(target_arch = "wasm32")]
+        let root_body = view()
+            .size_full()
+            .relative()
+            .flex_col()
+            .min_h(px(0.))
+            .child(retained_web_tab_layer(ui, state, MobileTab::Chats))
+            .child(retained_web_tab_layer(ui, state, MobileTab::Board))
+            .child(retained_web_tab_layer(ui, state, MobileTab::Settings));
+        #[cfg(not(target_arch = "wasm32"))]
+        let root_body = view()
+            .size_full()
+            .flex_col()
+            .min_h(px(0.))
+            .child(dynamic(move || {
+                tab_root_content(ui, state, state.tab.get())
+            }));
+
         let mut root_page = nav_page()
             .key("mobile-tabs-root")
             .header_visible(true)
@@ -1052,15 +1090,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
             .title(move || root_title(&root_nav_model.get()))
             .header_back_title(move || root_back_title(root_nav_model.get().tab))
-            .child(
-                view()
-                    .size_full()
-                    .flex_col()
-                    .min_h(px(0.))
-                    .child(dynamic(move || {
-                        tab_root_content(ui, state, state.tab.get())
-                    })),
-            );
+            .child(root_body);
 
         if chrome::is_android() {
             root_page = root_page.header_right(android_root_actions(ui, state, root_nav_model));

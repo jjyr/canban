@@ -1,15 +1,19 @@
 //! Shared Markdown reading and source editing. NSH owns the rope, selections,
 //! undo stack and caret completion; changing height/preview never remounts it.
 use super::tokens::*;
-use nsh_base::{Editor, EditorApi, EditorElement, TextViewElement, editor::EditorLanguage};
+use nsh_base::TextViewElement;
+#[cfg(not(target_arch = "wasm32"))]
+use nsh_base::{Editor, EditorApi, EditorElement, editor::EditorLanguage};
 use nsh_core::prelude::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 static PROSE_MARKDOWN: EditorLanguage = EditorLanguage::new("canban-markdown")
     .word_chars("-")
     .auto_close(&[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('`', '`')])
     .string_quotes("")
     .tab_size(2);
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn install_editor_language() {
     nsh_base::editor::register_language(&PROSE_MARKDOWN);
 }
@@ -330,6 +334,7 @@ pub fn rich_reader(body: &str, on_copy: impl Fn() + Clone + 'static) -> View {
     container
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub struct MarkdownInput {
     pub editor: ComponentRef<Editor>,
@@ -339,11 +344,13 @@ pub struct MarkdownInput {
     pub focus_epoch: Signal<u64>,
     preview: Signal<bool>,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for MarkdownInput {
     fn default() -> Self {
         Self::new()
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl MarkdownInput {
     pub fn new() -> Self {
         Self {

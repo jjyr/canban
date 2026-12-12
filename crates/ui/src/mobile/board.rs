@@ -4,10 +4,10 @@
 use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
-        MOBILE_CAPTION, MOBILE_FOOTNOTE, disclosure_chevron, empty_state, hairline_list_inset,
-        is_mobile_os, mobile_button, mobile_field, mobile_footnote, mobile_inline_button,
-        mobile_subhead, mobile_title, offline_sync_banner_inset, section_header,
-        tab_scroll_bottom_pad, trigger_haptic,
+        MOBILE_CAPTION, MOBILE_FOOTNOTE, disclosure_chevron, empty_state, hairline_divider_inset,
+        hairline_list_inset, is_mobile_os, mobile_button, mobile_field, mobile_footnote,
+        mobile_inline_button, mobile_subhead, mobile_title, offline_sync_banner_inset,
+        section_header, tab_scroll_bottom_pad, trigger_haptic,
     },
     mobile_hosts,
 };
@@ -530,9 +530,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let pager_width = signal(390.0_f32);
 
     let stage_strip = dynamic(move || {
-        let hm = header_model.get();
-        let cur = active_stage.get();
-        if hm.stages.is_empty() {
+        let structure = stage_structure.get();
+        if structure.stages.is_empty() {
             return view().hidden();
         }
         view()
@@ -549,14 +548,21 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .children(hm.stages.into_iter().map(|(id, name, count)| {
-                            let selected = id == cur;
-                            let next_id = id.clone();
+                        .children(structure.stages.into_iter().map(|(id, name)| {
+                            let id_bg = id.clone();
+                            let id_name = id.clone();
+                            let id_count = id.clone();
+                            let id_count_style = id.clone();
+                            let next_id = id;
                             press_target()
                                 .h(px(32.))
                                 .px_3()
                                 .rounded_full()
-                                .bg(if selected { ACCENT_FILL } else { SURFACE })
+                                .bg(SURFACE)
+                                .style_when(
+                                    move || active_stage.with(|cur| cur == &id_bg),
+                                    |s| s.bg(ACCENT_FILL),
+                                )
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
@@ -565,20 +571,37 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .child(
                                     text(name)
                                         .text_size(px(13.5))
-                                        .font_weight(if selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if selected { ON_ACCENT } else { TEXT }),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(TEXT)
+                                        .style_when(
+                                            move || active_stage.with(|cur| cur == &id_name),
+                                            |s| {
+                                                s.font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ON_ACCENT)
+                                            },
+                                        ),
                                 )
                                 .child(
-                                    text(count.to_string())
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if selected { ON_ACCENT } else { MUTED })
-                                        .opacity(if selected { 0.85 } else { 1.0 })
-                                        .tabular_nums(),
+                                    text(move || {
+                                        header_model
+                                            .with(|hm| {
+                                                hm.stages
+                                                    .iter()
+                                                    .find(|(sid, _, _)| sid == &id_count)
+                                                    .map(|(_, _, c)| *c)
+                                                    .unwrap_or(0)
+                                            })
+                                            .to_string()
+                                    })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(MUTED)
+                                    .opacity(1.0)
+                                    .style_when(
+                                        move || active_stage.with(|cur| cur == &id_count_style),
+                                        |s| s.text_color(ON_ACCENT).opacity(0.85),
+                                    )
+                                    .tabular_nums(),
                                 )
                                 .on_press(move |_: &()| {
                                     trigger_haptic(Haptic::Selection);
@@ -636,17 +659,19 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     let pid_create = structure.project_id.clone();
                     let sid_lookup = stage_id.clone();
                     let all_stages = structure.stages.clone();
+                    let stage_models = computed(move || {
+                        stage_cards_map.with(|m| m.get(&sid_lookup).cloned().unwrap_or_default())
+                    });
                     let stage_list = pull_refresh_scroll(
                         scroll().size_full().child(
                             view()
                                 .w_full()
                                 .pb(px(tab_scroll_bottom_pad()))
-                                .child(dynamic(move || {
-                                    let models = stage_cards_map
-                                        .with(|m| m.get(&sid_lookup).cloned().unwrap_or_default());
-                                    if models.is_empty() {
+                                .child(when(
+                                    move || stage_models.with(Vec::is_empty),
+                                    move || {
                                         let pid_btn = pid_create.clone();
-                                        return empty_state(
+                                        empty_state(
                                             Icon::Board,
                                             Tone::Neutral,
                                             format!("No Cards in {stage_name}"),
@@ -664,14 +689,29 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                 .into_element(),
                                             ),
                                         )
-                                        .into_element();
-                                    }
-                                    let rows: Vec<AnyElement> = models
-                                        .into_iter()
-                                        .map(|m| mobile_card_row(ui, state, m, all_stages.clone()))
-                                        .collect();
-                                    hairline_list_inset(rows, 16.0).into_element()
-                                })),
+                                    },
+                                ))
+                                .child(each(
+                                    move || stage_models.get(),
+                                    |m: &CardTileModel| m.card.id.clone(),
+                                    move |model_sig, idx_sig| {
+                                        let stages = all_stages.clone();
+                                        view()
+                                            .w_full()
+                                            .child(when(
+                                                move || idx_sig.get() > 0,
+                                                || hairline_divider_inset(16.0),
+                                            ))
+                                            .child(dynamic(move || {
+                                                mobile_card_row(
+                                                    ui,
+                                                    state,
+                                                    model_sig.get(),
+                                                    stages.clone(),
+                                                )
+                                            }))
+                                    },
+                                )),
                         ),
                         scroll_ref,
                         move || refreshing.get(),
@@ -1079,9 +1119,9 @@ pub(crate) fn create_card_sheet_body(
                         params["assignee"] = json!(a);
                     }
                     dispatch_complete(ui, "card.create", params, move |res| {
-                        busy.try_set(false);
+                        let _ = busy.try_set(false);
                         if let Ok(val) = res {
-                            state.board_stage.set(next_stage.clone());
+                            let _ = state.board_stage.try_set(next_stage.clone());
                             state.close_sheet();
                             if let Some(cid) = val["id"].as_str() {
                                 state.push_card(cid.to_owned(), CardSegment::Conversation);

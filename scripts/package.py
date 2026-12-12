@@ -42,6 +42,16 @@ def bundle_web_wasm(root: Path, dest: Path, enforce_budget: bool):
                     )
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(wasm_src, dest)
+            br_src = wasm_src.with_name(wasm_src.name + ".br")
+            br_dest = dest.with_name(dest.name + ".br")
+            if (
+                br_src.is_file()
+                and br_src.stat().st_size > 0
+                and br_src.stat().st_mtime >= wasm_src.stat().st_mtime
+            ):
+                shutil.copy2(br_src, br_dest)
+            else:
+                br_dest.unlink(missing_ok=True)
             break
 
 

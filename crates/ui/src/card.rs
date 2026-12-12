@@ -1,21 +1,32 @@
 //! Compact Card reader: two-row header, scrolling context/conversation, fixed composer.
 pub(crate) mod attachments;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod changes;
+#[cfg(not(target_arch = "wasm32"))]
 mod chat;
+#[cfg(not(target_arch = "wasm32"))]
 mod composer;
+#[cfg(not(target_arch = "wasm32"))]
 mod details;
+#[cfg(not(target_arch = "wasm32"))]
 mod header;
 pub mod quick_merge;
 pub(crate) mod resolve;
+#[cfg(not(target_arch = "wasm32"))]
 mod task;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod terminal;
 pub(crate) mod timeline;
+#[cfg(not(target_arch = "wasm32"))]
 mod workflow;
 
 use crate::{drafts::*, presenter::*};
 use canban_ui_kit::{tokens::*, *};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use header::{advance_stage, next_stage_for_ui};
-use nsh_core::{TouchEvent, TouchPhase, prelude::*};
+use nsh_core::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use nsh_core::{TouchEvent, TouchPhase};
 pub(crate) use quick_merge::{
     busy as quick_merge_busy, eligible as quick_merge_eligible, start as quick_merge_start,
 };
@@ -23,6 +34,7 @@ pub(crate) use resolve::{
     ResolveConfirm, busy as resolve_busy, reopen as resolve_reopen, start as resolve_start,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub(super) struct Reading {
     scroll: ElementRef,
@@ -37,6 +49,7 @@ pub(super) struct Reading {
     revealed_request: Stored<String>,
     jump_ready: Signal<bool>,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Reading {
     /// Layout callbacks are parent-relative. Compare measured root positions
     /// to the scroll content root, so nesting never changes history coordinates.
@@ -72,6 +85,7 @@ impl Reading {
         }
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn at(ui: Ui, id: String) -> impl IntoElement {
     if std::env::var_os("CANBAN_MOTION_TRACE").is_some() {
         eprintln!("motion card mounted id={id}");
@@ -88,6 +102,7 @@ pub fn at(ui: Ui, id: String) -> impl IntoElement {
         ..ui
     })
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn screen(ui: Ui) -> impl IntoElement {
     let Some(card) = ui.current_card() else {
         return view().child(muted("Select a Card")).into_element();
@@ -421,6 +436,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
     reader_column.into_element()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn title_proxy(draft: Signal<Draft>) -> Signal<String> {
     let text = signal(draft.get_untracked().title);
     effect(move || {
@@ -438,6 +454,7 @@ pub(crate) fn title_proxy(draft: Signal<Draft>) -> Signal<String> {
     text
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn proxy(draft: Signal<Draft>, comment: bool) -> Signal<String> {
     let text = signal(if comment {
         draft.get_untracked().comment
@@ -467,6 +484,7 @@ pub(crate) fn proxy(draft: Signal<Draft>, comment: bool) -> Signal<String> {
     text
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, PartialEq, Eq)]
 struct ReviewDraftBannerModel {
     card_id: String,
@@ -477,6 +495,7 @@ struct ReviewDraftBannerModel {
 }
 
 /// Local unpublished PR review draft banner on the Card detail view.
+#[cfg(not(target_arch = "wasm32"))]
 fn review_draft_banner(ui: Ui) -> impl IntoElement {
     let model = computed(move || {
         let card = ui.current_card()?;
@@ -589,6 +608,7 @@ fn review_draft_banner(ui: Ui) -> impl IntoElement {
 }
 
 /// Task previews, comments and references share one product reader.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn markdown(ui: Ui, body: impl Fn() -> String + 'static) -> nsh_base::TextViewElement {
     crate::editor::reader(ui, body)
 }

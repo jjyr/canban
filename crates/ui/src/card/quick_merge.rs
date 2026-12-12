@@ -205,7 +205,10 @@ pub(crate) fn confirm_dialog(ui: Ui) -> impl IntoElement {
                                             Variant::Secondary,
                                             move |_| {
                                                 dismiss(ui);
+                                                #[cfg(not(target_arch = "wasm32"))]
                                                 crate::terminals::open_card(ui, &terminals);
+                                                #[cfg(target_arch = "wasm32")]
+                                                let _ = &terminals;
                                             },
                                         ))
                                         .child(view().flex_1())

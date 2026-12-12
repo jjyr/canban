@@ -499,31 +499,23 @@ fn streaming_phase_label(
     "Thinking…".to_owned()
 }
 
-fn pulsing_dots(pulse_tick: Signal<u8>) -> View {
-    let dot = |idx: u8| {
+fn pulsing_dots() -> View {
+    let dot = |opacity: f32| {
         view()
             .w(px(6.))
             .h(px(6.))
             .rounded_full()
             .bg(ACCENT)
-            .opacity(move || {
-                let active = pulse_tick.get();
-                if active == idx {
-                    1.0_f32
-                } else if (active + 1) % 3 == idx {
-                    0.5_f32
-                } else {
-                    0.22_f32
-                }
-            })
+            .opacity(opacity)
+            .animate_pulse()
     };
     view()
         .flex_row()
         .items_center()
         .gap_1()
-        .child(dot(0))
-        .child(dot(1))
-        .child(dot(2))
+        .child(dot(1.0))
+        .child(dot(0.65))
+        .child(dot(0.35))
 }
 
 fn images_json(images: &[MobileImageAttachment]) -> Vec<Value> {
@@ -1199,10 +1191,9 @@ fn acp_capability_selectors(
     })
 }
 
-fn new_bot_sheet_body(
+pub(crate) fn new_bot_sheet_body(
     ui: Ui,
     state: MobileState,
-    open: Signal<bool>,
     target_host_id: Option<String>,
 ) -> impl IntoElement {
     let default_agent = ui.chats.acp_runtimes.with_untracked(|r| {
@@ -1297,7 +1288,7 @@ fn new_bot_sheet_body(
                 s.bots.push(bot);
                 s.chat_threads.push(summary);
             });
-            open.set(false);
+            state.close_sheet();
             return;
         }
 
@@ -1324,7 +1315,7 @@ fn new_bot_sheet_body(
             let _ = saving.try_set(false);
             match res {
                 Ok(_) => {
-                    let _ = open.try_set(false);
+                    state.close_sheet();
                 }
                 Err(err) => {
                     let _ = err_sig.try_set(err);
@@ -1396,7 +1387,7 @@ fn new_bot_sheet_body(
                         model_sig.set(String::new());
                         mode_sig.set(String::new());
                     })),
-                    Some(Rc::new(move || open.set(false))),
+                    Some(Rc::new(move || state.close_sheet())),
                 )),
         )
         .child(acp_capability_selectors(ui, agent_sig, model_sig, mode_sig))
@@ -1446,8 +1437,6 @@ fn new_bot_sheet_body(
 /// Root `Chats` tab screen.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let model = computed(move || build_chats_list_model(ui));
-    let show_new_bot = signal(false);
-    let new_bot_host: Signal<Option<String>> = signal(None);
 
     let list_view = scroll()
         .w_full()
@@ -1528,8 +1517,9 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .on_press(move |_: &()| {
                                 trigger_haptic(Haptic::Selection);
                                 chat_state::refresh_acp_runtimes(ui);
-                                new_bot_host.set(target_hid.clone());
-                                show_new_bot.set(true);
+                                state.open_sheet(MobileSheet::NewBot {
+                                    host_id: target_hid.clone(),
+                                });
                             })
                             .into_element();
 
@@ -1578,20 +1568,6 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .min_h(px(0.))
         .bg(BACKGROUND)
         .child(list_view)
-        .child(dynamic(move || {
-            if show_new_bot.get() {
-                let close_cb: Rc<dyn Fn()> = Rc::new(move || show_new_bot.set(false));
-                mobile_sheet(
-                    "New Bot".into(),
-                    false,
-                    close_cb,
-                    new_bot_sheet_body(ui, state, show_new_bot, new_bot_host.get_untracked()),
-                )
-                .into_element()
-            } else {
-                view().hidden().into_element()
-            }
-        }))
 }
 
 #[derive(Clone, PartialEq)]
@@ -2450,7 +2426,6 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         false
     };
     let bot_settings_open = signal(initial_drawer_open);
-    let pulse_tick = signal(0u8);
     let fetch_epoch = stored(0u64);
     let bot_commands: Signal<Vec<BotCommandInfo>> = signal(Vec::new());
     let commands_epoch = stored(0u64);
@@ -2534,12 +2509,6 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             ui.chats.draft.set(String::new());
         }
     }
-
-    set_interval(Duration::from_millis(380), move || {
-        if is_streaming.get_untracked() {
-            pulse_tick.update(|t| *t = (*t + 1) % 3);
-        }
-    });
 
     effect(move || {
         let m = model.get();
@@ -3052,7 +3021,35 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             }
             strip.into_element()
         }))
-        .child(
+        .child({
+            let msg_env = computed(move || {
+                model.with(|m| MessageRenderEnv {
+                    bot_id: m.bot_id.clone(),
+                    bot_names: m.bot_names.clone(),
+                    action_map: m
+                        .open_actions
+                        .iter()
+                        .map(|a| (a.id.clone(), a.clone()))
+                        .collect(),
+                })
+            });
+
+            #[cfg(target_arch = "wasm32")]
+            let pending_outbox_memo = computed(move || {
+                let tid = model.with(|m| m.thread_id.clone());
+                let existing_keys: BTreeSet<String> = messages.with(|list| {
+                    list.iter()
+                        .filter_map(|existing| existing.client_request_key.clone())
+                        .collect()
+                });
+                crate::backend_web::pending_chat_outbox_for_thread(&tid)
+                    .into_iter()
+                    .filter(|(item, _)| !existing_keys.contains(item.client_request_key.as_str()))
+                    .collect::<Vec<_>>()
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            let pending_outbox_memo = computed(Vec::<(canban_types::QueuedChatSend, bool)>::new);
+
             scroll().w_full().flex_1().min_h(px(0.)).child(
                 view()
                     .w_full()
@@ -3063,72 +3060,51 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         move || !load_error.with(String::is_empty),
                         move || notice(move || load_error.get(), Tone::Danger),
                     ))
-                    .child(dynamic(move || {
-                        let m = model.get();
-                        let msgs = messages.get();
-                        let is_loading = loading.get();
-                        let streaming_now = is_streaming.get();
-                        let now_ms = ui.now_ms();
-                        let action_map: BTreeMap<String, PendingAction> = m
-                            .open_actions
-                            .iter()
-                            .map(|a| (a.id.clone(), a.clone()))
-                            .collect();
-
-                        #[cfg(target_arch = "wasm32")]
-                        let pending_outbox: Vec<(
-                            canban_types::QueuedChatSend,
-                            bool,
-                        )> = crate::backend_web::pending_chat_outbox_for_thread(&m.thread_id)
-                            .into_iter()
-                            .filter(|(item, _)| {
-                                !msgs.iter().any(|existing| {
-                                    existing.client_request_key.as_deref()
-                                        == Some(item.client_request_key.as_str())
-                                })
+                    .child(when(
+                        move || {
+                            loading.get()
+                                && messages.with(Vec::is_empty)
+                                && pending_outbox_memo.with(Vec::is_empty)
+                        },
+                        || mobile_footnote("Loading…"),
+                    ))
+                    .child(each(
+                        move || messages.get(),
+                        |msg: &ChatMessage| msg.id.clone(),
+                        move |msg_sig, idx_sig| {
+                            dynamic(move || {
+                                let msg = msg_sig.get();
+                                let is_first = idx_sig.get() == 0;
+                                let env = msg_env.get();
+                                let msg_ctx = MobileMessageCtx {
+                                    ui,
+                                    state,
+                                    now_ms: ui.now_ms(),
+                                    expanded_tools,
+                                };
+                                render_mobile_message(msg_ctx, &msg, is_first, &env)
                             })
-                            .collect();
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let pending_outbox: Vec<(
-                            canban_types::QueuedChatSend,
-                            bool,
-                        )> = Vec::new();
-
-                        let mut col = view().w_full().gap_3();
-
-                        if is_loading && msgs.is_empty() && pending_outbox.is_empty() {
-                            return col.child(mobile_footnote("Loading…")).into_element();
-                        }
-
-                        for (msg_idx, msg) in msgs.iter().enumerate() {
-                            let msg_ctx = MobileMessageCtx {
-                                ui,
-                                state,
-                                now_ms,
-                                expanded_tools,
-                            };
-                            col = col.child(render_mobile_message(
-                                msg_ctx,
-                                msg,
-                                msg_idx == 0,
-                                &m,
-                                &action_map,
-                            ));
-                        }
-
-                        for (out_idx, (item, in_flight)) in pending_outbox.iter().enumerate() {
-                            let is_first = msgs.is_empty() && out_idx == 0;
-                            let mut row = view().w_full().min_w(px(0.)).gap_1p5().opacity(0.85);
-                            if !is_first {
-                                row = row.pt_3().border_t_1().border_color(BORDER);
-                            }
-                            let (badge_label, badge_tone) = if *in_flight {
-                                ("Sending…", Tone::Info)
-                            } else {
-                                ("Queued", Tone::Neutral)
-                            };
-                            row = row
-                                .child(
+                        },
+                    ))
+                    .child(each(
+                        move || pending_outbox_memo.get(),
+                        |(item, _): &(canban_types::QueuedChatSend, bool)| {
+                            item.client_request_key.clone()
+                        },
+                        move |item_sig, idx_sig| {
+                            dynamic(move || {
+                                let (item, in_flight) = item_sig.get();
+                                let is_first = messages.with(Vec::is_empty) && idx_sig.get() == 0;
+                                let mut row = view().w_full().min_w(px(0.)).gap_1p5().opacity(0.85);
+                                if !is_first {
+                                    row = row.pt_3().border_t_1().border_color(BORDER);
+                                }
+                                let (badge_label, badge_tone) = if in_flight {
+                                    ("Sending…", Tone::Info)
+                                } else {
+                                    ("Queued", Tone::Neutral)
+                                };
+                                row.child(
                                     view()
                                         .w_full()
                                         .flex_row()
@@ -3143,70 +3119,61 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                         )
                                         .child(status_pill(badge_label, badge_tone)),
                                 )
-                                .child(render_mobile_markdown(ui, &item.content));
-                            col = col.child(row);
-                        }
-
-                        if msgs.is_empty() && pending_outbox.is_empty() && m.open_actions.is_empty()
-                        {
-                            return col
-                                .child(empty_state(
-                                    Icon::MessageSquare,
-                                    Tone::Neutral,
-                                    "No messages",
-                                    "",
-                                    None,
-                                ))
-                                .into_element();
-                        }
-
-                        if streaming_now {
-                            let tid_cancel = m.thread_id.clone();
-                            let phase = streaming_phase_label(m.active_acp_state, &msgs);
-                            col = col.child(
-                                view()
-                                    .w_full()
-                                    .pt_2()
-                                    .border_t_1()
-                                    .border_color(BORDER)
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(pulsing_dots(pulse_tick))
-                                            .child(
-                                                text(phase)
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(ACCENT),
-                                            ),
-                                    )
-                                    .child(mobile_inline_button(
-                                        "Cancel",
-                                        Variant::Quiet,
-                                        move |_| {
-                                            ui.chats.cancelled_threads.update(|s| {
-                                                s.insert(tid_cancel.clone());
-                                            });
-                                            dispatch(
-                                                ui,
-                                                "chat.cancel",
-                                                json!({ "thread_id": tid_cancel }),
-                                            );
-                                        },
-                                    )),
-                            );
-                        }
-
-                        col.into_element()
-                    })),
-            ),
-        )
+                                .child(render_mobile_markdown(ui, &item.content))
+                            })
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            !loading.get()
+                                && messages.with(Vec::is_empty)
+                                && pending_outbox_memo.with(Vec::is_empty)
+                                && msg_env.with(|env| env.action_map.is_empty())
+                        },
+                        || empty_state(Icon::MessageSquare, Tone::Neutral, "No messages", "", None),
+                    ))
+                    .child(when(
+                        move || is_streaming.get(),
+                        move || {
+                            view()
+                                .w_full()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(BORDER)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(pulsing_dots())
+                                        .child(
+                                            text(move || {
+                                                let active_state =
+                                                    model.with(|m| m.active_acp_state);
+                                                messages.with(|msgs| {
+                                                    streaming_phase_label(active_state, msgs)
+                                                })
+                                            })
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ACCENT),
+                                        ),
+                                )
+                                .child(mobile_inline_button("Cancel", Variant::Quiet, move |_| {
+                                    let tid_cancel = model.with_untracked(|m| m.thread_id.clone());
+                                    ui.chats.cancelled_threads.update(|s| {
+                                        s.insert(tid_cancel.clone());
+                                    });
+                                    dispatch(ui, "chat.cancel", json!({ "thread_id": tid_cancel }));
+                                }))
+                        },
+                    )),
+            )
+        })
         .child(dynamic({
             let steer_bar = steer_now.clone();
             move || {
@@ -3676,8 +3643,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             if bot_settings_open.get() {
                 let m = model.get_untracked();
                 let close_cb: Rc<dyn Fn()> = Rc::new(move || {
-                    bot_settings_open.set(false);
-                    ui.chats.drawer_open.set(false);
+                    let _ = bot_settings_open.try_set(false);
+                    let _ = ui.chats.drawer_open.try_set(false);
                 });
                 mobile_sheet(
                     "Bot Settings".into(),
@@ -3942,12 +3909,18 @@ struct MobileMessageCtx {
     expanded_tools: Signal<BTreeSet<String>>,
 }
 
+#[derive(Clone, PartialEq)]
+struct MessageRenderEnv {
+    bot_id: Option<String>,
+    bot_names: BTreeMap<String, (String, bool)>,
+    action_map: BTreeMap<String, PendingAction>,
+}
+
 fn render_mobile_message(
     ctx: MobileMessageCtx,
     msg: &ChatMessage,
     is_first: bool,
-    m: &ChatThreadViewModel,
-    action_map: &BTreeMap<String, PendingAction>,
+    env: &MessageRenderEnv,
 ) -> View {
     let MobileMessageCtx {
         ui,
@@ -3955,7 +3928,8 @@ fn render_mobile_message(
         now_ms,
         expanded_tools,
     } = ctx;
-    let bot_names = &m.bot_names;
+    let bot_names = &env.bot_names;
+    let action_map = &env.action_map;
     let is_user = msg.sender_kind == ChatSenderKind::User;
     let (sender_name, sender_color) = match msg.sender_kind {
         ChatSenderKind::User => ("You".to_owned(), ACCENT),
@@ -4031,7 +4005,7 @@ fn render_mobile_message(
             ChatSenderKind::System => Some("System".to_owned()),
             ChatSenderKind::Bot => {
                 let msg_bare = strip_host_prefix(&msg.sender_id);
-                let thread_bare = m.bot_id.as_deref().map(strip_host_prefix);
+                let thread_bare = env.bot_id.as_deref().map(strip_host_prefix);
                 if thread_bare.is_some_and(|tb| tb != msg_bare) {
                     Some(format!("From {sender_name}"))
                 } else if thread_bare.is_none() {
@@ -4040,7 +4014,7 @@ fn render_mobile_message(
                     None
                 }
             }
-            ChatSenderKind::Agent if m.bot_id.is_none() => Some(sender_name),
+            ChatSenderKind::Agent if env.bot_id.is_none() => Some(sender_name),
             _ => None,
         };
         if source_tag.is_some() || status_pill_opt.is_some() {

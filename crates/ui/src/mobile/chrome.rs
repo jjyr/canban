@@ -824,8 +824,8 @@ pub(crate) fn mobile_switch(
     }))
 }
 
-/// Native mobile `PageSheet` (`UISheetPresentationController` on iOS, ModalBottomSheet on Android)
-/// or contained bottom-sheet overlay inside Desktop Gallery phone frames.
+/// Native mobile `PageSheet` (`UISheetPresentationController` on iOS, ModalBottomSheet on Android,
+/// animated `.nsh-modal` PageSheet on Web) or contained bottom-sheet overlay inside Desktop Gallery phone frames.
 pub(crate) fn mobile_sheet(
     title: String,
     medium_default: bool,
@@ -921,10 +921,10 @@ pub(crate) fn mobile_sheet(
         );
     }
 
-    let on_backdrop = on_close;
-    view()
-        .absolute()
-        .inset_0()
+    let on_backdrop = on_close.clone();
+    let sheet_overlay = view()
+        .size_full()
+        .flex_col()
         .justify_end()
         .bg(modal_scrim())
         .on_press(move |_: &PressEvent| on_backdrop())
@@ -950,7 +950,21 @@ pub(crate) fn mobile_sheet(
                         .self_center(),
                 )
                 .child(panel_body),
-        )
+        );
+
+    if cfg!(target_arch = "wasm32") {
+        let on_cancel_cb = on_close.clone();
+        let on_close_cb = on_close;
+        return view().child(
+            dialog()
+                .close_on_escape(true)
+                .on_cancel(move |_: &()| on_cancel_cb())
+                .on_close(move |_: &()| on_close_cb())
+                .child(sheet_overlay),
+        );
+    }
+
+    view().absolute().inset_0().child(sheet_overlay)
 }
 
 /// Concise host connection badge for Host rows & pickers.

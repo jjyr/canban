@@ -388,6 +388,7 @@ fn render_milestone(
                 .children(fold.map(fold_pill)),
         );
 
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(terminal_id) = event.data["terminal_id"].as_str().map(str::to_owned)
         && matches!(style, MilestoneStyle::Danger | MilestoneStyle::Attention)
     {
@@ -753,16 +754,20 @@ fn render_narrative(
     if let Some(terminal_id) = event.data["terminal_id"].as_str().map(str::to_owned) {
         let details = terminal_id.clone();
         let details_disclosure = on_disclosure.clone();
-        heading = heading
-            .child(compact_action("Details", Variant::Quiet, move |_| {
-                if let Some(cb) = &details_disclosure {
-                    cb();
-                }
-                ui.request.set(details.clone())
-            }))
-            .child(compact_action("Terminal ↗", Variant::Quiet, move |_| {
+        heading = heading.child(compact_action("Details", Variant::Quiet, move |_| {
+            if let Some(cb) = &details_disclosure {
+                cb();
+            }
+            ui.request.set(details.clone())
+        }));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            heading = heading.child(compact_action("Terminal ↗", Variant::Quiet, move |_| {
                 crate::terminals::open_request(ui, &terminal_id)
             }));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = terminal_id;
     }
     let measured = signal(0f32);
     let save_card_id = card.clone();
@@ -889,6 +894,7 @@ fn render_narrative(
             }
         }))
         .child(dynamic(move || {
+            #[cfg(not(target_arch = "wasm32"))]
             if is_editing.get() {
                 let save_card = save_card_id.clone();
                 let save_cid = save_comment_id.clone();

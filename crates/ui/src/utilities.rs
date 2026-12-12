@@ -1,5 +1,7 @@
 //! Shared bottom utility bar and overlays, outside workspace navigation.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod panel;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod report;
 use crate::presenter::*;
 use canban_ui_kit::{tokens::*, *};
@@ -11,6 +13,7 @@ pub fn close(ui: Ui) {
 }
 pub fn open(ui: Ui, name: &str) {
     ui.quick_open.set(false);
+    #[cfg(not(target_arch = "wasm32"))]
     ui.agent_popover.close();
     ui.utility_query.set(String::new());
     let opening_usage = ui.utility_popup.get_untracked() != "usage" && name == "usage";
@@ -30,6 +33,7 @@ pub fn host(ui: Ui) -> String {
     if !pinned.is_empty() {
         return pinned;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if ui.page.get() == "terminals"
         && let Some(e) = crate::terminals::current(ui)
     {
@@ -48,6 +52,7 @@ pub fn init(ui: Ui) {
     let usage_minutes = stored(0_u32);
     set_interval(std::time::Duration::from_secs(60), move || {
         ui.utility_clock.set(canban_types::now() / 1000);
+        #[cfg(not(target_arch = "wasm32"))]
         crate::activity::tick(ui);
         let next = usage_minutes.get() + 1;
         if next >= 10 {
@@ -62,10 +67,13 @@ pub fn init(ui: Ui) {
         let saved = v["preferences"]["theme"]
             .as_str()
             .unwrap_or(canban_themes::DEFAULT);
+        #[cfg(not(target_arch = "wasm32"))]
         let preview_allowed = ui.utility_popup.get() == "theme"
             || (ui.page.get() == "settings"
                 && crate::settings::SectionId::resolve(&ui.settings_section.get())
                     == crate::settings::SectionId::Appearance);
+        #[cfg(target_arch = "wasm32")]
+        let preview_allowed = ui.utility_popup.get() == "theme";
         if preview_allowed {
             let preview = ui.theme_preview.get();
             set_theme(preview.as_deref().unwrap_or(saved));
@@ -527,6 +535,7 @@ pub fn toggle_awake(ui: Ui) {
         }
     });
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn bar(ui: Ui) -> impl IntoElement {
     view()
         .h(px(32.))
@@ -724,6 +733,7 @@ fn window_summary(window: &Value, now: u64, stale: bool) -> String {
     }
     text
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn overlay(ui: Ui) -> impl IntoElement {
     panel::overlay(ui)
 }
@@ -768,6 +778,7 @@ pub(crate) fn theme_palette_grid(
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn settings(ui: Ui) -> impl IntoElement {
     let sounds = signal(crate::reminders::sound_enabled(ui));
     effect(move || sounds.set(crate::reminders::sound_enabled(ui)));

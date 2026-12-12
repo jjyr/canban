@@ -1,9 +1,13 @@
 pub mod activity;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod agent_popover;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod assignee_picker;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod env_table;
 pub mod git_workspace;
 pub mod pr_status;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod scheduling;
 pub use activity::{activity_header, empty};
 pub(crate) mod card_tile;
@@ -12,11 +16,14 @@ use crate::presenter::*;
 use canban_types::Event;
 use canban_types::*;
 use canban_ui_kit::{tokens::*, *};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use card_tile::card_terminal_icon_tint;
+#[cfg(not(target_arch = "wasm32"))]
 pub use card_tile::card_tile;
 use nsh_core::prelude::*;
 use serde_json::json;
 pub use timeline_item::timeline_item;
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_panel(ui: Ui, entry: TerminalEntry) -> impl IntoElement {
     let run = entry.agent.expect("run_panel requires an Agent terminal");
     let id = entry.id;
@@ -118,6 +125,7 @@ pub fn run_panel(ui: Ui, entry: TerminalEntry) -> impl IntoElement {
     }
     panel
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn output_panel(ui: Ui) -> impl IntoElement {
     panel()
         .child(
@@ -132,4 +140,5 @@ pub fn output_panel(ui: Ui) -> impl IntoElement {
         )
         .child(nsh_base::text_view().markdown(move || Some(ui.output.get().into())))
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub mod workflow;

@@ -53,6 +53,7 @@ impl CardTileModel {
                 .unwrap_or_default()
         });
         let ui_merging = ui.merging_cards.with(|ids| ids.contains(&card.id));
+        #[cfg(not(target_arch = "wasm32"))]
         let (has_terminal, terminal_tint, ephemeral_agents) = ui.terminal_entries.with(|rows| {
             let live_entries: Vec<crate::terminals::Entry> = rows
                 .iter()
@@ -65,6 +66,8 @@ impl CardTileModel {
                 extract_ephemeral_badges(&live_entries),
             )
         });
+        #[cfg(target_arch = "wasm32")]
+        let (has_terminal, terminal_tint, ephemeral_agents) = (false, MUTED, Vec::new());
         let idx = ui.index.get();
         let card_status = ui.card_status.get();
         let known_index = ui.known_tags.get();
@@ -93,6 +96,7 @@ impl CardTileModel {
         let ui_merging = ui
             .merging_cards
             .with_untracked(|ids| ids.contains(&card.id));
+        #[cfg(not(target_arch = "wasm32"))]
         let (has_terminal, terminal_tint, ephemeral_agents) =
             ui.terminal_entries.with_untracked(|rows| {
                 let live_entries: Vec<crate::terminals::Entry> = rows
@@ -106,6 +110,8 @@ impl CardTileModel {
                     extract_ephemeral_badges(&live_entries),
                 )
             });
+        #[cfg(target_arch = "wasm32")]
+        let (has_terminal, terminal_tint, ephemeral_agents) = (false, MUTED, Vec::new());
         let idx = ui.index.get_untracked();
         let card_status = ui.card_status.get_untracked();
         let known_index = ui.known_tags.get_untracked();
@@ -165,9 +171,12 @@ impl CardTileModel {
                 .filter_map(|req| {
                     let agent = req.agent.as_ref()?;
                     let (provider_icon, provider_name) = crate::profiles::provider(&agent.profile);
+                    #[cfg(not(target_arch = "wasm32"))]
                     let wait_detail = req
                         .runtime_wait()
                         .and_then(crate::terminals::entries::format_runtime_wait);
+                    #[cfg(target_arch = "wasm32")]
+                    let wait_detail = None;
                     let started_at = crate::components::activity::agent_started_at(snapshot, &req);
                     Some(crate::index::RunningAgentBadge {
                         terminal_id: req.id.clone(),
@@ -211,6 +220,7 @@ impl CardTileModel {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_ephemeral_badges(live_entries: &[crate::terminals::Entry]) -> Vec<EphemeralAgentBadge> {
     live_entries
         .iter()
@@ -240,10 +250,12 @@ fn extract_ephemeral_badges(live_entries: &[crate::terminals::Entry]) -> Vec<Eph
         .collect()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn card_tile(ui: Ui, card: Card) -> View {
     card_tile_from_model(ui, CardTileModel::from_snapshot(ui, card))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
     let CardTileModel {
         card,
@@ -650,6 +662,7 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
 }
 
 /// Clickable tag chip on a Board Card: toggles Board filtering by `#tag` without opening the Card.
+#[cfg(not(target_arch = "wasm32"))]
 fn tag_pill(ui: Ui, project_id: &str, tag: &str, is_active: bool) -> impl IntoElement {
     let pid = project_id.to_owned();
     let tag_value = tag.to_owned();
@@ -691,6 +704,7 @@ fn tag_pill(ui: Ui, project_id: &str, tag: &str, is_active: bool) -> impl IntoEl
 }
 
 /// Quick action on merged Cards: archive immediately without waiting for tomorrow.
+#[cfg(not(target_arch = "wasm32"))]
 fn archive_button(ui: Ui, card: Card) -> View {
     chrome_button_disabled(
         Icon::Archive,
@@ -704,6 +718,7 @@ fn archive_button(ui: Ui, card: Card) -> View {
 
 /// Icon tint shared by Board Card tiles and Card header Terminal toggles:
 /// highlights the `[>_]` icon directly when live sessions exist instead of adding a badge dot.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn card_terminal_icon_tint(
     live_entries: &[crate::terminals::Entry],
     selected: bool,
@@ -719,6 +734,7 @@ pub(crate) fn card_terminal_icon_tint(
 
 /// Always-visible PR review entry on Board Card tiles: opens draft diff if ready,
 /// opens terminal if reviewing, or launches Agent PR Review immediately.
+#[cfg(not(target_arch = "wasm32"))]
 fn review_button(
     ui: Ui,
     card_id: String,
@@ -775,6 +791,7 @@ fn review_button(
 }
 
 /// Clickable footer capsule when a local Agent PR review draft is ready for human review.
+#[cfg(not(target_arch = "wasm32"))]
 fn review_draft_pill(ui: Ui, card_id: &str, draft: &canban_types::ReviewDraft) -> View {
     let cid = card_id.to_owned();
     let count = draft.comments.len();
@@ -822,6 +839,7 @@ fn review_draft_pill(ui: Ui, card_id: &str, draft: &canban_types::ReviewDraft) -
 }
 
 /// Quick or live Terminal entry: open this Card's side-by-side terminal split directly.
+#[cfg(not(target_arch = "wasm32"))]
 fn terminal_button(ui: Ui, card: String, number: u64, tint: ThemeColor) -> View {
     let title = format!("Open Terminal for Card #{number}");
     let hint = title.clone();

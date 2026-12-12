@@ -1,17 +1,21 @@
 //! GitHub integration helpers, project repository settings, and account access.
 pub mod filters;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod references;
+#[cfg(not(target_arch = "wasm32"))]
 mod repository;
+#[cfg(not(target_arch = "wasm32"))]
 mod sync;
+#[cfg(not(target_arch = "wasm32"))]
 pub use sync::{sync_button, sync_hint};
 pub mod workspace;
-use crate::{
-    drafts::{self, Draft},
-    presenter::*,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::drafts::{self, Draft};
+use crate::presenter::*;
 use canban_types::*;
 use canban_ui_kit::*;
 use nsh_core::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use repository::screen as repository_screen;
 use serde_json::{Value, json};
 pub use workspace::account;
@@ -502,6 +506,7 @@ pub fn settings(ui: Ui) -> impl IntoElement {
         .into_element()
     })
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn new_card(ui: Ui) -> impl IntoElement {
     let target = ui.card_target;
     let key = ui.new_draft.get_untracked();

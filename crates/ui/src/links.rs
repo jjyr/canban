@@ -234,6 +234,7 @@ pub fn open(ui: Ui, url: &str) {
             }
         }
         Destination::Web(url) => {
+            #[cfg(not(target_arch = "wasm32"))]
             if let Ok(reference) = canban_github::parse_reference(&url)
                 && reference.kind == "pr"
                 && let Some(num) = reference.number
@@ -389,6 +390,7 @@ impl MarkdownPlugin for ReferencePlugin {
 }
 /// Install once on the native root so TextView component owners inherit it.
 pub fn install(ui: Ui) {
+    #[cfg(not(target_arch = "wasm32"))]
     canban_ui_kit::markdown::install_editor_language();
     provide_context(MarkdownPlugins::new().with(ReferencePlugin(ui)));
 }

@@ -1,55 +1,83 @@
 //! Production UI components and desktop host, shared with standalone examples.
 use anyhow::Result;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod activity;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod agents_setup;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod archive;
 pub mod backend;
 #[cfg(target_arch = "wasm32")]
 pub mod backend_web;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod board;
 pub(crate) mod cache;
 pub mod card;
+#[cfg(not(target_arch = "wasm32"))]
 mod card_actions;
 pub mod chats;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod commands;
 pub mod components;
 pub mod diagnostics;
 pub mod drafts;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod editor;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod files;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod frame;
 pub mod github;
 pub mod hosts;
 pub mod index;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod insights;
 pub mod links;
 pub mod mobile;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod navigation;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod overview;
+#[cfg(not(target_arch = "wasm32"))]
 mod panes;
 pub mod platform;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod presence;
 pub mod presenter;
 pub mod profiles;
 pub mod projects;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod rail;
+#[cfg(not(target_arch = "wasm32"))]
 mod references;
 pub mod review;
+#[cfg(not(target_arch = "wasm32"))]
 mod screens;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod updates;
 pub mod utilities;
+#[cfg(not(target_arch = "wasm32"))]
 pub use rail::sidebar;
+#[cfg(not(target_arch = "wasm32"))]
 pub use screens::screen;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod quick_open;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod reminders;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod schedules;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sessions;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod settings;
 #[cfg(feature = "local-host")]
 pub mod startup;
 pub mod tags;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod terminals;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod workflows;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod workspace;
 use nsh_core::prelude::*;
 use presenter::*;

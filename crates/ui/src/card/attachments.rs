@@ -2,8 +2,11 @@
 //! Upload state and references survive navigation with the Card draft.
 use super::*;
 use canban_types::id;
+#[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::markdown::MarkdownInput;
-use nsh_core::{PastedFile, file_dialog::OpenDialog};
+use nsh_core::PastedFile;
+#[cfg(not(target_arch = "wasm32"))]
+use nsh_core::file_dialog::OpenDialog;
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -147,6 +150,7 @@ pub fn paths(uris: &[String]) -> Vec<PathBuf> {
         Vec::new()
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn controls(
     ui: Ui,
     draft: Signal<Draft>,

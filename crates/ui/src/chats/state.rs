@@ -933,14 +933,20 @@ pub fn open_thread(ui: Ui, thread_id: String) {
                 let _ = ui.chats.drafts_by_thread.try_set(map);
             }
             let _ = ui.chats.draft.try_set(next_draft);
-            let _ = ui.files.workbench_worktree.try_set(None);
-            if scoped_project.is_none() {
-                let _ = ui.files.workbench_project.try_set(None);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let _ = ui.files.workbench_worktree.try_set(None);
+                if scoped_project.is_none() {
+                    let _ = ui.files.workbench_project.try_set(None);
+                }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if scoped_project.is_some() {
             let _ = ui.files.workbench_project.try_set(None);
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = scoped_project;
         let _ = ui.chats.selected_thread.try_set(selected);
         let _ = ui.chats.pending_send_key.try_set(None);
         let _ = ui.chats.acp_picker_open.try_set(false);
@@ -969,7 +975,10 @@ pub fn init(ui: Ui) {
     let prev_auto = stored((false, false));
     effect(move || {
         let narrow = ui.narrow.get();
+        #[cfg(not(target_arch = "wasm32"))]
         let workbench = ui.files.sidebar_open.get();
+        #[cfg(target_arch = "wasm32")]
+        let workbench = false;
         let (was_narrow, was_workbench) = prev_auto.replace((narrow, workbench));
         if (narrow && !was_narrow) || (workbench && !was_workbench) {
             ui.chats.sidebar_collapsed.set(true);
@@ -1940,8 +1949,11 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
     }
     batch(move || {
         // Mutual exclusion: opening Bot Drawer closes right Workbench.
-        ui.files.sidebar_open.set(false);
-        ui.files.sidebar_focused.set(false);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.files.sidebar_open.set(false);
+            ui.files.sidebar_focused.set(false);
+        }
         ui.chats.acp_picker_open.set(false);
         ui.chats.drawer_tab.set(tab);
         ui.chats.drawer_open.set(true);

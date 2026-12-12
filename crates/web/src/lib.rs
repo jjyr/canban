@@ -330,9 +330,11 @@ struct CachedStaticAsset {
     source_path: Option<PathBuf>,
     raw_len: usize,
     modified: Option<SystemTime>,
+    br_modified: Option<SystemTime>,
     etag: HeaderValue,
     raw_bytes: Bytes,
     gzip_bytes: Option<Bytes>,
+    br_bytes: Option<Bytes>,
 }
 
 struct GatewayState {
@@ -927,7 +929,7 @@ async fn handle_events_socket(
 
 const GZIP_RPC_THRESHOLD_BYTES: usize = 1024;
 
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+fn accepts_encoding(headers: &HeaderMap, target: &str) -> bool {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
@@ -936,7 +938,7 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .any(|token| {
             let mut parts = token.split(';');
             let encoding = parts.next().unwrap_or_default().trim();
-            if !encoding.eq_ignore_ascii_case("gzip") {
+            if !encoding.eq_ignore_ascii_case(target) {
                 return false;
             }
             for param in parts {
@@ -955,6 +957,10 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
             }
             true
         })
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    accepts_encoding(headers, "gzip")
 }
 
 fn gzip_compress(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1030,6 +1036,7 @@ fn if_none_match_matches(headers: &HeaderMap, etag: &HeaderValue) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_precompressed_response(
     headers: &HeaderMap,
     status: StatusCode,
@@ -1038,6 +1045,7 @@ fn build_precompressed_response(
     etag: Option<&HeaderValue>,
     raw_bytes: Bytes,
     gzip_bytes: Option<Bytes>,
+    br_bytes: Option<Bytes>,
 ) -> Response {
     if status == StatusCode::OK
         && let Some(tag) = etag
@@ -1054,12 +1062,16 @@ fn build_precompressed_response(
         return resp;
     }
     let raw_len = raw_bytes.len();
-    let (body, compressed) = if accepts_gzip(headers)
+    let (body, content_encoding) = if accepts_encoding(headers, "br")
+        && let Some(br) = br_bytes
+    {
+        (br, Some("br"))
+    } else if accepts_encoding(headers, "gzip")
         && let Some(gz) = gzip_bytes
     {
-        (gz, true)
+        (gz, Some("gzip"))
     } else {
-        (raw_bytes, false)
+        (raw_bytes, None)
     };
     let mut resp = (status, body).into_response();
     resp.headers_mut()
@@ -1077,9 +1089,9 @@ fn build_precompressed_response(
     }
     resp.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    if compressed {
+    if let Some(encoding) = content_encoding {
         resp.headers_mut()
-            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
     }
     resp
 }
@@ -1133,22 +1145,78 @@ fn find_wasm_path(assets_dir: Option<&PathBuf>) -> Option<(PathBuf, usize, Optio
     None
 }
 
+fn sibling_br_path(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".br");
+    PathBuf::from(os)
+}
+
+fn sibling_br_modified(
+    source_path: Option<&std::path::Path>,
+    raw_len: usize,
+    raw_modified: Option<SystemTime>,
+) -> Option<SystemTime> {
+    let path = sibling_br_path(source_path?);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() as usize >= raw_len {
+        return None;
+    }
+    let br_mtime = meta.modified().ok();
+    if let (Some(raw_t), Some(br_t)) = (raw_modified, br_mtime)
+        && br_t < raw_t
+    {
+        return None;
+    }
+    br_mtime
+}
+
+fn load_sibling_br(
+    source_path: Option<&std::path::Path>,
+    raw_len: usize,
+    raw_modified: Option<SystemTime>,
+) -> (Option<Bytes>, Option<SystemTime>) {
+    let Some(path) = source_path.map(sibling_br_path) else {
+        return (None, None);
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return (None, None);
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() as usize >= raw_len {
+        return (None, None);
+    }
+    let br_mtime = meta.modified().ok();
+    if let (Some(raw_t), Some(br_t)) = (raw_modified, br_mtime)
+        && br_t < raw_t
+    {
+        return (None, None);
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) if !bytes.is_empty() && bytes.len() < raw_len => {
+            (Some(Bytes::from(bytes)), br_mtime)
+        }
+        _ => (None, None),
+    }
+}
+
 fn load_cached_static_asset(
     cache: &Mutex<Option<CachedStaticAsset>>,
     source_path: Option<PathBuf>,
     expected_len: usize,
     modified: Option<SystemTime>,
     embedded: Option<&'static [u8]>,
-) -> Option<(Bytes, Option<Bytes>, HeaderValue)> {
+) -> Option<(Bytes, Option<Bytes>, Option<Bytes>, HeaderValue)> {
+    let expected_br_modified = sibling_br_modified(source_path.as_deref(), expected_len, modified);
     if let Ok(guard) = cache.lock()
         && let Some(entry) = guard.as_ref()
         && entry.source_path == source_path
         && entry.raw_len == expected_len
         && entry.modified == modified
+        && entry.br_modified == expected_br_modified
     {
         return Some((
             entry.raw_bytes.clone(),
             entry.gzip_bytes.clone(),
+            entry.br_bytes.clone(),
             entry.etag.clone(),
         ));
     }
@@ -1162,18 +1230,21 @@ fn load_cached_static_asset(
     let gzip_bytes = gzip_compress_best(&raw_bytes)
         .filter(|gz| gz.len() < actual_len)
         .map(Bytes::from);
+    let (br_bytes, br_modified) = load_sibling_br(source_path.as_deref(), actual_len, modified);
 
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(CachedStaticAsset {
             source_path,
             raw_len: actual_len,
             modified,
+            br_modified,
             etag: etag.clone(),
             raw_bytes: raw_bytes.clone(),
             gzip_bytes: gzip_bytes.clone(),
+            br_bytes: br_bytes.clone(),
         });
     }
-    Some((raw_bytes, gzip_bytes, etag))
+    Some((raw_bytes, gzip_bytes, br_bytes, etag))
 }
 
 async fn serve_index(State(state): State<Arc<GatewayState>>) -> Response {
@@ -1196,7 +1267,7 @@ async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap
         Some((path, len, mtime)) => (Some(path), len, mtime, None),
         None => (None, EMBEDDED_NSH_JS.len(), None, Some(EMBEDDED_NSH_JS)),
     };
-    let (raw_bytes, gzip_bytes, etag) = load_cached_static_asset(
+    let (raw_bytes, gzip_bytes, br_bytes, etag) = load_cached_static_asset(
         &state.nsh_js_cache,
         source_path,
         expected_len,
@@ -1206,7 +1277,7 @@ async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap
     .unwrap_or_else(|| {
         let raw = Bytes::from_static(EMBEDDED_NSH_JS);
         let tag = compute_asset_etag(&raw);
-        (raw, None, tag)
+        (raw, None, None, tag)
     });
     build_precompressed_response(
         &headers,
@@ -1216,6 +1287,7 @@ async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap
         Some(&etag),
         raw_bytes,
         gzip_bytes,
+        br_bytes,
     )
 }
 
@@ -1227,16 +1299,19 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
         )
             .into_response();
     };
+    let expected_br_modified = sibling_br_modified(Some(path.as_path()), expected_len, modified);
     let cached = {
         state.wasm_cache.lock().ok().and_then(|guard| {
             let entry = guard.as_ref()?;
             if entry.source_path.as_ref() == Some(&path)
                 && entry.raw_len == expected_len
                 && entry.modified == modified
+                && entry.br_modified == expected_br_modified
             {
                 Some((
                     entry.raw_bytes.clone(),
                     entry.gzip_bytes.clone(),
+                    entry.br_bytes.clone(),
                     entry.etag.clone(),
                 ))
             } else {
@@ -1263,7 +1338,7 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
         }
     };
     match asset {
-        Some((raw_bytes, gzip_bytes, etag)) => build_precompressed_response(
+        Some((raw_bytes, gzip_bytes, br_bytes, etag)) => build_precompressed_response(
             &headers,
             StatusCode::OK,
             "application/wasm",
@@ -1271,6 +1346,7 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
             Some(&etag),
             raw_bytes,
             gzip_bytes,
+            br_bytes,
         ),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,

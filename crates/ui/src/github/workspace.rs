@@ -53,9 +53,12 @@ pub fn launch_gh_login(ui: Ui) {
         return;
     }
     dispatch_then(ui, "github.cli.login", json!({}), move |v| {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(id) = v["id"].as_str() {
             ui.open_terminal(id.into());
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = v;
     });
 }
 
@@ -262,6 +265,7 @@ pub fn account(ui: Ui) -> impl IntoElement {
                                                     "Open local terminal",
                                                     Variant::Secondary,
                                                     move |_| {
+                                                        #[cfg(not(target_arch = "wasm32"))]
                                                         crate::terminals::create(
                                                             ui,
                                                             ui.project.get_untracked(),

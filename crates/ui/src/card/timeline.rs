@@ -291,6 +291,7 @@ pub(crate) fn project_rows(
     rows
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn execution(ui: Ui, reading: Reading, terminal_id: String) -> impl IntoElement {
     let selected_run = computed(move || {
         let selected = ui.request.get();
@@ -361,6 +362,7 @@ fn execution(ui: Ui, reading: Reading, terminal_id: String) -> impl IntoElement 
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
     let expanded_groups = signal(BTreeSet::<u64>::new());
     let pause_follow: Rc<dyn Fn()> = Rc::new(move || reading.pause_follow());

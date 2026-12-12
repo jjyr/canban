@@ -30,15 +30,11 @@ web-client = ["dep:nsh-platform-web"]
 [dependencies]
 canban-profiler.workspace = true
 canban-client = { workspace = true, optional = true }
-canban-github = { workspace = true, default-features = false }
-canban-workflow-engine = { workspace = true, default-features = false }
 canban-updater = { workspace = true, optional = true }
 canban-themes.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
 url = "2"
-regex = "1"
-qrcode.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 signal-hook = { version = "0.3", default-features = false, optional = true }
@@ -48,13 +44,20 @@ nsh-base.workspace = true
 canban-exec = { workspace = true, optional = true }
 canban-types.workspace = true
 canban-profiles = { workspace = true, default-features = false }
-canban-context.workspace = true
 canban-scheduler = { workspace = true, optional = true }
 canban-notifications.workspace = true
 canban-terminal = { workspace = true, default-features = false, optional = true }
 canban-ui-kit.workspace = true
 canban-app-server = { workspace = true, optional = true }
 tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nsh-core = { workspace = true, features = ["svg"] }
+canban-context.workspace = true
+canban-github = { workspace = true, default-features = false }
+canban-workflow-engine = { workspace = true, default-features = false }
+qrcode.workspace = true
+regex = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos.workspace = true

@@ -7,7 +7,9 @@ pub mod context;
 pub mod diff;
 pub mod git_ops;
 pub mod model;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sidebar;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod submit;
 
 pub use model::{
@@ -291,7 +293,16 @@ pub fn start_agent_review(
     let profile = profile_id
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| crate::sessions::default_review_profile(ui));
+        .unwrap_or_else(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                crate::sessions::default_review_profile(ui)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                ui.default_agent.get_untracked()
+            }
+        });
     if !ui.has_rpc_dispatcher() {
         ui.notify(format!(
             "Gallery preview · started Agent review (@{profile})"
@@ -367,6 +378,7 @@ pub(crate) fn bind_repository(ui: Ui, repository: Option<RepositoryLocation>) {
 }
 
 pub(crate) fn open_repository(ui: Ui, repository: RepositoryLocation) {
+    #[cfg(not(target_arch = "wasm32"))]
     crate::navigation::checkpoint(ui);
     batch(|| {
         ui.card.set(String::new());
@@ -378,6 +390,7 @@ pub(crate) fn open_repository(ui: Ui, repository: RepositoryLocation) {
         select_git_pair(ui, "HEAD", "UNCOMMITTED");
         ui.navigate("review");
     });
+    #[cfg(not(target_arch = "wasm32"))]
     crate::navigation::checkpoint(ui);
     load_refs_and_compare(ui, false);
 }
@@ -854,6 +867,7 @@ pub fn open_card_pr(ui: Ui, card_id: &str) {
         return;
     };
     if let Some((repository, number, url)) = card_pr_info(&card) {
+        #[cfg(not(target_arch = "wasm32"))]
         crate::navigation::checkpoint(ui);
         bind_repository(ui, None);
         ui.project.set(card.project_id.clone());
@@ -879,6 +893,7 @@ pub fn open_card_pr(ui: Ui, card_id: &str) {
         load_refs(ui);
         refresh_active_diff(ui, false);
         ui.navigate("review");
+        #[cfg(not(target_arch = "wasm32"))]
         crate::navigation::checkpoint(ui);
     } else {
         open_card(ui, card_id);
@@ -897,6 +912,7 @@ pub fn open_card(ui: Ui, card_id: &str) {
         open_card_pr(ui, card_id);
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     crate::navigation::checkpoint(ui);
     bind_repository(ui, None);
     ui.project.set(card.project_id.clone());
@@ -953,6 +969,7 @@ pub fn open_card(ui: Ui, card_id: &str) {
         }
     }
     ui.navigate("review");
+    #[cfg(not(target_arch = "wasm32"))]
     crate::navigation::checkpoint(ui);
 }
 
@@ -1332,11 +1349,14 @@ pub(crate) fn handle_host_events(ui: Ui, events: &[crate::backend::BackendEvent]
                     || card_id.as_deref() == Some(ui.card.get_untracked().as_str())
             });
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if any_review_event {
         ui.files
             .workbench_git_revision
             .update(|n| *n = n.wrapping_add(1));
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = any_review_event;
     if active_changed {
         ui.review_state.summary_revision.update(|n| *n += 1);
     }
@@ -1638,6 +1658,7 @@ pub fn select_git_pair(ui: Ui, base: impl Into<String>, compare: impl Into<Strin
     refresh_active_diff(ui, false);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn screen(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
 

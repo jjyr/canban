@@ -660,6 +660,7 @@ pub fn after_archive(ui: Ui, archived_project_id: &str) {
                 map.remove(&format!("card:{cid}"));
             }
         });
+        #[cfg(not(target_arch = "wasm32"))]
         ui.history.update(|h| h.prune_project(&archived_pid));
         ui.page.set("board".into());
     });
@@ -957,12 +958,14 @@ pub fn restore_project_modal(ui: Ui) -> impl IntoElement {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
 enum WorkflowChoice {
     Default,
     Builtin,
     Project(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn project_workflow_files(snapshot: &Snapshot, project_id: &str) -> Vec<WorkflowTemplateFile> {
     let mut active: Vec<_> = snapshot
         .workflow_sources
@@ -986,6 +989,7 @@ fn project_workflow_files(snapshot: &Snapshot, project_id: &str) -> Vec<Workflow
         .collect()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn summarize_project_workflow(snapshot: &Snapshot, project_id: &str) -> String {
     let files = project_workflow_files(snapshot, project_id);
     if !files.is_empty() {
@@ -1005,6 +1009,7 @@ fn summarize_project_workflow(snapshot: &Snapshot, project_id: &str) -> String {
     "Backlog → Develop → Review".into()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn workflow_picker(ui: Ui, choice: Signal<WorkflowChoice>) -> impl IntoElement {
     let trigger = press_target()
         .accessibility_label("Select initial workflow")
@@ -1180,6 +1185,7 @@ fn workflow_picker(ui: Ui, choice: Signal<WorkflowChoice>) -> impl IntoElement {
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn new_project_form(
     ui: Ui,
     initial_directory: String,
@@ -1479,6 +1485,7 @@ pub fn new_project_form(
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn new_project(ui: Ui) -> impl IntoElement {
     new_project_form(ui, String::new(), None)
 }

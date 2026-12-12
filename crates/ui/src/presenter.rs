@@ -128,17 +128,24 @@ pub struct InstalledFonts {
 pub struct Ui {
     /// Commands outlive transient buttons/lists, but end with the window.
     pub owner: Owner,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) panes: crate::panes::Panes,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pane_side: crate::panes::Side,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) files: crate::files::State,
     pub(crate) rpc_dispatcher: Stored<Option<WindowRpc>>,
     pub github: crate::github::Browser,
     pub chats: crate::chats::State,
+    #[cfg(not(target_arch = "wasm32"))]
     pub insights: crate::insights::State,
+    #[cfg(not(target_arch = "wasm32"))]
     pub schedules: crate::schedules::State,
+    #[cfg(not(target_arch = "wasm32"))]
     pub workflows: crate::workflows::State,
     pub review_state: crate::review::State,
     /// Optional host adapter for the reusable Board drop intent (Gallery uses local fixtures).
+    #[cfg(not(target_arch = "wasm32"))]
     pub board_move: Stored<Option<crate::board::DropHandler>>,
     pub new_draft: Signal<String>,
     pub draft_epoch: Signal<u64>,
@@ -153,6 +160,7 @@ pub struct Ui {
     pub editor_focus: Signal<u64>,
     pub utility: Signal<Value>,
     pub utility_popup: Signal<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub agent_popover: crate::components::agent_popover::AgentPopoverState,
     pub native_modal: Signal<bool>,
     pub open_popovers: Signal<usize>,
@@ -172,9 +180,11 @@ pub struct Ui {
     pub terminal_close_confirm: Signal<Option<String>>,
     pub closing_terminals: Signal<BTreeSet<String>>,
     pub terminal_git_syncing: Signal<BTreeSet<String>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub terminal_entries: Memo<Vec<crate::terminals::Entry>>,
     pub operation_error: Signal<String>,
     pub backend_notice: Signal<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub history: Signal<crate::navigation::History>,
     pub card_standalone: Signal<bool>,
     pub card_tab: Signal<String>,
@@ -225,6 +235,7 @@ pub struct Ui {
     pub overview_closed: Signal<bool>,
     pub overview_idle: Signal<bool>,
     pub terminal_recent: Stored<BTreeMap<String, String>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub terminal_pending_open: Signal<Option<crate::terminals::navigation::PendingOpen>>,
     pub card_event: Signal<Option<u64>>,
     pub editing_comment: Signal<Option<String>>,
@@ -252,6 +263,7 @@ pub struct Ui {
     pub(crate) clock: Stored<Box<dyn Fn() -> u64>>,
     /// Shared minute-granularity clock (s) for utility bar usage countdowns.
     pub utility_clock: Signal<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) dwell: Stored<crate::activity::DwellMachine>,
     pub activity_flush_seq: Signal<u64>,
     pub refreshing: Signal<bool>,
@@ -480,6 +492,7 @@ impl Ui {
         }
         batch(move || {
             self.utility_popup.set(String::new());
+            #[cfg(not(target_arch = "wasm32"))]
             self.agent_popover.close();
             self.quick_open.set(false);
             self.new_draft.set(format!("new-card:{}", id()));
@@ -492,6 +505,7 @@ impl Ui {
     pub(crate) fn navigation_project(self) -> Option<String> {
         let project = match self.page.get_untracked().as_str() {
             "card" => untracked(|| self.current_card()).map(|c| c.project_id),
+            #[cfg(not(target_arch = "wasm32"))]
             "terminals" => untracked(|| crate::terminals::current(self))
                 .and_then(|e| e.card.map(|c| c.project_id).or(e.project_id)),
             _ => None,
@@ -516,6 +530,7 @@ impl Ui {
     pub fn navigate(self, page: &str) {
         let dest = page.to_owned();
         batch(move || {
+            #[cfg(not(target_arch = "wasm32"))]
             self.agent_popover.close();
             self.card_standalone.set(false);
             if dest != "review" {
@@ -524,6 +539,7 @@ impl Ui {
             if dest == "terminals" {
                 self.terminal_focus.update(|v| *v += 1);
                 self.terminal_card_context.set(String::new());
+                #[cfg(not(target_arch = "wasm32"))]
                 crate::terminals::restore_selection(self);
                 if self.narrow.get_untracked()
                     && !self.terminal_selection.get_untracked().is_empty()
@@ -557,12 +573,10 @@ impl Ui {
         });
     }
     pub fn has_blocking_overlay(self) -> bool {
-        self.quick_open.get_untracked()
+        let base = self.quick_open.get_untracked()
             || !self.utility_popup.get_untracked().is_empty()
             || self.native_modal.get_untracked()
             || self.project_picker.get_untracked()
-            || self.agent_popover.open_card.get_untracked().is_some()
-            || self.files.has_modal_open_untracked()
             || self.chats.new_bot_open.get_untracked()
             || self.chats.acp_picker_open.get_untracked()
             || self.review_state.repository_picker.get_untracked()
@@ -576,19 +590,26 @@ impl Ui {
             || self.worktree_remove_confirm.get_untracked().is_some()
             || self.project_archive_confirm.get_untracked().is_some()
             || self.project_restore_modal.get_untracked().is_some()
-            || self.review_state.discard_confirm.get_untracked().is_some()
-            || self.schedules.create_modal.get_untracked()
-            || self.schedules.yaml_open.get_untracked()
-            || self.schedules.agent_open.get_untracked()
-            || self.schedules.artifact.with_untracked(Option::is_some)
+            || self.review_state.discard_confirm.get_untracked().is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            base || self.agent_popover.open_card.get_untracked().is_some()
+                || self.files.has_modal_open_untracked()
+                || self.schedules.create_modal.get_untracked()
+                || self.schedules.yaml_open.get_untracked()
+                || self.schedules.agent_open.get_untracked()
+                || self.schedules.artifact.with_untracked(Option::is_some)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            base
+        }
     }
     pub fn has_blocking_overlay_tracked(self) -> bool {
-        self.quick_open.get()
+        let base = self.quick_open.get()
             || !self.utility_popup.get().is_empty()
             || self.native_modal.get()
             || self.project_picker.get()
-            || self.agent_popover.open_card.get().is_some()
-            || self.files.has_modal_open()
             || self.chats.new_bot_open.get()
             || self.chats.acp_picker_open.get()
             || self.review_state.repository_picker.get()
@@ -602,11 +623,20 @@ impl Ui {
             || self.worktree_remove_confirm.get().is_some()
             || self.project_archive_confirm.get().is_some()
             || self.project_restore_modal.get().is_some()
-            || self.review_state.discard_confirm.get().is_some()
-            || self.schedules.create_modal.get()
-            || self.schedules.yaml_open.get()
-            || self.schedules.agent_open.get()
-            || self.schedules.artifact.with(Option::is_some)
+            || self.review_state.discard_confirm.get().is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            base || self.agent_popover.open_card.get().is_some()
+                || self.files.has_modal_open()
+                || self.schedules.create_modal.get()
+                || self.schedules.yaml_open.get()
+                || self.schedules.agent_open.get()
+                || self.schedules.artifact.with(Option::is_some)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            base
+        }
     }
     pub fn close_card(self) {
         batch(move || {
@@ -722,6 +752,7 @@ impl Ui {
             })
         });
         let reminder_counts = computed(move || reminders.with(|r| canban_notifications::counts(r)));
+        #[cfg(not(target_arch = "wasm32"))]
         let terminal_entries = computed(move || snapshot.with(crate::terminals::entries));
         let active_card = computed(move || {
             let cid = card.get();
@@ -742,16 +773,23 @@ impl Ui {
         let utility_clock = signal(initial_now / 1000);
         Self {
             owner: Owner::current(),
+            #[cfg(not(target_arch = "wasm32"))]
             panes: crate::panes::Panes::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             pane_side: crate::panes::Side::Left,
+            #[cfg(not(target_arch = "wasm32"))]
             files: crate::files::State::new(),
             rpc_dispatcher: stored(None),
             github: crate::github::Browser::new(),
             chats: crate::chats::State::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             insights: crate::insights::State::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             schedules: crate::schedules::State::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             workflows: crate::workflows::State::new(),
             review_state: crate::review::State::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             board_move: stored(None),
             new_draft: signal(String::new()),
             draft_epoch: signal(0),
@@ -766,6 +804,7 @@ impl Ui {
             editor_focus: signal(0),
             utility,
             utility_popup: signal(String::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             agent_popover: crate::components::agent_popover::AgentPopoverState::new(),
             native_modal: signal(false),
             open_popovers: signal(0),
@@ -785,9 +824,11 @@ impl Ui {
             terminal_close_confirm: signal(None),
             closing_terminals: signal(BTreeSet::new()),
             terminal_git_syncing: signal(BTreeSet::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             terminal_entries,
             operation_error: signal(String::new()),
             backend_notice: signal(String::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             history: signal(crate::navigation::History::default()),
             card_standalone: signal(false),
             card_tab: signal(String::new()),
@@ -830,8 +871,10 @@ impl Ui {
             overview_closed: signal(false),
             overview_idle: signal(false),
             terminal_recent: stored(BTreeMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             dwell: stored(Default::default()),
             activity_flush_seq: signal(0),
+            #[cfg(not(target_arch = "wasm32"))]
             terminal_pending_open: signal(None),
             card_event: signal(None),
             editing_comment: signal(None),
@@ -934,6 +977,7 @@ impl Ui {
 
     /// Give the second pane its own navigation, selection and presentation.
     /// Snapshot, shared caches, command receipts and the backend stay window-owned.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn make_right_pane(self) -> Self {
         let project = signal(String::new());
         let card = signal(String::new());
@@ -1070,13 +1114,16 @@ impl Ui {
         }
         self.hosts.set(summaries);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_terminal(self, conversation: String) {
         self.open_terminal_internal(conversation, true);
     }
     /// Activates a Terminal in the current WorktreeScope without unfolding a collapsed Scope header.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn select_terminal_in_scope(self, conversation: String) {
         self.open_terminal_internal(conversation, false);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_terminal_internal(self, conversation: String, reveal_scope: bool) {
         if self
             .closing_terminals
@@ -1093,6 +1140,7 @@ impl Ui {
             return;
         };
         if !entry.listed() || entry.agent.is_some() && entry.binding().is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(row) = entry.agent {
                 crate::terminals::navigation::history(self, &row);
             } else {
@@ -1109,12 +1157,15 @@ impl Ui {
                 recent.insert(card.id.clone(), conversation.clone());
             });
         }
-        let scope_key = self
-            .snapshot
-            .with_untracked(|s| crate::terminals::worktrees::entry_scope(s, &entry).recent_key());
-        self.terminal_recent.with(|recent| {
-            recent.insert(scope_key, conversation.clone());
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let scope_key = self.snapshot.with_untracked(|s| {
+                crate::terminals::worktrees::entry_scope(s, &entry).recent_key()
+            });
+            self.terminal_recent.with(|recent| {
+                recent.insert(scope_key, conversation.clone());
+            });
+        }
         batch(|| {
             self.card_standalone.set(false);
             self.clear_output();
@@ -1128,26 +1179,34 @@ impl Ui {
                 }
             });
             self.terminal_selection.set(conversation.clone());
+            #[cfg(not(target_arch = "wasm32"))]
             if reveal_scope {
                 crate::terminals::reveal(self, &conversation);
             } else {
                 crate::terminals::reveal_project(self, &conversation);
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = reveal_scope;
             self.page.set("terminals".into());
         });
     }
     pub fn terminal_card(self, card: String, terminal: Option<String>) {
+        #[cfg(not(target_arch = "wasm32"))]
         let target_terminal = terminal.or_else(|| {
             untracked(|| crate::terminals::current(self))
                 .filter(|e| e.card.as_ref().is_some_and(|c| c.id == card))
                 .map(|e| e.saved.id)
         });
+        #[cfg(target_arch = "wasm32")]
+        let target_terminal = terminal;
         self.open_card_with_terminal(card, target_terminal);
         self.card_standalone.set(true);
     }
     pub fn show_search(self, projects: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.files.leave_picker();
         self.utility_popup.set(String::new());
+        #[cfg(not(target_arch = "wasm32"))]
         self.agent_popover.close();
         self.search_query.set(String::new());
         self.project_picker.set(projects);
@@ -1158,6 +1217,7 @@ impl Ui {
             return;
         };
         self.utility_popup.set(String::new());
+        #[cfg(not(target_arch = "wasm32"))]
         self.agent_popover.close();
         self.project_picker.set(false);
         self.search_query.set(format!("#{tag}"));
@@ -1311,11 +1371,16 @@ impl Ui {
         let project = self
             .index
             .with_untracked(|idx| idx.cards.get(&id).map(|c| c.project_id.clone()));
-        let recent = self.terminal_recent.with(|m| m.get(&id).cloned());
-        let default_tab = untracked(|| {
-            crate::terminals::default_card_terminal_for_ui(self, &id, recent.as_deref())
-        })
-        .unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let default_tab = {
+            let recent = self.terminal_recent.with(|m| m.get(&id).cloned());
+            untracked(|| {
+                crate::terminals::default_card_terminal_for_ui(self, &id, recent.as_deref())
+            })
+            .unwrap_or_default()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let default_tab = String::new();
         if !default_tab.is_empty() {
             self.terminal_recent.with(|m| {
                 m.insert(id.clone(), default_tab.clone());
@@ -1323,6 +1388,7 @@ impl Ui {
         }
         let timeline_id = id.clone();
         batch(move || {
+            #[cfg(not(target_arch = "wasm32"))]
             self.agent_popover.close();
             if self.card.get_untracked() != id {
                 self.editing_comment.set(None);
@@ -1638,6 +1704,7 @@ impl Ui {
         }
         let open_existing = batch(|| {
             self.open_card(card_id.clone());
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(ref conv) = conversation {
                 let is_live =
                     untracked(|| crate::terminals::card_live_entries_for_ui(self, &card_id))
@@ -1659,6 +1726,7 @@ impl Ui {
         if open_existing {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(c) = self
             .index
             .with_untracked(|idx| idx.cards.get(&card_id).cloned())
@@ -1667,6 +1735,7 @@ impl Ui {
             crate::terminals::create_in_card(self, c.project_id, c.id, false);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn back(self) {
         crate::navigation::go(self, false);
     }
@@ -2081,6 +2150,7 @@ pub fn dispatch_complete(
     let config_only = submission::config_only(method);
     let immediate = submission::immediate(method);
     let skip_snapshot = immediate || config_only;
+    #[cfg(not(target_arch = "wasm32"))]
     let terminal_launch = (method == "terminal.create").then(|| params.clone());
     let epoch = ui.snapshot_epoch.get_untracked();
     ui.spawn(async move {
@@ -2132,6 +2202,7 @@ pub fn dispatch_complete(
                         ui.committed_writes
                             .with(|writes| writes.record(method, &value, &target_host));
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some(params) = terminal_launch.as_ref()
                         && let Ok(terminal) = serde_json::from_value(value.clone())
                         && let Some(hint) = ui.snapshot.with_untracked(|s| {
@@ -2346,9 +2417,12 @@ pub fn dispatch_complete(
                             ui.notify(format!("Pushed {b} to {r}"));
                         }
                         "git.sync" => {
+                            #[cfg(not(target_arch = "wasm32"))]
                             ui.notify(crate::terminals::worktrees::format_git_sync_summary(
                                 &value, "branch",
                             ));
+                            #[cfg(target_arch = "wasm32")]
+                            ui.notify("Synced");
                         }
                         _ => ui.notify("Saved"),
                     }
@@ -2380,11 +2454,13 @@ pub fn dispatch_complete(
                     "card.create" | "github.issue.add" | "github.item.add" if active => {
                         if let Some(id) = value["id"].as_str() {
                             ui.open_card(id.into());
+                            #[cfg(not(target_arch = "wasm32"))]
                             if source.page == "new-card" {
                                 crate::navigation::replace(ui);
                             }
                         }
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
                     "card.archive" if active => crate::card_actions::after_archive(ui),
                     "review.merge"
                     | "github.pr.merge"

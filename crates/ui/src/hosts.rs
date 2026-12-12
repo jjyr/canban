@@ -343,10 +343,14 @@ pub fn update_host_daemon(ui: Ui, summary: HostSummary) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_host_terminal(ui: Ui, host_id: String) {
     close_overlays(ui);
     crate::terminals::launch_custom(ui, json!({ "host_id": host_id }));
 }
+
+#[cfg(target_arch = "wasm32")]
+pub fn open_host_terminal(_ui: Ui, _host_id: String) {}
 
 pub fn open_host_settings(ui: Ui, host_id: String, section: &'static str) {
     close_overlays(ui);
@@ -3764,6 +3768,7 @@ fn web_pair_base_url(status: &WebServerStatus) -> String {
     format!("http://{bind}:{port}")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn qr_svg_markup(data: &str) -> Option<String> {
     let code = qrcode::QrCode::new(data.as_bytes()).ok()?;
     let width = code.width();
@@ -3781,6 +3786,11 @@ fn qr_svg_markup(data: &str) -> Option<String> {
     Some(format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" shape-rendering="crispEdges"><rect width="{total}" height="{total}" fill="#ffffff"/><path d="{path_d}" fill="#000000"/></svg>"##
     ))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn qr_svg_markup(_data: &str) -> Option<String> {
+    None
 }
 
 fn default_web_server_status() -> WebServerStatus {

@@ -2,7 +2,16 @@
 
 #[cfg(target_arch = "wasm32")]
 nsh_platform_web::rust_app!(
-    vec![nsh_base::registry(), canban_ui::registry()],
+    vec![
+        nsh_base::registry_of([
+            nsh_base::parts::core as nsh_base::parts::Part,
+            nsh_base::parts::menu,
+            nsh_base::parts::overlays,
+            nsh_base::parts::carousel,
+            nsh_base::parts::text_view,
+        ]),
+        canban_ui::registry(),
+    ],
     canban_ui::web_root()
 );
 

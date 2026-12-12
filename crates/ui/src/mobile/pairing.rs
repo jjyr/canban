@@ -227,13 +227,13 @@ pub(crate) fn pairing_panel(ui: Ui, state: MobileState) -> impl IntoElement {
                             "Clipboard is empty. Enter a Tailscale address (host.ts.net or 100.x.y.z) or copy a `canban://` link from Settings → Hosts & Pairing → Remote Access.".into(),
                         );
                     } else if parse_pairing_input(&trimmed).is_some() {
-                        error_for_draft.replace(None);
+                        let _ = error_for_draft.try_with(|slot| *slot = None);
                         let _ = manual_draft.try_set(trimmed.clone());
                         let _ = manual_validation_error.try_set(String::new());
                         let _ = state.pairing_error.try_set(String::new());
                         let _ = state.pairing_uri_input.try_set(trimmed);
                     } else {
-                        error_for_draft.replace(Some(trimmed.clone()));
+                        let _ = error_for_draft.try_with(|slot| *slot = Some(trimmed.clone()));
                         let _ = manual_draft.try_set(trimmed);
                         let _ =
                             manual_validation_error.try_set(INVALID_PAIRING_INPUT_HINT.to_owned());

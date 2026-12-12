@@ -3,7 +3,8 @@ use super::{
     CardSegment, MobileState,
     chrome::{
         empty_state, hairline_divider, hairline_list_inset, is_android, is_ios, mobile_footnote,
-        mobile_inline_button, mobile_title, offline_sync_banner, section_header, trigger_haptic,
+        mobile_inline_button, mobile_switch, mobile_title, offline_sync_banner, section_header,
+        trigger_haptic,
     },
 };
 use crate::presenter::*;
@@ -215,6 +216,7 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                 .w_full()
                 .h(px(52.))
                 .px_3()
+                .relative()
                 .border_b_1()
                 .border_color(BORDER)
                 .bg(BACKGROUND)
@@ -238,7 +240,16 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                         )
                         .on_press(move |_: &()| state.pop()),
                 )
-                .child(mobile_title("Schedules").truncate().flex_1().min_w(px(0.)))
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .px(px(96.))
+                        .items_center()
+                        .justify_center()
+                        .pointer_events(PointerEvents::None)
+                        .child(mobile_title("Schedules").truncate()),
+                )
                 .child(
                     press_target()
                         .w(px(34.))
@@ -304,9 +315,13 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         view()
                                             .flex_1()
                                             .min_w(px(0.))
+                                            .overflow_hidden()
                                             .gap_0p5()
                                             .child(
                                                 view()
+                                                    .w_full()
+                                                    .min_w(px(0.))
+                                                    .overflow_hidden()
                                                     .flex_row()
                                                     .items_center()
                                                     .gap_1p5()
@@ -315,13 +330,16 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                             "{} · {}",
                                                             row.workflow_name, row.rule_id
                                                         ))
+                                                        .flex_1()
+                                                        .min_w(px(0.))
                                                         .truncate(),
                                                     )
                                                     .children((!row.enabled).then(|| {
                                                         status_pill("Paused", Tone::Neutral)
+                                                            .flex_shrink_0()
                                                     })),
                                             )
-                                            .child(mobile_footnote(meta).truncate()),
+                                            .child(mobile_footnote(meta).w_full().truncate()),
                                     )
                                     .child(
                                         mobile_inline_button("Run", Variant::Quiet, move |_| {
@@ -357,7 +375,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .map(|row| {
                                 let tid = row.thread_id.clone();
                                 let sid = row.id.clone();
-                                let next_enabled = !row.enabled;
+                                let enabled = row.enabled;
                                 view()
                                     .w_full()
                                     .px_4()
@@ -365,15 +383,19 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .gap_2()
+                                    .gap_3()
                                     .child(
                                         press_target()
                                             .flex_1()
                                             .min_w(px(0.))
+                                            .overflow_hidden()
                                             .gap_0p5()
                                             .active(|s| s.opacity(0.7))
                                             .child(
                                                 view()
+                                                    .w_full()
+                                                    .min_w(px(0.))
+                                                    .overflow_hidden()
                                                     .flex_row()
                                                     .items_center()
                                                     .gap_1p5()
@@ -383,13 +405,18 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                             .h(px(7.))
                                                             .rounded_full()
                                                             .flex_shrink_0()
-                                                            .bg(if row.enabled {
+                                                            .bg(if enabled {
                                                                 SUCCESS
                                                             } else {
                                                                 MUTED
                                                             }),
                                                     )
-                                                    .child(mobile_title(row.name).truncate())
+                                                    .child(
+                                                        mobile_title(row.name)
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .truncate(),
+                                                    )
                                                     .child(
                                                         mobile_footnote(row.bot_name)
                                                             .flex_shrink_0(),
@@ -397,6 +424,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                             )
                                             .child(
                                                 mobile_footnote(row.cron)
+                                                    .w_full()
                                                     .font_family(MONO_FONT)
                                                     .truncate(),
                                             )
@@ -406,18 +434,24 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                 state.push_chat(tid.clone());
                                             }),
                                     )
-                                    .child(mobile_inline_button(
-                                        if row.enabled { "On" } else { "Off" },
-                                        Variant::Quiet,
-                                        move |_| {
-                                            trigger_haptic(Haptic::Selection);
-                                            crate::chats::state::toggle_bot_schedule(
-                                                ui,
-                                                sid.clone(),
-                                                next_enabled,
-                                            );
-                                        },
-                                    ))
+                                    .child(
+                                        view()
+                                            .flex_shrink_0()
+                                            .min_h(px(44.))
+                                            .items_center()
+                                            .justify_center()
+                                            .child(mobile_switch(
+                                                move || enabled,
+                                                "Toggle schedule",
+                                                move |next| {
+                                                    crate::chats::state::toggle_bot_schedule(
+                                                        ui,
+                                                        sid.clone(),
+                                                        next,
+                                                    );
+                                                },
+                                            )),
+                                    )
                                     .into_element()
                             })
                             .collect();
