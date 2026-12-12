@@ -1558,10 +1558,10 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             run_web_chat_cache_sync_and_outbox(
                 world,
                 &target_host,
-                *host_pick,
+                host_pick.wrapping_add(*tag as usize),
                 1 + ((*tag % 3) as u8),
                 2 + ((*tag % 2) as u8),
-                (*tag % 2) == 0,
+                ((*tag / 2) % 2) == 0,
                 *tag,
             )?;
         }
@@ -1984,10 +1984,10 @@ fn run_web_chat_cache_sync_and_outbox(
             gap_fetched.len()
         );
         ensure!(
-            gap_fetched
-                .iter()
-                .all(|msg| msg.sequence > after_sequence && !pre_gap_ids.contains(&msg.id)),
-            "CHAOS OFFLINE OUTBOX: gap incremental fetch violated zero-duplicate-bandwidth on {host}/{thread_id}"
+            gap_fetched.iter().enumerate().all(|(idx, msg)| {
+                msg.sequence == after_sequence + 1 + idx as u64 && !pre_gap_ids.contains(&msg.id)
+            }),
+            "CHAOS OFFLINE OUTBOX: gap incremental fetch violated contiguous ascending wire order or zero-duplicate-bandwidth on {host}/{thread_id}"
         );
         let gap_merge =
             cache.merge_incremental_page(&thread_id, after_sequence, gap_fetched, world.now_ms());
@@ -2025,6 +2025,38 @@ fn run_web_chat_cache_sync_and_outbox(
         flushed_keys == offline_keys.iter().map(String::as_str).collect::<Vec<_>>(),
         "CHAOS OFFLINE OUTBOX: FIFO order/uniqueness mismatch on {host}/{thread_id}: expected {offline_keys:?}, got {flushed_keys:?}"
     );
+    // Boundary probes on live cache state: > MAX_MESSAGES_PER_THREAD backlog and server reset
+    // must both plan FullPage (never ascending-truncate newest messages).
+    let final_max_seq = auth_tail_2.last().map(|m| m.sequence).unwrap_or(0);
+    if final_max_seq > 0 {
+        let overflow_plan = cache.plan_sync(
+            &thread_id,
+            final_max_seq + (MAX_MESSAGES_PER_THREAD as u64) + 1,
+            false,
+            false,
+        );
+        ensure!(
+            matches!(
+                overflow_plan,
+                ChatSyncPlan::FullPage { limit } if limit == MAX_MESSAGES_PER_THREAD
+            ),
+            "CHAOS OFFLINE OUTBOX: > MAX_MESSAGES_PER_THREAD jump must plan FullPage, got {overflow_plan:?}"
+        );
+        let reset_plan = cache.plan_sync(&thread_id, final_max_seq - 1, false, false);
+        ensure!(
+            matches!(
+                reset_plan,
+                ChatSyncPlan::FullPage { limit } if limit == MAX_MESSAGES_PER_THREAD
+            ),
+            "CHAOS OFFLINE OUTBOX: server_last_seq < max_sequence must plan FullPage, got {reset_plan:?}"
+        );
+    }
+
     world.hit("chaos.web.offline_outbox_fifo_parity");
+    if inject_remote_gap {
+        world.hit("chaos.web.offline_outbox_gap_recovery");
+    } else {
+        world.hit("chaos.web.offline_outbox_contiguous_flush");
+    }
     Ok(())
 }
