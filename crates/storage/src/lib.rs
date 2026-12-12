@@ -203,7 +203,8 @@ impl Record for Card {
         &self.id
     }
     fn project(&self) -> Option<&str> {
-        Some(&self.project_id)
+        (!self.project_id.is_empty() && !is_global_project_id(&self.project_id))
+            .then_some(self.project_id.as_str())
     }
     fn state(&self) -> &str {
         &self.stage

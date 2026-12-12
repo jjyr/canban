@@ -35,6 +35,11 @@ enum WorkflowRetryKind {
     Agent(String),
 }
 
+fn is_global_project(project_id: &str) -> bool {
+    let bare = canban_types::unqualified_entity_id(project_id.trim());
+    canban_types::is_global_project_id(bare) || bare == "__global__"
+}
+
 #[derive(Clone, PartialEq)]
 struct CardHeaderModel {
     id: String,
@@ -42,6 +47,8 @@ struct CardHeaderModel {
     title: String,
     stage: String,
     project_id: String,
+    project_name: String,
+    has_repo: bool,
     host_id: String,
     host_offline: bool,
     body: String,
@@ -154,10 +161,18 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
             }
         }
 
-        let stages = s
-            .projects
-            .iter()
-            .find(|p| p.id == card.project_id)
+        let is_global = is_global_project(&card.project_id);
+        let project = s.projects.iter().find(|p| p.id == card.project_id);
+        let project_name = if is_global {
+            "General".to_owned()
+        } else {
+            project
+                .map(|p| p.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| "General".to_owned())
+        };
+        let has_repo = !is_global && project.is_some_and(|p| !p.directory.trim().is_empty());
+        let mut stages: Vec<(String, String)> = project
             .map(|p| {
                 p.workflow
                     .stages
@@ -166,6 +181,14 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
                     .collect()
             })
             .unwrap_or_default();
+        if stages.is_empty() && is_global {
+            stages = vec![
+                ("backlog".to_owned(), "Backlog".to_owned()),
+                ("develop".to_owned(), "Develop".to_owned()),
+                ("review".to_owned(), "Review".to_owned()),
+                ("done".to_owned(), "Done".to_owned()),
+            ];
+        }
         let assignee_icon = card.assignee.as_deref().map(|aid| {
             all_profiles
                 .iter()
@@ -179,10 +202,16 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
             title: card.title.clone(),
             stage: card.stage.clone(),
             project_id: card.project_id.clone(),
+            project_name,
+            has_repo,
             host_id,
             host_offline,
             body: card.body.clone(),
-            branch: card.branch.clone().filter(|b| !b.is_empty()),
+            branch: if has_repo {
+                card.branch.clone().filter(|b| !b.is_empty())
+            } else {
+                None
+            },
             revision: card.revision,
             sync_mark,
             human_reason,
@@ -992,6 +1021,7 @@ fn conversation_view(
                                     .items_center()
                                     .gap_1p5()
                                     .child(status(stage_label, Tone::Info))
+                                    .child(status(m.project_name.clone(), Tone::Neutral))
                                     .children(assignee_chip)
                                     .children(sync_chip)
                                     .children(branch_label.map(|b| {
@@ -1611,13 +1641,15 @@ pub(crate) fn pushed_page(
                         state.open_sheet(MobileSheet::Rework(cid_rework.clone()));
                     }),
             );
-            items.push(
-                MenuItem::new("Deliver…")
-                    .symbol("paperplane")
-                    .on_select(move || {
-                        deliver_card(ui, &cid_deliv, rev, has_run);
-                    }),
-            );
+            if m.has_repo {
+                items.push(
+                    MenuItem::new("Deliver…")
+                        .symbol("paperplane")
+                        .on_select(move || {
+                            deliver_card(ui, &cid_deliv, rev, has_run);
+                        }),
+                );
+            }
             if let Some(br) = m.branch {
                 items.push(MenuItem::separator());
                 items.push(MenuItem::new("Copy branch").symbol("doc.on.doc").on_select(
@@ -1659,7 +1691,9 @@ pub(crate) fn pushed_page(
                 items.push(MenuButtonItem::submenu("Assign Agent", assign_items));
             }
             items.push(MenuButtonItem::new("rework", "Return for rework"));
-            items.push(MenuButtonItem::new("deliver", "Deliver…"));
+            if m.has_repo {
+                items.push(MenuButtonItem::new("deliver", "Deliver…"));
+            }
             if m.branch.is_some() {
                 items.push(MenuButtonItem::new("copy-branch", "Copy branch"));
             }
@@ -1818,12 +1852,14 @@ pub(crate) fn pushed_page(
         page = page.header(desktop_header);
     }
 
+    let has_repo_sig = computed(move || model.get().is_none_or(|m| m.has_repo));
+
     let conv_pane = view()
         .absolute()
         .inset_0()
         .size_full()
         .style_when(
-            move || segment_sig.get() != CardSegment::Conversation,
+            move || has_repo_sig.get() && segment_sig.get() != CardSegment::Conversation,
             |s| s.hidden(),
         )
         .child(conversation_view(ui, state, cid_conv, model));
@@ -1833,7 +1869,7 @@ pub(crate) fn pushed_page(
         .inset_0()
         .size_full()
         .style_when(
-            move || segment_sig.get() != CardSegment::Diff,
+            move || !has_repo_sig.get() || segment_sig.get() != CardSegment::Diff,
             |s| s.hidden(),
         )
         .child(diff::segment_view(ui, state, cid_diff));
@@ -1844,11 +1880,11 @@ pub(crate) fn pushed_page(
         .inset_0()
         .size_full()
         .style_when(
-            move || segment_sig.get() != CardSegment::Shell,
+            move || !has_repo_sig.get() || segment_sig.get() != CardSegment::Shell,
             |s| s.hidden(),
         )
         .child(card_terminal_view(ui, state, cid_term, model, move || {
-            segment_sig.get() == CardSegment::Shell
+            has_repo_sig.get() && segment_sig.get() == CardSegment::Shell
         }));
     #[cfg(target_arch = "wasm32")]
     let _ = cid_term;
@@ -1871,7 +1907,7 @@ pub(crate) fn pushed_page(
             .min_h(px(0.))
             .bg(BACKGROUND)
             .child(when(
-                move || !state.terminal_fullscreen.get(),
+                move || !state.terminal_fullscreen.get() && has_repo_sig.get(),
                 move || {
                     view()
                         .w_full()

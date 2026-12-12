@@ -261,7 +261,10 @@ impl super::AppServer {
             .get("project_id")
             .filter(|v| !v.is_null())
             .map(|v| {
-                super::resolve_project_id(db, v.as_str().context("project_id must be a string")?)
+                super::resolve_card_project_id(
+                    db,
+                    v.as_str().context("project_id must be a string")?,
+                )
             })
             .transpose()?;
         let stage = p
@@ -272,7 +275,7 @@ impl super::AppServer {
         let limit = limit(p, 50)?;
         let scope = canban_context::digest(&serde_json::to_vec(&json!([project, stage, removed]))?);
         // Read only membership/revisions for consistency; never deserialize all Card bodies.
-        let filter = "(?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR state=?2) AND (?3 OR json_extract(data,'$.removed_at') IS NULL)";
+        let filter = "(?1 IS NULL OR project_id=?1 OR (?1='__global__' AND project_id IS NULL)) AND (?2 IS NULL OR state=?2) AND (?3 OR json_extract(data,'$.removed_at') IS NULL)";
         let mut q = db.conn.prepare(&format!(
             "SELECT id,json_extract(data,'$.revision') FROM cards WHERE {filter} ORDER BY number,id"
         ))?;

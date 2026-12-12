@@ -414,28 +414,10 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             high_risk_write: false,
         },
         McpToolSpec {
-            name: "canban_propose_card".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Propose a new Card as an interactive approval ActionCard without mutating the board.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
-                    "stage": { "type": "string" },
-                    "thread_id": { "type": "string" }
-                },
-                "required": ["title"]
-            }),
-            high_risk_write: false,
-        },
-        McpToolSpec {
             name: "canban_dispatch_card".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Dispatch,
-            description: "Create and optionally start a Card on the Kanban board.".into(),
+            description: "Create and optionally start a Card on the Kanban board. Omit project_id for a general (repo-less) task Card.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -444,9 +426,9 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                     "body": { "type": "string" },
                     "stage": { "type": "string" }
                 },
-                "required": ["project_id", "title"]
+                "required": ["title"]
             }),
-            high_risk_write: true,
+            high_risk_write: false,
         },
         McpToolSpec {
             name: "canban_update_card".into(),
@@ -1791,7 +1773,80 @@ impl AppMcpExecutor<'_> {
                 })))
             }
             "canban_dispatch_card" => {
-                let res = self.server.call("card.create", arguments)?;
+                let mut params = arguments;
+                let resolved_project_id = params
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        claims
+                            .scope_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| GLOBAL_PROJECT_ID.to_owned());
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("project_id".to_owned(), json!(resolved_project_id));
+                }
+                let res = self.server.call("card.create", params)?;
+                if let Some(card_id) = res.get("id").and_then(Value::as_str) {
+                    let embed_info = {
+                        let store = self.server.store.lock().unwrap();
+                        let db = store.db();
+                        db.get::<Card>(card_id).ok().map(|card| {
+                            let project_name = if is_global_project_id(&card.project_id) {
+                                "General".to_owned()
+                            } else {
+                                db.get::<Project>(&card.project_id)
+                                    .map(|p| p.name)
+                                    .unwrap_or_else(|_| card.project_id.clone())
+                            };
+                            (card, project_name)
+                        })
+                    };
+                    if let Some((card, project_name)) = embed_info {
+                        let embed = RichEmbed {
+                            kind: "card".to_owned(),
+                            title: card.title.clone(),
+                            subtitle: Some(format!("{project_name} · #{}", card.number)),
+                            status: Some(card.stage.clone()),
+                            resource_ref: Some(ResourceRef::new(
+                                "card",
+                                card.id.clone(),
+                                Some(card.project_id.clone()),
+                            )),
+                            fields: vec![
+                                EmbedField {
+                                    label: "Project".to_owned(),
+                                    value: project_name.clone(),
+                                },
+                                EmbedField {
+                                    label: "Card".to_owned(),
+                                    value: format!("#{}", card.number),
+                                },
+                                EmbedField {
+                                    label: "Stage".to_owned(),
+                                    value: card.stage.clone(),
+                                },
+                            ],
+                            payload: json!({
+                                "card_id": card.id,
+                                "number": card.number,
+                                "card_number": card.number,
+                                "project_id": card.project_id,
+                                "project_name": project_name,
+                                "stage": card.stage,
+                                "title": card.title,
+                            }),
+                        };
+                        self.server
+                            .attach_rich_embed_to_caller_message(claims, embed);
+                    }
+                }
                 Ok(McpToolCallResult::json(res))
             }
             "canban_update_card" => {
@@ -3156,6 +3211,11 @@ fn rich_embeds_same_key(existing: &RichEmbed, next: &RichEmbed) -> bool {
         "pr" => {
             existing.payload["repository"].as_str() == next.payload["repository"].as_str()
                 && existing.payload["number"].as_u64() == next.payload["number"].as_u64()
+        }
+        "card" => {
+            let c1 = existing.payload["card_id"].as_str();
+            let c2 = next.payload["card_id"].as_str();
+            matches!((c1, c2), (Some(a), Some(b)) if !a.is_empty() && a == b)
         }
         _ => false,
     }

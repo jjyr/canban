@@ -10,10 +10,10 @@
 use super::{
     CardSegment, MobileSheet, MobileState, MobileTab,
     chrome::{
-        MOBILE_BODY, empty_state, hairline_divider, hairline_list_inset, is_android, is_ios,
-        is_mobile_os, mobile_button, mobile_field, mobile_footnote, mobile_inline_button,
-        mobile_sheet, mobile_title, offline_sync_banner, section_header, tab_scroll_bottom_pad,
-        trigger_haptic,
+        MOBILE_BODY, disclosure_chevron, empty_state, hairline_divider, hairline_list_inset,
+        is_android, is_ios, is_mobile_os, mobile_button, mobile_field, mobile_footnote,
+        mobile_inline_button, mobile_sheet, mobile_title, offline_sync_banner, section_header,
+        tab_scroll_bottom_pad, trigger_haptic,
     },
 };
 use crate::chats::{
@@ -28,7 +28,7 @@ use crate::presenter::*;
 use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, Bot, BotCommandInfo, BotSchedule,
     BotScope, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary,
-    MAIN_BOT_ID, PendingAction, PendingActionStatus, PermissionPolicy, PermissionPreset,
+    MAIN_BOT_ID, PendingAction, PendingActionStatus, PermissionPolicy, PermissionPreset, RichEmbed,
     ThreadOwner, bot_thread_id,
 };
 use canban_ui_kit::{tokens::*, *};
@@ -50,6 +50,26 @@ pub struct MobileImageAttachment {
     pub name: String,
     pub mime_type: String,
     pub data_base64: String,
+}
+
+/// Returns `true` when any event in `batch` indicates that an open mobile chat
+/// thread should refresh its message list (including non-streaming / background
+/// Bot replies, completed messages, and in-place message updates).
+pub fn should_refresh_chat_on_events(batch: &[AppEvent]) -> bool {
+    batch.iter().any(|ev| {
+        matches!(
+            ev,
+            AppEvent::Changed {
+                topic: "resync" | "chat",
+                ..
+            }
+        )
+    })
+}
+
+fn is_global_project(project_id: &str) -> bool {
+    let bare = canban_types::unqualified_entity_id(project_id.trim());
+    canban_types::is_global_project_id(bare) || bare == "__global__"
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -254,12 +274,18 @@ fn bot_matches_query(row: &BotChannelRow, query: &str) -> bool {
 
 fn status_pill(label_text: impl Into<SharedString>, tone: Tone) -> View {
     let (bg, fg) = tone_colors(tone);
-    view().px_1p5().py_0p5().rounded_full().bg(bg).child(
-        text(label_text.into())
-            .text_size(px(11.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(fg),
-    )
+    view()
+        .px_1p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(bg)
+        .flex_shrink_0()
+        .child(
+            text(label_text.into())
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg),
+        )
 }
 
 fn compact_age(now_ms: u64, ts: u64) -> String {
@@ -323,7 +349,12 @@ fn split_markdown_fences(source: &str) -> Vec<MarkdownSegment> {
 }
 
 fn render_mobile_markdown(ui: Ui, source: &str) -> View {
-    let mut container = view().w_full().min_w(px(0.)).gap_2();
+    let mut container = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .app_class("canban-chat-prose")
+        .gap_2();
     for segment in split_markdown_fences(source) {
         match segment {
             MarkdownSegment::Prose(prose) => {
@@ -341,12 +372,14 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
                 let copy_code = code.clone();
                 let block = view()
                     .w_full()
+                    .min_w(px(0.))
                     .rounded(px(8.))
                     .bg(SURFACE)
                     .overflow_hidden()
                     .child(
                         view()
                             .w_full()
+                            .min_w(px(0.))
                             .min_h(px(44.))
                             .pl_3()
                             .pr_1()
@@ -361,12 +394,16 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
                                     .font_family(MONO_FONT)
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(MUTED),
+                                    .text_color(MUTED)
+                                    .truncate()
+                                    .min_w(px(0.))
+                                    .flex_1(),
                             )
                             .child(
                                 press_target()
                                     .w(px(44.))
                                     .h(px(44.))
+                                    .flex_shrink_0()
                                     .rounded(px(8.))
                                     .items_center()
                                     .justify_center()
@@ -381,12 +418,18 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
                             ),
                     )
                     .child(
-                        view().w_full().px_3().py_2p5().child(
-                            text(code)
-                                .font_family(MONO_FONT)
-                                .text_size(px(12.5))
-                                .text_color(TEXT),
-                        ),
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .px_3()
+                            .py_2p5()
+                            .child(
+                                text(code)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.5))
+                                    .text_color(TEXT),
+                            ),
                     );
                 container = container.child(block);
             }
@@ -410,6 +453,8 @@ pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &st
     };
     view()
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .pl_2p5()
         .py_1p5()
         .border_l(px(2.))
@@ -2552,10 +2597,12 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     let last_commands_event_tick = stored(0u64);
     let send_seq = stored(0u64);
     let queue_seq = stored(0u64);
+    let last_marked_read: Signal<Option<(String, u64)>> = signal(None);
     #[cfg(target_arch = "wasm32")]
     let delta_gap_tick = signal(0u64);
     #[cfg(target_arch = "wasm32")]
-    let last_fetch_state = stored(Option::<(String, u64)>::None);
+    let last_fetch_state =
+        stored(Option::<(String, u64, u64, Option<AcpSessionState>, usize)>::None);
 
     #[cfg(target_arch = "wasm32")]
     {
@@ -2635,15 +2682,22 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         #[cfg(target_arch = "wasm32")]
         {
             let gap_tick = delta_gap_tick.get();
+            let fetch_key = (
+                tid.clone(),
+                gap_tick,
+                seq,
+                m.active_acp_state,
+                m.open_actions.len(),
+            );
             let prev = last_fetch_state.with(|s| s.clone());
             let local_max_seq = messages
                 .with_untracked(|list| list.iter().map(|msg| msg.sequence).max().unwrap_or(0));
-            let key_changed = prev.as_ref() != Some(&(tid.clone(), gap_tick));
+            let key_changed = prev.as_ref() != Some(&fetch_key);
             let seq_behind = seq > local_max_seq;
             if !key_changed && !seq_behind {
                 return;
             }
-            last_fetch_state.replace(Some((tid.clone(), gap_tick)));
+            last_fetch_state.replace(Some(fetch_key));
         }
         let ticket = fetch_epoch.get().wrapping_add(1);
         fetch_epoch.replace(ticket);
@@ -2686,7 +2740,11 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         return;
                     }
                     let _ = load_error.try_set(String::new());
-                    if last_seq > 0 {
+                    let already_marked = last_marked_read.try_get().flatten().is_some_and(
+                        |(marked_tid, marked_seq)| marked_tid == tid && marked_seq >= last_seq,
+                    );
+                    if last_seq > 0 && !already_marked {
+                        let _ = last_marked_read.try_set(Some((tid.clone(), last_seq)));
                         let tid_read = tid.clone();
                         let _ = crate::backend::call_routed_async(
                             "chat.mark_read",
@@ -2743,23 +2801,14 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let resync_or_chat = batch.iter().any(|ev| {
-                        matches!(
-                            ev.app_event(),
-                            Some(AppEvent::Changed {
-                                topic: "resync" | "chat",
-                                ..
-                            })
-                        )
-                    });
-                    if resync_or_chat {
-                        let has_streaming = messages.try_get().is_some_and(|list| {
-                            list.iter()
-                                .any(|m| m.status == ChatMessageStatus::Streaming)
-                        });
-                        if has_streaming && let Some(cur_gap) = delta_gap_tick.try_get() {
-                            let _ = delta_gap_tick.try_set(cur_gap.wrapping_add(1));
-                        }
+                    let app_events: Vec<AppEvent> = batch
+                        .iter()
+                        .filter_map(|ev| ev.app_event().cloned())
+                        .collect();
+                    if should_refresh_chat_on_events(&app_events)
+                        && let Some(cur_gap) = delta_gap_tick.try_get()
+                    {
+                        let _ = delta_gap_tick.try_set(cur_gap.wrapping_add(1));
                     }
                 }
             }
@@ -4056,7 +4105,13 @@ fn dispatch_action_resolve(ui: Ui, action_id: String, opt_id: String) {
 fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
     let host_offline = act.host_offline;
     let options = pending_action_options(act);
-    let mut btn_row = view().flex_row().flex_wrap().items_center().gap_1p5();
+    let mut btn_row = view()
+        .w_full()
+        .min_w(px(0.))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5();
     for opt in options {
         let aid = act.id.clone();
         let opt_id = opt.id.clone();
@@ -4077,11 +4132,15 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
 
     view()
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .px_4()
         .py_2()
         .gap_1p5()
         .child(
             view()
+                .w_full()
+                .min_w(px(0.))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -4091,11 +4150,367 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
                         .text_size(px(13.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(TEXT)
-                        .truncate(),
+                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.)),
                 )
                 .children(host_offline.then(|| status_pill("Host offline", Tone::Attention))),
         )
         .child(btn_row)
+}
+
+#[derive(Clone, PartialEq)]
+struct MobileCardEmbedInfo {
+    number: Option<u64>,
+    title: String,
+    project_name: String,
+    stage: String,
+    exec_status: Option<(String, Tone, bool)>,
+    pr_view: Option<crate::components::pr_status::CardPrView>,
+}
+
+fn humanize_stage_id(stage: &str) -> String {
+    let trimmed = stage.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "backlog" => "Backlog".to_owned(),
+        "todo" => "Todo".to_owned(),
+        "develop" | "in_progress" => "Develop".to_owned(),
+        "review" | "in_review" => "Review".to_owned(),
+        "done" | "completed" => "Done".to_owned(),
+        _ if trimmed.is_empty() => String::new(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn render_mobile_card_embed(ui: Ui, state: MobileState, embed: &RichEmbed) -> View {
+    let card_id = embed
+        .resource_ref
+        .as_ref()
+        .filter(|r| r.kind == "card" && !r.id.is_empty())
+        .map(|r| r.id.clone())
+        .or_else(|| {
+            embed.payload["card_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let fallback_number = embed.payload["number"].as_u64().filter(|n| *n > 0);
+    let fallback_title = embed.payload["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(embed.title.as_str())
+        .to_owned();
+    let fallback_stage = embed
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            embed.payload["stage"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(humanize_stage_id)
+        .unwrap_or_default();
+    let fallback_project = embed.payload["project_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            embed.payload["project_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            embed
+                .subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(|p| {
+            if is_global_project(p) {
+                "General".to_owned()
+            } else {
+                p.to_owned()
+            }
+        })
+        .unwrap_or_default();
+
+    let live_info = computed({
+        let cid = card_id.clone();
+        let fallback_title = fallback_title.clone();
+        let fallback_stage = fallback_stage.clone();
+        let fallback_project = fallback_project.clone();
+        move || {
+            if cid.is_empty() {
+                return MobileCardEmbedInfo {
+                    number: fallback_number,
+                    title: fallback_title.clone(),
+                    project_name: fallback_project.clone(),
+                    stage: fallback_stage.clone(),
+                    exec_status: None,
+                    pr_view: None,
+                };
+            }
+            ui.snapshot.with(|s| {
+                let card = s
+                    .cards
+                    .iter()
+                    .find(|c| c.id == cid || strip_host_prefix(&c.id) == strip_host_prefix(&cid));
+                let Some(card) = card else {
+                    return MobileCardEmbedInfo {
+                        number: fallback_number,
+                        title: fallback_title.clone(),
+                        project_name: fallback_project.clone(),
+                        stage: fallback_stage.clone(),
+                        exec_status: None,
+                        pr_view: None,
+                    };
+                };
+
+                let number = (card.number > 0).then_some(card.number).or(fallback_number);
+                let title = if card.title.trim().is_empty() {
+                    fallback_title.clone()
+                } else {
+                    card.title.clone()
+                };
+                let project_name = if is_global_project(&card.project_id) {
+                    "General".to_owned()
+                } else {
+                    s.projects
+                        .iter()
+                        .find(|p| p.id == card.project_id)
+                        .map(|p| p.name.clone())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            if fallback_project.is_empty() {
+                                "General".to_owned()
+                            } else {
+                                fallback_project.clone()
+                            }
+                        })
+                };
+                let stage = s
+                    .projects
+                    .iter()
+                    .find(|p| p.id == card.project_id)
+                    .and_then(|p| p.workflow.stages.iter().find(|st| st.id == card.stage))
+                    .map(|st| st.name.clone())
+                    .unwrap_or_else(|| humanize_stage_id(&card.stage));
+
+                let expected_tid = canban_types::resource_thread_id("card", &card.id);
+                let tid = s
+                    .chat_threads
+                    .iter()
+                    .find(|t| {
+                        t.id == expected_tid
+                            || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card.id)
+                    })
+                    .map(|t| t.id.as_str())
+                    .unwrap_or(expected_tid.as_str());
+                let acp_state = s
+                    .acp_sessions
+                    .iter()
+                    .find(|a| a.thread_id == tid && a.state.is_active())
+                    .map(|a| a.state)
+                    .or_else(|| {
+                        s.chat_threads
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .and_then(|t| t.active_acp_state)
+                            .filter(|st| st.is_active())
+                    });
+
+                let active_run = s
+                    .workflow_runs
+                    .iter()
+                    .find(|r| r.active() && r.card_id.as_deref() == Some(card.id.as_str()));
+                let active_agent = s
+                    .terminals
+                    .iter()
+                    .filter(|t| t.origin_card_id.as_deref() == Some(card.id.as_str()))
+                    .find_map(|t| {
+                        let a = t.agent.as_ref()?;
+                        let finished = a.observed.as_ref().is_some_and(|v| {
+                            matches!(v["state"].as_str(), Some("finished" | "missing"))
+                        });
+                        (!finished
+                            || matches!(a.state.as_str(), "failed" | "blocked" | "needs_report"))
+                        .then_some(a)
+                    });
+
+                let exec_status = if card.merged() {
+                    Some(("Merged".to_owned(), Tone::Success, false))
+                } else if card.resolved() {
+                    Some(("Resolved".to_owned(), Tone::Success, false))
+                } else if let Some(st) = acp_state {
+                    match st {
+                        AcpSessionState::WaitingPermission => {
+                            Some(("Needs you".to_owned(), Tone::Attention, true))
+                        }
+                        AcpSessionState::Starting => {
+                            Some(("Starting".to_owned(), Tone::Info, true))
+                        }
+                        _ => Some(("Running".to_owned(), Tone::Info, true)),
+                    }
+                } else if card.human_gate.is_some()
+                    || card
+                        .attention
+                        .as_deref()
+                        .is_some_and(|a| !a.trim().is_empty())
+                {
+                    Some(("Needs you".to_owned(), Tone::Attention, false))
+                } else if let Some(run) = active_run {
+                    if matches!(run.state.as_str(), "waiting_approval" | "stale") {
+                        Some(("Needs you".to_owned(), Tone::Attention, false))
+                    } else if run.state == "failed" || run.error.is_some() {
+                        Some(("Failed".to_owned(), Tone::Danger, false))
+                    } else if let Some(agent) = active_agent {
+                        Some((format!("Running @{}", agent.profile.id), Tone::Info, true))
+                    } else {
+                        Some(("Running".to_owned(), Tone::Info, true))
+                    }
+                } else if let Some(agent) = active_agent {
+                    match agent.state.as_str() {
+                        "blocked" | "needs_report" => {
+                            Some(("Needs you".to_owned(), Tone::Attention, true))
+                        }
+                        "failed" => Some(("Failed".to_owned(), Tone::Danger, false)),
+                        _ => Some((format!("Running @{}", agent.profile.id), Tone::Info, true)),
+                    }
+                } else {
+                    None
+                };
+
+                let pr_view = ui
+                    .index
+                    .with(|idx| crate::components::pr_status::from_card(s, idx, card));
+
+                MobileCardEmbedInfo {
+                    number,
+                    title,
+                    project_name,
+                    stage,
+                    exec_status,
+                    pr_view,
+                }
+            })
+        }
+    });
+
+    let cid_open = card_id;
+    let tappable = !cid_open.is_empty();
+    let mut card_btn = press_target()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(px(44.))
+        .overflow_hidden()
+        .pl_2p5()
+        .pr_2p5()
+        .py_2()
+        .bg(INSET)
+        .border_l(px(2.))
+        .border_color(ACCENT)
+        .gap_1p5()
+        .active(|s| s.opacity(0.72))
+        .child(dynamic(move || {
+            let info = live_info.get();
+            let mut title_row = view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_2();
+            let mut left = view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_row()
+                .items_baseline()
+                .gap_1p5();
+            if let Some(num) = info.number {
+                left = left.child(
+                    text(format!("#{num}"))
+                        .text_size(px(12.5))
+                        .font_family(MONO_FONT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(MUTED)
+                        .tabular_nums()
+                        .flex_shrink_0(),
+                );
+            }
+            left = left.child(
+                text(info.title)
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .flex_1()
+                    .min_w(px(0.)),
+            );
+            title_row = title_row.child(left);
+            if tappable {
+                title_row = title_row.child(disclosure_chevron());
+            }
+
+            let mut meta_row = view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5();
+            if !info.project_name.is_empty() {
+                meta_row = meta_row.child(mobile_footnote(info.project_name));
+            }
+            if !info.stage.is_empty() {
+                meta_row = meta_row.child(status_pill(info.stage, Tone::Neutral));
+            }
+            if let Some((lbl, tone, is_live)) = info.exec_status {
+                if is_live {
+                    meta_row = meta_row.child(live_status(lbl, tone));
+                } else {
+                    meta_row = meta_row.child(status_pill(lbl, tone));
+                }
+            }
+            if let Some(pr) = &info.pr_view
+                && let Some(pr_pill) = crate::components::pr_status::pill(ui, pr, true)
+            {
+                meta_row = meta_row.child(pr_pill);
+            }
+
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .gap_1p5()
+                .child(title_row)
+                .child(meta_row)
+                .into_element()
+        }));
+
+    if tappable {
+        card_btn = card_btn.cursor_pointer().on_press(move |_: &()| {
+            trigger_haptic(Haptic::Selection);
+            state.push_card(cid_open.clone(), CardSegment::Conversation);
+        });
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(card_btn)
 }
 
 #[derive(Clone, Copy)]
@@ -4168,7 +4583,12 @@ fn render_mobile_message(
         .collect::<Vec<_>>()
         .join("\n\n");
 
-    let mut row = view().w_full().min_w(px(0.)).gap_2();
+    let mut row = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .app_class("canban-chat-msg")
+        .gap_2();
     if !is_first {
         row = row.pt_3();
     }
@@ -4217,12 +4637,16 @@ fn render_mobile_message(
         if source_tag.is_some() || status_pill_opt.is_some() {
             row = row.child(
                 view()
+                    .w_full()
+                    .min_w(px(0.))
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         view()
+                            .flex_1()
+                            .min_w(px(0.))
                             .flex_row()
                             .items_center()
                             .gap_1p5()
@@ -4231,10 +4655,12 @@ fn render_mobile_message(
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(MUTED)
+                                    .truncate()
+                                    .min_w(px(0.))
                             }))
                             .children(status_pill_opt.map(|(s, t)| status_pill(s, t))),
                     )
-                    .child(mobile_footnote(compact_age(now_ms, msg.created_at))),
+                    .child(mobile_footnote(compact_age(now_ms, msg.created_at)).flex_shrink_0()),
             );
         }
     }
@@ -4269,6 +4695,8 @@ fn render_mobile_message(
                     row = row.child(
                         view()
                             .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
                             .pl_2p5()
                             .border_l(px(1.))
                             .border_color(BORDER)
@@ -4315,6 +4743,8 @@ fn render_mobile_message(
                 if !steps.is_empty() {
                     let mut list = view()
                         .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .pl_2()
                         .border_l(px(2.))
                         .border_color(BORDER)
@@ -4327,11 +4757,18 @@ fn render_mobile_message(
                         };
                         list = list.child(
                             view()
+                                .w_full()
+                                .min_w(px(0.))
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
-                                .child(mobile_footnote(glyph))
-                                .child(mobile_footnote(step.label.clone()).text_color(TEXT)),
+                                .child(mobile_footnote(glyph).flex_shrink_0())
+                                .child(
+                                    mobile_footnote(step.label.clone())
+                                        .text_color(TEXT)
+                                        .flex_1()
+                                        .min_w(px(0.)),
+                                ),
                         );
                     }
                     row = row.child(list);
@@ -4347,6 +4784,8 @@ fn render_mobile_message(
                 row = row.child(
                     view()
                         .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .pl_2p5()
                         .py_1()
                         .border_l(px(2.))
@@ -4362,13 +4801,16 @@ fn render_mobile_message(
                                 summary.clone()
                             })
                             .text_size(px(13.5))
-                            .text_color(TEXT),
+                            .text_color(TEXT)
+                            .flex_1()
+                            .min_w(px(0.)),
                         )
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
+                                .flex_shrink_0()
                                 .child(
                                     text(format!("+{insertions}"))
                                         .text_size(px(12.5))
@@ -4385,7 +4827,15 @@ fn render_mobile_message(
                 );
             }
             ChatContentPart::RichEmbed(embed) => {
-                if embed.kind == "image" {
+                if embed.kind == "card"
+                    || embed.kind == "card_status"
+                    || embed
+                        .resource_ref
+                        .as_ref()
+                        .is_some_and(|r| r.kind == "card")
+                {
+                    row = row.child(render_mobile_card_embed(ui, state, embed));
+                } else if embed.kind == "image" {
                     let mime = embed
                         .payload
                         .get("mime_type")
@@ -4417,7 +4867,13 @@ fn render_mobile_message(
                         "{files_changed} file{}",
                         if files_changed == 1 { "" } else { "s" }
                     );
-                    let mut stats_row = view().flex_row().flex_wrap().items_center().gap_1p5();
+                    let mut stats_row = view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5();
                     if !project.is_empty() {
                         stats_row = stats_row
                             .child(mobile_footnote(project))
@@ -4441,7 +4897,10 @@ fn render_mobile_message(
                     row = row.child(
                         view()
                             .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
                             .pl_2p5()
+                            .pr_2p5()
                             .py_1p5()
                             .bg(INSET)
                             .border_l(px(2.))
@@ -4451,7 +4910,9 @@ fn render_mobile_message(
                                 text(format!("⎇ {branch}"))
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(TEXT),
+                                    .text_color(TEXT)
+                                    .w_full()
+                                    .min_w(px(0.)),
                             )
                             .child(stats_row),
                     );
@@ -4485,7 +4946,10 @@ fn render_mobile_message(
                     };
                     let mut block = view()
                         .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .pl_2p5()
+                        .pr_2p5()
                         .py_1p5()
                         .bg(INSET)
                         .border_l(px(2.))
@@ -4493,6 +4957,8 @@ fn render_mobile_message(
                         .gap_1()
                         .child(
                             view()
+                                .w_full()
+                                .min_w(px(0.))
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
@@ -4503,6 +4969,7 @@ fn render_mobile_message(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(TEXT)
                                         .truncate()
+                                        .flex_1()
                                         .min_w(px(0.)),
                                 )
                                 .child(status_pill(pr_status, tone)),
@@ -4530,13 +4997,18 @@ fn render_mobile_message(
                 } else {
                     let mut block = view()
                         .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .pl_2p5()
+                        .pr_2p5()
                         .py_1()
                         .border_l(px(2.))
                         .border_color(BORDER)
                         .gap_1()
                         .child(
                             view()
+                                .w_full()
+                                .min_w(px(0.))
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
@@ -4545,7 +5017,9 @@ fn render_mobile_message(
                                     text(embed.title.clone())
                                         .text_size(px(14.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(TEXT),
+                                        .text_color(TEXT)
+                                        .flex_1()
+                                        .min_w(px(0.)),
                                 )
                                 .children(
                                     embed
@@ -4556,7 +5030,7 @@ fn render_mobile_message(
                                 ),
                         );
                     if let Some(sub) = embed.subtitle.as_deref().filter(|s| !s.is_empty()) {
-                        block = block.child(mobile_footnote(sub.to_owned()));
+                        block = block.child(mobile_footnote(sub.to_owned()).w_full().min_w(px(0.)));
                     }
                     row = row.child(block);
                 }
@@ -5237,6 +5711,8 @@ pub(crate) fn render_mobile_action_card(
     if !is_open {
         return view()
             .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
             .py_1()
             .flex_row()
             .items_center()
@@ -5249,14 +5725,26 @@ pub(crate) fn render_mobile_action_card(
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(icon_tinted(Icon::Check, SUCCESS).w(px(13.)).h(px(13.)))
-                    .child(mobile_footnote(card.title.clone()).truncate()),
+                    .child(
+                        icon_tinted(Icon::Check, SUCCESS)
+                            .w(px(13.))
+                            .h(px(13.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        mobile_footnote(card.title.clone())
+                            .truncate()
+                            .flex_1()
+                            .min_w(px(0.)),
+                    ),
             )
             .child(status_pill(effective_status.as_str(), Tone::Neutral));
     }
 
     let mut block = view()
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .pl_3()
         .pr_3()
         .py_2p5()
@@ -5267,15 +5755,19 @@ pub(crate) fn render_mobile_action_card(
         .gap_2()
         .child(
             view()
+                .w_full()
+                .min_w(px(0.))
                 .flex_row()
-                .items_center()
+                .items_start()
                 .justify_between()
                 .gap_2()
                 .child(
                     text(card.title.clone())
                         .text_size(px(14.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT),
+                        .text_color(TEXT)
+                        .flex_1()
+                        .min_w(px(0.)),
                 )
                 .child(if host_offline {
                     status_pill("Host offline", Tone::Attention)
@@ -5285,7 +5777,7 @@ pub(crate) fn render_mobile_action_card(
         );
 
     if !card.body.trim().is_empty() {
-        block = block.child(mobile_footnote(card.body.clone()));
+        block = block.child(mobile_footnote(card.body.clone()).w_full().min_w(px(0.)));
     }
 
     let options = if card.options.is_empty() {
@@ -5305,7 +5797,13 @@ pub(crate) fn render_mobile_action_card(
         card.options.clone()
     };
 
-    let mut btn_row = view().flex_row().flex_wrap().items_center().gap_2();
+    let mut btn_row = view()
+        .w_full()
+        .min_w(px(0.))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2();
     for opt in options {
         let aid = card.action_id.clone();
         let opt_id = opt.id.clone();
@@ -5426,7 +5924,8 @@ fn render_mobile_tool_group(
         let open = is_open.get();
         let toggle_key = group_key.clone();
         let mut header = press_target()
-            .self_start()
+            .w_full()
+            .min_w(px(0.))
             .min_h(px(44.))
             .py_1()
             .flex_row()
@@ -5441,20 +5940,29 @@ fn render_mobile_tool_group(
                 });
             });
         header = if is_running {
-            header.child(view().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(ACCENT))
+            header.child(
+                view()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .rounded(px(3.))
+                    .bg(ACCENT)
+                    .flex_shrink_0(),
+            )
         } else if any_failed {
             header.child(
                 text("×")
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(DANGER),
+                    .text_color(DANGER)
+                    .flex_shrink_0(),
             )
         } else {
             header.child(
                 text("✓")
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(SUCCESS),
+                    .text_color(SUCCESS)
+                    .flex_shrink_0(),
             )
         };
         header = header
@@ -5462,21 +5970,31 @@ fn render_mobile_tool_group(
                 text(summary_text.clone())
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_running { TEXT } else { MUTED }),
+                    .text_color(if is_running { TEXT } else { MUTED })
+                    .truncate()
+                    .min_w(px(0.)),
             )
             .child(
                 text(if open { "▾" } else { "▸" })
                     .text_size(px(11.))
-                    .text_color(MUTED),
+                    .text_color(MUTED)
+                    .flex_shrink_0(),
             );
 
-        let mut container = view().w_full().gap_1().child(header);
+        let mut container = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .gap_1()
+            .child(header);
         if open {
             if owned_parts.len() == 1
                 && let ChatContentPart::ToolCall { output, error, .. } = &owned_parts[0].1
             {
                 let mut detail = view()
                     .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .pl_2p5()
                     .border_l(px(1.))
                     .border_color(BORDER)
@@ -5496,6 +6014,8 @@ fn render_mobile_tool_group(
             }
             let mut list = view()
                 .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .pl_2p5()
                 .border_l(px(1.))
                 .border_color(if is_running {

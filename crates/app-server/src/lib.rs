@@ -444,6 +444,22 @@ pub(crate) fn resolve_workflow_scope(db: Db<'_>, raw: &str) -> Result<String> {
     resolve_project_id(db, trimmed)
 }
 
+pub(crate) fn resolve_card_project_id(db: Db<'_>, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if is_global_project_id(trimmed) {
+        return Ok(GLOBAL_PROJECT_ID.to_owned());
+    }
+    resolve_project_id(db, trimmed)
+}
+
+pub(crate) fn load_card_project(db: Db<'_>, home: &Path, project_id: &str) -> Result<Project> {
+    if is_global_project_id(project_id) {
+        Ok(crate::scripts::global_workflow_project(home))
+    } else {
+        db.get(project_id)
+    }
+}
+
 pub(crate) fn resolve_project_id(db: Db<'_>, raw: &str) -> Result<String> {
     let raw = raw.trim();
     ensure!(!raw.is_empty(), "Missing project_id");
@@ -543,7 +559,7 @@ pub(crate) fn resolve_card(db: Db<'_>, p: &Value) -> Result<Card> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let pid = resolve_project_id(db, raw_pid)?;
+        let pid = resolve_card_project_id(db, raw_pid)?;
         return cards
             .into_iter()
             .find(|c| c.project_id == pid && c.number == number && c.removed_at.is_none())

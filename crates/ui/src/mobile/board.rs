@@ -12,7 +12,7 @@ use super::{
     mobile_hosts,
 };
 use crate::{components::card_tile::CardTileModel, presenter::*};
-use canban_types::{Card, HostSummary, Project, Stage};
+use canban_types::{Card, HostSummary, Project};
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::{MenuButtonItem, carousel, carousel_content, carousel_item, context_menu};
 use nsh_core::{Haptic, HapticImpact, prelude::*};
@@ -33,9 +33,52 @@ struct StageStructure {
     stages: Vec<(String, String)>, // (id, name)
 }
 
+fn is_global_project(project_id: &str) -> bool {
+    let bare = canban_types::unqualified_entity_id(project_id.trim());
+    canban_types::is_global_project_id(bare) || bare == "__global__"
+}
+
+fn default_general_stages() -> Vec<(String, String)> {
+    vec![
+        ("backlog".to_owned(), "Backlog".to_owned()),
+        ("develop".to_owned(), "Develop".to_owned()),
+        ("review".to_owned(), "Review".to_owned()),
+        ("done".to_owned(), "Done".to_owned()),
+    ]
+}
+
+fn display_project_name(project: &Project) -> String {
+    if is_global_project(&project.id) {
+        "General".to_owned()
+    } else if project.name.trim().is_empty() {
+        project.id.clone()
+    } else {
+        project.name.clone()
+    }
+}
+
 fn build_board_header(ui: Ui) -> BoardHeaderModel {
     let pid = ui.project.get();
     ui.snapshot.with(|s| {
+        if is_global_project(&pid) && !s.projects.iter().any(|p| p.id == pid) {
+            let stages = default_general_stages()
+                .into_iter()
+                .map(|(id, name)| {
+                    let count = s
+                        .cards
+                        .iter()
+                        .filter(|c| is_global_project(&c.project_id) && c.active() && c.stage == id)
+                        .count();
+                    (id, name, count)
+                })
+                .collect();
+            return BoardHeaderModel {
+                project_id: pid,
+                project_name: "General".into(),
+                host_id: String::new(),
+                stages,
+            };
+        }
         let proj = s
             .projects
             .iter()
@@ -65,7 +108,7 @@ fn build_board_header(ui: Ui) -> BoardHeaderModel {
             .collect();
         BoardHeaderModel {
             project_id: project.id.clone(),
-            project_name: project.name.clone(),
+            project_name: display_project_name(project),
             host_id,
             stages,
         }
@@ -240,12 +283,22 @@ fn mobile_card_row(
         row
     });
 
-    let branch = card.branch.clone().filter(|b| !b.is_empty());
+    let has_repo = !is_global_project(&card.project_id)
+        && ui.snapshot.with_untracked(|s| {
+            s.projects
+                .iter()
+                .any(|p| p.id == card.project_id && !p.directory.trim().is_empty())
+        });
+    let branch = if has_repo {
+        card.branch.clone().filter(|b| !b.is_empty())
+    } else {
+        None
+    };
     let has_pr = pr_view.is_some();
     #[cfg(target_arch = "wasm32")]
     let _ = (has_terminal, terminal_tint);
     #[cfg(not(target_arch = "wasm32"))]
-    let show_terminal = has_terminal;
+    let show_terminal = has_repo && has_terminal;
     #[cfg(target_arch = "wasm32")]
     let show_terminal = false;
     let has_footer = !tags.is_empty() || branch.is_some() || replies > 0 || show_terminal || has_pr;
@@ -350,7 +403,7 @@ fn mobile_card_row(
             .child(meta_left);
 
         #[cfg(not(target_arch = "wasm32"))]
-        if has_terminal {
+        if show_terminal {
             let term_cid = card.id.clone();
             footer = footer.child(
                 press_target()
@@ -406,10 +459,13 @@ fn mobile_card_row(
     let mut menu_items = vec![
         MenuButtonItem::new("open", "Open Card").icon("doc.text"),
         MenuButtonItem::new("edit", "Edit Card").icon("pencil"),
-        #[cfg(not(target_arch = "wasm32"))]
-        MenuButtonItem::new("terminal", "Open Terminal").icon("terminal"),
-        MenuButtonItem::new("diff", "View Diff").icon("arrow.left.arrow.right.square"),
     ];
+    if has_repo {
+        #[cfg(not(target_arch = "wasm32"))]
+        menu_items.push(MenuButtonItem::new("terminal", "Open Terminal").icon("terminal"));
+        menu_items
+            .push(MenuButtonItem::new("diff", "View Diff").icon("arrow.left.arrow.right.square"));
+    }
     if !stage_items.is_empty() {
         menu_items
             .push(MenuButtonItem::submenu("Move to…", stage_items).icon("arrow.right.circle"));
@@ -508,10 +564,18 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             return by_stage;
         }
         let cards: Vec<Card> = ui.snapshot.with(|s| {
+            let is_global = is_global_project(&hm.project_id);
             let mut list: Vec<Card> = s
                 .cards
                 .iter()
-                .filter(|c| c.project_id == hm.project_id && c.active())
+                .filter(|c| {
+                    c.active()
+                        && if is_global {
+                            is_global_project(&c.project_id)
+                        } else {
+                            c.project_id == hm.project_id
+                        }
+                })
                 .cloned()
                 .collect();
             list.sort_by(Card::board_cmp);
@@ -762,27 +826,39 @@ pub(crate) fn move_card_sheet_body(
     let info = computed(move || {
         ui.snapshot.with(|s| {
             let card = s.cards.iter().find(|c| c.id == cid_lookup)?.clone();
-            let stages: Vec<Stage> = s
+            let has_repo = !is_global_project(&card.project_id)
+                && s.projects
+                    .iter()
+                    .any(|p| p.id == card.project_id && !p.directory.trim().is_empty());
+            let mut stages: Vec<(String, String)> = s
                 .projects
                 .iter()
                 .find(|p| p.id == card.project_id)
-                .map(|p| p.workflow.stages.clone())
+                .map(|p| {
+                    p.workflow
+                        .stages
+                        .iter()
+                        .map(|st| (st.id.clone(), st.name.clone()))
+                        .collect()
+                })
                 .unwrap_or_default();
-            Some((card, stages))
+            if stages.is_empty() && is_global_project(&card.project_id) {
+                stages = default_general_stages();
+            }
+            Some((card, stages, has_repo))
         })
     });
 
     dynamic(move || {
-        let Some((card, stages)) = info.get() else {
+        let Some((card, stages, has_repo)) = info.get() else {
             return mobile_subhead("Card unavailable").into_element();
         };
 
         let stage_rows: Vec<AnyElement> = stages
             .into_iter()
-            .map(|stage| {
-                let is_current = stage.id == card.stage;
+            .map(|(stage_id, stage_name)| {
+                let is_current = stage_id == card.stage;
                 let cid = card.id.clone();
-                let stage_id = stage.id.clone();
                 press_target()
                     .w_full()
                     .min_h(px(50.))
@@ -795,7 +871,7 @@ pub(crate) fn move_card_sheet_body(
                     .cursor_pointer()
                     .active(|s| s.opacity(0.75))
                     .child(
-                        text(stage.name)
+                        text(stage_name)
                             .text_size(px(16.))
                             .font_weight(if is_current {
                                 FontWeight::SEMIBOLD
@@ -840,13 +916,20 @@ pub(crate) fn move_card_sheet_body(
             .flex_1(),
         );
         #[cfg(not(target_arch = "wasm32"))]
-        let action_row = action_row.child(
-            mobile_inline_button("Terminal", Variant::Secondary, move |_| {
-                state.close_sheet();
-                state.push_card(term_cid.clone(), CardSegment::Shell);
-            })
-            .flex_1(),
-        );
+        let action_row = if has_repo {
+            action_row.child(
+                mobile_inline_button("Terminal", Variant::Secondary, move |_| {
+                    state.close_sheet();
+                    state.push_card(term_cid.clone(), CardSegment::Shell);
+                })
+                .flex_1(),
+            )
+        } else {
+            let _ = term_cid;
+            action_row
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = has_repo;
         col.child(
             action_row.child(
                 mobile_inline_button(
@@ -1215,6 +1298,12 @@ pub(crate) fn project_picker_sheet_body(ui: Ui, state: MobileState) -> impl Into
                     .map(|(project, card_count)| {
                         let is_sel = project.id == active_pid;
                         let pid = project.id.clone();
+                        let proj_label = display_project_name(&project);
+                        let proj_dir = if is_global_project(&project.id) {
+                            String::new()
+                        } else {
+                            project.directory
+                        };
                         press_target()
                             .w_full()
                             .min_h(px(56.))
@@ -1232,7 +1321,7 @@ pub(crate) fn project_picker_sheet_body(ui: Ui, state: MobileState) -> impl Into
                                     .min_w(px(0.))
                                     .gap_0p5()
                                     .child(
-                                        text(project.name)
+                                        text(proj_label)
                                             .text_size(px(16.))
                                             .font_weight(if is_sel {
                                                 FontWeight::SEMIBOLD
@@ -1242,11 +1331,9 @@ pub(crate) fn project_picker_sheet_body(ui: Ui, state: MobileState) -> impl Into
                                             .text_color(if is_sel { ACCENT } else { TEXT })
                                             .truncate(),
                                     )
-                                    .child(
-                                        mobile_footnote(project.directory)
-                                            .font_family(MONO_FONT)
-                                            .truncate(),
-                                    ),
+                                    .children((!proj_dir.is_empty()).then(|| {
+                                        mobile_footnote(proj_dir).font_family(MONO_FONT).truncate()
+                                    })),
                             )
                             .child(
                                 view()

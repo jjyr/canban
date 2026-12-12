@@ -45,6 +45,14 @@
     padding-top: 10px;
     box-sizing: border-box;
   }
+  #app .canban-chat-msg,
+  #app .canban-chat-prose,
+  #app .canban-chat-msg .nsh-selectable,
+  #app .canban-chat-prose .nsh-selectable {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
   @media (prefers-reduced-motion: reduce) {
     #app.kb-transition {
       transition: none;

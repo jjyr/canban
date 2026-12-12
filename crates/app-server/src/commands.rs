@@ -847,8 +847,9 @@ impl AppServer {
                         p.get("tags").is_none(),
                         "Routing tags are no longer supported; use a workflow Profile or @profile"
                     );
-                    let project: Project =
-                        db.get(&super::resolve_project_id(db, strp(&p, "project_id")?)?)?;
+                    let project_id =
+                        super::resolve_card_project_id(db, strp(&p, "project_id")?)?;
+                    let project = super::load_card_project(db, &self.home, &project_id)?;
                     let explicit_id = p
                         .get("id")
                         .filter(|v| !v.is_null())
@@ -969,7 +970,7 @@ impl AppServer {
                         c.delivery_mode = serde_json::from_value(mode.clone())?;
                     }
                     if p.get("assignee").is_some() {
-                        let project: Project = db.get(&c.project_id)?;
+                        let project = super::load_card_project(db, &self.home, &c.project_id)?;
                         if let Some(assignee) =
                             crate::sessions::parse_assignee_param(&config, Some(&project), &p)?
                         {
@@ -1048,7 +1049,7 @@ impl AppServer {
                         "Human review must be approved by the user before moving this Card"
                     );
                     let target = p["stage"].as_str().unwrap_or("develop");
-                    let project: Project = db.get(&c.project_id)?;
+                    let project = super::load_card_project(db, &self.home, &c.project_id)?;
                     canban_workflow_engine::stage(&project.workflow, target)?;
                     emit_card = Some(c.id.clone());
                     let requested_prof = p["profile_id"]
@@ -1257,7 +1258,7 @@ impl AppServer {
                     "Human review must be approved by the user before moving this Card"
                 );
                 let target = strp(&p, "stage")?;
-                let project: Project = db.get(&c.project_id)?;
+                let project = super::load_card_project(db, &self.home, &c.project_id)?;
                 canban_workflow_engine::stage(&project.workflow, target)?;
                 let from = c.stage.clone();
                 let placement = p.get("before_card_id");
@@ -1508,7 +1509,7 @@ impl AppServer {
                     ev.id = self.next_id();
                 }
                 let event = db.append(ev)?;
-                let project: Project = db.get(&c.project_id)?;
+                let project = super::load_card_project(db, &self.home, &c.project_id)?;
                 let stage = canban_workflow_engine::stage(&project.workflow, &c.stage)?;
                 let mut mentions = strings(&p, "mentions");
                 // Explicit recipients distinguish addressing an Agent from discussing its name.
@@ -1673,7 +1674,7 @@ impl AppServer {
 
                 // Preserve existing mentions without redelivery; allow newly added @Agent mentions.
                 if p.get("mentions").is_some() {
-                    let project: Project = db.get(&c.project_id)?;
+                    let project = super::load_card_project(db, &self.home, &c.project_id)?;
                     let stage = canban_workflow_engine::stage(&project.workflow, &c.stage)?;
                     let mut mentions = strings(&p, "mentions");
                     mentions.sort();

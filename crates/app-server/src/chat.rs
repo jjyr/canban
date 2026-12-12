@@ -741,7 +741,27 @@ impl AppServer {
             })),
             ResolvePendingActionOutcome::Resolved(action) => {
                 let side_effect =
-                    self.execute_action_resolution_side_effect(&action, &resolution)?;
+                    match self.execute_action_resolution_side_effect(&action, &resolution) {
+                        Ok(effect) => effect,
+                        Err(err) => {
+                            if action.kind == "card_proposal" {
+                                // Revert CAS transition back to `open` so a failed `card.create`
+                                // never leaves a permanently stuck `409 Conflict` ActionCard.
+                                let mut reopened = action.clone();
+                                reopened.status = PendingActionStatus::Open;
+                                reopened.resolved_at = None;
+                                reopened.resolved_by = None;
+                                reopened.resolution_request_key = None;
+                                reopened.resolution = None;
+                                let _ =
+                                    self.store.lock().unwrap().write_topic("chat", |db| {
+                                        db.save_pending_action(&reopened)
+                                    });
+                                self.emit("chat", None);
+                            }
+                            return Err(err);
+                        }
+                    };
                 self.emit("chat", None);
                 Ok(json!({
                     "resolved": true,
@@ -893,17 +913,54 @@ impl AppServer {
                 }))
             }
             "card_proposal" => {
+                let now_ms = self.now_ms();
                 if is_approved {
                     let mut create_params = action.payload.clone();
-                    if let Some(obj) = create_params.as_object_mut()
-                        && obj.get("project_id").is_none_or(Value::is_null)
-                        && let Some(scope) = action.scope_id.as_deref()
-                    {
-                        obj.insert("project_id".to_owned(), json!(scope));
+                    let resolved_pid = create_params
+                        .get("project_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            action
+                                .scope_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| GLOBAL_PROJECT_ID.to_owned());
+                    if let Some(obj) = create_params.as_object_mut() {
+                        obj.insert("project_id".to_owned(), json!(resolved_pid));
                     }
                     let created = self.call("card.create", create_params)?;
+                    if let Some(msg_id) = action.message_id.as_deref() {
+                        let updated_msg = self.store.lock().unwrap().write_topic("chat", |db| {
+                            super::workflow::mark_action_card_status(
+                                db, msg_id, &action.id, "resolved", now_ms,
+                            )?;
+                            db.get_chat_message(msg_id)
+                        })?;
+                        if let Some(msg) = updated_msg {
+                            self.emit_chat_delta(&action.thread_id, &msg);
+                        }
+                    }
+                    self.emit("actions", None);
                     Ok(json!({ "dispatched": true, "card": created }))
                 } else {
+                    if let Some(msg_id) = action.message_id.as_deref() {
+                        let updated_msg = self.store.lock().unwrap().write_topic("chat", |db| {
+                            super::workflow::mark_action_card_status(
+                                db, msg_id, &action.id, "resolved", now_ms,
+                            )?;
+                            db.get_chat_message(msg_id)
+                        })?;
+                        if let Some(msg) = updated_msg {
+                            self.emit_chat_delta(&action.thread_id, &msg);
+                        }
+                    }
+                    self.emit("actions", None);
                     Ok(json!({ "dispatched": false }))
                 }
             }
