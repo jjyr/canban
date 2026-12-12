@@ -6048,9 +6048,9 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
     use canban_types::{
         AcpSessionState, ActionCard, ActionCardOption, Bot, BotSchedule, BotScope, ChatContentPart,
         ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary, DiffFileStat,
-        EmbedField, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus,
-        PermissionPolicy, PlanStep, ResourceRef, RichEmbed, SourceTrust, SubagentStep, ThreadOwner,
-        bot_thread_id, resource_thread_id,
+        EmbedField, GLOBAL_PROJECT_ID, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction,
+        PendingActionStatus, PermissionPolicy, PlanStep, ResourceRef, RichEmbed, SourceTrust,
+        SubagentStep, ThreadOwner, bot_thread_id, resource_thread_id,
     };
 
     let now_ms = canban_types::now();
@@ -6133,6 +6133,14 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
     let project_thread_id = bot_thread_id(&project_bot.id);
     let qa_thread_id = bot_thread_id(&qa_bot.id);
     let card_thread_id = resource_thread_id("card", "card-1");
+    let first_project_id = snap
+        .projects
+        .first()
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "remote-linux-core".into());
+    let first_card = snap.cards.first().cloned();
+    let general_conv_id = "thread:conv-general-1".to_owned();
+    let project_conv_id = "thread:conv-proj-1".to_owned();
 
     let chief_messages = vec![
         ChatMessage {
@@ -6310,6 +6318,44 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
                     )
                     .into(),
                 },
+                ChatContentPart::RichEmbed(RichEmbed {
+                    kind: "card".into(),
+                    title: first_card
+                        .as_ref()
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| "Prepare v0.12 release notes".into()),
+                    subtitle: Some(
+                        first_card
+                            .as_ref()
+                            .map(|c| c.project_id.clone())
+                            .unwrap_or_else(|| GLOBAL_PROJECT_ID.into()),
+                    ),
+                    status: Some(
+                        first_card
+                            .as_ref()
+                            .map(|c| c.stage.clone())
+                            .unwrap_or_else(|| "in_progress".into()),
+                    ),
+                    fields: Vec::new(),
+                    resource_ref: Some(ResourceRef {
+                        kind: "card".into(),
+                        id: first_card
+                            .as_ref()
+                            .map(|c| c.id.clone())
+                            .unwrap_or_else(|| "card-1".into()),
+                        scope_id: Some(
+                            first_card
+                                .as_ref()
+                                .map(|c| c.project_id.clone())
+                                .unwrap_or_else(|| GLOBAL_PROJECT_ID.into()),
+                        ),
+                    }),
+                    payload: json!({
+                        "card_id": first_card.as_ref().map(|c| c.id.as_str()).unwrap_or("card-1"),
+                        "project_id": first_card.as_ref().map(|c| c.project_id.as_str()).unwrap_or(GLOBAL_PROJECT_ID),
+                        "number": first_card.as_ref().map(|c| c.number).unwrap_or(1),
+                    }),
+                }),
                 ChatContentPart::ActionCard(ActionCard {
                     action_id: "act-chief-dispatch".into(),
                     kind: "card_proposal".into(),
@@ -6378,6 +6424,40 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
         updated_at: now_ms.saturating_sub(420_000),
     }];
 
+    let general_conv_messages = vec![ChatMessage {
+        id: "msg-conv-general-1".into(),
+        thread_id: general_conv_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: Some("agy".into()),
+        parts: vec![ChatContentPart::Text {
+            text:
+                "Release checklist ready: verify DST corpus, sign macOS bundle, and publish notes."
+                    .into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms.saturating_sub(300_000),
+        updated_at: now_ms.saturating_sub(300_000),
+    }];
+
+    let project_conv_messages = vec![ChatMessage {
+        id: "msg-conv-proj-1".into(),
+        thread_id: project_conv_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: Some("codex".into()),
+        parts: vec![ChatContentPart::Text {
+            text: "Scoped keyboard focus restoration across Chats and Board search inputs.".into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms.saturating_sub(180_000),
+        updated_at: now_ms.saturating_sub(180_000),
+    }];
+
     snap.chat_threads = vec![
         ChatThreadSummary {
             id: MAIN_THREAD_ID.into(),
@@ -6386,7 +6466,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             },
             scope_id: None,
             bot_id: Some(MAIN_BOT_ID.into()),
-            title: "Mentat".into(),
+            title: "Bot".into(),
             pinned: true,
             last_message_at: now_ms.saturating_sub(120_000),
             last_sequence: 3,
@@ -6398,6 +6478,42 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             acp_model: None,
             archived: false,
             created_at: now_ms.saturating_sub(86_400_000),
+        },
+        ChatThreadSummary {
+            id: general_conv_id.clone(),
+            owner: ThreadOwner::conversation("conv-general-1", GLOBAL_PROJECT_ID),
+            scope_id: Some(GLOBAL_PROJECT_ID.into()),
+            bot_id: Some(MAIN_BOT_ID.into()),
+            title: "Release checklist".into(),
+            pinned: false,
+            last_message_at: now_ms.saturating_sub(300_000),
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: Some("Release checklist ready.".into()),
+            active_acp_state: Some(AcpSessionState::Idle),
+            acp_agent: Some("agy".into()),
+            acp_model: Some("gemini-2.5-pro".into()),
+            archived: false,
+            created_at: now_ms.saturating_sub(3_600_000),
+        },
+        ChatThreadSummary {
+            id: project_conv_id.clone(),
+            owner: ThreadOwner::conversation("conv-proj-1", first_project_id.clone()),
+            scope_id: Some(first_project_id),
+            bot_id: Some(MAIN_BOT_ID.into()),
+            title: "Search focus & keyboard polish".into(),
+            pinned: false,
+            last_message_at: now_ms.saturating_sub(180_000),
+            last_sequence: 1,
+            last_read_sequence: 0,
+            unread_count: 1,
+            last_preview: Some("Scoped keyboard focus restoration.".into()),
+            active_acp_state: Some(AcpSessionState::Idle),
+            acp_agent: Some("codex".into()),
+            acp_model: Some("gpt-5.4".into()),
+            archived: false,
+            created_at: now_ms.saturating_sub(1_800_000),
         },
         ChatThreadSummary {
             id: project_thread_id.clone(),
@@ -6518,6 +6634,26 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
                 loading: false,
                 initialized: true,
                 highwater_sequence: 3,
+                error: String::new(),
+            },
+        );
+        map.insert(
+            general_conv_id,
+            canban_ui::chats::state::ThreadMessagesState {
+                messages: general_conv_messages,
+                loading: false,
+                initialized: true,
+                highwater_sequence: 1,
+                error: String::new(),
+            },
+        );
+        map.insert(
+            project_conv_id,
+            canban_ui::chats::state::ThreadMessagesState {
+                messages: project_conv_messages,
+                loading: false,
+                initialized: true,
+                highwater_sequence: 1,
                 error: String::new(),
             },
         );
@@ -6647,7 +6783,7 @@ pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
             },
             scope_id: None,
             bot_id: Some(MAIN_BOT_ID.into()),
-            title: "Mentat".into(),
+            title: "Bot".into(),
             pinned: true,
             last_message_at: now_ms,
             last_sequence: 0,
@@ -6706,7 +6842,7 @@ pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
             slug: "main".into(),
             is_main: true,
             enabled: true,
-            name: "Mentat".into(),
+            name: "Bot".into(),
             role_instruction:
                 "Coordinate projects, surface pending actions, and route bots across hosts.".into(),
             permission_preset: PermissionPreset::Strict,

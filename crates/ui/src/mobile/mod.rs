@@ -129,7 +129,6 @@ pub enum MobileSheet {
     ProjectPicker,
     Rework(String),
     ThemePicker,
-    NewBot { host_id: Option<String> },
 }
 
 impl MobileSheet {
@@ -602,10 +601,6 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
         MobileSheet::ThemePicker => (
             "Theme".into(),
             settings::theme_picker_sheet_body(ui, state).into_element(),
-        ),
-        MobileSheet::NewBot { host_id } => (
-            "New Bot".into(),
-            chats::new_bot_sheet_body(ui, state, host_id).into_element(),
         ),
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()

@@ -102,7 +102,7 @@ strip = "symbols"
 [profile.wasm-release]
 inherits = "release"
 opt-level = "z"
-lto = true
+lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = "symbols"
+strip = true

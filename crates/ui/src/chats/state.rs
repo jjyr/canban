@@ -2,9 +2,10 @@ use crate::presenter::{Ui, dispatch_complete};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
-    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary, HostSummary,
-    MAIN_BOT_ID, MAIN_THREAD_ID, PendingActionStatus, PermissionPreset, Profile, ResourceRef,
-    Snapshot, ThreadOwner, bot_thread_id,
+    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
+    GLOBAL_PROJECT_ID, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PendingActionStatus,
+    PermissionPreset, Profile, ResourceRef, Snapshot, ThreadOwner, bot_thread_id,
+    is_global_project_id,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -299,6 +300,10 @@ pub struct State {
     pub threads: Signal<BTreeMap<String, ThreadMessagesState>>,
     pub acp_runtimes: Signal<AcpRuntimesState>,
     pub acp_picker_open: Signal<bool>,
+    pub conv_menu_open: Signal<bool>,
+    pub rename_conv_open: Signal<bool>,
+    pub rename_conv_thread_id: Signal<String>,
+    pub rename_conv_title: Signal<String>,
     pub bot_commands: Signal<BotCommandsState>,
     pub bot_commands_event: Signal<(u64, Option<String>)>,
     pub drawer_open: Signal<bool>,
@@ -335,6 +340,10 @@ impl State {
             threads: signal(BTreeMap::new()),
             acp_runtimes: signal(AcpRuntimesState::default()),
             acp_picker_open: signal(false),
+            conv_menu_open: signal(false),
+            rename_conv_open: signal(false),
+            rename_conv_thread_id: signal(String::new()),
+            rename_conv_title: signal(String::new()),
             bot_commands: signal(BotCommandsState::default()),
             bot_commands_event: signal((0, None)),
             drawer_open: signal(false),
@@ -361,6 +370,10 @@ impl State {
             draft: signal(String::new()),
             pending_send_key: signal(None),
             acp_picker_open: signal(false),
+            conv_menu_open: signal(false),
+            rename_conv_open: signal(false),
+            rename_conv_thread_id: signal(String::new()),
+            rename_conv_title: signal(String::new()),
             bot_commands: signal(BotCommandsState::default()),
             drawer_open: signal(false),
             drawer_tab: signal(DrawerTab::Settings),
@@ -417,12 +430,37 @@ pub fn is_chief_bot(bot: &Bot) -> bool {
     is_main_bot(bot)
 }
 
+pub fn is_global_project(project_id: &str) -> bool {
+    let bare = strip_host_prefix(project_id.trim());
+    is_global_project_id(bare) || bare == "__global__"
+}
+
+pub fn conversation_project_id(thread: &ChatThreadSummary) -> Option<String> {
+    if !thread.owner.is_conversation() {
+        return None;
+    }
+    let raw = thread
+        .owner
+        .scope_id()
+        .or(thread.scope_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match raw {
+        None => Some(GLOBAL_PROJECT_ID.to_owned()),
+        Some(id) if is_global_project(id) => Some(GLOBAL_PROJECT_ID.to_owned()),
+        Some(id) => Some(id.to_owned()),
+    }
+}
+
 pub fn bot_display_name(bot: &Bot) -> String {
     let raw = bot.name.trim();
     let name = raw.strip_prefix("* ").map(str::trim).unwrap_or(raw);
     if is_main_bot(bot) {
-        if name.is_empty() || name.eq_ignore_ascii_case("chief") {
-            "Mentat".to_owned()
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("chief")
+            || name.eq_ignore_ascii_case("mentat")
+        {
+            "Bot".to_owned()
         } else {
             name.to_owned()
         }
@@ -478,7 +516,7 @@ pub fn main_display_name(snapshot: &Snapshot) -> String {
         .iter()
         .find(|b| is_operating_host_main_bot(snapshot, &op_host, b))
         .map(bot_display_name)
-        .unwrap_or_else(|| "Mentat".to_owned())
+        .unwrap_or_else(|| "Bot".to_owned())
 }
 
 pub fn chief_display_name(snapshot: &Snapshot) -> String {
@@ -538,6 +576,92 @@ pub fn bot_supports_image(runtimes: &AcpRuntimesState, bot: Option<&Bot>) -> boo
         return true;
     };
     let agent = bot_effective_acp_agent(bot, runtimes);
+    match runtimes
+        .runtime(&agent)
+        .and_then(|r| r.capabilities.as_ref())
+    {
+        Some(caps) => caps.supports_image,
+        None => true,
+    }
+}
+
+pub fn thread_effective_acp_agent(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> String {
+    if let Some(agent) = thread
+        .acp_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return agent.to_owned();
+    }
+    if let Some(b) = bot {
+        return bot_effective_acp_agent(b, runtimes);
+    }
+    if !runtimes.default_acp_agent.trim().is_empty() {
+        return runtimes.default_acp_agent.clone();
+    }
+    "agy".to_owned()
+}
+
+pub fn thread_effective_acp_model(thread: &ChatThreadSummary, bot: Option<&Bot>) -> Option<String> {
+    thread
+        .acp_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if thread
+                .acp_agent
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                None
+            } else {
+                bot.and_then(|b| b.model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            }
+        })
+}
+
+pub fn thread_acp_pill_label(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> String {
+    let agent = thread_effective_acp_agent(thread, bot, runtimes);
+    let caps = runtimes
+        .runtime(&agent)
+        .and_then(|r| r.capabilities.as_ref());
+    let model = thread_effective_acp_model(thread, bot).or_else(|| {
+        caps.and_then(|c| c.current_model_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let mut parts = vec![agent];
+    if let Some(m) = model {
+        parts.push(m);
+    }
+    parts.join(" · ")
+}
+
+pub fn thread_supports_image(
+    runtimes: &AcpRuntimesState,
+    thread: Option<&ChatThreadSummary>,
+    bot: Option<&Bot>,
+) -> bool {
+    let Some(thread) = thread else {
+        return bot_supports_image(runtimes, bot);
+    };
+    let agent = thread_effective_acp_agent(thread, bot, runtimes);
     match runtimes
         .runtime(&agent)
         .and_then(|r| r.capabilities.as_ref())
@@ -950,12 +1074,334 @@ pub fn open_thread(ui: Ui, thread_id: String) {
         let _ = ui.chats.selected_thread.try_set(selected);
         let _ = ui.chats.pending_send_key.try_set(None);
         let _ = ui.chats.acp_picker_open.try_set(false);
+        let _ = ui.chats.conv_menu_open.try_set(false);
+        let _ = ui.chats.rename_conv_open.try_set(false);
         let _ = ui.chats.drawer_open.try_set(false);
         if ui.page.try_get().as_deref() != Some("chats") {
             ui.navigate("chats");
         }
     });
     load_thread_messages(ui, thread_id, false);
+}
+
+/// Immediately create a new blank conversation under General (`GLOBAL_PROJECT_ID`) or a Project,
+/// open it, and focus the composer without any modal form.
+pub fn create_conversation(ui: Ui, project_id: String) {
+    let normalized_project = if project_id.trim().is_empty() || is_global_project(&project_id) {
+        GLOBAL_PROJECT_ID.to_owned()
+    } else {
+        project_id.trim().to_owned()
+    };
+    let now_ms = ui.now_ms();
+
+    if !ui.has_rpc_dispatcher() {
+        let conv_id = ui.chats.next_request_key("conv", now_ms);
+        let thread_id = format!("thread:{conv_id}");
+        let summary = ChatThreadSummary {
+            id: thread_id.clone(),
+            owner: ThreadOwner::conversation(conv_id, normalized_project.clone()),
+            scope_id: Some(normalized_project),
+            bot_id: Some(MAIN_BOT_ID.to_owned()),
+            title: "New conversation".to_owned(),
+            pinned: false,
+            last_message_at: now_ms,
+            last_sequence: 0,
+            last_read_sequence: 0,
+            unread_count: 0,
+            last_preview: None,
+            active_acp_state: None,
+            acp_agent: None,
+            acp_model: None,
+            archived: false,
+            created_at: now_ms,
+        };
+        if let Some(mut snap) = ui.snapshot.try_get() {
+            snap.chat_threads.push(summary);
+            let _ = ui.snapshot.try_set(snap);
+        }
+        if let Some(mut map) = ui.chats.threads.try_get() {
+            map.entry(thread_id.clone())
+                .or_insert_with(|| ThreadMessagesState {
+                    messages: Vec::new(),
+                    loading: false,
+                    initialized: true,
+                    highwater_sequence: 0,
+                    error: String::new(),
+                });
+            let _ = ui.chats.threads.try_set(map);
+        }
+        open_thread(ui, thread_id);
+        if let Some(n) = ui.chats.composer_focus.try_get() {
+            let _ = ui.chats.composer_focus.try_set(n.wrapping_add(1));
+        }
+        return;
+    }
+
+    let target_host = if is_global_project(&normalized_project) {
+        let hosts = ui.hosts.get_untracked();
+        ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s))
+    } else {
+        ui.snapshot
+            .with_untracked(|s| s.project_host(&normalized_project).to_owned())
+    };
+    let rpc_project_id = if is_global_project(&normalized_project) {
+        GLOBAL_PROJECT_ID.to_owned()
+    } else {
+        normalized_project.clone()
+    };
+
+    dispatch_complete(
+        ui,
+        "chat.thread.create",
+        json!({ "project_id": rpc_project_id }),
+        move |res| match res {
+            Ok(val) => {
+                let created = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
+                let target_tid = created
+                    .as_ref()
+                    .map(|t| t.id.clone())
+                    .or_else(|| val["thread"]["id"].as_str().map(str::to_owned));
+                if let Some(th) = created
+                    && let Some(mut snap) = ui.snapshot.try_get()
+                {
+                    snap.entity_hosts
+                        .entry(th.id.clone())
+                        .or_insert_with(|| target_host.clone());
+                    if !snap.chat_threads.iter().any(|t| t.id == th.id) {
+                        snap.chat_threads.push(ChatThreadSummary {
+                            id: th.id,
+                            owner: th.owner,
+                            scope_id: th.scope_id,
+                            bot_id: th.bot_id,
+                            title: th.title,
+                            pinned: th.pinned,
+                            last_message_at: th.last_message_at,
+                            last_sequence: th.last_sequence,
+                            last_read_sequence: 0,
+                            unread_count: 0,
+                            last_preview: None,
+                            active_acp_state: None,
+                            acp_agent: th.acp_agent,
+                            acp_model: th.acp_model,
+                            archived: th.archived,
+                            created_at: th.created_at,
+                        });
+                    }
+                    let _ = ui.snapshot.try_set(snap);
+                }
+                if let Some(tid) = target_tid {
+                    if let Some(mut map) = ui.chats.threads.try_get() {
+                        map.entry(tid.clone())
+                            .or_insert_with(|| ThreadMessagesState {
+                                messages: Vec::new(),
+                                loading: false,
+                                initialized: true,
+                                highwater_sequence: 0,
+                                error: String::new(),
+                            });
+                        let _ = ui.chats.threads.try_set(map);
+                    }
+                    open_thread(ui, tid);
+                    if let Some(n) = ui.chats.composer_focus.try_get() {
+                        let _ = ui.chats.composer_focus.try_set(n.wrapping_add(1));
+                    }
+                } else if let Some(e) = ui.chats.epoch.try_get() {
+                    let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+                }
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(err);
+            }
+        },
+    );
+}
+
+pub fn update_conversation(
+    ui: Ui,
+    thread_id: String,
+    title: Option<String>,
+    archived: Option<bool>,
+    acp_agent: Option<Option<String>>,
+    acp_model: Option<Option<String>>,
+) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let trimmed_title = title.and_then(|t| {
+        let s = t.trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    });
+    let mut params = json!({ "thread_id": thread_id });
+    if let Some(ref t) = trimmed_title {
+        params["title"] = json!(t);
+    }
+    if let Some(a) = archived {
+        params["archived"] = json!(a);
+    }
+    if let Some(ref agent_opt) = acp_agent {
+        params["acp_agent"] = match agent_opt {
+            Some(v) if !v.trim().is_empty() => json!(v.trim()),
+            _ => Value::Null,
+        };
+        if acp_model.is_none() {
+            params["acp_model"] = Value::Null;
+        }
+    }
+    if let Some(ref model_opt) = acp_model {
+        params["acp_model"] = match model_opt {
+            Some(v) if !v.trim().is_empty() => json!(v.trim()),
+            _ => Value::Null,
+        };
+    }
+
+    let apply_local = {
+        let tid = thread_id.clone();
+        let trimmed_title = trimmed_title.clone();
+        let acp_agent = acp_agent.clone();
+        let acp_model = acp_model.clone();
+        move || {
+            if let Some(mut snap) = ui.snapshot.try_get() {
+                if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == tid) {
+                    if let Some(ref t) = trimmed_title {
+                        th.title = t.clone();
+                    }
+                    if let Some(a) = archived {
+                        th.archived = a;
+                    }
+                    if let Some(ref agent_opt) = acp_agent {
+                        th.acp_agent = agent_opt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if acp_model.is_none() {
+                            th.acp_model = None;
+                        }
+                    }
+                    if let Some(ref model_opt) = acp_model {
+                        th.acp_model = model_opt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                }
+                let _ = ui.snapshot.try_set(snap);
+            }
+            if archived == Some(true)
+                && ui.chats.selected_thread.try_get().as_deref() == Some(tid.as_str())
+            {
+                open_main(ui);
+            }
+        }
+    };
+
+    let toast_msg = if archived == Some(true) {
+        "Conversation archived"
+    } else if archived == Some(false) {
+        "Conversation unarchived"
+    } else if trimmed_title.is_some() {
+        "Conversation renamed"
+    } else {
+        "Runtime updated"
+    };
+
+    if !ui.has_rpc_dispatcher() {
+        apply_local();
+        let _ = ui.chats.rename_conv_open.try_set(false);
+        ui.notify(toast_msg);
+        return;
+    }
+
+    let tid_cb = thread_id.clone();
+    dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
+        Ok(val) => {
+            if let Ok(updated) = serde_json::from_value::<ChatThread>(val["thread"].clone())
+                && let Some(mut snap) = ui.snapshot.try_get()
+            {
+                if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == tid_cb) {
+                    th.title = updated.title;
+                    th.archived = updated.archived;
+                    th.acp_agent = updated.acp_agent;
+                    th.acp_model = updated.acp_model;
+                }
+                let _ = ui.snapshot.try_set(snap);
+            } else {
+                apply_local();
+            }
+            let _ = ui.chats.rename_conv_open.try_set(false);
+            if archived == Some(true)
+                && ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())
+            {
+                open_main(ui);
+            }
+            ui.notify(toast_msg);
+            if acp_agent.is_some() || acp_model.is_some() {
+                refresh_acp_runtimes(ui);
+            }
+        }
+        Err(err) => {
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
+}
+
+pub fn delete_conversation(ui: Ui, thread_id: String) {
+    if thread_id.is_empty() || is_main_thread_id(&thread_id) {
+        return;
+    }
+    let remove_local = {
+        let tid = thread_id.clone();
+        move || {
+            if let Some(mut snap) = ui.snapshot.try_get() {
+                snap.chat_threads.retain(|t| t.id != tid);
+                let _ = ui.snapshot.try_set(snap);
+            }
+            if let Some(mut map) = ui.chats.threads.try_get() {
+                map.remove(&tid);
+                let _ = ui.chats.threads.try_set(map);
+            }
+            if ui.chats.selected_thread.try_get().as_deref() == Some(tid.as_str()) {
+                open_main(ui);
+            }
+        }
+    };
+
+    if !ui.has_rpc_dispatcher() {
+        remove_local();
+        let _ = ui.chats.conv_menu_open.try_set(false);
+        ui.notify("Conversation deleted");
+        return;
+    }
+
+    dispatch_complete(
+        ui,
+        "chat.thread.delete",
+        json!({ "thread_id": thread_id }),
+        move |res| match res {
+            Ok(_) => {
+                let _ = ui.chats.conv_menu_open.try_set(false);
+                remove_local();
+                ui.notify("Conversation deleted");
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(err);
+            }
+        },
+    );
+}
+
+pub fn open_rename_conversation(ui: Ui, thread_id: String, current_title: String) {
+    batch(move || {
+        let _ = ui.chats.conv_menu_open.try_set(false);
+        let _ = ui.chats.rename_conv_thread_id.try_set(thread_id);
+        let _ = ui.chats.rename_conv_title.try_set(current_title);
+        let _ = ui.chats.rename_conv_open.try_set(true);
+    });
+}
+
+pub fn close_rename_conversation(ui: Ui) {
+    let _ = ui.chats.rename_conv_open.try_set(false);
 }
 
 pub fn toggle_sidebar(ui: Ui) {
@@ -2499,12 +2945,13 @@ pub fn open_resource_ref(ui: Ui, resource: &ResourceRef) {
         "card" => {
             if let Some(scope) = resource.scope_id.as_deref()
                 && !scope.is_empty()
+                && !is_global_project(scope)
             {
                 ui.project.set(scope.to_owned());
             }
             ui.open_card(resource.id.clone());
         }
-        "project" => {
+        "project" if !is_global_project(&resource.id) => {
             ui.project.set(resource.id.clone());
             ui.open_board();
         }
@@ -2521,12 +2968,12 @@ pub fn thread_scope_project_id(snapshot: &Snapshot, thread_id: &str) -> Option<S
             ThreadOwner::Resource(r) => r.scope_id.clone(),
             ThreadOwner::Bot { .. } => t.scope_id.clone(),
         })
-        .filter(|id| !id.trim().is_empty())
+        .filter(|id| !id.trim().is_empty() && !is_global_project(id))
         .or_else(|| {
             bot_for_thread(snapshot, thread_id)
                 .filter(|b| b.scope == BotScope::Project)
                 .and_then(|b| b.scope_id)
-                .filter(|id| !id.trim().is_empty())
+                .filter(|id| !id.trim().is_empty() && !is_global_project(id))
         })
 }
 

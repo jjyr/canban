@@ -1,17 +1,26 @@
-//! Mobile Schedules page (pushed from Settings): configured schedules and recent scheduled runs.
+//! Mobile Schedules page (pushed from Settings): configured schedules, Bot schedules
+//! (`Bot` scoped to `General` or a `Project`), schedule creation, and recent scheduled runs.
 use super::{
     CardSegment, MobileState,
     chrome::{
-        empty_state, hairline_divider, hairline_list_inset, is_android, is_ios, mobile_footnote,
-        mobile_inline_button, mobile_switch, mobile_title, offline_sync_banner, section_header,
-        trigger_haptic,
+        empty_state, hairline_divider, hairline_list_inset, is_android, is_ios, mobile_button,
+        mobile_field, mobile_footnote, mobile_inline_button, mobile_sheet, mobile_switch,
+        mobile_title, offline_sync_banner, section_header, trigger_haptic,
     },
 };
+use crate::chats::state::{find_main_thread_id, strip_host_prefix};
 use crate::presenter::*;
+use canban_types::{BotSchedule, GLOBAL_PROJECT_ID, MAIN_BOT_ID, MAIN_THREAD_ID};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
 use nsh_core::{Haptic, element::header::HeaderItem, prelude::*};
 use serde_json::json;
+use std::rc::Rc;
+
+fn is_global_scope(scope_id: &str) -> bool {
+    let bare = canban_types::unqualified_entity_id(scope_id.trim());
+    canban_types::is_global_project_id(bare) || bare == "__global__"
+}
 
 #[derive(Clone, PartialEq)]
 struct ScheduleRowModel {
@@ -28,10 +37,16 @@ struct ScheduleRowModel {
 struct BotScheduleRowModel {
     id: String,
     thread_id: String,
-    bot_name: String,
+    scope_label: String,
     name: String,
     cron: String,
     enabled: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct ScopeOption {
+    id: String,
+    label: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -49,16 +64,20 @@ struct SchedulesModel {
     schedules: Vec<ScheduleRowModel>,
     bot_schedules: Vec<BotScheduleRowModel>,
     recent_runs: Vec<ScheduledRunRowModel>,
+    scopes: Vec<ScopeOption>,
 }
 
 fn build_schedules_model(ui: Ui) -> SchedulesModel {
     ui.snapshot.with(|s| {
         let project_name = |pid: &str| -> String {
+            if pid.trim().is_empty() || is_global_scope(pid) {
+                return "General".to_owned();
+            }
             s.projects
                 .iter()
-                .find(|p| p.id == pid)
+                .find(|p| p.id == pid || strip_host_prefix(&p.id) == strip_host_prefix(pid))
                 .map(|p| p.name.clone())
-                .unwrap_or_else(|| "Global".to_owned())
+                .unwrap_or_else(|| "General".to_owned())
         };
 
         let mut schedules: Vec<ScheduleRowModel> = s
@@ -81,32 +100,24 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
                 .then_with(|| a.rule_id.cmp(&b.rule_id))
         });
 
+        let main_thread_id = {
+            let found = find_main_thread_id(s);
+            if found.trim().is_empty() {
+                MAIN_THREAD_ID.to_owned()
+            } else {
+                found
+            }
+        };
+
         let mut bot_schedules: Vec<BotScheduleRowModel> = s
             .bot_schedules
             .iter()
             .map(|sc| {
-                let bare = crate::chats::state::strip_host_prefix(&sc.bot_id);
-                let bot = s.bots.iter().find(|b| b.id == sc.bot_id).or_else(|| {
-                    s.bots
-                        .iter()
-                        .find(|b| crate::chats::state::strip_host_prefix(&b.id) == bare)
-                });
-                let bot_name = bot
-                    .map(crate::chats::state::bot_display_name)
-                    .unwrap_or_else(|| bare.to_owned());
-                let thread_id = s
-                    .chat_threads
-                    .iter()
-                    .find(|t| t.bot_id.as_deref() == Some(sc.bot_id.as_str()))
-                    .or_else(|| {
-                        bot.and_then(|b| {
-                            s.chat_threads
-                                .iter()
-                                .find(|t| t.bot_id.as_deref() == Some(b.id.as_str()))
-                        })
-                    })
-                    .map(|t| t.id.clone())
-                    .unwrap_or_else(|| crate::chats::state::fallback_bot_thread_id(&sc.bot_id));
+                let scope_label = sc
+                    .scope_id
+                    .as_deref()
+                    .map(project_name)
+                    .unwrap_or_else(|| "General".to_owned());
                 let name = if sc.name.trim().is_empty() {
                     "Schedule".to_owned()
                 } else {
@@ -114,8 +125,8 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
                 };
                 BotScheduleRowModel {
                     id: sc.id.clone(),
-                    thread_id,
-                    bot_name,
+                    thread_id: main_thread_id.clone(),
+                    scope_label,
                     name,
                     cron: sc.cron.clone(),
                     enabled: sc.enabled,
@@ -125,7 +136,7 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
         bot_schedules.sort_by(|a, b| {
             b.enabled
                 .cmp(&a.enabled)
-                .then_with(|| a.bot_name.cmp(&b.bot_name))
+                .then_with(|| a.scope_label.cmp(&b.scope_label))
                 .then_with(|| a.name.cmp(&b.name))
         });
 
@@ -144,12 +155,183 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
         recent_runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         recent_runs.truncate(20);
 
+        let mut scopes = vec![ScopeOption {
+            id: GLOBAL_PROJECT_ID.to_owned(),
+            label: "General".to_owned(),
+        }];
+        for proj in &s.projects {
+            scopes.push(ScopeOption {
+                id: proj.id.clone(),
+                label: proj.name.clone(),
+            });
+        }
+
         SchedulesModel {
             schedules,
             bot_schedules,
             recent_runs,
+            scopes,
         }
     })
+}
+
+fn schedule_scope_chip(
+    title: impl Into<String>,
+    selected: impl Fn() -> bool + 'static,
+    press: impl Fn(&()) + 'static,
+) -> nsh_base::ButtonElement {
+    compact_segment(title, None, selected, press)
+        .min_h(px(44.))
+        .min_w(px(44.))
+        .px_3()
+        .rounded(px(8.))
+        .active(|s| s.opacity(0.72))
+}
+
+fn new_schedule_sheet_body(
+    ui: Ui,
+    scopes: Memo<Vec<ScopeOption>>,
+    open: Signal<bool>,
+) -> impl IntoElement {
+    let scope_sig = signal(GLOBAL_PROJECT_ID.to_owned());
+    let name_sig = signal(String::new());
+    let cron_sig = signal("0 9 * * *".to_owned());
+    let prompt_sig = signal(String::new());
+    let busy_sig = signal(false);
+    let err_sig = signal(String::new());
+
+    let submit = move || {
+        let nm = name_sig.get_untracked().trim().to_owned();
+        let cr = cron_sig.get_untracked().trim().to_owned();
+        let pr = prompt_sig.get_untracked().trim().to_owned();
+        let sc_id = scope_sig.get_untracked();
+        if nm.is_empty() || cr.is_empty() || pr.is_empty() {
+            err_sig.set("Name, cron, and prompt are required".into());
+            return;
+        }
+        if busy_sig.get_untracked() {
+            return;
+        }
+        trigger_haptic(Haptic::Selection);
+        err_sig.set(String::new());
+
+        if !crate::backend::is_connected() {
+            let now_ms = ui.now_ms();
+            let sched = BotSchedule {
+                id: format!("bsched-local-{now_ms}"),
+                bot_id: MAIN_BOT_ID.to_owned(),
+                scope_id: Some(sc_id),
+                name: nm,
+                cron: cr,
+                timezone: None,
+                prompt: pr,
+                enabled: true,
+                next_run_at: None,
+                last_run_at: None,
+                last_status: None,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            ui.snapshot.update(|s| {
+                s.bot_schedules.push(sched);
+            });
+            let _ = open.try_set(false);
+            ui.notify("Schedule created");
+            return;
+        }
+
+        busy_sig.set(true);
+        dispatch_complete(
+            ui,
+            "bot.schedule.create",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "scope_id": sc_id,
+                "name": nm,
+                "cron": cr,
+                "prompt": pr,
+                "enabled": true,
+            }),
+            move |res| {
+                let _ = busy_sig.try_set(false);
+                match res {
+                    Ok(_) => {
+                        let _ = open.try_set(false);
+                        ui.notify("Schedule created");
+                    }
+                    Err(err) => {
+                        let _ = err_sig.try_set(err);
+                    }
+                }
+            },
+        );
+    };
+
+    view()
+        .w_full()
+        .gap_4()
+        .child(when(
+            move || !err_sig.with(String::is_empty),
+            move || notice(move || err_sig.get(), Tone::Danger),
+        ))
+        .child(
+            view()
+                .w_full()
+                .gap_1p5()
+                .child(section_header("SCOPE", None))
+                .child(dynamic(move || {
+                    let opts = scopes.get();
+                    let mut chips = view().flex_row().flex_wrap().gap_1p5();
+                    for opt in opts {
+                        let oid = opt.id.clone();
+                        let oid_cmp = opt.id.clone();
+                        chips = chips.child(schedule_scope_chip(
+                            opt.label,
+                            move || scope_sig.with(|cur| cur == &oid_cmp),
+                            move |_| {
+                                trigger_haptic(Haptic::Selection);
+                                scope_sig.set(oid.clone());
+                            },
+                        ));
+                    }
+                    chips
+                })),
+        )
+        .child(
+            view()
+                .w_full()
+                .gap_1p5()
+                .child(section_header("NAME", None))
+                .child(mobile_field(name_sig, "Schedule name")),
+        )
+        .child(
+            view()
+                .w_full()
+                .gap_1p5()
+                .child(section_header("CRON", None))
+                .child(mobile_field(cron_sig, "0 9 * * *")),
+        )
+        .child(
+            view()
+                .w_full()
+                .gap_1p5()
+                .child(section_header("PROMPT", None))
+                .child(
+                    mobile_field(prompt_sig, "Prompt")
+                        .multiline(true)
+                        .min_h(px(84.)),
+                ),
+        )
+        .child(
+            mobile_button("Create Schedule", Variant::Primary, move |_| submit()).disabled(
+                move || {
+                    busy_sig.get()
+                        || name_sig.with(|s| s.trim().is_empty())
+                        || cron_sig.with(|s| s.trim().is_empty())
+                        || prompt_sig.with(|s| s.trim().is_empty())
+                },
+            ),
+        )
 }
 
 fn status_pill(label_text: impl Into<SharedString>, tone: Tone) -> View {
@@ -173,6 +355,7 @@ fn run_tone(state: &str) -> Tone {
 
 /// Pushed `Schedules` page opened from mobile `Settings`.
 pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
+    let create_open = signal(false);
     let mut page = nav_page()
         .key("mobile-schedules")
         .title("Schedules")
@@ -185,6 +368,13 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
     if is_ios() {
         page = page.header_right_items(move || {
             vec![
+                HeaderItem::symbol("plus")
+                    .key("schedules-create")
+                    .label("New Schedule")
+                    .on_press(move || {
+                        trigger_haptic(Haptic::Selection);
+                        create_open.set(true);
+                    }),
                 HeaderItem::symbol("arrow.clockwise")
                     .key("schedules-refresh")
                     .label("Refresh")
@@ -196,19 +386,40 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
         });
     } else if is_android() {
         page = page.header_right(
-            press_target()
-                .w(px(44.))
-                .h(px(44.))
-                .rounded_full()
+            view()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .active(|s| s.opacity(0.65))
-                .accessibility_label(Some(SharedString::from("Refresh Schedules")))
-                .child(icon_tinted(Icon::Refresh, ACCENT).w(px(21.)).h(px(21.)))
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    crate::presenter::refresh(ui);
-                }),
+                .gap_0p5()
+                .child(
+                    press_target()
+                        .w(px(44.))
+                        .h(px(44.))
+                        .rounded_full()
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.65))
+                        .accessibility_label(Some(SharedString::from("New Schedule")))
+                        .child(icon_tinted(Icon::Plus, ACCENT).w(px(21.)).h(px(21.)))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            create_open.set(true);
+                        }),
+                )
+                .child(
+                    press_target()
+                        .w(px(44.))
+                        .h(px(44.))
+                        .rounded_full()
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.65))
+                        .accessibility_label(Some(SharedString::from("Refresh Schedules")))
+                        .child(icon_tinted(Icon::Refresh, ACCENT).w(px(21.)).h(px(21.)))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            crate::presenter::refresh(ui);
+                        }),
+                ),
         );
     } else {
         page = page.header(
@@ -247,49 +458,95 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                     view()
                         .absolute()
                         .inset_0()
-                        .px(px(96.))
+                        .px(px(110.))
                         .items_center()
                         .justify_center()
                         .pointer_events(PointerEvents::None)
                         .child(mobile_title("Schedules").truncate()),
                 )
                 .child(
-                    press_target()
-                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                        .w(px(44.))
-                        .h(px(44.))
-                        .rounded_full()
+                    view()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.65).scale(0.94))
-                        .accessibility_label(Some(SharedString::from("Refresh Schedules")))
+                        .gap_1()
                         .child(
-                            view()
-                                .w(px(34.))
-                                .h(px(34.))
+                            press_target()
+                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                .w(px(44.))
+                                .h(px(44.))
                                 .rounded_full()
-                                .bg(INSET)
                                 .items_center()
                                 .justify_center()
-                                .pointer_events(PointerEvents::None)
-                                .child(icon_tinted(Icon::Refresh, ACCENT).w(px(16.)).h(px(16.))),
+                                .active(|s| s.opacity(0.65).scale(0.94))
+                                .accessibility_label(Some(SharedString::from("New Schedule")))
+                                .child(
+                                    view()
+                                        .w(px(34.))
+                                        .h(px(34.))
+                                        .rounded_full()
+                                        .bg(ACCENT_FILL)
+                                        .items_center()
+                                        .justify_center()
+                                        .pointer_events(PointerEvents::None)
+                                        .child(
+                                            icon_tinted(Icon::Plus, ON_ACCENT)
+                                                .w(px(16.))
+                                                .h(px(16.)),
+                                        ),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    create_open.set(true);
+                                }),
                         )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            crate::presenter::refresh(ui);
-                        }),
+                        .child(
+                            press_target()
+                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                .w(px(44.))
+                                .h(px(44.))
+                                .rounded_full()
+                                .items_center()
+                                .justify_center()
+                                .active(|s| s.opacity(0.65).scale(0.94))
+                                .accessibility_label(Some(SharedString::from("Refresh Schedules")))
+                                .child(
+                                    view()
+                                        .w(px(34.))
+                                        .h(px(34.))
+                                        .rounded_full()
+                                        .bg(INSET)
+                                        .items_center()
+                                        .justify_center()
+                                        .pointer_events(PointerEvents::None)
+                                        .child(
+                                            icon_tinted(Icon::Refresh, ACCENT)
+                                                .w(px(16.))
+                                                .h(px(16.)),
+                                        ),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    crate::presenter::refresh(ui);
+                                }),
+                        ),
                 ),
         );
     }
 
-    page.child(screen(ui, state))
+    page.child(screen_with_create(ui, state, create_open))
 }
 
 /// Schedules list body.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
-    let model = computed(move || build_schedules_model(ui));
+    let create_open = signal(false);
+    screen_with_create(ui, state, create_open)
+}
 
-    scroll()
+fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> impl IntoElement {
+    let model = computed(move || build_schedules_model(ui));
+    let scopes = computed(move || model.get().scopes);
+
+    let list_view = scroll()
         .w_full()
         .flex_1()
         .min_h(px(0.))
@@ -307,8 +564,20 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         && m.bot_schedules.is_empty()
                         && m.recent_runs.is_empty()
                     {
-                        return empty_state(Icon::Clock, Tone::Neutral, "No schedules", "", None)
+                        let add_btn =
+                            mobile_inline_button("New Schedule", Variant::Primary, move |_| {
+                                trigger_haptic(Haptic::Selection);
+                                create_open.set(true);
+                            })
                             .into_element();
+                        return empty_state(
+                            Icon::Clock,
+                            Tone::Neutral,
+                            "No schedules",
+                            "",
+                            Some(add_btn),
+                        )
+                        .into_element();
                     }
 
                     let mut col = view().w_full().gap_5();
@@ -393,6 +662,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 let tid = row.thread_id.clone();
                                 let sid = row.id.clone();
                                 let enabled = row.enabled;
+                                let scope_tag = format!("Bot · {}", row.scope_label);
                                 view()
                                     .w_full()
                                     .px_4()
@@ -437,8 +707,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                             .truncate(),
                                                     )
                                                     .child(
-                                                        mobile_footnote(row.bot_name)
-                                                            .flex_shrink_0(),
+                                                        mobile_footnote(scope_tag).flex_shrink_0(),
                                                     ),
                                             )
                                             .child(
@@ -475,13 +744,28 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             })
                             .collect();
 
+                        let add_bot_sched = press_target()
+                            .w(px(44.))
+                            .h(px(44.))
+                            .rounded(px(8.))
+                            .items_center()
+                            .justify_center()
+                            .active(|s| s.bg(INSET).opacity(0.72))
+                            .accessibility_label(Some(SharedString::from("New Bot schedule")))
+                            .child(icon_tinted(Icon::Plus, ACCENT).w(px(18.)).h(px(18.)))
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                create_open.set(true);
+                            })
+                            .into_element();
+
                         col = col.child(
                             view()
                                 .w_full()
                                 .gap_1()
                                 .child(view().px_3().child(section_header(
                                     format!("BOT SCHEDULES · {count}"),
-                                    None,
+                                    Some(add_bot_sched),
                                 )))
                                 .child(hairline_divider())
                                 .child(hairline_list_inset(rows, 16.0))
@@ -502,6 +786,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 let tone = run_tone(&run.state);
                                 press_target()
                                     .w_full()
+                                    .min_h(px(44.))
                                     .px_4()
                                     .py_2p5()
                                     .flex_row()
@@ -547,5 +832,29 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
                     col.into_element()
                 })),
-        )
+        );
+
+    view()
+        .size_full()
+        .relative()
+        .flex_col()
+        .min_h(px(0.))
+        .bg(BACKGROUND)
+        .child(list_view)
+        .child(dynamic(move || {
+            if create_open.get() {
+                let close_cb: Rc<dyn Fn()> = Rc::new(move || {
+                    let _ = create_open.try_set(false);
+                });
+                mobile_sheet(
+                    "New Schedule".into(),
+                    false,
+                    close_cb,
+                    new_schedule_sheet_body(ui, scopes, create_open),
+                )
+                .into_element()
+            } else {
+                view().hidden().into_element()
+            }
+        }))
 }
