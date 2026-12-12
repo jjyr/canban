@@ -721,6 +721,7 @@ fn conversation_view(
     let sending = signal(false);
     let show_mentions = signal(false);
 
+    let timeline_limit = signal(12_usize);
     let events_memo = computed({
         let cid = card_id.clone();
         move || {
@@ -1077,8 +1078,33 @@ fn conversation_view(
                                 .child(mobile_footnote("No messages").text_center()),
                         );
                     } else {
+                        let limit = timeline_limit.get();
+                        let total = rows.len();
+                        let start = total.saturating_sub(limit);
+                        if start > 0 {
+                            col = col.child(
+                                press_target()
+                                    .w_full()
+                                    .min_h(px(44.))
+                                    .rounded(px(10.))
+                                    .bg(INSET)
+                                    .items_center()
+                                    .justify_center()
+                                    .active(|s| s.opacity(0.72))
+                                    .child(
+                                        text("Load earlier")
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ACCENT),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        timeline_limit.update(|n| *n = n.saturating_add(20));
+                                    }),
+                            );
+                        }
                         let mut timeline_col = view().w_full();
-                        for (idx, (ev, narrative)) in rows.into_iter().enumerate() {
+                        for (idx, (ev, narrative)) in rows.into_iter().skip(start).enumerate() {
                             if idx > 0 {
                                 timeline_col = timeline_col.child(hairline_divider());
                             }
@@ -1221,6 +1247,7 @@ fn conversation_view(
                         )
                         .child(
                             nsh_base::input()
+                                .app_class("canban-composer-ta")
                                 .value(move || draft.get())
                                 .on_change(move |v: &str| draft.set(v.to_owned()))
                                 .multiline(true)

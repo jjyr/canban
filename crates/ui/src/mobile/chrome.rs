@@ -392,7 +392,7 @@ pub(crate) fn mobile_field(value: Signal<String>, placeholder: &str) -> nsh_core
         .value(move || value.get())
         .on_change(move |v: &str| value.set(v.to_owned()))
         .placeholder(placeholder.to_owned())
-        .min_h(px(44.))
+        .min_h(px(46.))
         .px_3p5()
         .py_0()
         .rounded(px(12.))

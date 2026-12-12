@@ -2524,6 +2524,12 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         Vec::new()
     };
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
+    let visible_limit = signal(10_usize);
+    let hydrated = signal(false);
+    let hydrate_timer = set_timeout(Duration::from_millis(16), move || {
+        let _ = hydrated.try_set(true);
+    });
+    cleanup(move || drop(hydrate_timer));
     let loading = signal(false);
     let load_error = signal(String::new());
     let draft = signal(String::new());
@@ -3190,14 +3196,50 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     ))
                     .child(when(
                         move || {
-                            loading.get()
-                                && messages.with(Vec::is_empty)
+                            (!hydrated.get() || (loading.get() && messages.with(Vec::is_empty)))
                                 && pending_outbox_memo.with(Vec::is_empty)
                         },
                         chat_thread_loading_skeleton,
                     ))
+                    .child(when(
+                        move || {
+                            hydrated.get() && messages.with(|list| list.len() > visible_limit.get())
+                        },
+                        move || {
+                            press_target()
+                                .w_full()
+                                .min_h(px(44.))
+                                .rounded(px(10.))
+                                .bg(INSET)
+                                .items_center()
+                                .justify_center()
+                                .active(|s| s.opacity(0.72))
+                                .child(
+                                    text("Load earlier")
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ACCENT),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    visible_limit.update(|n| *n = n.saturating_add(20));
+                                })
+                        },
+                    ))
                     .child(each(
-                        move || messages.get(),
+                        move || {
+                            if !hydrated.get() {
+                                return Vec::new();
+                            }
+                            let limit = visible_limit.get();
+                            messages.with(|list| {
+                                if list.len() > limit {
+                                    list[list.len() - limit..].to_vec()
+                                } else {
+                                    list.clone()
+                                }
+                            })
+                        },
                         |msg: &ChatMessage| msg.id.clone(),
                         move |msg_sig, idx_sig| {
                             dynamic(move || {
@@ -3253,7 +3295,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     ))
                     .child(when(
                         move || {
-                            !loading.get()
+                            hydrated.get()
+                                && !loading.get()
                                 && messages.with(Vec::is_empty)
                                 && pending_outbox_memo.with(Vec::is_empty)
                                 && msg_env.with(|env| env.action_map.is_empty())
@@ -3659,6 +3702,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                             .px_3p5()
                             .child(
                                 nsh_base::input()
+                                    .app_class("canban-composer-ta")
                                     .value(move || draft.get())
                                     .on_change(move |v: &str| draft.set(v.to_owned()))
                                     .multiline(true)
