@@ -1267,6 +1267,8 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.web.pair_and_push",
     "chaos.web.mobile_payload_budget",
     "chaos.web.flaky_queue_and_delta",
+    "chaos.web.chat_cache_zero_dup_sync",
+    "chaos.web.offline_outbox_fifo_parity",
     "chaos.app_focus",
     "transport.local_framed_rpc",
     "world.quiesce_natural",

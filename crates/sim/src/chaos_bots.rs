@@ -3,12 +3,13 @@
 //! Materialized into [`BotChaosOp`] so `chaos::shrink` can replay and minimize failing sequences
 //! deterministically. Records honest coverage counters (`chaos.bots.*`) only when each operation
 //! genuinely executes.
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Result, ensure};
 use canban_bots::{
-    CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
-    ChatOutboxQueue, ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction,
+    CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatCacheMergeOutcome, ChatContentPart, ChatDeltaPatch,
+    ChatHistoryCache, ChatMessage, ChatMessageStatus, ChatOutboxQueue, ChatSenderKind,
+    ChatSyncPlan, MAIN_BOT_ID, MAIN_THREAD_ID, MAX_MESSAGES_PER_THREAD, PendingAction,
     PendingActionStatus, QueuedChatSend, ReconnectCoalescer,
 };
 use canban_mcp::{
@@ -1553,8 +1554,477 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
 
             let _ = world.sample_remote_transport_wire_stats();
             world.hit("chaos.web.mobile_payload_budget");
+
+            run_web_chat_cache_sync_and_outbox(
+                world,
+                &target_host,
+                *host_pick,
+                1 + ((*tag % 3) as u8),
+                2 + ((*tag % 2) as u8),
+                (*tag % 2) == 0,
+                *tag,
+            )?;
         }
     }
 
+    Ok(())
+}
+
+fn run_web_chat_cache_sync_and_outbox(
+    world: &mut SimWorld,
+    host: &str,
+    thread_pick: usize,
+    delta_count: u8,
+    offline_count: u8,
+    inject_remote_gap: bool,
+    tag: u32,
+) -> Result<()> {
+    let Some(srv) = world.server(host) else {
+        return Ok(());
+    };
+    let Ok(snap) = srv.snapshot() else {
+        return Ok(());
+    };
+    let active_threads: Vec<&str> = snap
+        .chat_threads
+        .iter()
+        .filter(|t| !t.archived)
+        .map(|t| t.id.as_str())
+        .collect();
+    let thread_id = if active_threads.is_empty() {
+        MAIN_THREAD_ID.to_owned()
+    } else {
+        active_threads[thread_pick % active_threads.len()].to_owned()
+    };
+
+    // Phase 1: Zero-Duplicate-Bandwidth Incremental Cache Sync (`chaos.web.chat_cache_zero_dup_sync`).
+    let init_resp = match world.server_call(
+        host,
+        "chat.messages.list",
+        json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD }),
+    ) {
+        Ok(v) => v,
+        Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut initial_msgs: Vec<ChatMessage> = serde_json::from_value(init_resp["messages"].clone())?;
+
+    // If the picked thread is empty, seed 1 message so `plan_sync` exercises warm UpToDate + Incremental.
+    if initial_msgs.is_empty() {
+        match world.server_call(
+            host,
+            "chat.send",
+            json!({
+                "thread_id": thread_id,
+                "client_request_key": format!("chaos-cache-seed-{tag}"),
+                "text": format!("Chaos cache seed {tag}"),
+                "trigger_turn": false,
+            }),
+        ) {
+            Ok(_) => {}
+            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let seeded_resp = match world.server_call(
+            host,
+            "chat.messages.list",
+            json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD }),
+        ) {
+            Ok(v) => v,
+            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        initial_msgs = serde_json::from_value(seeded_resp["messages"].clone())?;
+        if initial_msgs.is_empty() {
+            return Ok(());
+        }
+    }
+
+    // Skip threads with an active streaming message (streaming forces re-fetch from earliest_mutable_seq - 1).
+    if initial_msgs
+        .iter()
+        .any(|m| m.status == ChatMessageStatus::Streaming)
+    {
+        return Ok(());
+    }
+
+    let session_id = format!("chaos-cache-sess-{tag}");
+    let mut cache = ChatHistoryCache::new(Some(session_id.clone()));
+    cache.store_full_page(&thread_id, initial_msgs.clone(), world.now_ms());
+    let persisted_blob = cache.to_json_bounded();
+    let mut cache = ChatHistoryCache::from_json_lossy(&persisted_blob, Some(session_id.as_str()));
+    ensure!(
+        cache.messages(&thread_id) == initial_msgs,
+        "CHAOS CHAT CACHE: reloaded cache diverged from initial full page on {host}/{thread_id}"
+    );
+
+    let Some(srv) = world.server(host) else {
+        return Ok(());
+    };
+    let Ok(snap0) = srv.snapshot() else {
+        return Ok(());
+    };
+    let Some(server_last_seq_0) = snap0
+        .chat_threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .map(|t| t.last_sequence)
+    else {
+        return Ok(());
+    };
+    let cached_max_seq_0 = cache
+        .messages(&thread_id)
+        .last()
+        .map(|m| m.sequence)
+        .unwrap_or(0);
+    if server_last_seq_0 != cached_max_seq_0 {
+        // Concurrent activity mutated the thread between list and snapshot; bail cleanly.
+        return Ok(());
+    }
+
+    // Warm reopen with no new server messages MUST plan UpToDate (0 RPCs, 0 bytes).
+    let warm_plan = cache.plan_sync(&thread_id, server_last_seq_0, false, false);
+    ensure!(
+        warm_plan == ChatSyncPlan::UpToDate,
+        "CHAOS CHAT CACHE: warm reopen with unchanged server_last_seq={server_last_seq_0} must plan UpToDate (0 RPCs), got {warm_plan:?}"
+    );
+
+    let pre_sync_ids: BTreeSet<String> = cache
+        .messages(&thread_id)
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+
+    // Append `k` (1..=3) new messages on the live AppServer.
+    let k = delta_count.clamp(1, 3);
+    for i in 0..k {
+        match world.server_call(
+            host,
+            "chat.send",
+            json!({
+                "thread_id": thread_id,
+                "client_request_key": format!("chaos-cache-inc-{tag}-{i}"),
+                "text": format!("Chaos incremental msg {tag}-{i}"),
+                "trigger_turn": false,
+            }),
+        ) {
+            Ok(_) => {}
+            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    }
+
+    let Some(srv) = world.server(host) else {
+        return Ok(());
+    };
+    let Ok(snap1) = srv.snapshot() else {
+        return Ok(());
+    };
+    let Some(server_last_seq_1) = snap1
+        .chat_threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .map(|t| t.last_sequence)
+    else {
+        return Ok(());
+    };
+    ensure!(
+        server_last_seq_1 >= cached_max_seq_0.saturating_add(u64::from(k)),
+        "CHAOS CHAT CACHE: server_last_seq did not advance by at least {k} on {host}/{thread_id} (before={cached_max_seq_0}, after={server_last_seq_1})"
+    );
+
+    let seq_delta = server_last_seq_1.saturating_sub(cached_max_seq_0);
+    if seq_delta <= MAX_MESSAGES_PER_THREAD as u64 {
+        let inc_plan = cache.plan_sync(&thread_id, server_last_seq_1, false, false);
+        let ChatSyncPlan::Incremental {
+            after_sequence,
+            limit,
+        } = inc_plan
+        else {
+            anyhow::bail!(
+                "CHAOS CHAT CACHE: expected ChatSyncPlan::Incremental for delta={seq_delta} on {host}/{thread_id}, got {inc_plan:?}"
+            );
+        };
+        ensure!(
+            after_sequence == cached_max_seq_0,
+            "CHAOS CHAT CACHE: expected after_sequence={cached_max_seq_0}, got {after_sequence}"
+        );
+
+        let inc_resp = match world.server_call(
+            host,
+            "chat.messages.list",
+            json!({
+                "thread_id": thread_id,
+                "after_sequence": after_sequence,
+                "limit": limit,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let fetched: Vec<ChatMessage> = serde_json::from_value(inc_resp["messages"].clone())?;
+
+        // Zero-Duplicate-Bandwidth Assertions: 0 already-cached messages re-transmitted.
+        ensure!(
+            fetched.len() == seq_delta as usize && fetched.len() >= k as usize,
+            "CHAOS CHAT CACHE: incremental fetch returned {} msgs, expected exact delta {seq_delta} (k={k}) on {host}/{thread_id}",
+            fetched.len()
+        );
+        for (idx, msg) in fetched.iter().enumerate() {
+            let expected_seq = after_sequence + 1 + idx as u64;
+            ensure!(
+                msg.sequence > after_sequence && msg.sequence == expected_seq,
+                "CHAOS CHAT CACHE: incremental page out-of-order or below after_sequence={after_sequence} at idx={idx}: expected seq {expected_seq}, got {}",
+                msg.sequence
+            );
+            ensure!(
+                !pre_sync_ids.contains(&msg.id),
+                "CHAOS CHAT CACHE: zero-duplicate-bandwidth violation! already-cached msg '{}' (seq={}) was re-transmitted",
+                msg.id,
+                msg.sequence
+            );
+        }
+
+        let fetched_len = fetched.len();
+        let merge_outcome =
+            cache.merge_incremental_page(&thread_id, after_sequence, fetched, world.now_ms());
+        ensure!(
+            merge_outcome
+                == ChatCacheMergeOutcome::Merged {
+                    added: fetched_len,
+                    updated: 0,
+                },
+            "CHAOS CHAT CACHE: unexpected merge_incremental_page outcome: {merge_outcome:?} (expected added={fetched_len}, updated=0)"
+        );
+
+        // Completeness Assertion: exact 100% parity with authoritative AppServer DB tail.
+        let auth_resp_1 = match world.server_call(
+            host,
+            "chat.messages.list",
+            json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD }),
+        ) {
+            Ok(v) => v,
+            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let auth_tail_1: Vec<ChatMessage> =
+            serde_json::from_value(auth_resp_1["messages"].clone())?;
+        ensure!(
+            cache.messages(&thread_id) == auth_tail_1,
+            "CHAOS CHAT CACHE: cache diverged from authoritative AppServer DB tail after incremental sync on {host}/{thread_id}"
+        );
+        world.hit("chaos.web.chat_cache_zero_dup_sync");
+    }
+
+    // Phase 2: Offline Multi-Send + Gap-Safe Outbox Flush (`chaos.web.offline_outbox_fifo_parity`).
+    let pre_offline_max_seq = cache
+        .messages(&thread_id)
+        .last()
+        .map(|m| m.sequence)
+        .unwrap_or(0);
+    let m = offline_count.clamp(2, 3);
+    let mut outbox = ChatOutboxQueue::new();
+    let offline_now = world.now_ms();
+    let mut offline_keys = Vec::with_capacity(m as usize);
+    for i in 0..m {
+        let key = format!("chaos-offline-fifo-{tag}-{i}");
+        ensure!(
+            outbox.enqueue(QueuedChatSend {
+                client_request_key: key.clone(),
+                thread_id: thread_id.clone(),
+                content: format!("Chaos offline multi msg {tag}-{i}"),
+                steer: false,
+                queued_at_ms: offline_now + u64::from(i),
+                attempts: 0,
+                next_retry_at_ms: offline_now,
+                last_error: None,
+            }),
+            "CHAOS OFFLINE OUTBOX: failed to enqueue {key}"
+        );
+        offline_keys.push(key);
+    }
+    // Simulate an offline send failure on head item before browser reload.
+    ensure!(outbox.mark_in_flight(&offline_keys[0]));
+    ensure!(
+        outbox
+            .mark_transient_failure(&offline_keys[0], offline_now, "offline")
+            .is_some()
+    );
+
+    // Persist & reload both outbox and cache (simulating browser reload while offline).
+    let outbox_blob = outbox.to_json()?;
+    let cache_blob = cache.to_json_bounded();
+    let mut outbox = ChatOutboxQueue::from_json(&outbox_blob)?;
+    let mut cache = ChatHistoryCache::from_json_lossy(&cache_blob, Some(session_id.as_str()));
+    ensure!(
+        outbox.len() == m as usize,
+        "CHAOS OFFLINE OUTBOX: reloaded outbox lost items (expected {m}, got {})",
+        outbox.len()
+    );
+
+    // Optionally inject a remote/background message while client is offline, creating a sequence gap.
+    if inject_remote_gap {
+        match world.server_call(
+            host,
+            "chat.send",
+            json!({
+                "thread_id": thread_id,
+                "client_request_key": format!("chaos-offline-remote-gap-{tag}"),
+                "text": format!("Chaos remote offline gap msg {tag}"),
+                "trigger_turn": false,
+            }),
+        ) {
+            Ok(_) => {}
+            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    }
+
+    // Reconnect and flush all queued messages in strict FIFO order.
+    let rec_now = world.now_ms().saturating_add(100);
+    outbox.on_reconnect(rec_now);
+    let mut flushed_count = 0usize;
+    while let Some(item) = outbox.peek_ready(rec_now).cloned() {
+        ensure!(outbox.mark_in_flight(&item.client_request_key));
+        let send_resp = match world.server_call(
+            host,
+            "chat.send",
+            json!({
+                "thread_id": item.thread_id,
+                "client_request_key": item.client_request_key,
+                "text": item.content,
+                "steer": item.steer,
+                "trigger_turn": false,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let msg: ChatMessage = serde_json::from_value(send_resp["message"].clone())?;
+        let applied = cache.apply_delta_patch(
+            &thread_id,
+            &ChatDeltaPatch::FullMessage { message: msg },
+            rec_now,
+        );
+        if inject_remote_gap {
+            ensure!(
+                !applied,
+                "CHAOS OFFLINE OUTBOX: apply_delta_patch must return false across remote offline gap on {host}/{thread_id}"
+            );
+        } else {
+            ensure!(
+                applied,
+                "CHAOS OFFLINE OUTBOX: apply_delta_patch must return true when contiguous on {host}/{thread_id}"
+            );
+        }
+        ensure!(outbox.ack_sent(&item.client_request_key).is_some());
+        flushed_count += 1;
+    }
+    ensure!(
+        outbox.is_empty() && flushed_count == m as usize,
+        "CHAOS OFFLINE OUTBOX: outbox did not flush all {m} items cleanly (flushed={flushed_count}, remaining={})",
+        outbox.len()
+    );
+
+    // If a remote offline message created a gap, run incremental recovery and verify zero-duplicate-bandwidth.
+    if inject_remote_gap {
+        let Some(srv) = world.server(host) else {
+            return Ok(());
+        };
+        let Ok(snap2) = srv.snapshot() else {
+            return Ok(());
+        };
+        let Some(server_last_seq_2) = snap2
+            .chat_threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.last_sequence)
+        else {
+            return Ok(());
+        };
+        let pre_gap_ids: BTreeSet<String> = cache
+            .messages(&thread_id)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let gap_plan = cache.plan_sync(&thread_id, server_last_seq_2, false, false);
+        let ChatSyncPlan::Incremental {
+            after_sequence,
+            limit,
+        } = gap_plan
+        else {
+            anyhow::bail!(
+                "CHAOS OFFLINE OUTBOX: expected Incremental recovery after remote gap on {host}/{thread_id}, got {gap_plan:?}"
+            );
+        };
+        ensure!(
+            after_sequence == pre_offline_max_seq,
+            "CHAOS OFFLINE OUTBOX: cache max_sequence drifted across rejected gap delta (expected {pre_offline_max_seq}, got {after_sequence})"
+        );
+        let gap_resp = match world.server_call(
+            host,
+            "chat.messages.list",
+            json!({
+                "thread_id": thread_id,
+                "after_sequence": after_sequence,
+                "limit": limit,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let gap_fetched: Vec<ChatMessage> = serde_json::from_value(gap_resp["messages"].clone())?;
+        let expected_gap_len = 1usize + m as usize;
+        ensure!(
+            gap_fetched.len() == expected_gap_len,
+            "CHAOS OFFLINE OUTBOX: gap incremental fetch expected {expected_gap_len} msgs (1 remote + {m} outbox), got {}",
+            gap_fetched.len()
+        );
+        ensure!(
+            gap_fetched
+                .iter()
+                .all(|msg| msg.sequence > after_sequence && !pre_gap_ids.contains(&msg.id)),
+            "CHAOS OFFLINE OUTBOX: gap incremental fetch violated zero-duplicate-bandwidth on {host}/{thread_id}"
+        );
+        let gap_merge =
+            cache.merge_incremental_page(&thread_id, after_sequence, gap_fetched, world.now_ms());
+        ensure!(
+            gap_merge
+                == ChatCacheMergeOutcome::Merged {
+                    added: expected_gap_len,
+                    updated: 0,
+                },
+            "CHAOS OFFLINE OUTBOX: unexpected gap merge outcome: {gap_merge:?}"
+        );
+    }
+
+    // Final completeness & FIFO parity assertion against authoritative AppServer DB tail.
+    let auth_resp_2 = match world.server_call(
+        host,
+        "chat.messages.list",
+        json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD }),
+    ) {
+        Ok(v) => v,
+        Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let auth_tail_2: Vec<ChatMessage> = serde_json::from_value(auth_resp_2["messages"].clone())?;
+    ensure!(
+        cache.messages(&thread_id) == auth_tail_2,
+        "CHAOS OFFLINE OUTBOX: cache diverged from authoritative AppServer DB tail on {host}/{thread_id}"
+    );
+    let flushed_keys: Vec<&str> = auth_tail_2
+        .iter()
+        .filter_map(|m| m.client_request_key.as_deref())
+        .filter(|k| k.starts_with(&format!("chaos-offline-fifo-{tag}-")))
+        .collect();
+    ensure!(
+        flushed_keys == offline_keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        "CHAOS OFFLINE OUTBOX: FIFO order/uniqueness mismatch on {host}/{thread_id}: expected {offline_keys:?}, got {flushed_keys:?}"
+    );
+    world.hit("chaos.web.offline_outbox_fifo_parity");
     Ok(())
 }
