@@ -2651,6 +2651,16 @@ pub fn Gallery() -> impl IntoElement {
         canban_ui::overview::toggle(ui);
         return canban_ui::frame::screen(ui).into_element();
     }
+    if std::env::var("CANBAN_GALLERY_SCENE").as_deref() == Ok("workbench-open") {
+        ui.page.set("settings".into());
+        canban_ui::files::sidebar::open_tab(ui, canban_ui::files::sidebar::WorkbenchTab::Files);
+        return canban_ui::frame::screen(ui).into_element();
+    }
+    if std::env::var("CANBAN_GALLERY_SCENE").as_deref() == Ok("theme-popover") {
+        ui.page.set("board".into());
+        ui.utility_popup.set("theme".into());
+        return canban_ui::frame::screen(ui).into_element();
+    }
     if std::env::var("CANBAN_GALLERY_SCENE").as_deref() == Ok("card-terminal") {
         let (snap, events) = fixtures::conversation();
         ui.snapshot.set(snap);
