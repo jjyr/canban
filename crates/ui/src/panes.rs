@@ -121,6 +121,17 @@ impl Ui {
         }
     }
 
+    pub(crate) fn terminal_visible_in_any_pane(self, id: &str) -> bool {
+        if visible_terminal(self) == id {
+            return true;
+        }
+        self.panes.open.get()
+            && self
+                .panes
+                .pane(self.pane_side.other())
+                .is_some_and(|other| visible_terminal(other) == id)
+    }
+
     pub(crate) fn activate_terminal_owner(self, id: &str) -> bool {
         if !self.terminal_in_other_pane(id) {
             return false;

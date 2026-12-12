@@ -26,50 +26,33 @@ pub fn strip(ui: Ui, trailing: impl IntoElement) -> impl IntoElement {
         })
     });
     let has_projects = computed(move || !rows.get().is_empty());
-    let last_id = computed(move || rows.get().last().map(|r| r.id.clone()));
-    let layout_sig = computed(move || {
-        rows.get()
-            .into_iter()
-            .map(|r| {
-                let w = model::tab_width(&r).round() as u32;
-                (r.id, w)
-            })
-            .collect::<Vec<_>>()
-    });
 
     let container_w = signal(0_f32);
-    let viewport_w = signal(0_f32);
-    let scroll_x = signal(0_f32);
+    let trailing_w = signal(0_f32);
     let max_tab_w = computed(move || model::max_tab_width(container_w.get()));
-    let strip_ref = element_ref();
-    let prev_reveal = stored((String::new(), 0_f32));
-
-    effect(move || {
+    let visible = computed(move || {
+        let all = rows.get();
         let selected = ui.project.get();
-        let vw = viewport_w.get();
+        let cw = container_w.get();
+        let tw = trailing_w.get();
+        let drag_reserve = if ui.narrow.get() { 0. } else { 64. };
         let cap = max_tab_w.get();
-        let _ = layout_sig.get();
-        let (prev_selected, prev_vw) = prev_reveal.get();
-        if vw > 0. && (selected != prev_selected || prev_vw <= 0.) {
-            prev_reveal.replace((selected.clone(), vw));
-            if let Some(target_x) = model::reveal_scroll_x(
-                &rows.get_untracked(),
-                &selected,
-                vw,
-                scroll_x.get_untracked(),
-                cap,
-            ) {
-                scroll_x.set(target_x);
-                strip_ref.scroll_to(
-                    Point {
-                        x: px(target_x),
-                        y: px(0.),
-                    },
-                    false,
-                );
-            }
+        if cw <= 0. {
+            return model::VisibleTabs {
+                rows: all,
+                hidden_count: 0,
+                tab_max_w: cap,
+            };
         }
+        let base = (cw - tw - drag_reserve - model::STRIP_CHROME_OVERHEAD).max(0.);
+        let avail_no_badge = (base - model::PICKER_WIDTH_COMPACT).max(0.);
+        let avail_with_badge = (base - model::PICKER_WIDTH_OVERFLOW).max(0.);
+        model::visible_tabs(&all, &selected, avail_no_badge, avail_with_badge, cap)
     });
+    let visible_rows = computed(move || visible.get().rows);
+    let hidden_count = computed(move || visible.get().hidden_count);
+    let effective_tab_max_w = computed(move || visible.get().tab_max_w);
+    let last_id = computed(move || visible_rows.get().last().map(|r| r.id.clone()));
 
     view()
         .flex_1()
@@ -89,39 +72,37 @@ pub fn strip(ui: Ui, trailing: impl IntoElement) -> impl IntoElement {
         .child(when(
             move || has_projects.get(),
             move || {
-                scroll()
-                    .horizontal()
-                    .scrollbar(false)
-                    .element_ref(&strip_ref)
-                    .flex_shrink(1.)
-                    .min_w(px(0.))
+                view()
+                    .flex_shrink_0()
                     .h_full()
+                    .overflow_hidden()
                     .border_l_1()
                     .border_r_1()
                     .border_color(BORDER)
-                    .on_layout(move |b: &Bounds<Points>| {
-                        let w = b.size.width.0;
-                        if (viewport_w.get_untracked() - w).abs() > 0.5 {
-                            viewport_w.set(w);
-                        }
-                    })
-                    .on_scroll(move |e: &ScrollEvent| scroll_x.set(e.offset.x.0))
-                    .child(
-                        view()
-                            .h_full()
-                            .flex_row()
-                            .items_center()
-                            .gap_0()
-                            .child(each(
-                                move || rows.get(),
-                                |r| r.id.clone(),
-                                move |row, _| project_tab(ui, row, max_tab_w, last_id),
-                            )),
-                    )
+                    .flex_row()
+                    .items_center()
+                    .gap_0()
+                    .child(each(
+                        move || visible_rows.get(),
+                        |r| r.id.clone(),
+                        move |row, _| project_tab(ui, row, effective_tab_max_w, last_id),
+                    ))
             },
         ))
-        .child(picker_trigger(ui, rows, has_projects))
-        .child(trailing)
+        .child(picker_trigger(ui, rows, has_projects, hidden_count))
+        .child(
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .on_layout(move |b: &Bounds<Points>| {
+                    let w = b.size.width.0;
+                    if (trailing_w.get_untracked() - w).abs() > 0.5 {
+                        trailing_w.set(w);
+                    }
+                })
+                .child(trailing),
+        )
         .child(
             view()
                 .flex_1()
@@ -246,7 +227,12 @@ fn project_tab(
         }))
 }
 
-fn picker_trigger(ui: Ui, rows: Memo<Vec<Summary>>, has_projects: Memo<bool>) -> impl IntoElement {
+fn picker_trigger(
+    ui: Ui,
+    rows: Memo<Vec<Summary>>,
+    has_projects: Memo<bool>,
+    hidden_count: Memo<usize>,
+) -> impl IntoElement {
     view()
         .flex_shrink_0()
         .window_drag(false)
@@ -263,19 +249,41 @@ fn picker_trigger(ui: Ui, rows: Memo<Vec<Summary>>, has_projects: Memo<bool>) ->
         )
         .child(dynamic(move || {
             if has_projects.get() {
-                canban_ui_kit::press_target()
-                    .w(px(30.))
+                let hidden = hidden_count.get();
+                let mut btn = canban_ui_kit::press_target()
                     .h(px(30.))
+                    .flex_row()
                     .items_center()
                     .justify_center()
                     .rounded(px(5.))
                     .bg(CLEAR)
                     .hover(|s| s.bg(INSET))
                     .focus(|s| s.border_1().border_color(ACCENT))
-                    .accessibility_label(|| Some("Switch Project".into()))
-                    .child(icon(Icon::ChevronDown).w(px(14.)).h(px(14.)))
-                    .on_press(move |_: &()| ui.show_search(true))
-                    .into_element()
+                    .accessibility_label(move || {
+                        if hidden > 0 {
+                            Some(format!("Switch Project · {hidden} more").into())
+                        } else {
+                            Some("Switch Project".into())
+                        }
+                    })
+                    .on_press(move |_: &()| ui.show_search(true));
+                if hidden > 0 {
+                    btn = btn
+                        .px_1p5()
+                        .gap_1()
+                        .child(
+                            label(format!("+{hidden}"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(MUTED),
+                        )
+                        .child(icon(Icon::ChevronDown).w(px(13.)).h(px(13.)));
+                } else {
+                    btn = btn
+                        .w(px(30.))
+                        .child(icon(Icon::ChevronDown).w(px(14.)).h(px(14.)));
+                }
+                btn.into_element()
             } else {
                 canban_ui_kit::press_target()
                     .h(px(28.))

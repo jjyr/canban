@@ -42,8 +42,9 @@ pub mod shortcuts {
     pub const NEW_CARD_KEY: &str = platform_str!("mod+n", "ctrl+shift+n");
     pub const NEW_CARD_DISPLAY: &str = platform_str!("⌘N", "Ctrl+Shift+N");
 
-    pub const QUICK_OPEN_KEY: &str = platform_str!("mod+o", "ctrl+shift+o");
-    pub const QUICK_OPEN_DISPLAY: &str = platform_str!("⌘O", "Ctrl+Shift+O");
+    pub const QUICK_OPEN_KEY: &str = platform_str!("mod+k", "ctrl+shift+k");
+    pub const QUICK_OPEN_ALT_KEY: &str = platform_str!("mod+o", "ctrl+shift+o");
+    pub const QUICK_OPEN_DISPLAY: &str = platform_str!("⌘K", "Ctrl+Shift+K");
 
     pub const COMMANDS_KEY: &str = platform_str!("mod+/", "ctrl+shift+/");
     pub const COMMANDS_DISPLAY: &str = platform_str!("⌘/", "Ctrl+Shift+/");
@@ -148,8 +149,8 @@ pub const CATALOG: &[Command] = &[
     Command {
         id: "open-editor",
         title: "Toggle Workbench",
-        key: "",
-        display: "",
+        key: shortcuts::CARD_TERMINAL_KEY,
+        display: shortcuts::CARD_TERMINAL_DISPLAY,
         context: "Global",
         keywords: "workbench files board diff shell sidebar",
     },
@@ -244,8 +245,8 @@ pub const CATALOG: &[Command] = &[
     Command {
         id: "toggle-workbench-shell",
         title: "Toggle Auxiliary Shell",
-        key: shortcuts::CARD_TERMINAL_KEY,
-        display: shortcuts::CARD_TERMINAL_DISPLAY,
+        key: "",
+        display: ">_",
         context: "Global",
         keywords: "shell terminal workbench pty aux",
     },
@@ -1567,6 +1568,14 @@ pub fn bindings(ui: Ui) {
             },
         );
     }
+    on_key_with(
+        shortcuts::QUICK_OPEN_ALT_KEY,
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| execute(ui.focused_pane(), "quick-open"),
+    );
     #[cfg(not(target_os = "macos"))]
     {
         for (extra_key, id) in [
@@ -1679,6 +1688,7 @@ mod tests {
             "ctrl+s",
             "ctrl+shift+i",
             "ctrl+shift+n",
+            "ctrl+shift+k",
             "ctrl+shift+o",
             "ctrl+shift+/",
             "ctrl+shift+p",
@@ -1700,7 +1710,8 @@ mod tests {
             "alt+9",
         ];
         let pty_ctrl_hazards = [
-            "ctrl+i", "ctrl+j", "ctrl+w", "ctrl+n", "ctrl+o", "ctrl+t", "ctrl+[", "ctrl+]",
+            "ctrl+i", "ctrl+j", "ctrl+k", "ctrl+w", "ctrl+n", "ctrl+o", "ctrl+t", "ctrl+[",
+            "ctrl+]",
         ];
         for key in linux_bindings {
             nsh_core::keymap::Keystroke::parse(key, nsh_core::platform::Os::Linux)

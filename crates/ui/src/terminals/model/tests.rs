@@ -1008,10 +1008,11 @@ fn card_open_collapses_terminal_by_default_while_terminal_and_pill_entries_expan
         assert_eq!(ui.card_tab.get_untracked(), conv_id);
         assert!(!ui.card_terminal_focused.get_untracked());
 
-        // 3. Clicking the Card `[>_ Terminal]` action from Board or Diff & Review (`open_card_quick`) navigates to Card + expanded Terminal split, never `"terminals"`.
+        // 3. Clicking the Card `[>_ Terminal]` action from Board or Diff & Review (`open_card_quick`) navigates to Card and opens the Right Workbench Shell, never `"terminals"`.
         ui.page.set("review".into());
         ui.card_terminal_open.set(false);
         ui.card_terminal_focused.set(false);
+        ui.files.sidebar_open.set(false);
         ui.terminal_recent.with(|m| {
             m.insert("c1".into(), "c1-shell".into());
         });
@@ -1019,20 +1020,31 @@ fn card_open_collapses_terminal_by_default_while_terminal_and_pill_entries_expan
         assert_eq!(ui.page.get_untracked(), "card");
         assert_eq!(ui.card.get_untracked(), "c1");
         assert_eq!(ui.card_tab.get_untracked(), "c1-shell");
-        assert!(ui.card_terminal_open.get_untracked());
-        assert!(ui.card_terminal_focused.get_untracked());
+        assert!(!ui.card_terminal_open.get_untracked());
+        assert!(ui.files.sidebar_open.get_untracked());
+        assert_eq!(
+            ui.files.workbench_tab.get_untracked(),
+            crate::files::sidebar::WorkbenchTab::Shell
+        );
+        assert_eq!(ui.files.shell_terminal_id.get_untracked(), "c1-shell");
 
-        // 4. Clicking `[>_ Terminal]` on a Card with no existing Terminal spawns a Card Shell Terminal inside the Card split (never jumping to `"terminals"`).
+        // 4. Clicking `[>_ Terminal]` on a Card with no existing Terminal spawns a Card Shell Terminal in the Right Workbench Shell (never jumping to `"terminals"`).
         ui.snapshot
             .update(|s| s.cards.push(serde_json::from_value(json!({"id":"c3","project_id":"p1","number":3,"title":"Fresh card","body":"","stage":"backlog","revision":1,"created_at":3})).unwrap()));
         ui.page.set("board".into());
+        ui.files.sidebar_open.set(false);
         crate::terminals::open_card_quick(ui, "c3");
         assert_eq!(ui.page.get_untracked(), "card");
         assert_eq!(ui.card.get_untracked(), "c3");
-        assert!(ui.card_terminal_open.get_untracked());
-        assert!(ui.card_terminal_focused.get_untracked());
+        assert!(!ui.card_terminal_open.get_untracked());
+        assert!(ui.files.sidebar_open.get_untracked());
+        assert_eq!(
+            ui.files.workbench_tab.get_untracked(),
+            crate::files::sidebar::WorkbenchTab::Shell
+        );
         let spawned_tab = ui.card_tab.get_untracked();
         assert!(spawned_tab.starts_with("gallery-shell-"));
+        assert_eq!(ui.files.shell_terminal_id.get_untracked(), spawned_tab);
 
         // 5. Stale/ended conversation IDs passed to `open_card_with_terminal` do not overwrite a valid fallback or leave a dead tab open.
         ui.open_card_with_terminal("c1".into(), Some("ended-nonexistent-tab".into()));
@@ -1723,7 +1735,7 @@ fn global_new_terminal_opens_in_project_root_while_in_page_new_tab_inherits_curr
         // Select Card c1's agent terminal first on Terminals page, then run in-page `new_tab`:
         let conv_c1 = Conversation::key("c1", &Config::default().profiles[0].id);
         ui.open_terminal(conv_c1);
-        crate::commands::execute(ui, "new-terminal");
+        crate::terminals::new_tab(ui);
         let in_page_id = ui.terminal_selection.get_untracked();
         let snap1 = ui.snapshot.get_untracked();
         let in_page_entry = crate::terminals::entries(&snap1)
@@ -1739,7 +1751,7 @@ fn global_new_terminal_opens_in_project_root_while_in_page_new_tab_inherits_curr
         // Now navigate to Board while `in_page_id` (a CardWorktree shell) is still remembered in `terminal_selection`.
         // Pressing global `⌘T` (`new-terminal` from Board) must create in `ProjectRoot("p1")`, NOT `CardWorktree("c1")`!
         ui.navigate("board");
-        crate::commands::execute(ui, "new-terminal");
+        crate::terminals::open_global(ui);
         assert_eq!(ui.page.get_untracked(), "terminals");
         let global_id = ui.terminal_selection.get_untracked();
         assert_ne!(global_id, in_page_id);
@@ -1872,7 +1884,7 @@ fn in_page_new_terminal_inherits_managed_and_external_worktree_scopes_even_when_
         // 1. Selecting a Managed Branch Worktree terminal and running in-page `new-terminal`
         //    must stay inside `ManagedWorktree("wt1")` with its subdirectory `cwd`.
         ui.open_terminal("shell-wt".into());
-        crate::commands::execute(ui, "new-terminal");
+        crate::terminals::new_tab(ui);
         let wt_new_id = ui.terminal_selection.get_untracked();
         assert_ne!(wt_new_id, "shell-wt");
         let snap1 = ui.snapshot.get_untracked();
@@ -1892,7 +1904,7 @@ fn in_page_new_terminal_inherits_managed_and_external_worktree_scopes_even_when_
         // 2. Selecting an external git worktree terminal and running in-page `new-terminal`
         //    must stay inside that external worktree's `Directory` scope and subdirectory `cwd`.
         ui.open_terminal("shell-ext".into());
-        crate::commands::execute(ui, "new-terminal");
+        crate::terminals::new_tab(ui);
         let ext_new_id = ui.terminal_selection.get_untracked();
         assert_ne!(ext_new_id, "shell-ext");
         let snap2 = ui.snapshot.get_untracked();
@@ -1915,7 +1927,7 @@ fn in_page_new_terminal_inherits_managed_and_external_worktree_scopes_even_when_
 
         // 3. Global ⌘T from Board still opens in `ProjectRoot("p1")`.
         ui.navigate("board");
-        crate::commands::execute(ui, "new-terminal");
+        crate::terminals::open_global(ui);
         assert_eq!(ui.page.get_untracked(), "terminals");
         let global_id = ui.terminal_selection.get_untracked();
         let snap3 = ui.snapshot.get_untracked();
@@ -2104,10 +2116,15 @@ fn mod_digit_shortcuts_select_numbered_tab_in_current_workspace_and_reset_labels
             ids.push(tid);
         }
 
-        // ⌘1 .. ⌘9 switch directly to the 1st .. 9th tab in the current workspace!
+        // ⌘1 .. ⌘9 switch directly to the 1st .. 9th tab in the Right Workbench Shell!
         for idx in 1..=9 {
             crate::commands::execute(ui, &format!("terminal-tab-{idx}"));
-            assert_eq!(ui.terminal_selection.get_untracked(), ids[idx - 1]);
+            assert!(ui.files.sidebar_open.get_untracked());
+            assert_eq!(
+                ui.files.workbench_tab.get_untracked(),
+                crate::files::sidebar::WorkbenchTab::Shell
+            );
+            assert_eq!(ui.files.shell_terminal_id.get_untracked(), ids[idx - 1]);
         }
 
         // Close all 9 terminals -> next created terminal in p1 resets to Terminal 1!

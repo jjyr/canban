@@ -212,6 +212,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                                 panel()
                                     .w(px(460.))
                                     .max_w(Percentage(0.95))
+                                    .max_h(Percentage(1.0))
                                     .overflow_hidden()
                                     .border_1()
                                     .border_color(BORDER)
@@ -228,7 +229,13 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                                                 move |_| close(ui),
                                             )),
                                     )
-                                    .child(scroll().max_h(px(460.)).child(theme_panel(ui))),
+                                    .child(
+                                        scroll()
+                                            .flex_shrink(1.)
+                                            .min_h(px(0.))
+                                            .max_h(px(560.))
+                                            .child(theme_panel(ui)),
+                                    ),
                             ),
                     )
                     .into_element()

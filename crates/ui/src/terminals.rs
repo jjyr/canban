@@ -820,10 +820,11 @@ pub fn open_card_quick(ui: Ui, card_id: &str) {
     }
     let recent = ui.terminal_recent.with(|m| m.get(&card.id).cloned());
     if let Some(id) = untracked(|| default_card_terminal_for_ui(ui, &card.id, recent.as_deref())) {
+        ui.files.shell_terminal_id.set(id.clone());
         select_card_tab(ui, &card.id, id);
-        ui.card_terminal_open.set(true);
-        ui.card_terminal_focused.set(true);
-        ui.terminal_focus.update(|v| *v += 1);
+        ui.card_terminal_open.set(false);
+        ui.card_terminal_focused.set(false);
+        crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
         return;
     }
     if card.archived_at.is_some() {
@@ -855,12 +856,8 @@ pub fn create_in_card(ui: Ui, project_id: String, card_id: String, agent: bool) 
     }
     let source_page = ui.page.get_untracked();
     let in_card_workspace = source_page != "terminals";
-    if in_card_workspace {
-        if source_page != "card" || ui.card.get_untracked() != card_id {
-            ui.open_card(card_id.clone());
-        }
-        ui.card_terminal_open.set(true);
-        ui.card_terminal_focused.set(true);
+    if in_card_workspace && (source_page != "card" || ui.card.get_untracked() != card_id) {
+        ui.open_card(card_id.clone());
     }
     if !crate::backend::is_connected() {
         let id = gallery_create_entry(

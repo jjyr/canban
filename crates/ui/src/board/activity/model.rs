@@ -5,6 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const TAB_MIN_WIDTH: f32 = 96.;
 pub const TAB_MAX_WIDTH: f32 = 220.;
+pub const PICKER_WIDTH_COMPACT: f32 = 30.;
+pub const PICKER_WIDTH_OVERFLOW: f32 = 58.;
+pub const STRIP_CHROME_OVERHEAD: f32 = 16.;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisibleTabs {
+    pub rows: Vec<Summary>,
+    pub hidden_count: usize,
+    pub tab_max_w: f32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
@@ -115,6 +125,92 @@ pub fn max_tab_width(strip_container_width: f32) -> f32 {
     }
 }
 
+pub fn visible_tabs(
+    rows: &[Summary],
+    selected_id: &str,
+    available_no_badge: f32,
+    available_with_badge: f32,
+    max_tab_w: f32,
+) -> VisibleTabs {
+    if rows.is_empty() {
+        return VisibleTabs {
+            rows: Vec::new(),
+            hidden_count: 0,
+            tab_max_w: max_tab_w,
+        };
+    }
+
+    let total_w: f32 = rows.iter().map(|r| tab_width(r).min(max_tab_w)).sum();
+    if available_no_badge > 0. && total_w <= available_no_badge {
+        return VisibleTabs {
+            rows: rows.to_vec(),
+            hidden_count: 0,
+            tab_max_w: max_tab_w,
+        };
+    }
+
+    let tab_cap = if available_with_badge > 0. {
+        max_tab_w.min(available_with_badge.max(48.))
+    } else {
+        max_tab_w.min(TAB_MIN_WIDTH)
+    };
+    if available_no_badge <= 0. {
+        let chosen = rows
+            .iter()
+            .find(|r| r.id == selected_id)
+            .or_else(|| rows.first())
+            .cloned()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let hidden_count = rows.len().saturating_sub(chosen.len());
+        return VisibleTabs {
+            rows: chosen,
+            hidden_count,
+            tab_max_w: tab_cap,
+        };
+    }
+    let budget = available_with_badge.max(tab_cap);
+
+    let mut end = 0;
+    let mut used = 0_f32;
+    for r in rows {
+        let w = tab_width(r).min(tab_cap);
+        if end == 0 || used + w <= budget {
+            used += w;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+
+    let selected_idx = rows.iter().position(|r| r.id == selected_id);
+    let visible = match selected_idx {
+        Some(sel) if sel >= end => {
+            let mut start = sel;
+            let mut used = tab_width(&rows[sel]).min(tab_cap);
+            while start > 0 {
+                let w = tab_width(&rows[start - 1]).min(tab_cap);
+                if used + w <= budget {
+                    used += w;
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            rows[start..=sel].to_vec()
+        }
+        _ => rows[..end].to_vec(),
+    };
+
+    let hidden_count = rows.len().saturating_sub(visible.len());
+    VisibleTabs {
+        rows: visible,
+        hidden_count,
+        tab_max_w: tab_cap,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn reveal_scroll_x(
     rows: &[Summary],
     selected_id: &str,

@@ -522,11 +522,9 @@ pub fn global_env_sync_bar(
     let mut box_view = view()
         .flex_col()
         .gap_1p5()
-        .p_3()
-        .rounded(px(RADIUS))
-        .border_1()
+        .pt_3()
+        .border_t_1()
         .border_color(BORDER)
-        .bg(SURFACE)
         .child(
             view()
                 .flex_row()
@@ -581,72 +579,69 @@ pub(crate) fn global_env_section(ui: Ui) -> impl IntoElement {
     let sync_error = signal(String::new());
     let triggering = signal(false);
 
-    settings_section(
-        "Environment & Secrets",
-        "Global secrets (${{ secrets.KEY }}) and variables (${{ vars.KEY }}) injected into Engines, Scripts, and Terminals; replicated on demand via Cross-host sync.",
-    )
-    .child(crate::components::env_table::env_table(
-        ui,
-        crate::components::env_table::EnvTableConfig {
-            host_id: local_host,
-            project_id: None,
-            scope_key,
-            source_meta,
-            save_label: "Save Global Env",
-            on_save,
-            dirty_out: Some(env_dirty),
-        },
-    ))
-    .child(dynamic(move || {
-        let _ = ui.env_sync_epoch.get();
-        let _ = ui.snapshot_epoch.get();
-        let _ = ui.hosts.get();
-        let is_dirty = env_dirty.get();
-        let is_triggering = triggering.get();
-        let err_msg = sync_error.get();
-        let mut status = crate::backend::global_env_sync_status();
-        if is_triggering
-            && status.total_remote_hosts > 0
-            && status.syncing_hosts.is_empty()
-            && !is_dirty
-        {
-            let mut active: Vec<String> = Vec::new();
-            active.append(&mut status.unsynced_hosts);
-            active.append(&mut status.synced_hosts);
-            active.extend(status.failed_hosts.drain(..).map(|f| f.host_name));
-            if active.is_empty() {
-                active.push(format!(
-                    "{} remote host{}",
-                    status.total_remote_hosts,
-                    if status.total_remote_hosts == 1 { "" } else { "s" }
-                ));
-            }
-            status.syncing_hosts = active;
-        }
-        let trigger_err = (!err_msg.is_empty()).then_some(err_msg.as_str());
-        global_env_sync_bar(status, is_dirty, trigger_err, move || {
-            if triggering.get_untracked() || env_dirty.get_untracked() {
-                return;
-            }
-            triggering.set(true);
-            sync_error.set(String::new());
-            ui.spawn(async move {
-                let res = blocking(crate::backend::trigger_global_env_sync).await;
-                triggering.set(false);
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => sync_error.set(format!("{e:#}")),
-                    Err(e) => sync_error.set(format!("Sync trigger failed: {e}")),
+    settings_section("Environment & Secrets", "")
+        .child(crate::components::env_table::env_table(
+            ui,
+            crate::components::env_table::EnvTableConfig {
+                host_id: local_host,
+                project_id: None,
+                scope_key,
+                source_meta,
+                save_label: "Save Global Env",
+                on_save,
+                dirty_out: Some(env_dirty),
+            },
+        ))
+        .child(dynamic(move || {
+            let _ = ui.env_sync_epoch.get();
+            let _ = ui.snapshot_epoch.get();
+            let _ = ui.hosts.get();
+            let is_dirty = env_dirty.get();
+            let is_triggering = triggering.get();
+            let err_msg = sync_error.get();
+            let mut status = crate::backend::global_env_sync_status();
+            if is_triggering
+                && status.total_remote_hosts > 0
+                && status.syncing_hosts.is_empty()
+                && !is_dirty
+            {
+                let mut active: Vec<String> = Vec::new();
+                active.append(&mut status.unsynced_hosts);
+                active.append(&mut status.synced_hosts);
+                active.extend(status.failed_hosts.drain(..).map(|f| f.host_name));
+                if active.is_empty() {
+                    active.push(format!(
+                        "{} remote host{}",
+                        status.total_remote_hosts,
+                        if status.total_remote_hosts == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
                 }
-                ui.env_sync_epoch.update(|v| *v += 1);
-            });
-        })
-        .into_element()
-    }))
-    .child(
-        muted("Secrets are encrypted locally per host (vault.key + SQLite WAL) and replicated on demand over the unified host Outbox with zero plaintext secrets on disk.")
-            .text_size(px(12.)),
-    )
+                status.syncing_hosts = active;
+            }
+            let trigger_err = (!err_msg.is_empty()).then_some(err_msg.as_str());
+            global_env_sync_bar(status, is_dirty, trigger_err, move || {
+                if triggering.get_untracked() || env_dirty.get_untracked() {
+                    return;
+                }
+                triggering.set(true);
+                sync_error.set(String::new());
+                ui.spawn(async move {
+                    let res = blocking(crate::backend::trigger_global_env_sync).await;
+                    triggering.set(false);
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => sync_error.set(format!("{e:#}")),
+                        Err(e) => sync_error.set(format!("Sync trigger failed: {e}")),
+                    }
+                    ui.env_sync_epoch.update(|v| *v += 1);
+                });
+            })
+            .into_element()
+        }))
 }
 
 fn open_host_menu(ui: Ui, hosts: Vec<canban_types::HostSummary>, cur: String) {
@@ -711,7 +706,6 @@ fn terminal_section(ui: Ui) -> impl IntoElement {
     let hosts_memo = computed(move || crate::hosts::effective_hosts(ui));
     let env_group = settings_group()
         .title("Automation Environment")
-        .subtitle("Host login-shell environment inherited by automated Engine and Script workflow steps.")
         .trailing(
             view()
                 .flex_row()
@@ -785,7 +779,7 @@ fn terminal_section(ui: Ui) -> impl IntoElement {
         )
         .row(settings_row(
             "Environment mode",
-            "Trusted automated runs inherit your login-shell environment by default, or restrict to minimal PATH-only env.",
+            "",
             segmented()
                 .child(
                     compact_segment(
@@ -807,41 +801,27 @@ fn terminal_section(ui: Ui) -> impl IntoElement {
                 ),
         ));
 
-    settings_section(
-        "Terminal",
-        "Font appearance for open Terminals and login-shell environment for automated workflow steps.",
-    )
-    .child(crate::utilities::terminal_appearance_group(ui))
-    .child(env_group)
-    .child(
-        muted(
-            "External fork PRs (external_pr) and untrusted external cardless runs default to minimal env unless overridden in workflow/step env:. Interactive Card Terminals remain unrestricted.",
-        )
-        .text_size(px(12.)),
-    )
-    .child(dynamic(move || {
-        let err = save_error.get();
-        if !err.is_empty() {
-            return notice(err, Tone::Danger).into_element();
-        }
-        if let Some((msg, tone)) = refresh_note.get() {
-            return notice(msg, tone).into_element();
-        }
-        view().into_element()
-    }))
+    settings_section("Terminal", "")
+        .child(crate::utilities::terminal_appearance_group(ui))
+        .child(env_group)
+        .child(dynamic(move || {
+            let err = save_error.get();
+            if !err.is_empty() {
+                return notice(err, Tone::Danger).into_element();
+            }
+            if let Some((msg, tone)) = refresh_note.get() {
+                return notice(msg, tone).into_element();
+            }
+            view().into_element()
+        }))
 }
 
 fn storage_section(ui: Ui) -> impl IntoElement {
     let home_str = move || crate::backend::home_for(&ui.settings_host.get());
 
-    settings_section(
-        "Storage & Archives",
-        "Application home directory, structured persistence, and cold-archived Projects on this host.",
-    )
-    .child(
-        settings_group()
-            .title("Application Home")
-            .row(
+    settings_section("Storage & Archives", "")
+        .child(
+            settings_group().title("Application Home").row(
                 view()
                     .px_3p5()
                     .py_2p5()
@@ -866,17 +846,14 @@ fn storage_section(ui: Ui) -> impl IntoElement {
                             ),
                     )
                     .child(compact_action("Copy path", Variant::Quiet, move |_| {
-                        copy_text(ui, crate::backend::home_for(&ui.settings_host.get_untracked()));
+                        copy_text(
+                            ui,
+                            crate::backend::home_for(&ui.settings_host.get_untracked()),
+                        );
                     })),
-            )
-            .row(
-                view().px_3p5().py_2p5().child(
-                    muted("Closing this window keeps AppServer, scheduling, and active terminals running.")
-                        .text_size(px(12.)),
-                ),
             ),
-    )
-    .child(archived_projects_section(ui))
+        )
+        .child(archived_projects_section(ui))
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
@@ -963,11 +940,15 @@ pub fn screen(ui: Ui) -> impl IntoElement {
     };
 
     let narrow_nav = move || {
-        let mut strip = view().px_3().py_2().flex_row().items_center().gap_1();
+        let mut strip = view()
+            .w_full()
+            .px_3()
+            .py_2()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
         for section in SectionId::ALL {
-            if section == SectionId::Acknowledgements {
-                strip = strip.child(view().mx_1().w(px(1.)).h(px(16.)).bg(BORDER));
-            }
             strip = strip.child(compact_segment(
                 section.nav_label(),
                 None,
@@ -981,7 +962,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             .bg(SURFACE)
             .border_b_1()
             .border_color(BORDER)
-            .child(scroll().horizontal().scrollbar(false).child(strip))
+            .child(strip)
     };
 
     let host_scope_bar = move || {
@@ -1412,12 +1393,7 @@ pub fn archived_projects_section(ui: Ui) -> impl IntoElement {
                     view()
                         .flex_1()
                         .min_w(px(200.))
-                        .gap_0p5()
-                        .child(label("Archived Projects").font_weight(FontWeight::SEMIBOLD))
-                        .child(
-                            muted("Cold-archived Projects use zero background polling or scheduling and can be restored anytime.")
-                                .text_size(px(CAPTION_SIZE)),
-                        ),
+                        .child(label("Archived Projects").font_weight(FontWeight::SEMIBOLD)),
                 )
                 .child(
                     compact_action(
@@ -1451,11 +1427,8 @@ pub fn archived_projects_section(ui: Ui) -> impl IntoElement {
             }
             if list.is_empty() {
                 return view()
-                    .rounded(px(RADIUS))
-                    .bg(SURFACE)
-                    .border_1()
+                    .border_t_1()
                     .border_color(BORDER)
-                    .px_3p5()
                     .py_3()
                     .child(muted("No archived Projects on this host."))
                     .into_element();

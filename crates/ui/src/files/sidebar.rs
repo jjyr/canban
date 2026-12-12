@@ -414,6 +414,13 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
         row.into_element()
     });
 
+    let shell_mounted = signal(tab.get_untracked() == WorkbenchTab::Shell);
+    effect(move || {
+        if tab.get() == WorkbenchTab::Shell && !shell_mounted.get_untracked() {
+            shell_mounted.set(true);
+        }
+    });
+
     view()
         .flex_1()
         .min_w(px(0.))
@@ -421,7 +428,7 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
         .flex_col()
         .child(
             view()
-                .h(px(34.))
+                .h(px(42.))
                 .px_2()
                 .flex_shrink_0()
                 .flex_row()
@@ -442,12 +449,34 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
             tab,
             on_chats,
         ))
-        .child(dynamic(move || match tab.get() {
-            WorkbenchTab::Board => workbench_board(ui).into_element(),
-            WorkbenchTab::Diff => workbench_diff(ui).into_element(),
-            WorkbenchTab::Files => workbench_files(ui).into_element(),
-            WorkbenchTab::Shell => workbench_shell(ui).into_element(),
-        }))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex_col()
+                .style_when(move || tab.get() == WorkbenchTab::Shell, |s| s.hidden())
+                .accessibility_elements_hidden(move || tab.get() == WorkbenchTab::Shell)
+                .child(dynamic(move || match tab.get() {
+                    WorkbenchTab::Board => workbench_board(ui).into_element(),
+                    WorkbenchTab::Diff => workbench_diff(ui).into_element(),
+                    WorkbenchTab::Files => workbench_files(ui).into_element(),
+                    WorkbenchTab::Shell => view().into_element(),
+                })),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex_col()
+                .style_when(move || tab.get() != WorkbenchTab::Shell, |s| s.hidden())
+                .accessibility_elements_hidden(move || tab.get() != WorkbenchTab::Shell)
+                .child(when(
+                    move || shell_mounted.get(),
+                    move || workbench_shell(ui),
+                )),
+        )
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -607,6 +636,7 @@ fn workbench_project_picker(ui: Ui) -> impl IntoElement {
                         .border_b_1()
                         .border_color(BORDER)
                         .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
                         .flex_row()
                         .items_center()
                         .gap_1p5()
@@ -939,6 +969,7 @@ fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
                                 .w_full()
                                 .rounded(px(4.))
                                 .hover(|s| s.bg(INSET))
+                                .focus(|s| s.border_1().border_color(ACCENT))
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
@@ -1057,6 +1088,7 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                                         .border_b_1()
                                         .border_color(BORDER)
                                         .hover(|s| s.bg(INSET))
+                                        .focus(|s| s.border_1().border_color(ACCENT))
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
@@ -1517,6 +1549,7 @@ fn workbench_context_and_git_header(
                 .py_0p5()
                 .rounded(px(4.))
                 .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
                 .flex_row()
                 .items_center()
                 .gap_1()
@@ -1676,6 +1709,7 @@ fn workbench_context_and_git_header(
                         .px_1()
                         .rounded(px(3.))
                         .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
                         .flex_shrink_0()
                         .tooltip(hint_tooltip(dirty_hint))
                         .on_press(move || open_tab(ui, WorkbenchTab::Diff))
@@ -1854,21 +1888,39 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
                         (s.project_host(&p.id).to_owned(), dir)
                     })
                 });
+                let filter_for_tabs = project_filter.clone();
+                let has_open_tabs = computed(move || {
+                    let all_keys = ui.files.tabs.get();
+                    if let Some((ref host, ref dir)) = filter_for_tabs {
+                        ui.files.docs.with(|docs| {
+                            all_keys.iter().any(|k| {
+                                docs.get(k)
+                                    .is_some_and(|doc| doc_matches_project(k, doc, host, dir))
+                            })
+                        })
+                    } else {
+                        !all_keys.is_empty()
+                    }
+                });
+                let chrome_filter = project_filter.clone();
                 view()
                     .flex_1()
                     .min_w(px(0.))
                     .min_h(px(0.))
                     .flex_col()
-                    .child(
-                        view()
-                            .h(px(36.))
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .child(chrome_scoped(ui, project_filter.clone())),
-                    )
+                    .child(when(
+                        move || has_open_tabs.get(),
+                        move || {
+                            view()
+                                .h(px(36.))
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .child(chrome_scoped(ui, chrome_filter.clone()))
+                        },
+                    ))
                     .child(screen_scoped(ui, project_filter))
                     .into_element()
             }
@@ -2001,17 +2053,23 @@ pub(crate) fn cycle_shell(ui: Ui, forward: bool) {
     } else {
         (old + list.len() - 1) % list.len()
     };
-    ui.files.shell_terminal_id.set(list[next].clone());
-    ui.files.sidebar_focused.set(true);
-    ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+    let next_id = list[next].clone();
+    batch(move || {
+        ui.files.shell_terminal_id.set(next_id);
+        ui.files.sidebar_focused.set(true);
+        ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+    });
 }
 
 pub(crate) fn select_shell_index(ui: Ui, index: usize) {
     let list = workbench_shell_ids_untracked(ui);
     if let Some(target) = list.get(index) {
-        ui.files.shell_terminal_id.set(target.clone());
-        ui.files.sidebar_focused.set(true);
-        ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+        let target_id = target.clone();
+        batch(move || {
+            ui.files.shell_terminal_id.set(target_id);
+            ui.files.sidebar_focused.set(true);
+            ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+        });
     }
 }
 
@@ -2101,11 +2159,13 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
     });
 
     let active_entry = computed(move || {
-        if !ui.files.sidebar_open.get() || ui.files.workbench_tab.get() != WorkbenchTab::Shell {
-            return None;
-        }
         let id = selected_id.get();
         if id.is_empty() {
+            return None;
+        }
+        // Single active PTY ownership: yield the Workbench binding if any visible main pane
+        // is already displaying this terminal.
+        if ui.terminal_visible_in_any_pane(&id) {
             return None;
         }
         ui.terminal_entries
@@ -2181,7 +2241,7 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
             move || crate::utilities::terminal_font(ui),
             focus_req,
         )
-        .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+        .ui_command_keys(["k", "o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
         .read_only(|| true)
         .input_status(status_fn)
         .notice_status(notice_fn)
@@ -2209,7 +2269,7 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
             move || crate::utilities::terminal_font(ui),
             focus_req,
         )
-        .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+        .ui_command_keys(["k", "o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
         .on_focus(move || ui.files.sidebar_focused.set(true))
         .on_file_link(move |link| {
             if let Some(entry) = active_entry.get_untracked() {
@@ -2277,14 +2337,19 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
                                                 .pl_2()
                                                 .pr_1()
                                                 .py_1()
+                                                .rounded(px(4.))
+                                                .focus(|s| s.border_1().border_color(ACCENT))
                                                 .flex_row()
                                                 .items_center()
                                                 .gap_1p5()
                                                 .on_press(move |_: &()| {
-                                                    ui.files.shell_terminal_id.set(id.clone());
-                                                    ui.files.sidebar_focused.set(true);
-                                                    ui.terminal_focus
-                                                        .update(|n| *n = n.wrapping_add(1));
+                                                    let next_id = id.clone();
+                                                    batch(move || {
+                                                        ui.files.shell_terminal_id.set(next_id);
+                                                        ui.files.sidebar_focused.set(true);
+                                                        ui.terminal_focus
+                                                            .update(|n| *n = n.wrapping_add(1));
+                                                    });
                                                 })
                                                 .children(item.command_exit_code.map(|exit| {
                                                     match exit {
@@ -2335,6 +2400,9 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
                                                 .px_1()
                                                 .py_1()
                                                 .rounded(px(4.))
+                                                .focus(|s| s.border_1().border_color(ACCENT))
+                                                .accessibility_label("Close shell tab")
+                                                .tooltip(hint_tooltip("Close shell tab"))
                                                 .on_press(move |_: &()| {
                                                     if ui.files.shell_terminal_id.get_untracked()
                                                         == close_id

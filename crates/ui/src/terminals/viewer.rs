@@ -275,7 +275,7 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
                     move || crate::utilities::terminal_font(ui),
                     focus_req,
                 )
-                .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+                .ui_command_keys(["k", "o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
                 .read_only(move || !is_showcase)
                 .input_status(move || {
                     if is_showcase {
@@ -308,7 +308,7 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
                     move || crate::utilities::terminal_font(ui),
                     focus_req,
                 )
-                .ui_command_keys(["o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
+                .ui_command_keys(["k", "o", "n", "/", "i", "j", "t", "w", "[", "]", "{", "}"])
                 .on_focus(move || ui.focus_pane())
                 .on_file_link(move |link| {
                     if let Some(entry) = active_entry.get_untracked() {
