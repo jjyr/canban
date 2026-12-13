@@ -243,7 +243,8 @@ fn gallery_herdr_setup_fixture(ui: Ui, mode: &str) -> impl IntoElement {
 fn controls() -> impl IntoElement {
     let ui = Ui::new();
     ui.apply_config(&fixtures::agent_config());
-    let input = signal("Card 现在编辑用中文时 mixed English @developer 与 `code` 对齐测试".into());
+    let input =
+        signal("Card inline editing with @developer mention and `code` alignment check".into());
     let profile_fixture = signal(canban_types::Config::default().profiles);
     let count = signal(0_u32);
     let directory = signal("~/Workspace/".to_owned());
@@ -328,7 +329,7 @@ fn controls() -> impl IntoElement {
                         .child(label("Selectable Markdown · Card #109"))
                         .child(muted("Drag within a paragraph, list item or code block and copy with Command+C. Text stays read-only."))
                         .child(canban_ui_kit::markdown::reader(|| {
-                            "Selection fixture: English and 中文 text.\n\nSecond paragraph with **bold** and `inline code`.\n\n- List item can be copied.\n\n```text\ncopy this code\n```".into()
+                            "Selection fixture: plain and formatted text.\n\nSecond paragraph with **bold** and `inline code`.\n\n- List item can be copied.\n\n```text\ncopy this code\n```".into()
                         })),
                 )
                 .child(
@@ -2307,7 +2308,7 @@ pub fn Gallery() -> impl IntoElement {
         ui.snapshot.update(|s| {
             let card = s.cards.iter_mut().find(|c| c.id == "card-1").unwrap();
             card.stage = "develop".into();
-            card.branch = Some("canban/104-long-branch-name-with-中文".into());
+            card.branch = Some("canban/104-long-branch-name-with-overflow-check".into());
             if scene == "card-changes-missing" {
                 card.worktree = None;
                 card.branch = None;
@@ -3513,7 +3514,7 @@ pub fn Gallery() -> impl IntoElement {
                 .child(action("Long Project", Variant::Quiet, move |_| {
                     scene.set("workspace".into());
                     let mut snapshot = fixtures::workspace();
-                    snapshot.projects[0].name = "Canban · 中文架构与一个足够长的项目名称 · Context and workflow decisions across the workspace".into();
+                    snapshot.projects[0].name = "Canban · Architecture overview with a deliberately long project title · Context and workflow decisions across the workspace".into();
                     ui.snapshot.set(snapshot);
                     ui.select_project("gallery-project".into());
                 }))

@@ -59,11 +59,7 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
             ..Default::default()
         },
         move |_| {
-            if ui.quick_open.get_untracked()
-                || !ui.utility_popup.get_untracked().is_empty()
-                || ui.chats.rename_conv_open.get_untracked()
-                || ui.chats.acp_picker_open.get_untracked()
-            {
+            if ui.has_blocking_overlay() || ui.chats.rename_conv_open.get_untracked() {
                 return;
             }
             channel_state::close_bind_panel(ui);

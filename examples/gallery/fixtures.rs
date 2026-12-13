@@ -80,7 +80,7 @@ pub fn seed_ui_timelines(ui: canban_ui::presenter::Ui, events: &[Event]) {
 }
 
 pub fn timeline() -> Event {
-    Event {id:"gallery-event".into(),project_id:"gallery-project".into(),card_id:"gallery-card".into(),sequence:1,kind:"comment.created".into(),actor:"user".into(),message:"A **shared component**, rendered from deterministic fixture data.\n\n中文输入、选择、复制与长文本。".into(),data:json!({}),created_at:canban_types::now()}
+    Event {id:"gallery-event".into(),project_id:"gallery-project".into(),card_id:"gallery-card".into(),sequence:1,kind:"comment.created".into(),actor:"user".into(),message:"A **shared component**, rendered from deterministic fixture data.\n\nText input, selection, copy, and long-form wrapping.".into(),data:json!({}),created_at:canban_types::now()}
 }
 
 pub fn timeline_connected() -> [Event; 5] {
@@ -110,7 +110,7 @@ pub fn timeline_connected() -> [Event; 5] {
             4,
             "comment.replied",
             "agent:developer",
-            "Shipped with collapsible intermediate status updates · 中文与长文本对齐正常。",
+            "Shipped with collapsible intermediate status updates · long text alignment verified.",
             5,
         ),
         mk(
@@ -128,7 +128,7 @@ pub fn archive() -> canban_types::Snapshot {
     let mut s = workspace();
     s.cards[0].archived_at = Some(now().saturating_sub(86_400_000));
     s.cards[1].archived_at = Some(now().saturating_sub(3_600_000));
-    s.cards[1].title = "原生终端恢复 · preserve session history".into();
+    s.cards[1].title = "Native terminal recovery · preserve session history".into();
     s.cards[1].attention = None;
     s.cards[1].human_gate = None;
     s.cards[1].delivery = Some(Delivery {
@@ -200,7 +200,7 @@ pub fn review() -> ReviewPreview {
         source_branch: "main".into(),
         worktree: "/example/Card".into(),
         files: vec!["src/example.rs".into(), "src/review.rs".into()],
-        patch: "diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -1 +1,2 @@\n-// old\n+// Reviewed · 中文\n+pub fn ready() {}\ndiff --git a/src/review.rs b/src/review.rs\n--- a/src/review.rs\n+++ b/src/review.rs\n@@ -1 +1 @@\n-const MERGED: bool = false;\n+const MERGED: bool = true;".into(),
+        patch: "diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -1 +1,2 @@\n-// old\n+// Reviewed · ready\n+pub fn ready() {}\ndiff --git a/src/review.rs b/src/review.rs\n--- a/src/review.rs\n+++ b/src/review.rs\n@@ -1 +1 @@\n-const MERGED: bool = false;\n+const MERGED: bool = true;".into(),
         truncated: false,
         dirty: true,
         conflicts: vec![],
@@ -690,10 +690,10 @@ pub fn git_context_expand_compare() -> serde_json::Value {
 pub const TERMINAL: &str = concat!(
     "\x1b[1;38;2;110;210;255m╭─ Canban Native Terminal · libghostty-vt ──────────────────────╮\x1b[0m\r\n",
     "\x1b[1;38;2;110;210;255m│\x1b[0m Styles : \x1b[1mBold\x1b[0m · \x1b[3mItalic\x1b[0m · \x1b[2mFaint\x1b[0m · \x1b[9mStrike\x1b[0m · \x1b[4:3;58;2;255;105;97mCurly diagnostic\x1b[0m     \x1b[1;38;2;110;210;255m│\x1b[0m\r\n",
-    "\x1b[1;38;2;110;210;255m│\x1b[0m CJK    : 世界你好 · café · Grid [中文对齐] · Blocks ░▒▓█▀▄▌▐  \x1b[1;38;2;110;210;255m│\x1b[0m\r\n",
+    "\x1b[1;38;2;110;210;255m│\x1b[0m Unicode: café · résumé · Grid [aligned] · Blocks ░▒▓█▀▄▌▐     \x1b[1;38;2;110;210;255m│\x1b[0m\r\n",
     "\x1b[1;38;2;110;210;255m│\x1b[0m Braille: ⠁⠃⠇⠏⠟⠿⣿ · Links: https://canban.dev (\x1b]8;;https://ghostty.org\x07OSC-8 link\x1b]8;;\x07)     \x1b[1;38;2;110;210;255m│\x1b[0m\r\n",
     "\x1b[1;38;2;110;210;255m╰───────────────────────────────────────────────────────────────╯\x1b[0m\r\n",
-    "\x1b[?2026h\x1b[32m❯\x1b[0m Select text, Cmd-hover links, or type 中文 smoothly in Terminal.\x1b[?2026l\r\n",
+    "\x1b[?2026h\x1b[32m❯\x1b[0m Select text, Cmd-hover links, or type Unicode smoothly in Terminal.\x1b[?2026l\r\n",
 );
 
 pub fn workspace() -> canban_types::Snapshot {
@@ -867,7 +867,7 @@ pub fn workspace() -> canban_types::Snapshot {
             }),
             _ => None,
         };
-        s.cards.push(Card{schedule_source:None,source_trust:Some("local".into()),hold_auto_merge:false,github_links:vec![],created_by:"Gallery".into(),assignee:match i{1=>Some("developer".into()),3|4=>Some("codex".into()),_=>None},content:Default::default(),removed_at:None,pull_request,pull_request_history:Vec::new(),delivery_mode:None,workspace:None,workspace_history:Vec::new(),id:format!("card-{i}"),project_id:"gallery-project".into(),number:i,board_order:None,title:title.into(),body:format!("## Goal\nMake progress easy to understand.\n\nKeep long descriptions readable, preserve drafts and provide clear next actions.\n\n中文与 English content uses the same document component.{tag_suffix}"),context_notes:Some(vec!["note-1".into()]),stage:stage.into(),revision:1,attention:attention.map(str::to_owned),archived_at:None,archive:None,archive_error:None,worktree:Some(format!("/preview/worktrees/card-{i}")),branch:Some(format!("canban/gallery/{i}")),base_commit:Some("abcdef0123".into()),human_gate:attention.map(|reason|HumanGate{reason:reason.into(),terminal_id:None,next_stage:None}),delivery,resolution,created_at:now()});
+        s.cards.push(Card{schedule_source:None,source_trust:Some("local".into()),hold_auto_merge:false,github_links:vec![],created_by:"Gallery".into(),assignee:match i{1=>Some("developer".into()),3|4=>Some("codex".into()),_=>None},content:Default::default(),removed_at:None,pull_request,pull_request_history:Vec::new(),delivery_mode:None,workspace:None,workspace_history:Vec::new(),id:format!("card-{i}"),project_id:"gallery-project".into(),number:i,board_order:None,title:title.into(),body:format!("## Goal\nMake progress easy to understand.\n\nKeep long descriptions readable, preserve drafts and provide clear next actions.\n\nRich Markdown and plain text use the same document component.{tag_suffix}"),context_notes:Some(vec!["note-1".into()]),stage:stage.into(),revision:1,attention:attention.map(str::to_owned),archived_at:None,archive:None,archive_error:None,worktree:Some(format!("/preview/worktrees/card-{i}")),branch:Some(format!("canban/gallery/{i}")),base_commit:Some("abcdef0123".into()),human_gate:attention.map(|reason|HumanGate{reason:reason.into(),terminal_id:None,next_stage:None}),delivery,resolution,created_at:now()});
     }
     s.cards.push(Card {
         schedule_source: None,
@@ -1215,7 +1215,7 @@ pub fn project_activity() -> canban_types::Snapshot {
         "Pot",
         "Shear",
         "Tools",
-        "Research · 项目上下文与非常长的名字",
+        "Research · Project context and a very long workspace name",
         "Empty project",
         "Docs",
         "Web",
@@ -1425,7 +1425,8 @@ pub fn overview() -> canban_types::Snapshot {
     let card2_tid = Conversation::key(&s.cards[2].id, &default_prof);
     // Multi-reason and long-title row exercises compact layout and both direct actions.
     s.cards[0].title =
-        "修复支付重试逻辑 · preserve the complete task identity when the window is narrow".into();
+        "Fix payment retry logic · preserve the complete task identity when the window is narrow"
+            .into();
     s.cards[0].human_gate = Some(HumanGate {
         reason: "Decide whether to raise the retry limit".into(),
         terminal_id: Some(card0_tid.clone()),
@@ -1559,10 +1560,10 @@ pub fn search() -> canban_types::Snapshot {
     other.id = "search-note".into();
     other.project_id = "second-project".into();
     s.notes.push(other);
-    let mut chinese = note;
-    chinese.id = "unicode-note".into();
-    chinese.title = "中文架构决策.md".into();
-    s.notes.push(chinese);
+    let mut adr_note = note;
+    adr_note.id = "unicode-note".into();
+    adr_note.title = "Architecture Decision Record.md".into();
+    s.notes.push(adr_note);
     for i in 0..70 {
         let mut c = base.clone();
         c.id = format!("search-card-{i}");
@@ -1638,7 +1639,7 @@ pub fn terminal_workspace() -> canban_types::Snapshot {
     s.cards.push(card);
     push_agent_terminal(&mut s, run);
     if let Some(card) = s.cards.iter_mut().find(|c| c.id == "overview-card-2") {
-        card.title="修复跨项目调度中的上下文关联并验证长标题不会挤掉阶段与操作 / Preserve the full Agent context across recovery".into();
+        card.title="Fix cross-project scheduling context links and verify long titles do not crowd stage or actions / Preserve the full Agent context across recovery".into();
     }
     s.terminals = canban_ui::terminals::entries(&s)
         .into_iter()
@@ -2540,7 +2541,7 @@ pub fn conversation() -> (canban_types::Snapshot, Vec<Event>) {
     push(
         "comment.created",
         "user",
-        "请把时间线连起来，隐藏创建/更新噪音，并支持连续小状态折叠。".into(),
+        "Connect the timeline spine, hide create/update noise, and fold consecutive status milestones.".into(),
         90,
     );
     push("card.stage_changed", "user", "backlog → develop".into(), 88);
@@ -3526,7 +3527,7 @@ pub fn insights() -> (canban_types::Snapshot, Vec<Event>) {
 
     let titles: &[(&str, bool)] = &[
         (
-            "任务完成情况统计页面 · Insights throughput & scheduling charts",
+            "Task completion analytics · Insights throughput & scheduling charts",
             false,
         ),
         ("Unified Diff & Git Compare searchable ref popovers", true),

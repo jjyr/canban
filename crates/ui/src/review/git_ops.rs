@@ -1584,6 +1584,7 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .accessibility_label("Amend previous commit")
                         .on_press(move |_: &()| {
                             let next = !st.commit_amend.get_untracked();
                             st.commit_amend.set(next);
