@@ -527,7 +527,14 @@ pub fn check_bots_client_server_parity(world: &SimWorld) -> Result<()> {
             let qualifies_for_host = |id: &str| -> bool {
                 match canban_types::split_qualified_host_id(id) {
                     Some((h, _)) => h == client_host_id,
-                    None => true,
+                    None => {
+                        merged
+                            .entity_hosts
+                            .get(id)
+                            .map(String::as_str)
+                            .unwrap_or("local")
+                            == client_host_id
+                    }
                 }
             };
 
