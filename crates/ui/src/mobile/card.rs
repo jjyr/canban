@@ -751,6 +751,17 @@ fn conversation_view(
     let show_mentions = signal(false);
 
     let timeline_limit = signal(12_usize);
+    #[cfg(target_arch = "wasm32")]
+    let timeline_hydrated = {
+        let sig = signal(false);
+        let timer = set_timeout(std::time::Duration::from_millis(16), move || {
+            let _ = sig.try_set(true);
+        });
+        cleanup(move || drop(timer));
+        sig
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let timeline_hydrated = signal(true);
     let events_memo = computed({
         let cid = card_id.clone();
         move || {
@@ -1098,8 +1109,14 @@ fn conversation_view(
                         ));
                     }
 
-                    let rows = events_memo.get();
-                    if rows.is_empty() && open_actions.is_empty() {
+                    let rows = if timeline_hydrated.get() {
+                        events_memo.get()
+                    } else {
+                        Vec::new()
+                    };
+                    if !timeline_hydrated.get() {
+                        // Defer timeline item mount by one frame so card header & metadata paint immediately.
+                    } else if rows.is_empty() && open_actions.is_empty() {
                         col = col.child(
                             view()
                                 .w_full()
@@ -1868,6 +1885,12 @@ pub(crate) fn pushed_page(
         )
         .child(conversation_view(ui, state, cid_conv, model));
 
+    let diff_mounted = signal(initial_segment == CardSegment::Diff);
+    effect(move || {
+        if !diff_mounted.get_untracked() && segment_sig.get() == CardSegment::Diff {
+            diff_mounted.set(true);
+        }
+    });
     let diff_pane = view()
         .absolute()
         .inset_0()
@@ -1876,7 +1899,10 @@ pub(crate) fn pushed_page(
             move || !has_repo_sig.get() || segment_sig.get() != CardSegment::Diff,
             |s| s.hidden(),
         )
-        .child(diff::segment_view(ui, state, cid_diff));
+        .child(when(
+            move || diff_mounted.get(),
+            move || diff::segment_view(ui, state, cid_diff.clone()),
+        ));
 
     #[cfg(not(target_arch = "wasm32"))]
     let shell_pane = view()

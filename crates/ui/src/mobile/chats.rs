@@ -1077,7 +1077,7 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .children(is_active.then(|| live_dot(ACCENT)))
+                        .children(is_active.then(|| super::chrome::mobile_live_dot(ACCENT)))
                         .child(mobile_title(row.title).truncate().flex_1().min_w(px(0.)))
                         .children(
                             age_text.map(|age| mobile_footnote(age).tabular_nums().flex_shrink_0()),
@@ -2369,15 +2369,40 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         map.get(&thread_id)
             .is_some_and(|st| st.initialized && st.messages.is_empty())
     });
-    let initially_hydrated = !initial_msgs.is_empty() || already_initialized_empty;
+    let initially_hydrated = {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = already_initialized_empty;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            !initial_msgs.is_empty() || already_initialized_empty
+        }
+    };
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
+    #[cfg(target_arch = "wasm32")]
+    let visible_limit = signal(4_usize);
+    #[cfg(not(target_arch = "wasm32"))]
     let visible_limit = signal(10_usize);
     let hydrated = signal(initially_hydrated);
     if !initially_hydrated {
         let hydrate_timer = set_timeout(Duration::from_millis(16), move || {
             let _ = hydrated.try_set(true);
         });
-        cleanup(move || drop(hydrate_timer));
+        #[cfg(target_arch = "wasm32")]
+        let expand_timer = set_timeout(Duration::from_millis(48), move || {
+            if let Some(n) = visible_limit.try_get()
+                && n < 10
+            {
+                let _ = visible_limit.try_set(10);
+            }
+        });
+        cleanup(move || {
+            drop(hydrate_timer);
+            #[cfg(target_arch = "wasm32")]
+            drop(expand_timer);
+        });
     }
     let scroll_ref = element_ref();
     let follow = signal(true);
@@ -2585,7 +2610,6 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             if !cached.is_empty() && messages.with_untracked(Vec::is_empty) {
                 messages.set(cached.clone());
             }
-            hydrated.set(true);
             loading.set(false);
             load_error.set(String::new());
             let last_seq = cached.last().map(|msg| msg.sequence).unwrap_or(seq);
@@ -5610,7 +5634,7 @@ fn mobile_subagent_accent(state: MobileSubagentState) -> ThemeColor {
 
 fn mobile_subagent_indicator(state: MobileSubagentState) -> AnyElement {
     match state {
-        MobileSubagentState::Running => live_dot(ACCENT).into_element(),
+        MobileSubagentState::Running => super::chrome::mobile_live_dot(ACCENT).into_element(),
         MobileSubagentState::Done => text("✓")
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)

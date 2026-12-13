@@ -327,11 +327,10 @@ pub(crate) fn bind_channel_sheet_body(
                     None,
                 )
                 .await;
-                // Scrub token draft immediately after submission.
-                let _ = token.try_set(String::new());
-                let _ = token_revealed.try_set(false);
                 match create_res {
                     Ok(val) => {
+                        let _ = token.try_set(String::new());
+                        let _ = token_revealed.try_set(false);
                         ui.record_committed_write("channel.account.create", &val, &target_host);
                         let Some(account_id) = val["account"]["id"].as_str().map(str::to_owned)
                         else {
@@ -734,11 +733,11 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 None,
             )
             .await;
-            let _ = token.try_set(String::new());
-            let _ = token_revealed.try_set(false);
             let _ = add_busy.try_set(false);
             match res {
                 Ok(val) => {
+                    let _ = token.try_set(String::new());
+                    let _ = token_revealed.try_set(false);
                     ui.record_committed_write("channel.account.create", &val, &target_host);
                     let _ = verified_handle.try_set(None);
                     let _ = verified_name.try_set(None);

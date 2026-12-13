@@ -132,7 +132,7 @@ fn actor_pill(ic: Icon, label_text: impl Into<SharedString>, tone: Tone, live: b
         .flex_row()
         .items_center()
         .gap_1()
-        .children(live.then(|| live_dot(fg)))
+        .children(live.then(|| super::chrome::mobile_live_dot(fg)))
         .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
         .child(
             text(label_text.into())
@@ -716,13 +716,30 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             }
 
             let stages_for_change = structure.stages.clone();
-            let slides = structure
-                .stages
-                .clone()
-                .into_iter()
-                .map(|(stage_id, stage_name)| {
+            let slides = structure.stages.clone().into_iter().enumerate().map(
+                |(stage_idx, (stage_id, stage_name))| {
                     let scroll_ref = element_ref();
                     let refreshing = signal(false);
+                    let saved_scroll_y = stored(0.0_f32);
+                    let was_visible = stored(false);
+                    let stage_mounted = signal(active_stage_idx.get_untracked() == stage_idx);
+                    effect(move || {
+                        if !stage_mounted.get_untracked() && active_stage_idx.get() == stage_idx {
+                            stage_mounted.set(true);
+                        }
+                    });
+                    effect(move || {
+                        let visible = state.tab.get() == super::MobileTab::Board
+                            && state.stack.with(Vec::is_empty)
+                            && active_stage_idx.get() == stage_idx;
+                        let prev = was_visible.replace(visible);
+                        if visible && !prev {
+                            let y = saved_scroll_y.get();
+                            if y > 0.5 {
+                                scroll_ref.scroll_to(Point::new(px(0.), px(y)), false);
+                            }
+                        }
+                    });
                     let pid_create = structure.project_id.clone();
                     let sid_lookup = stage_id.clone();
                     let all_stages = structure.stages.clone();
@@ -730,56 +747,76 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         stage_cards_map.with(|m| m.get(&sid_lookup).cloned().unwrap_or_default())
                     });
                     let stage_list = pull_refresh_scroll(
-                        scroll().size_full().child(
-                            view()
-                                .w_full()
-                                .pb(px(tab_scroll_bottom_pad()))
-                                .child(when(
-                                    move || stage_models.with(Vec::is_empty),
-                                    move || {
-                                        let pid_btn = pid_create.clone();
-                                        empty_state(
-                                            Icon::Board,
-                                            Tone::Neutral,
-                                            format!("No Cards in {stage_name}"),
-                                            "",
-                                            Some(
-                                                mobile_inline_button(
-                                                    "New Card",
-                                                    Variant::Secondary,
-                                                    move |_| {
-                                                        state.open_sheet(MobileSheet::CreateCard(
-                                                            pid_btn.clone(),
-                                                        ));
-                                                    },
-                                                )
-                                                .into_element(),
-                                            ),
-                                        )
-                                    },
-                                ))
-                                .child(each(
-                                    move || stage_models.get(),
-                                    |m: &CardTileModel| m.card.id.clone(),
-                                    move |model_sig, idx_sig| {
-                                        let stages = all_stages.clone();
-                                        view()
-                                            .w_full()
-                                            .child(when(
-                                                move || idx_sig.get() > 0,
-                                                || hairline_divider_inset(16.0),
-                                            ))
-                                            .child(dynamic(move || {
-                                                mobile_card_row(
-                                                    ui,
-                                                    state,
-                                                    model_sig.get(),
-                                                    stages.clone(),
-                                                )
-                                            }))
-                                    },
-                                )),
-                        ),
+                        scroll()
+                            .size_full()
+                            .on_scroll(move |e: &ScrollEvent| {
+                                if state.tab.get_untracked() == super::MobileTab::Board
+                                    && state.stack.with_untracked(Vec::is_empty)
+                                    && active_stage_idx.get_untracked() == stage_idx
+                                {
+                                    saved_scroll_y.replace(e.offset.y.0);
+                                }
+                            })
+                            .child(
+                                view()
+                                    .w_full()
+                                    .pb(px(tab_scroll_bottom_pad()))
+                                    .child(when(
+                                        move || {
+                                            stage_mounted.get() && stage_models.with(Vec::is_empty)
+                                        },
+                                        move || {
+                                            let pid_btn = pid_create.clone();
+                                            empty_state(
+                                                Icon::Board,
+                                                Tone::Neutral,
+                                                format!("No Cards in {stage_name}"),
+                                                "",
+                                                Some(
+                                                    mobile_inline_button(
+                                                        "New Card",
+                                                        Variant::Secondary,
+                                                        move |_| {
+                                                            state.open_sheet(
+                                                                MobileSheet::CreateCard(
+                                                                    pid_btn.clone(),
+                                                                ),
+                                                            );
+                                                        },
+                                                    )
+                                                    .into_element(),
+                                                ),
+                                            )
+                                        },
+                                    ))
+                                    .child(each(
+                                        move || {
+                                            if stage_mounted.get() {
+                                                stage_models.get()
+                                            } else {
+                                                Vec::new()
+                                            }
+                                        },
+                                        |m: &CardTileModel| m.card.id.clone(),
+                                        move |model_sig, idx_sig| {
+                                            let stages = all_stages.clone();
+                                            view()
+                                                .w_full()
+                                                .child(when(
+                                                    move || idx_sig.get() > 0,
+                                                    || hairline_divider_inset(16.0),
+                                                ))
+                                                .child(dynamic(move || {
+                                                    mobile_card_row(
+                                                        ui,
+                                                        state,
+                                                        model_sig.get(),
+                                                        stages.clone(),
+                                                    )
+                                                }))
+                                        },
+                                    )),
+                            ),
                         scroll_ref,
                         move || refreshing.get(),
                         move || refresh_from_pull(ui, refreshing),
@@ -791,7 +828,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .h_full()
                         .flex_shrink_0()
                         .child(stage_list)
-                });
+                },
+            );
 
             carousel()
                 .size_full()

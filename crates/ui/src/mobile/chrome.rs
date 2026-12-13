@@ -56,6 +56,32 @@ pub(crate) fn tab_scroll_bottom_pad() -> f32 {
     if is_mobile_os() { 112.0 } else { 28.0 }
 }
 
+/// Mobile-safe looping "work in progress" dot whose ping halo stays strictly
+/// inside its layout bounds (`scrollWidth == clientWidth`).
+pub(crate) fn mobile_live_dot(color: ThemeColor) -> View {
+    const BOX: f32 = 16.0;
+    const DOT: f32 = 8.0;
+    const OFFSET: f32 = (BOX - DOT) / 2.0;
+    let dot = || {
+        status_dot(color)
+            .absolute()
+            .top(px(OFFSET))
+            .left(px(OFFSET))
+    };
+    let mark = view()
+        .relative()
+        .flex_shrink_0()
+        .w(px(BOX))
+        .h(px(BOX))
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None);
+    if canban_ui_kit::motion::reduced() {
+        mark.child(dot())
+    } else {
+        mark.child(dot().opacity(0.6).animate_ping()).child(dot())
+    }
+}
+
 fn modal_scrim() -> AdaptiveColor {
     let color = Hsla::from(rgba(0x0000_0099));
     AdaptiveColor {
@@ -746,94 +772,106 @@ pub(crate) fn mobile_tab_bar(
             );
     }
 
-    view().child(when(
-        move || !hidden(),
-        move || {
-            let tabs = [
-                (super::MobileTab::Chats, "Chats", Icon::MessageSquare),
-                (super::MobileTab::Board, "Board", Icon::Board),
-                (super::MobileTab::Settings, "Settings", Icon::Settings),
-            ];
-            view()
-                .w_full()
-                .h(px(58.))
-                .flex_row()
-                .flex_shrink_0()
-                .items_center()
-                .justify_around()
-                .border_t_1()
-                .border_color(BORDER)
-                .bg(SURFACE)
-                .children(tabs.into_iter().map({
-                    let value = on_select.clone();
-                    move |(t, title, ic)| {
-                        let on_sel = value.clone();
-                        let is_badge_tab = t == super::MobileTab::Chats;
-                        press_target()
-                            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                            .flex_1()
-                            .h_full()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap_0p5()
-                            .cursor_pointer()
-                            .active(|s| s.opacity(0.65).scale(0.95))
-                            .accessibility_label(Some(SharedString::from(title)))
-                            .child(
-                                view()
-                                    .relative()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .items_center()
-                                    .justify_center()
-                                    .child(dynamic(move || {
-                                        let active = tab.get() == t;
-                                        icon_tinted(ic, if active { ACCENT } else { MUTED })
-                                            .w(px(19.))
-                                            .h(px(19.))
-                                    }))
-                                    .children(is_badge_tab.then(|| {
-                                        when(
-                                            move || chats_badge() > 0,
-                                            move || {
-                                                view()
-                                                    .absolute()
-                                                    .top(px(-4.))
-                                                    .right(px(-10.))
-                                                    .min_w(px(16.))
-                                                    .h(px(16.))
-                                                    .px_1()
-                                                    .rounded_full()
-                                                    .bg(ACCENT)
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .pointer_events(PointerEvents::None)
-                                                    .child(
-                                                        text(move || chats_badge().to_string())
-                                                            .text_size(px(10.))
-                                                            .line_height(px(12.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(ON_ACCENT)
-                                                            .tabular_nums(),
-                                                    )
-                                            },
-                                        )
-                                    })),
-                            )
-                            .child(
-                                text(title)
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(
-                                        move || if tab.get() == t { ACCENT } else { MUTED },
-                                    ),
-                            )
-                            .on_press(move |_: &()| on_sel(t))
-                    }
-                }))
-        },
-    ))
+    let build_bar = move || {
+        let tabs = [
+            (super::MobileTab::Chats, "Chats", Icon::MessageSquare),
+            (super::MobileTab::Board, "Board", Icon::Board),
+            (super::MobileTab::Settings, "Settings", Icon::Settings),
+        ];
+        view()
+            .w_full()
+            .h(px(58.))
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .justify_around()
+            .border_t_1()
+            .border_color(BORDER)
+            .bg(SURFACE)
+            .children(tabs.into_iter().map({
+                let value = on_select.clone();
+                move |(t, title, ic)| {
+                    let on_sel = value.clone();
+                    let is_badge_tab = t == super::MobileTab::Chats;
+                    let is_active = computed(move || tab.get() == t);
+                    press_target()
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .flex_1()
+                        .h_full()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_0p5()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.65).scale(0.95))
+                        .accessibility_label(Some(SharedString::from(title)))
+                        .child(
+                            view()
+                                .relative()
+                                .w(px(48.))
+                                .h(px(24.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .child(dynamic(move || {
+                                    let active = is_active.get();
+                                    icon_tinted(ic, if active { ACCENT } else { MUTED })
+                                        .w(px(19.))
+                                        .h(px(19.))
+                                }))
+                                .children(is_badge_tab.then(|| {
+                                    when(
+                                        move || chats_badge() > 0,
+                                        move || {
+                                            view()
+                                                .absolute()
+                                                .top(px(0.))
+                                                .right(px(4.))
+                                                .min_w(px(16.))
+                                                .h(px(16.))
+                                                .px_1()
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(ACCENT)
+                                                .items_center()
+                                                .justify_center()
+                                                .pointer_events(PointerEvents::None)
+                                                .child(
+                                                    text(move || chats_badge().to_string())
+                                                        .text_size(px(10.))
+                                                        .line_height(px(12.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ON_ACCENT)
+                                                        .tabular_nums(),
+                                                )
+                                        },
+                                    )
+                                })),
+                        )
+                        .child(
+                            text(title)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || if is_active.get() { ACCENT } else { MUTED }),
+                        )
+                        .on_press(move |_: &()| on_sel(t))
+                }
+            }))
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        view()
+            .w_full()
+            .style_when(hidden, |s| {
+                s.invisible().pointer_events(PointerEvents::None)
+            })
+            .child(build_bar())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        view().child(when(move || !hidden(), build_bar))
+    }
 }
 
 /// Tactile segmented control shared across iOS, Android, and Gallery.

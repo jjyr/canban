@@ -219,17 +219,26 @@ impl MobileState {
         let next_routes = self
             .tab_stacks
             .with_untracked(|all| all[next.index() as usize].clone());
+        let stack_changed = next_routes != current_routes;
         batch(move || {
             self.terminal_fullscreen.set(false);
             self.tab_stacks.update(|all| {
                 all[current.index() as usize] = current_routes;
             });
             self.tab.set(next);
-            self.stack.set(next_routes);
+            if stack_changed {
+                self.stack.set(next_routes);
+            }
         });
     }
 
     fn push_route(self, route: MobileRoute) {
+        if self
+            .stack
+            .with_untracked(|routes| routes.last() == Some(&route))
+        {
+            return;
+        }
         let tab_idx = self.tab.get_untracked().index() as usize;
         batch(move || {
             self.terminal_fullscreen.set(false);
@@ -491,36 +500,38 @@ fn build_root_nav_model(ui: Ui, state: MobileState) -> RootNavModel {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Board".to_owned());
 
-        let count_active = |pid: &str| {
-            s.cards
-                .iter()
-                .filter(|c| c.project_id == pid && c.active())
-                .count()
-        };
-
         let mut host_projects = Vec::new();
-        for host in &hosts {
-            let projects: Vec<(String, String, usize)> = s
+        if chrome::is_mobile_os() {
+            let count_active = |pid: &str| {
+                s.cards
+                    .iter()
+                    .filter(|c| c.project_id == pid && c.active())
+                    .count()
+            };
+
+            for host in &hosts {
+                let projects: Vec<(String, String, usize)> = s
+                    .projects
+                    .iter()
+                    .filter(|p| s.project_host(&p.id) == host.id)
+                    .map(|p| (p.id.clone(), p.name.clone(), count_active(&p.id)))
+                    .collect();
+                if !projects.is_empty() {
+                    host_projects.push((host.id.clone(), host.name.clone(), projects));
+                }
+            }
+            let unowned: Vec<(String, String, usize)> = s
                 .projects
                 .iter()
-                .filter(|p| s.project_host(&p.id) == host.id)
+                .filter(|p| {
+                    let h = s.project_host(&p.id);
+                    !hosts.iter().any(|known| known.id == h)
+                })
                 .map(|p| (p.id.clone(), p.name.clone(), count_active(&p.id)))
                 .collect();
-            if !projects.is_empty() {
-                host_projects.push((host.id.clone(), host.name.clone(), projects));
+            if !unowned.is_empty() {
+                host_projects.push((String::new(), "Projects".to_owned(), unowned));
             }
-        }
-        let unowned: Vec<(String, String, usize)> = s
-            .projects
-            .iter()
-            .filter(|p| {
-                let h = s.project_host(&p.id);
-                !hosts.iter().any(|known| known.id == h)
-            })
-            .map(|p| (p.id.clone(), p.name.clone(), count_active(&p.id)))
-            .collect();
-        if !unowned.is_empty() {
-            host_projects.push((String::new(), "Projects".to_owned(), unowned));
         }
 
         RootNavModel {
@@ -1004,8 +1015,10 @@ fn ios_retained_tab_stack(
 fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
     view()
         .absolute()
-        .inset_0()
-        .size_full()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom(px(58.))
         .flex_col()
         .min_h(px(0.))
         .style_when(
@@ -1168,8 +1181,28 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         } else {
             let shell = view().size_full().flex_col().min_h(px(0.)).bg(BACKGROUND);
             #[cfg(target_arch = "wasm32")]
-            let shell = shell.child(ws_reconnect_banner());
-            shell.child(stack.flex_1().min_h(px(0.))).child(tab_bar_el)
+            {
+                shell.child(ws_reconnect_banner()).child(
+                    view()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(stack.size_full())
+                        .child(
+                            view()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .pointer_events(PointerEvents::BoxNone)
+                                .child(tab_bar_el),
+                        ),
+                )
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                shell.child(stack.flex_1().min_h(px(0.))).child(tab_bar_el)
+            }
         }
     };
 

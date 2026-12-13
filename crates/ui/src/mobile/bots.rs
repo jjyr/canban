@@ -492,7 +492,7 @@ fn render_bot_row(row: BotListRow, now_ms: u64, state: MobileState) -> AnyElemen
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .children(is_active.then(|| live_dot(ACCENT)))
+                        .children(is_active.then(|| super::chrome::mobile_live_dot(ACCENT)))
                         .child(
                             icon_tinted(provider_icon, title_color)
                                 .w(px(15.))
@@ -575,7 +575,7 @@ fn render_nested_external_row(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .children(is_active.then(|| live_dot(ACCENT)))
+                .children(is_active.then(|| super::chrome::mobile_live_dot(ACCENT)))
                 .child(
                     text("#")
                         .text_size(px(14.))
