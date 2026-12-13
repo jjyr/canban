@@ -34,18 +34,6 @@ pub fn chrome_right_padding() -> f32 {
     compute_chrome_padding(tb.left.0, tb.right.0, cfg!(target_os = "macos")).1
 }
 
-/// Exact width for a left-aligned chrome column in `route_chrome` whose right
-/// `border_r_1` aligns flush with a `sidebar_width` panel inside the pane body
-/// (accounting for the 56pt left rail, platform title-bar clearance, and the
-/// 60pt Back/Forward controls + 4pt chrome gap).
-pub fn chrome_sidebar_column_width(ui: Ui, sidebar_width: f32) -> f32 {
-    let left = ui.pane_side == crate::panes::Side::Left;
-    let pl = if left { chrome_left_padding() } else { 8.0 };
-    let nav_and_gap = 60.0 + 4.0;
-    let target_right = if left { 56.0 } else { 0.0 } + sidebar_width;
-    (target_right - (pl + nav_and_gap)).max(0.0)
-}
-
 /// Keep production and Gallery custom chrome on the same native window API.
 pub fn configure_window_chrome() {
     let mut title_bar = nsh_core::desktop::TitleBarOptions::default();

@@ -69,6 +69,9 @@ pub mod shortcuts {
 
     pub const FORWARD_KEY: &str = platform_str!("mod+]", "ctrl+alt+]");
     pub const FORWARD_DISPLAY: &str = platform_str!("⌘]", "Ctrl+Alt+]");
+
+    pub const TOGGLE_SIDEBAR_KEY: &str = platform_str!("mod+\\", "ctrl+\\");
+    pub const TOGGLE_SIDEBAR_DISPLAY: &str = platform_str!("⌘\\", "Ctrl+\\");
 }
 
 pub const CREATE_CARD: Command = Command {
@@ -90,6 +93,14 @@ pub const SEND_COMMENT: Command = Command {
 };
 
 pub const CATALOG: &[Command] = &[
+    Command {
+        id: "toggle-sidebar",
+        title: "Toggle Sidebar",
+        key: shortcuts::TOGGLE_SIDEBAR_KEY,
+        display: shortcuts::TOGGLE_SIDEBAR_DISPLAY,
+        context: "Global",
+        keywords: "sidebar rail navigation collapse expand",
+    },
     Command {
         id: "toggle-notifications",
         title: "Toggle Live Activity & Notifications",
@@ -1070,6 +1081,7 @@ pub fn execute(ui: Ui, id: &str) {
             let target = ui.active_project_host();
             crate::hosts::open_host_settings(ui, target, "diagnostics");
         }
+        "toggle-sidebar" => crate::chats::state::toggle_sidebar(ui),
         "toggle-hosts" => crate::hosts::toggle_popover(ui),
         "connect-machine" => crate::hosts::open_connect_modal(ui),
         "reconnect-hosts" => crate::hosts::reconnect_host(ui, None),
@@ -1539,7 +1551,8 @@ pub fn bindings(ui: Ui) {
     pane_bindings(ui);
     for command in CATALOG
         .iter()
-        .filter(|c| c.context == "Global" && !c.key.is_empty())
+        // `toggle-sidebar` is bound in `rail::sidebar` with `OverFocused::Always`.
+        .filter(|c| c.context == "Global" && !c.key.is_empty() && c.id != "toggle-sidebar")
     {
         on_key_with(
             command.key,

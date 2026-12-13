@@ -176,6 +176,24 @@ pub fn is_busy(ui: Ui, id: &str) -> bool {
     ui.chats.channel.busy_ids.with(|set| set.contains(id))
 }
 
+fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
+    if let Some(id) = entity_id.filter(|s| !s.is_empty()) {
+        let host = ui.snapshot.with_untracked(|s| s.host_of(id).to_owned());
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    let hosts = ui.hosts.get_untracked();
+    let operating = ui
+        .snapshot
+        .with_untracked(|s| super::state::operating_host_id(&hosts, s));
+    if !operating.is_empty() {
+        operating
+    } else {
+        "local".to_owned()
+    }
+}
+
 pub fn open_bind_panel(ui: Ui) {
     let default_existing = ui.snapshot.with_untracked(|s| {
         s.channel_accounts
@@ -240,11 +258,12 @@ pub fn create_bot(
     if let Some(m) = mode.filter(|s| !s.trim().is_empty()) {
         params["mode"] = json!(m);
     }
+    let target_host = resolve_target_host(ui, None);
     ui.spawn(async move {
         let res = crate::backend::call_routed_async("bot.create", params, None).await;
         match res {
             Ok(val) => {
-                ui.record_committed_write("bot.create", &val, "");
+                ui.record_committed_write("bot.create", &val, &target_host);
                 let bot_id = val["bot"]["id"].as_str().unwrap_or_default().to_owned();
                 let thread_id = val["thread"]["id"]
                     .as_str()
@@ -312,6 +331,7 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
         s.saving = true;
         s.error.clear();
     });
+    let target_host = resolve_target_host(ui, Some(&bot_id));
     let _ = ui.chats.drawer_open.try_set(false);
     super::state::open_thread(ui, MAIN_THREAD_ID.to_owned());
     ui.spawn(async move {
@@ -320,7 +340,7 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
                 .await;
         match res {
             Ok(val) => {
-                ui.record_committed_write("bot.delete", &val, "");
+                ui.record_committed_write("bot.delete", &val, &target_host);
                 ui.finish_in_flight(op_id, true, None);
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
@@ -415,10 +435,10 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
     } else {
         "Telegram".to_owned()
     };
+    let target_host = resolve_target_host(ui, Some(&bot_id));
     let policy = draft.to_policy();
     ui.chats.channel.bind_draft.update(|d| {
         d.busy = true;
-        d.token.clear();
         d.error.clear();
     });
     ui.spawn(async move {
@@ -437,7 +457,11 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
         .await;
         let account_id = match create_res {
             Ok(val) => {
-                ui.record_committed_write("channel.account.create", &val, "");
+                ui.record_committed_write("channel.account.create", &val, &target_host);
+                if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
+                    d.token.clear();
+                    let _ = ui.chats.channel.bind_draft.try_set(d);
+                }
                 val["account"]["id"].as_str().unwrap_or_default().to_owned()
             }
             Err(err) => {
@@ -472,7 +496,7 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
         .await;
         match bind_res {
             Ok(val) => {
-                ui.record_committed_write("channel.binding.upsert", &val, "");
+                ui.record_committed_write("channel.binding.upsert", &val, &target_host);
                 let _ = ui
                     .chats
                     .channel
@@ -507,6 +531,7 @@ pub fn bind_existing_channel(ui: Ui, bot_id: String) {
         });
         return;
     }
+    let target_host = resolve_target_host(ui, Some(&bot_id));
     let policy = draft.to_policy();
     ui.chats.channel.bind_draft.update(|d| {
         d.busy = true;
@@ -527,7 +552,7 @@ pub fn bind_existing_channel(ui: Ui, bot_id: String) {
         .await;
         match res {
             Ok(val) => {
-                ui.record_committed_write("channel.binding.upsert", &val, "");
+                ui.record_committed_write("channel.binding.upsert", &val, &target_host);
                 let _ = ui
                     .chats
                     .channel
@@ -558,6 +583,7 @@ pub fn unbind_channel(ui: Ui, binding_id: String) {
         return;
     }
     mark_busy(ui, &key, true);
+    let target_host = resolve_target_host(ui, Some(&binding_id));
     let op_id = ui.begin_in_flight(
         binding_id.clone(),
         InFlightMutationKind::ChannelBindingDelete,
@@ -572,7 +598,7 @@ pub fn unbind_channel(ui: Ui, binding_id: String) {
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
-                ui.record_committed_write("channel.binding.delete", &val, "");
+                ui.record_committed_write("channel.binding.delete", &val, &target_host);
                 ui.finish_in_flight(op_id, true, None);
                 crate::presenter::refresh(ui);
                 ui.notify("Channel unbound");
@@ -615,8 +641,8 @@ pub fn create_channel_account_from_settings(ui: Ui) {
     } else {
         "Telegram".to_owned()
     };
+    let target_host = resolve_target_host(ui, None);
     ui.chats.channel.settings_busy.set(true);
-    ui.chats.channel.settings_token.set(String::new());
     ui.chats.channel.settings_error.set(String::new());
     ui.spawn(async move {
         let res = crate::backend::call_routed_async(
@@ -634,7 +660,7 @@ pub fn create_channel_account_from_settings(ui: Ui) {
         let _ = ui.chats.channel.settings_busy.try_set(false);
         match res {
             Ok(val) => {
-                ui.record_committed_write("channel.account.create", &val, "");
+                ui.record_committed_write("channel.account.create", &val, &target_host);
                 let _ = ui.chats.channel.settings_add_open.try_set(false);
                 let _ = ui.chats.channel.settings_token.try_set(String::new());
                 let _ = ui.chats.channel.settings_name.try_set(String::new());
@@ -663,6 +689,7 @@ pub fn test_channel_account(ui: Ui, account_id: String) {
     if is_busy(ui, &key) {
         return;
     }
+    let target_host = resolve_target_host(ui, Some(&account_id));
     mark_busy(ui, &key, true);
     ui.spawn(async move {
         let res = crate::backend::call_routed_async(
@@ -674,7 +701,7 @@ pub fn test_channel_account(ui: Ui, account_id: String) {
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
-                ui.record_committed_write("channel.account.test", &val, "");
+                ui.record_committed_write("channel.account.test", &val, &target_host);
                 crate::presenter::refresh(ui);
                 if val["ok"].as_bool().unwrap_or(false) {
                     ui.notify("Channel connection verified");
@@ -700,6 +727,7 @@ pub fn delete_channel_account(ui: Ui, account_id: String) {
     if is_busy(ui, &key) {
         return;
     }
+    let target_host = resolve_target_host(ui, Some(&account_id));
     mark_busy(ui, &key, true);
     let op_id = ui.begin_in_flight(
         account_id.clone(),
@@ -715,7 +743,7 @@ pub fn delete_channel_account(ui: Ui, account_id: String) {
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
-                ui.record_committed_write("channel.account.delete", &val, "");
+                ui.record_committed_write("channel.account.delete", &val, &target_host);
                 ui.finish_in_flight(op_id, true, None);
                 crate::presenter::refresh(ui);
                 ui.notify("Channel account deleted");
@@ -739,6 +767,7 @@ pub fn approve_pairing(ui: Ui, pairing_id: String) {
     if is_busy(ui, &key) {
         return;
     }
+    let target_host = resolve_target_host(ui, Some(&pairing_id));
     mark_busy(ui, &key, true);
     let op_id = ui.begin_in_flight(
         pairing_id.clone(),
@@ -754,7 +783,7 @@ pub fn approve_pairing(ui: Ui, pairing_id: String) {
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
-                ui.record_committed_write("channel.pairing.approve", &val, "");
+                ui.record_committed_write("channel.pairing.approve", &val, &target_host);
                 ui.finish_in_flight(op_id, true, None);
                 crate::presenter::refresh(ui);
                 ui.notify("Pairing approved");
@@ -778,6 +807,7 @@ pub fn reject_pairing(ui: Ui, pairing_id: String) {
     if is_busy(ui, &key) {
         return;
     }
+    let target_host = resolve_target_host(ui, Some(&pairing_id));
     mark_busy(ui, &key, true);
     let op_id = ui.begin_in_flight(
         pairing_id.clone(),
@@ -793,7 +823,7 @@ pub fn reject_pairing(ui: Ui, pairing_id: String) {
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
-                ui.record_committed_write("channel.pairing.reject", &val, "");
+                ui.record_committed_write("channel.pairing.reject", &val, &target_host);
                 ui.finish_in_flight(op_id, true, None);
                 crate::presenter::refresh(ui);
                 ui.notify("Pairing rejected");

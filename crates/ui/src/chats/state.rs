@@ -1711,7 +1711,16 @@ pub fn init(ui: Ui) {
                         }
                     }
                 });
-                send_payload(ui, tid, item.text, item.images, "chat.send", false);
+                let restore = vec![item.clone()];
+                send_payload_with_queue_restore(
+                    ui,
+                    tid,
+                    item.text,
+                    item.images,
+                    "chat.send",
+                    false,
+                    restore,
+                );
             }
         }
     });
@@ -2153,6 +2162,7 @@ pub fn steer_queue(ui: Ui, thread_id: String) {
     ui.chats.queued_messages.update(|q| {
         q.remove(&thread_id);
     });
+    let restore_items = items.clone();
     let combined_text = items
         .iter()
         .map(|i| i.text.trim())
@@ -2161,13 +2171,14 @@ pub fn steer_queue(ui: Ui, thread_id: String) {
         .join("\n\n");
     let combined_images: Vec<ChatImageAttachment> =
         items.into_iter().flat_map(|i| i.images).collect();
-    send_payload(
+    send_payload_with_queue_restore(
         ui,
         thread_id,
         combined_text,
         combined_images,
         "chat.steer",
         false,
+        restore_items,
     );
 }
 
@@ -2261,6 +2272,26 @@ pub fn send_payload(
     images: Vec<ChatImageAttachment>,
     method: &'static str,
     clear_composer: bool,
+) {
+    send_payload_with_queue_restore(
+        ui,
+        thread_id,
+        text,
+        images,
+        method,
+        clear_composer,
+        Vec::new(),
+    );
+}
+
+fn send_payload_with_queue_restore(
+    ui: Ui,
+    thread_id: String,
+    text: String,
+    images: Vec<ChatImageAttachment>,
+    method: &'static str,
+    clear_composer: bool,
+    restore_queue: Vec<QueuedChatMessage>,
 ) {
     if thread_id.is_empty() || (text.trim().is_empty() && images.is_empty()) {
         return;
@@ -2442,6 +2473,15 @@ pub fn send_payload(
             {
                 entry.messages.retain(|m| m.id != opt_id_cb);
                 let _ = ui.chats.threads.try_set(map);
+            }
+            if !restore_queue.is_empty()
+                && let Some(mut q) = ui.chats.queued_messages.try_get()
+            {
+                let entry = q.entry(tid_cb.clone()).or_default();
+                let mut restored = restore_queue;
+                restored.append(entry);
+                *entry = restored;
+                let _ = ui.chats.queued_messages.try_set(q);
             }
             if clear_composer {
                 if ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())

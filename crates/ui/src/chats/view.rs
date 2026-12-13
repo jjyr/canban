@@ -228,7 +228,9 @@ fn streaming_pulse_dots() -> impl IntoElement {
         } else {
             let phase = signal(idx);
             let tick = set_interval(Duration::from_millis(280), move || {
-                phase.update(|p| *p = (*p + 1) % 3);
+                if let Some(p) = phase.try_get() {
+                    let _ = phase.try_set((p + 1) % 3);
+                }
             });
             cleanup(move || drop(tick));
             row = row.child(dot.opacity(move || match phase.get() {
@@ -286,7 +288,9 @@ fn streaming_cursor() -> impl IntoElement {
     } else {
         let on = signal(true);
         let timer = set_interval(Duration::from_millis(520), move || {
-            on.update(|v| *v = !*v);
+            if let Some(v) = on.try_get() {
+                let _ = on.try_set(!v);
+            }
         });
         cleanup(move || drop(timer));
         bar.opacity(move || if on.get() { 1.0_f32 } else { 0.15_f32 })
@@ -360,6 +364,17 @@ fn acp_runtime_popover_body(
     target: AcpPickerTarget,
     open: Signal<bool>,
 ) -> impl IntoElement {
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let _ = open.try_set(false);
+        },
+    );
     let runtimes = ui.chats.acp_runtimes.get();
     let rt_state = if runtimes.loaded {
         runtimes
@@ -676,6 +691,7 @@ fn conversation_menu_button(ui: Ui, thread_id: String, conv_title: String) -> im
                 let title_rename = title_body.clone();
                 let tid_archive = tid_body.clone();
                 let tid_delete = tid_body.clone();
+                let confirm_delete = signal(false);
                 view()
                     .w(px(164.))
                     .p_1p5()
@@ -729,23 +745,66 @@ fn conversation_menu_button(ui: Ui, thread_id: String, conv_title: String) -> im
                             .child(label("Archive").text_size(px(12.5))),
                     )
                     .child(view().my_0p5().border_t_1().border_color(BORDER))
-                    .child(
-                        press_target()
-                            .w_full()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(px(5.))
-                            .hover(|s| s.bg(DANGER_SURFACE))
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .on_press(move || {
-                                open.set(false);
-                                state::delete_conversation(ui, tid_delete.clone());
-                            })
-                            .child(icon_tinted(Icon::Close, DANGER).w(px(13.)).h(px(13.)))
-                            .child(label("Delete").text_size(px(12.5)).text_color(DANGER)),
-                    )
+                    .child(dynamic(move || {
+                        let tid_del = tid_delete.clone();
+                        if confirm_delete.get() {
+                            view()
+                                .gap_0p5()
+                                .child(
+                                    press_target()
+                                        .w_full()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(px(5.))
+                                        .bg(DANGER_SURFACE)
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_press(move || {
+                                            confirm_delete.set(false);
+                                            open.set(false);
+                                            state::delete_conversation(ui, tid_del.clone());
+                                        })
+                                        .child(
+                                            icon_tinted(Icon::Close, DANGER).w(px(13.)).h(px(13.)),
+                                        )
+                                        .child(
+                                            label("Confirm Delete")
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(DANGER),
+                                        ),
+                                )
+                                .child(
+                                    press_target()
+                                        .w_full()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(px(5.))
+                                        .hover(|s| s.bg(INSET))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_press(move || confirm_delete.set(false))
+                                        .child(muted("Cancel").text_size(px(12.5))),
+                                )
+                                .into_element()
+                        } else {
+                            press_target()
+                                .w_full()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(DANGER_SURFACE))
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .on_press(move || confirm_delete.set(true))
+                                .child(icon_tinted(Icon::Close, DANGER).w(px(13.)).h(px(13.)))
+                                .child(label("Delete").text_size(px(12.5)).text_color(DANGER))
+                                .into_element()
+                        }
+                    }))
             },
         ))
 }
@@ -4488,6 +4547,15 @@ pub(super) fn acp_model_mode_selectors(
 
 fn rename_conversation_modal(ui: Ui) -> impl IntoElement {
     let close = move || state::close_rename_conversation(ui);
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| state::close_rename_conversation(ui),
+    );
     let save = move || {
         let tid = ui.chats.rename_conv_thread_id.get_untracked();
         let title = ui.chats.rename_conv_title.get_untracked();

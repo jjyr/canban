@@ -51,6 +51,25 @@ fn account_status_color(status: ChannelAccountStatus) -> ThemeColor {
 }
 
 pub fn bot_drawer(ui: Ui) -> impl IntoElement {
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if ui.quick_open.get_untracked()
+                || !ui.utility_popup.get_untracked().is_empty()
+                || ui.chats.rename_conv_open.get_untracked()
+                || ui.chats.acp_picker_open.get_untracked()
+            {
+                return;
+            }
+            channel_state::close_bind_panel(ui);
+            let _ = ui.chats.drawer_open.try_set(false);
+        },
+    );
     let saving = computed(move || ui.chats.bot_settings.with(|s| s.saving));
     let create_mode = computed(move || ui.chats.bot_settings.with(|s| s.create_mode));
     let can_delete = computed(move || {
@@ -764,7 +783,8 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                                     } else {
                                         FontWeight::MEDIUM
                                     })
-                                    .truncate(),
+                                    .truncate()
+                                    .min_w(px(0.)),
                             ),
                     );
                 }

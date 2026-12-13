@@ -180,7 +180,18 @@ pub fn reconnect_host(ui: Ui, host_id: Option<String>) {
             });
         });
     } else {
-        ui.notify("Gallery preview: simulated host reconnect");
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = host_id;
+            crate::backend_web::reconnect_now();
+            crate::presenter::refresh(ui);
+            ui.notify("Reconnecting…");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = host_id;
+            ui.notify("Gallery preview: simulated host reconnect");
+        }
     }
 }
 
@@ -273,7 +284,7 @@ pub fn update_host_daemon(ui: Ui, summary: HostSummary) {
                         let ver = val["version"].as_str().unwrap_or("latest");
                         ui.notify(format!("Updated {host_name} daemon to {ver}"));
                     } else if let Some(msg) = val["message"].as_str() {
-                        ui.operation_error.set(msg.to_owned());
+                        let _ = ui.operation_error.try_set(msg.to_owned());
                     }
                 }
                 Ok((Err(err), sums, snap_res)) => {
@@ -293,18 +304,20 @@ pub fn update_host_daemon(ui: Ui, summary: HostSummary) {
                             DEFAULT_DAEMON_PORT,
                         );
                     } else {
-                        ui.operation_error
-                            .set(format!("Could not update daemon on {host_name}: {msg}"));
+                        let _ = ui
+                            .operation_error
+                            .try_set(format!("Could not update daemon on {host_name}: {msg}"));
                     }
                     #[cfg(not(feature = "native-client"))]
                     {
                         let _ = (ssh_fallback, prefer_tailscale);
-                        ui.operation_error
-                            .set(format!("Could not update daemon on {host_name}: {msg}"));
+                        let _ = ui
+                            .operation_error
+                            .try_set(format!("Could not update daemon on {host_name}: {msg}"));
                     }
                 }
                 Err(e) => {
-                    ui.operation_error.set(e.to_string());
+                    let _ = ui.operation_error.try_set(e.to_string());
                 }
             }
         });
@@ -1681,16 +1694,9 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
                                 .justify_between()
                                 .gap_2()
                                 .child(
-                                    view()
-                                        .gap_0p5()
-                                        .child(
-                                            label("Connect a Machine")
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(15.)),
-                                        )
-                                        .child(muted(
-                                            "Run Canban autonomously on a remote Linux or macOS host; data streams directly over Tailscale whenever reachable.",
-                                        )),
+                                    label("Connect a Machine")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(15.)),
                                 )
                                 .child(chrome_button(Icon::Close, "Close", move |_| {
                                     close_overlays(ui)
@@ -1755,58 +1761,51 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
                                     )
                                 })),
                         )
-                        .child(
-                            scroll()
-                                .p_4()
-                                .max_h(px(460.))
-                                .child(dynamic(move || {
-                                    let tab = active_tab.get();
-                                    let mut body = view().gap_3().min_w(px(0.));
+                        .child(scroll().p_4().max_h(px(460.)).child(dynamic(move || {
+                            let tab = active_tab.get();
+                            let mut body = view().gap_3().min_w(px(0.));
 
-                                    if !feedback.get().is_empty() {
-                                        body = body.child(notice(
-                                            move || feedback.get(),
-                                            feedback_tone.get(),
-                                        ));
-                                    }
+                            if !feedback.get().is_empty() {
+                                body =
+                                    body.child(notice(move || feedback.get(), feedback_tone.get()));
+                            }
 
-                                    if tab == "tailscale" {
-                                        body = body.child(connect_tailscale_tab(
-                                            ui,
-                                            busy,
-                                            feedback,
-                                            feedback_tone,
-                                            selected_ts_ip,
-                                            selected_ts_name,
-                                            ts_ssh_user,
-                                            ts_manual_uri,
-                                            ts_needs_bootstrap,
-                                        ));
-                                    } else if tab == "ssh" {
-                                        body = body.child(connect_ssh_tab(
-                                            ui,
-                                            busy,
-                                            feedback,
-                                            feedback_tone,
-                                            ssh_target,
-                                            ssh_display_name,
-                                            ssh_prefer_tailscale,
-                                            ssh_needs_bootstrap,
-                                        ));
-                                    } else {
-                                        body = body.child(connect_uri_tab(
-                                            ui,
-                                            busy,
-                                            feedback,
-                                            feedback_tone,
-                                            uri_input,
-                                            uri_display_name,
-                                        ));
-                                    }
+                            if tab == "tailscale" {
+                                body = body.child(connect_tailscale_tab(
+                                    ui,
+                                    busy,
+                                    feedback,
+                                    feedback_tone,
+                                    selected_ts_ip,
+                                    selected_ts_name,
+                                    ts_ssh_user,
+                                    ts_manual_uri,
+                                    ts_needs_bootstrap,
+                                ));
+                            } else if tab == "ssh" {
+                                body = body.child(connect_ssh_tab(
+                                    ui,
+                                    busy,
+                                    feedback,
+                                    feedback_tone,
+                                    ssh_target,
+                                    ssh_display_name,
+                                    ssh_prefer_tailscale,
+                                    ssh_needs_bootstrap,
+                                ));
+                            } else {
+                                body = body.child(connect_uri_tab(
+                                    ui,
+                                    busy,
+                                    feedback,
+                                    feedback_tone,
+                                    uri_input,
+                                    uri_display_name,
+                                ));
+                            }
 
-                                    body
-                                })),
-                        ),
+                            body
+                        }))),
                 ),
         )
 }
@@ -1839,12 +1838,12 @@ fn connect_tailscale_tab(
     } else if cat.tailscale_peers.is_empty() {
         body = body.child(muted("No other Tailscale peers found in your tailnet."));
     } else {
-        let mut peer_list = panel()
+        let mut peer_list = view()
             .p_0()
             .gap_0()
-            .border_1()
-            .border_color(BORDER)
-            .overflow_hidden();
+            .border_t_1()
+            .border_b_1()
+            .border_color(BORDER);
         for (idx, peer) in cat.tailscale_peers.iter().enumerate() {
             let ip = peer.preferred_ip().unwrap_or("").to_owned();
             let host_label = peer.hostname.clone();
@@ -2045,11 +2044,10 @@ fn connect_tailscale_tab(
         let sel_ip = selected_ts_ip.get();
         let sel_name = selected_ts_name.get();
         body = body.child(
-            panel()
-                .p_3p5()
+            view()
+                .pt_3()
                 .gap_2p5()
-                .bg(INSET)
-                .border_1()
+                .border_t_1()
                 .border_color(BORDER)
                 .child(
                     label(format!("Setup / Pair {sel_name} ({sel_ip})"))
@@ -2578,392 +2576,353 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
                                 .justify_between()
                                 .gap_2()
                                 .child(
-                                    view()
-                                        .gap_0p5()
-                                        .child(
-                                            label("Sync")
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(15.)),
-                                        )
-                                        .child(muted(
-                                            "Pending offline changes and conflicts waiting to sync cleanly.",
-                                        )),
+                                    label("Sync")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(15.)),
                                 )
                                 .child(chrome_button(Icon::Close, "Close", move |_| {
                                     close_overlays(ui)
                                 })),
                         )
-                        .child(
-                            scroll()
-                                .p_4()
-                                .max_h(px(480.))
-                                .child(dynamic(move || {
-                                    let list = items.get();
-                                    let fb = feedback.get();
-                                    let mut body = view().gap_2p5().min_w(px(0.));
-                                    if let Some((msg, tone)) = fb {
-                                        body = body.child(notice(msg, tone));
+                        .child(scroll().p_4().max_h(px(480.)).child(dynamic(move || {
+                            let list = items.get();
+                            let fb = feedback.get();
+                            let mut body = view().gap_2p5().min_w(px(0.));
+                            if let Some((msg, tone)) = fb {
+                                body = body.child(notice(msg, tone));
+                            }
+                            if list.is_empty() {
+                                return body.child(muted("Everything is synced"));
+                            }
+                            for (idx, item) in list.into_iter().enumerate() {
+                                let state_chip = match item.state {
+                                    SyncItemState::Queued => {
+                                        status("Pending", Tone::Neutral).into_element()
                                     }
-                                    if list.is_empty() {
-                                        return body.child(muted("Everything is synced"));
+                                    SyncItemState::InFlight => {
+                                        live_status("Syncing", Tone::Info).into_element()
                                     }
-                                    for item in list {
-                                        let state_chip = match item.state {
-                                            SyncItemState::Queued => {
-                                                status("Pending", Tone::Neutral).into_element()
-                                            }
-                                            SyncItemState::InFlight => {
-                                                live_status("Syncing", Tone::Info).into_element()
-                                            }
-                                            SyncItemState::Conflict => {
-                                                status("Conflict", Tone::Attention).into_element()
-                                            }
-                                            SyncItemState::Failed => {
-                                                status("Failed", Tone::Danger).into_element()
-                                            }
-                                        };
-                                        let title_text = if item.card_title.is_empty() {
-                                            item.card_id.clone()
-                                        } else {
-                                            item.card_title.clone()
-                                        };
-                                        let mut row = view()
-                                            .p_3()
-                                            .rounded(px(RADIUS))
-                                            .border_1()
-                                            .border_color(BORDER)
-                                            .bg(INSET)
-                                            .gap_2()
-                                            .min_w(px(0.))
+                                    SyncItemState::Conflict => {
+                                        status("Conflict", Tone::Attention).into_element()
+                                    }
+                                    SyncItemState::Failed => {
+                                        status("Failed", Tone::Danger).into_element()
+                                    }
+                                };
+                                let title_text = if item.card_title.is_empty() {
+                                    item.card_id.clone()
+                                } else {
+                                    item.card_title.clone()
+                                };
+                                let mut row = view().py_3().gap_2().min_w(px(0.));
+                                if idx > 0 {
+                                    row = row.border_t_1().border_color(BORDER);
+                                }
+                                row = row.child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    label(title_text)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .truncate(),
+                                                )
+                                                .child(badge(item.host_name.clone()))
+                                                .child(badge(item.kind.clone())),
+                                        )
+                                        .child(state_chip),
+                                );
+                                if !item.message.is_empty() {
+                                    row = row.child(
+                                        muted(item.message.clone()).text_size(px(12.)).text_color(
+                                            if item.state == SyncItemState::Failed {
+                                                DANGER
+                                            } else {
+                                                MUTED
+                                            },
+                                        ),
+                                    );
+                                }
+                                if item.state == SyncItemState::Conflict
+                                    && !item.conflict_fields.is_empty()
+                                {
+                                    let mut diffs = view()
+                                        .pt_2()
+                                        .border_t_1()
+                                        .border_color(BORDER)
+                                        .gap_1p5()
+                                        .min_w(px(0.));
+                                    for field_name in &item.conflict_fields {
+                                        let mine_val =
+                                            item.mine.get(field_name).cloned().unwrap_or_default();
+                                        let srv_val = item
+                                            .server
+                                            .get(field_name)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        diffs = diffs
                                             .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap_2()
-                                                    .child(
-                                                        view()
-                                                            .flex_row()
-                                                            .flex_1()
-                                                            .min_w(px(0.))
-                                                            .flex_wrap()
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .child(
-                                                                label(title_text)
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .truncate(),
-                                                            )
-                                                            .child(badge(item.host_name.clone()))
-                                                            .child(badge(item.kind.clone())),
-                                                    )
-                                                    .child(state_chip),
+                                                muted(format!("{field_name} · Mine: {mine_val}"))
+                                                    .text_size(px(11.5))
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                muted(format!("{field_name} · Server: {srv_val}"))
+                                                    .text_size(px(11.5))
+                                                    .truncate(),
                                             );
-                                        if !item.message.is_empty() {
-                                            row = row.child(
-                                                muted(item.message.clone())
-                                                    .text_size(px(12.))
-                                                    .text_color(
-                                                        if item.state == SyncItemState::Failed {
-                                                            DANGER
-                                                        } else {
-                                                            MUTED
-                                                        },
-                                                    ),
+                                    }
+                                    row = row.child(diffs);
+                                }
+
+                                let mut actions =
+                                    view().flex_row().flex_wrap().items_center().gap_1p5();
+                                match item.state {
+                                    SyncItemState::Queued => {
+                                        let hid = item.host_id.clone();
+                                        let mid = item.mutation_id.clone();
+                                        let mid_dis = mid.clone();
+                                        actions = actions.child(
+                                            compact_action("Discard", Variant::Quiet, move |_| {
+                                                dispatch_sync_action(
+                                                    hid.clone(),
+                                                    mid.clone(),
+                                                    SyncAction::Discard,
+                                                );
+                                            })
+                                            .disabled(move || {
+                                                busy_id.get().as_deref() == Some(mid_dis.as_str())
+                                            }),
+                                        );
+                                    }
+                                    SyncItemState::InFlight => {}
+                                    SyncItemState::Failed => {
+                                        let hid_r = item.host_id.clone();
+                                        let mid_r = item.mutation_id.clone();
+                                        let mid_r_dis = mid_r.clone();
+                                        let hid_d = item.host_id.clone();
+                                        let mid_d = item.mutation_id.clone();
+                                        let mid_d_dis = mid_d.clone();
+                                        actions = actions
+                                            .child(
+                                                compact_action(
+                                                    "Retry",
+                                                    Variant::Primary,
+                                                    move |_| {
+                                                        dispatch_sync_action(
+                                                            hid_r.clone(),
+                                                            mid_r.clone(),
+                                                            SyncAction::Retry,
+                                                        );
+                                                    },
+                                                )
+                                                .disabled(move || {
+                                                    busy_id.get().as_deref()
+                                                        == Some(mid_r_dis.as_str())
+                                                }),
+                                            )
+                                            .child(
+                                                compact_action(
+                                                    "Discard",
+                                                    Variant::Quiet,
+                                                    move |_| {
+                                                        dispatch_sync_action(
+                                                            hid_d.clone(),
+                                                            mid_d.clone(),
+                                                            SyncAction::Discard,
+                                                        );
+                                                    },
+                                                )
+                                                .disabled(move || {
+                                                    busy_id.get().as_deref()
+                                                        == Some(mid_d_dis.as_str())
+                                                }),
                                             );
-                                        }
-                                        if item.state == SyncItemState::Conflict
-                                            && !item.conflict_fields.is_empty()
-                                        {
-                                            let mut diffs = view()
+                                    }
+                                    SyncItemState::Conflict => {
+                                        let hid_m = item.host_id.clone();
+                                        let mid_m = item.mutation_id.clone();
+                                        let mid_m_dis = mid_m.clone();
+                                        let hid_s = item.host_id.clone();
+                                        let mid_s = item.mutation_id.clone();
+                                        let mid_s_dis = mid_s.clone();
+                                        let mid_e = item.mutation_id.clone();
+                                        let mine_title = item
+                                            .mine
+                                            .get("title")
+                                            .or_else(|| item.server.get("title"))
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let mine_body = item
+                                            .mine
+                                            .get("body")
+                                            .or_else(|| item.server.get("body"))
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        actions = actions
+                                            .child(
+                                                compact_action(
+                                                    "Use mine",
+                                                    Variant::Primary,
+                                                    move |_| {
+                                                        dispatch_sync_action(
+                                                            hid_m.clone(),
+                                                            mid_m.clone(),
+                                                            SyncAction::UseMine,
+                                                        );
+                                                    },
+                                                )
+                                                .disabled(move || {
+                                                    busy_id.get().as_deref()
+                                                        == Some(mid_m_dis.as_str())
+                                                }),
+                                            )
+                                            .child(
+                                                compact_action(
+                                                    "Use server",
+                                                    Variant::Secondary,
+                                                    move |_| {
+                                                        dispatch_sync_action(
+                                                            hid_s.clone(),
+                                                            mid_s.clone(),
+                                                            SyncAction::Discard,
+                                                        );
+                                                    },
+                                                )
+                                                .disabled(move || {
+                                                    busy_id.get().as_deref()
+                                                        == Some(mid_s_dis.as_str())
+                                                }),
+                                            )
+                                            .child(compact_action(
+                                                "Edit merged",
+                                                Variant::Secondary,
+                                                move |_| {
+                                                    if editing_id.get_untracked().as_deref()
+                                                        == Some(mid_e.as_str())
+                                                    {
+                                                        editing_id.set(None);
+                                                    } else {
+                                                        edit_title.set(mine_title.clone());
+                                                        edit_body.set(mine_body.clone());
+                                                        editing_id.set(Some(mid_e.clone()));
+                                                    }
+                                                },
+                                            ));
+                                    }
+                                }
+                                row = row.child(actions);
+
+                                if item.state == SyncItemState::Conflict {
+                                    let mid_edit = item.mutation_id.clone();
+                                    let hid_save = item.host_id.clone();
+                                    let mid_save = item.mutation_id.clone();
+                                    let mid_save_dis = mid_save.clone();
+                                    let conflict_fields = item.conflict_fields.clone();
+                                    row = row.child(when(
+                                        move || {
+                                            editing_id.get().as_deref() == Some(mid_edit.as_str())
+                                        },
+                                        move || {
+                                            let mut form = view()
                                                 .p_2p5()
                                                 .rounded(px(RADIUS))
                                                 .bg(SURFACE)
                                                 .border_1()
                                                 .border_color(BORDER)
-                                                .gap_1p5()
+                                                .gap_2()
                                                 .min_w(px(0.));
-                                            for field_name in &item.conflict_fields {
-                                                let mine_val = item
-                                                    .mine
-                                                    .get(field_name)
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                let srv_val = item
-                                                    .server
-                                                    .get(field_name)
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                diffs = diffs
-                                                    .child(
-                                                        muted(format!(
-                                                            "{field_name} · Mine: {mine_val}"
-                                                        ))
-                                                        .text_size(px(11.5))
-                                                        .truncate(),
-                                                    )
-                                                    .child(
-                                                        muted(format!(
-                                                            "{field_name} · Server: {srv_val}"
-                                                        ))
-                                                        .text_size(px(11.5))
-                                                        .truncate(),
-                                                    );
-                                            }
-                                            row = row.child(diffs);
-                                        }
-
-                                        let mut actions = view()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_1p5();
-                                        match item.state {
-                                            SyncItemState::Queued => {
-                                                let hid = item.host_id.clone();
-                                                let mid = item.mutation_id.clone();
-                                                let mid_dis = mid.clone();
-                                                actions = actions.child(
-                                                    compact_action(
-                                                        "Discard",
-                                                        Variant::Quiet,
-                                                        move |_| {
-                                                            dispatch_sync_action(
-                                                                hid.clone(),
-                                                                mid.clone(),
-                                                                SyncAction::Discard,
-                                                            );
-                                                        },
-                                                    )
-                                                    .disabled(move || {
-                                                        busy_id.get().as_deref()
-                                                            == Some(mid_dis.as_str())
-                                                    }),
+                                            let has_title =
+                                                conflict_fields.iter().any(|f| f == "title");
+                                            let has_body =
+                                                conflict_fields.iter().any(|f| f == "body");
+                                            if has_title {
+                                                form = form.child(muted("Title")).child(
+                                                    field(edit_title, "Merged title")
+                                                        .label("Merged title"),
                                                 );
                                             }
-                                            SyncItemState::InFlight => {}
-                                            SyncItemState::Failed => {
-                                                let hid_r = item.host_id.clone();
-                                                let mid_r = item.mutation_id.clone();
-                                                let mid_r_dis = mid_r.clone();
-                                                let hid_d = item.host_id.clone();
-                                                let mid_d = item.mutation_id.clone();
-                                                let mid_d_dis = mid_d.clone();
-                                                actions = actions
-                                                    .child(
-                                                        compact_action(
-                                                            "Retry",
-                                                            Variant::Primary,
-                                                            move |_| {
-                                                                dispatch_sync_action(
-                                                                    hid_r.clone(),
-                                                                    mid_r.clone(),
-                                                                    SyncAction::Retry,
-                                                                );
-                                                            },
-                                                        )
-                                                        .disabled(move || {
-                                                            busy_id.get().as_deref()
-                                                                == Some(mid_r_dis.as_str())
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        compact_action(
-                                                            "Discard",
-                                                            Variant::Quiet,
-                                                            move |_| {
-                                                                dispatch_sync_action(
-                                                                    hid_d.clone(),
-                                                                    mid_d.clone(),
-                                                                    SyncAction::Discard,
-                                                                );
-                                                            },
-                                                        )
-                                                        .disabled(move || {
-                                                            busy_id.get().as_deref()
-                                                                == Some(mid_d_dis.as_str())
-                                                        }),
-                                                    );
+                                            if has_body {
+                                                form = form.child(muted("Body")).child(
+                                                    field(edit_body, "Merged body")
+                                                        .label("Merged body"),
+                                                );
                                             }
-                                            SyncItemState::Conflict => {
-                                                let hid_m = item.host_id.clone();
-                                                let mid_m = item.mutation_id.clone();
-                                                let mid_m_dis = mid_m.clone();
-                                                let hid_s = item.host_id.clone();
-                                                let mid_s = item.mutation_id.clone();
-                                                let mid_s_dis = mid_s.clone();
-                                                let mid_e = item.mutation_id.clone();
-                                                let mine_title = item
-                                                    .mine
-                                                    .get("title")
-                                                    .or_else(|| item.server.get("title"))
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                let mine_body = item
-                                                    .mine
-                                                    .get("body")
-                                                    .or_else(|| item.server.get("body"))
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                actions = actions
+                                            let save_fields = conflict_fields.clone();
+                                            let hid_apply = hid_save.clone();
+                                            let mid_apply = mid_save.clone();
+                                            let mid_apply_dis = mid_save_dis.clone();
+                                            form.child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
                                                     .child(
                                                         compact_action(
-                                                            "Use mine",
+                                                            "Save merged",
                                                             Variant::Primary,
                                                             move |_| {
+                                                                let mut fields =
+                                                                    std::collections::BTreeMap::new(
+                                                                    );
+                                                                for f in &save_fields {
+                                                                    match f.as_str() {
+                                                                        "title" => {
+                                                                            fields.insert(
+                                                                                "title".into(),
+                                                                                edit_title
+                                                                                    .get_untracked(
+                                                                                    ),
+                                                                            );
+                                                                        }
+                                                                        "body" => {
+                                                                            fields.insert(
+                                                                                "body".into(),
+                                                                                edit_body
+                                                                                    .get_untracked(
+                                                                                    ),
+                                                                            );
+                                                                        }
+                                                                        _ => {}
+                                                                    }
+                                                                }
                                                                 dispatch_sync_action(
-                                                                    hid_m.clone(),
-                                                                    mid_m.clone(),
-                                                                    SyncAction::UseMine,
+                                                                    hid_apply.clone(),
+                                                                    mid_apply.clone(),
+                                                                    SyncAction::UseEdited {
+                                                                        fields,
+                                                                    },
                                                                 );
                                                             },
                                                         )
                                                         .disabled(move || {
                                                             busy_id.get().as_deref()
-                                                                == Some(mid_m_dis.as_str())
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        compact_action(
-                                                            "Use server",
-                                                            Variant::Secondary,
-                                                            move |_| {
-                                                                dispatch_sync_action(
-                                                                    hid_s.clone(),
-                                                                    mid_s.clone(),
-                                                                    SyncAction::Discard,
-                                                                );
-                                                            },
-                                                        )
-                                                        .disabled(move || {
-                                                            busy_id.get().as_deref()
-                                                                == Some(mid_s_dis.as_str())
+                                                                == Some(mid_apply_dis.as_str())
                                                         }),
                                                     )
                                                     .child(compact_action(
-                                                        "Edit merged",
-                                                        Variant::Secondary,
-                                                        move |_| {
-                                                            if editing_id.get_untracked().as_deref()
-                                                                == Some(mid_e.as_str())
-                                                            {
-                                                                editing_id.set(None);
-                                                            } else {
-                                                                edit_title.set(mine_title.clone());
-                                                                edit_body.set(mine_body.clone());
-                                                                editing_id.set(Some(mid_e.clone()));
-                                                            }
-                                                        },
-                                                    ));
-                                            }
-                                        }
-                                        row = row.child(actions);
-
-                                        if item.state == SyncItemState::Conflict {
-                                            let mid_edit = item.mutation_id.clone();
-                                            let hid_save = item.host_id.clone();
-                                            let mid_save = item.mutation_id.clone();
-                                            let mid_save_dis = mid_save.clone();
-                                            let conflict_fields = item.conflict_fields.clone();
-                                            row = row.child(when(
-                                                move || {
-                                                    editing_id.get().as_deref()
-                                                        == Some(mid_edit.as_str())
-                                                },
-                                                move || {
-                                                    let mut form = view()
-                                                        .p_2p5()
-                                                        .rounded(px(RADIUS))
-                                                        .bg(SURFACE)
-                                                        .border_1()
-                                                        .border_color(BORDER)
-                                                        .gap_2()
-                                                        .min_w(px(0.));
-                                                    let has_title = conflict_fields
-                                                        .iter()
-                                                        .any(|f| f == "title");
-                                                    let has_body = conflict_fields
-                                                        .iter()
-                                                        .any(|f| f == "body");
-                                                    if has_title {
-                                                        form = form
-                                                            .child(muted("Title"))
-                                                            .child(
-                                                                field(edit_title, "Merged title")
-                                                                    .label("Merged title"),
-                                                            );
-                                                    }
-                                                    if has_body {
-                                                        form = form
-                                                            .child(muted("Body"))
-                                                            .child(
-                                                                field(edit_body, "Merged body")
-                                                                    .label("Merged body"),
-                                                            );
-                                                    }
-                                                    let save_fields = conflict_fields.clone();
-                                                    let hid_apply = hid_save.clone();
-                                                    let mid_apply = mid_save.clone();
-                                                    let mid_apply_dis = mid_save_dis.clone();
-                                                    form.child(
-                                                        view()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .child(
-                                                                compact_action(
-                                                                    "Save merged",
-                                                                    Variant::Primary,
-                                                                    move |_| {
-                                                                        let mut fields =
-                                                                            std::collections::BTreeMap::new();
-                                                                        for f in &save_fields {
-                                                                            match f.as_str() {
-                                                                                "title" => {
-                                                                                    fields.insert(
-                                                                                        "title".into(),
-                                                                                        edit_title.get_untracked(),
-                                                                                    );
-                                                                                }
-                                                                                "body" => {
-                                                                                    fields.insert(
-                                                                                        "body".into(),
-                                                                                        edit_body.get_untracked(),
-                                                                                    );
-                                                                                }
-                                                                                _ => {}
-                                                                            }
-                                                                        }
-                                                                        dispatch_sync_action(
-                                                                            hid_apply.clone(),
-                                                                            mid_apply.clone(),
-                                                                            SyncAction::UseEdited { fields },
-                                                                        );
-                                                                    },
-                                                                )
-                                                                .disabled(move || {
-                                                                    busy_id.get().as_deref()
-                                                                        == Some(
-                                                                            mid_apply_dis.as_str(),
-                                                                        )
-                                                                }),
-                                                            )
-                                                            .child(compact_action(
-                                                                "Cancel",
-                                                                Variant::Quiet,
-                                                                move |_| editing_id.set(None),
-                                                            )),
-                                                    )
-                                                },
-                                            ));
-                                        }
-                                        body = body.child(row);
-                                    }
-                                    body
-                                })),
-                        ),
+                                                        "Cancel",
+                                                        Variant::Quiet,
+                                                        move |_| editing_id.set(None),
+                                                    )),
+                                            )
+                                        },
+                                    ));
+                                }
+                                body = body.child(row);
+                            }
+                            body
+                        }))),
                 ),
         )
 }
@@ -3439,10 +3398,6 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                                     .clone()
                                     .map(|fp| badge(format!("Key {fp}"))),
                             ),
-                    )
-                    .child(
-                        muted("Revocable device keys authorized to connect to this machine over Noise-encrypted mux.")
-                            .text_size(px(11.5)),
                     ),
             )
             .child(
@@ -3733,10 +3688,10 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
 
         if state.devices.is_empty() {
             card = card.child(
-                view().px_3p5().py_3().child(
-                    muted("No paired remote devices yet. Generate a single-use pairing URI or connect from another Mac via SSH.")
-                        .text_size(px(12.)),
-                ),
+                view()
+                    .px_3p5()
+                    .py_3()
+                    .child(muted("No paired devices").text_size(px(12.))),
             );
         } else {
             let count = state.devices.len();
@@ -4026,23 +3981,29 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
     let now_tick = signal(canban_types::now());
 
     let tick = set_interval(Duration::from_secs(1), move || {
-        if !pair_open.get_untracked() {
+        if !pair_open.try_get().unwrap_or(false) {
             return;
         }
         let _ = now_tick.try_set(canban_types::now());
-        let step = pair_poll_counter.get_untracked().wrapping_add(1);
+        let Some(step) = pair_poll_counter.try_get().map(|n| n.wrapping_add(1)) else {
+            return;
+        };
         let _ = pair_poll_counter.try_set(step);
-        if !step.is_multiple_of(2) || pair_poll_in_flight.get_untracked() {
+        if !step.is_multiple_of(2) || pair_poll_in_flight.try_get().unwrap_or(true) {
             return;
         }
-        let Some(active_pair) = pair_state.get_untracked() else {
+        let Some(Some(active_pair)) = pair_state.try_get() else {
             return;
         };
         if !crate::backend::is_connected() {
             return;
         }
-        let host_id = selected_host.get_untracked();
-        let epoch = request_epoch.get_untracked();
+        let Some(host_id) = selected_host.try_get() else {
+            return;
+        };
+        let Some(epoch) = request_epoch.try_get() else {
+            return;
+        };
         let _ = pair_poll_in_flight.try_set(true);
         ui.spawn(async move {
             let res = blocking(move || {
@@ -4054,7 +4015,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             })
             .await;
             let _ = pair_poll_in_flight.try_set(false);
-            if request_epoch.try_get() != Some(epoch) || !pair_open.get_untracked() {
+            if request_epoch.try_get() != Some(epoch) || !pair_open.try_get().unwrap_or(false) {
                 return;
             }
             if let Ok(Ok(val)) = res
@@ -4063,7 +4024,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                 )
             {
                 let _ = sessions_loaded.try_set(true);
-                let baseline = pair_baseline_ids.get_untracked();
+                let baseline = pair_baseline_ids.try_get().flatten();
                 let newly_paired = list.iter().find(|s| match &baseline {
                     Some(ids) => !ids.contains(&s.id),
                     None => s.created_at >= active_pair.created_at_host_ms,

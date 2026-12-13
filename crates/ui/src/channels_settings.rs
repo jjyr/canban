@@ -197,89 +197,107 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                     )
             },
         ))
-        .child(dynamic(move || {
-            let accounts = model.with(|m| m.accounts.clone());
-            if accounts.is_empty() {
-                return view()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .child(muted("No channels configured").text_size(px(12.5)))
-                    .into_element();
-            }
-            let mut col = view().gap_0().min_w(px(0.));
-            for acc in accounts {
-                let aid_test = acc.id.clone();
-                let aid_del = acc.id.clone();
-                let test_key = format!("test:{}", acc.id);
-                let del_key = format!("del:{}", acc.id);
-                let handle = account_handle(&acc);
-                let (st_text, st_tone) = status_label(acc.status);
-                let policy_text = channel_state::policy_summary(&acc.policy);
-
-                col = col.child(
-                    view()
-                        .w_full()
-                        .py_2p5()
+        .child({
+            let confirm_delete = signal(Option::<String>::None);
+            dynamic(move || {
+                let accounts = model.with(|m| m.accounts.clone());
+                if accounts.is_empty() {
+                    return view()
+                        .py_3()
                         .border_b_1()
                         .border_color(BORDER)
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            view()
-                                .min_w(px(0.))
-                                .flex_1()
-                                .gap_0p5()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .min_w(px(0.))
-                                        .child(status_dot(status_dot_color(acc.status)))
-                                        .child(
-                                            label(format!("TG · {handle}"))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_size(px(13.))
-                                                .truncate(),
-                                        )
-                                        .child(status(st_text, st_tone)),
-                                )
-                                .child(
-                                    muted(if let Some(ref e) = acc.last_error {
-                                        format!("{policy_text} · {e}")
-                                    } else {
-                                        policy_text
-                                    })
-                                    .text_size(px(11.5))
-                                    .truncate(),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .flex_shrink_0()
-                                .child(
-                                    compact_action("Test", Variant::Secondary, move |_| {
-                                        channel_state::test_channel_account(ui, aid_test.clone());
-                                    })
-                                    .disabled(move || channel_state::is_busy(ui, &test_key)),
-                                )
-                                .child(
-                                    compact_action("Delete", Variant::Quiet, move |_| {
-                                        channel_state::delete_channel_account(ui, aid_del.clone());
-                                    })
-                                    .disabled(move || channel_state::is_busy(ui, &del_key)),
-                                ),
-                        ),
-                );
-            }
-            col.into_element()
-        }))
+                        .child(muted("No channels configured").text_size(px(12.5)))
+                        .into_element();
+                }
+                let pending_del = confirm_delete.get();
+                let mut col = view().gap_0().min_w(px(0.));
+                for acc in accounts {
+                    let aid_test = acc.id.clone();
+                    let aid_del = acc.id.clone();
+                    let aid_arm = acc.id.clone();
+                    let confirming = pending_del.as_deref() == Some(acc.id.as_str());
+                    let test_key = format!("test:{}", acc.id);
+                    let del_key = format!("del:{}", acc.id);
+                    let handle = account_handle(&acc);
+                    let (st_text, st_tone) = status_label(acc.status);
+                    let policy_text = channel_state::policy_summary(&acc.policy);
+
+                    let mut actions = view().flex_row().items_center().gap_1p5().flex_shrink_0();
+                    if confirming {
+                        actions = actions
+                            .child(compact_action("Cancel", Variant::Quiet, move |_| {
+                                confirm_delete.set(None);
+                            }))
+                            .child(
+                                compact_action("Confirm Delete", Variant::Danger, move |_| {
+                                    confirm_delete.set(None);
+                                    channel_state::delete_channel_account(ui, aid_del.clone());
+                                })
+                                .disabled(move || channel_state::is_busy(ui, &del_key)),
+                            );
+                    } else {
+                        actions = actions
+                            .child(
+                                compact_action("Test", Variant::Secondary, move |_| {
+                                    channel_state::test_channel_account(ui, aid_test.clone());
+                                })
+                                .disabled(move || channel_state::is_busy(ui, &test_key)),
+                            )
+                            .child(
+                                compact_action("Delete", Variant::Quiet, move |_| {
+                                    confirm_delete.set(Some(aid_arm.clone()));
+                                })
+                                .disabled(move || channel_state::is_busy(ui, &del_key)),
+                            );
+                    }
+
+                    col = col.child(
+                        view()
+                            .w_full()
+                            .py_2p5()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                view()
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .gap_0p5()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w(px(0.))
+                                            .child(status_dot(status_dot_color(acc.status)))
+                                            .child(
+                                                label(format!("TG · {handle}"))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_size(px(13.))
+                                                    .truncate()
+                                                    .min_w(px(0.)),
+                                            )
+                                            .child(status(st_text, st_tone)),
+                                    )
+                                    .child(
+                                        muted(if let Some(ref e) = acc.last_error {
+                                            format!("{policy_text} · {e}")
+                                        } else {
+                                            policy_text
+                                        })
+                                        .text_size(px(11.5))
+                                        .truncate(),
+                                    ),
+                            )
+                            .child(actions),
+                    );
+                }
+                col.into_element()
+            })
+        })
         .child(
             view()
                 .pt_2()

@@ -98,20 +98,28 @@ pub fn mark_card_read(ui: Ui, card_id: String, sequence: u64) {
         "notifications.read",
         json!({"card_id": card_id, "sequence": sequence}),
         move |res| {
-            if res.is_err() {
+            if let Err(err) = res {
                 ui.snapshot.update(|s| {
-                    if let Some(prev_read) = prev {
-                        if let Some(cur) =
-                            s.card_reads.iter_mut().find(|r| r.card_id == rollback_id)
-                        {
-                            *cur = prev_read;
+                    let should_rollback = s
+                        .card_reads
+                        .iter()
+                        .find(|r| r.card_id == rollback_id)
+                        .is_none_or(|cur| cur.sequence <= sequence);
+                    if should_rollback {
+                        if let Some(prev_read) = prev {
+                            if let Some(cur) =
+                                s.card_reads.iter_mut().find(|r| r.card_id == rollback_id)
+                            {
+                                *cur = prev_read;
+                            } else {
+                                s.card_reads.push(prev_read);
+                            }
                         } else {
-                            s.card_reads.push(prev_read);
+                            s.card_reads.retain(|r| r.card_id != rollback_id);
                         }
-                    } else {
-                        s.card_reads.retain(|r| r.card_id != rollback_id);
                     }
                 });
+                ui.notify_error(format!("Failed to mark card read: {err}"));
             }
         },
     );
@@ -139,8 +147,30 @@ pub fn mark_all_read(ui: Ui, project_scope: Option<String>) {
                     .try_with(|w| w.record_card_reads(&updated_reads));
                 ui.notify("Marked updates read");
             }
-            Err(_) => {
-                ui.snapshot.update(|s| s.card_reads = prev_reads);
+            Err(err) => {
+                ui.snapshot.update(|s| {
+                    for u in &updated_reads {
+                        let unchanged = s
+                            .card_reads
+                            .iter()
+                            .find(|r| r.card_id == u.card_id)
+                            .is_some_and(|cur| cur.sequence == u.sequence);
+                        if !unchanged {
+                            continue;
+                        }
+                        if let Some(prev_read) = prev_reads.iter().find(|r| r.card_id == u.card_id)
+                        {
+                            if let Some(cur) =
+                                s.card_reads.iter_mut().find(|r| r.card_id == u.card_id)
+                            {
+                                *cur = prev_read.clone();
+                            }
+                        } else {
+                            s.card_reads.retain(|r| r.card_id != u.card_id);
+                        }
+                    }
+                });
+                ui.notify_error(format!("Failed to mark updates read: {err}"));
             }
         },
     );

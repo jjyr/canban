@@ -42,7 +42,9 @@ fn streaming_pulse_dots() -> impl IntoElement {
         } else {
             let phase = signal(idx);
             let tick = set_interval(Duration::from_millis(280), move || {
-                phase.update(|p| *p = (*p + 1) % 3);
+                if let Some(p) = phase.try_get() {
+                    let _ = phase.try_set((p + 1) % 3);
+                }
             });
             cleanup(move || drop(tick));
             row = row.child(dot.opacity(move || match phase.get() {
@@ -69,7 +71,9 @@ fn streaming_cursor() -> impl IntoElement {
     } else {
         let on = signal(true);
         let timer = set_interval(Duration::from_millis(520), move || {
-            on.update(|v| *v = !*v);
+            if let Some(v) = on.try_get() {
+                let _ = on.try_set(!v);
+            }
         });
         cleanup(move || drop(timer));
         bar.opacity(move || if on.get() { 0.95_f32 } else { 0.15_f32 })
