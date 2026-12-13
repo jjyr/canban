@@ -2080,6 +2080,12 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             };
                             ranked_target = Some(before_id);
                         }
+                        let stream_cfg = world.stream_fault_policy().effective_config(Some(&host));
+                        let host_healthy_for_latency = !partitioned_remotes.contains(&host)
+                            && !stream_cfg.is_half_open_blackhole()
+                            && stream_cfg.extra_read_latency_ms == 0
+                            && stream_cfg.extra_write_latency_ms == 0;
+                        let t0_move = world.now_ms();
                         if let Some(res) = check_expected_chaos_err(
                             "card.move",
                             world.client_call(
@@ -2089,6 +2095,16 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             ),
                         )? && !is_offline_queued(&res)
                         {
+                            if host_healthy_for_latency {
+                                let elapsed = world.now_ms().saturating_sub(t0_move);
+                                oracle.record_interactive_latency(
+                                    world,
+                                    "card.move",
+                                    &host,
+                                    elapsed,
+                                    5_000,
+                                )?;
+                            }
                             oracle.observe_write_receipt(PRIMARY_CLIENT, &host, &res)?;
                             oracle.record_ui_write_receipt(
                                 PRIMARY_CLIENT,
@@ -2127,6 +2143,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             let rev = lookup_card_rev(world, &cid);
                             let srv_name = server_key(&host);
                             let raw_cid = strip_host_id(&cid);
+                            let stream_cfg =
+                                world.stream_fault_policy().effective_config(Some(&host));
+                            let host_healthy_for_latency = !partitioned_remotes.contains(&host)
+                                && !stream_cfg.is_half_open_blackhole()
+                                && stream_cfg.extra_read_latency_ms == 0
+                                && stream_cfg.extra_write_latency_ms == 0;
+                            let t0_arch = world.now_ms();
                             let archive_res = check_expected_chaos_err(
                                 "card.archive",
                                 world.client_call(
@@ -2141,6 +2164,16 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             if let Some(ref res) = archive_res
                                 && !is_offline_queued(res)
                             {
+                                if host_healthy_for_latency {
+                                    let elapsed = world.now_ms().saturating_sub(t0_arch);
+                                    oracle.record_interactive_latency(
+                                        world,
+                                        "card.archive",
+                                        &host,
+                                        elapsed,
+                                        5_000,
+                                    )?;
+                                }
                                 oracle.observe_write_receipt(PRIMARY_CLIENT, &host, res)?;
                                 oracle.record_ui_write_receipt(
                                     PRIMARY_CLIENT,
@@ -6425,7 +6458,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                     }
                 }
                 ChaosOp::BotChaos(bot_op) => {
-                    crate::chaos_bots::execute_bot_chaos_op(world, bot_op)?;
+                    crate::chaos_bots::execute_bot_chaos_op(world, &mut oracle, bot_op)?;
                 }
             }
 

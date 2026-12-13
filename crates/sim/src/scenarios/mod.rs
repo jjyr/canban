@@ -15,6 +15,7 @@ pub mod mcp_permission_and_security;
 mod mobile_ui;
 pub mod multi_client_sync;
 pub mod multi_host_web_payload;
+pub mod multihost_chat_fastpath;
 pub mod multihost_chief_aggregation;
 pub mod notifications;
 pub mod project_import_export;
@@ -76,6 +77,7 @@ pub enum Scenario {
     BotRedesignLifecycle,
     ChatToKanbanDelivery,
     MultihostChiefAggregation,
+    MultihostChatFastpath,
     MultiHostWebPayload,
     WebFlakyReconnectAndStream,
     WebGatewayLifecycle,
@@ -111,6 +113,7 @@ impl Scenario {
         Scenario::BotRedesignLifecycle,
         Scenario::ChatToKanbanDelivery,
         Scenario::MultihostChiefAggregation,
+        Scenario::MultihostChatFastpath,
         Scenario::MultiHostWebPayload,
         Scenario::WebFlakyReconnectAndStream,
         Scenario::WebGatewayLifecycle,
@@ -146,6 +149,7 @@ impl Scenario {
             Scenario::BotRedesignLifecycle => "bot_redesign_lifecycle",
             Scenario::ChatToKanbanDelivery => "chat_to_kanban_delivery",
             Scenario::MultihostChiefAggregation => "multihost_chief_aggregation",
+            Scenario::MultihostChatFastpath => "multihost_chat_fastpath",
             Scenario::MultiHostWebPayload => "multi_host_web_payload",
             Scenario::WebFlakyReconnectAndStream => "web_flaky_reconnect_and_stream",
             Scenario::WebGatewayLifecycle => "web_gateway_lifecycle",
@@ -192,6 +196,9 @@ impl Scenario {
             "chat_to_kanban_delivery" | "chat_delivery" => Ok(Scenario::ChatToKanbanDelivery),
             "multihost_chief_aggregation" | "multihost_chief" => {
                 Ok(Scenario::MultihostChiefAggregation)
+            }
+            "multihost_chat_fastpath" | "chat_fastpath" | "fastpath" => {
+                Ok(Scenario::MultihostChatFastpath)
             }
             "multi_host_web_payload" | "web_payload" | "payload" => {
                 Ok(Scenario::MultiHostWebPayload)
@@ -246,6 +253,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::BotRedesignLifecycle => bot_redesign_lifecycle::run(seed),
         Scenario::ChatToKanbanDelivery => chat_to_kanban_delivery::run(seed),
         Scenario::MultihostChiefAggregation => multihost_chief_aggregation::run(seed),
+        Scenario::MultihostChatFastpath => multihost_chat_fastpath::run(seed),
         Scenario::MultiHostWebPayload => multi_host_web_payload::run(seed),
         Scenario::WebFlakyReconnectAndStream => web_flaky_reconnect_and_stream::run(seed),
         Scenario::WebGatewayLifecycle => web_gateway_lifecycle::run(seed),

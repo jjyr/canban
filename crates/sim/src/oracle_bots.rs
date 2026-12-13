@@ -488,6 +488,141 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
     Ok(())
 }
 
+/// Quiescent client-server data integrity oracle for Bots, ChatThreads, ChannelBindings,
+/// and PendingActions: asserts 100% parity between every connected server's authoritative
+/// snapshot and every client's `merged_snapshot` after quiescence.
+pub fn check_bots_client_server_parity(world: &SimWorld) -> Result<()> {
+    for client_name in world.client_names() {
+        let Some(client) = world.client_named(&client_name) else {
+            continue;
+        };
+        let has_local = client.capabilities().local_host;
+        let Ok(merged) = world.client_merged_snapshot_on(&client_name) else {
+            continue;
+        };
+        let summaries = world.client_host_summaries_on(&client_name);
+
+        for (host_name, handle) in &world.servers {
+            let Some(server) = handle.server() else {
+                continue;
+            };
+            let client_host_id = if host_name == "local-server" {
+                "local"
+            } else {
+                host_name.as_str()
+            };
+            if client_host_id == "local" && !has_local {
+                continue;
+            }
+            if let Some(summary) = summaries.iter().find(|s| s.id == client_host_id)
+                && !matches!(
+                    summary.connection,
+                    canban_types::HostConnectionState::Connected { .. }
+                )
+            {
+                continue;
+            }
+
+            let server_snap = server.snapshot()?;
+            let qualifies_for_host = |id: &str| -> bool {
+                match canban_types::split_qualified_host_id(id) {
+                    Some((h, _)) => h == client_host_id,
+                    None => true,
+                }
+            };
+
+            // 1. Bots parity: every server bot exists in client merged_snapshot with matching `enabled`.
+            for s_bot in &server_snap.bots {
+                let matched = merged.bots.iter().find(|m| {
+                    qualifies_for_host(&m.id) && canban_types::unqualified_entity_id(&m.id) == s_bot.id
+                });
+                let m_bot = matched.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[{client_name}] QUIESCENT PARITY VIOLATION: bot '{}' on host '{host_name}' missing from client merged_snapshot",
+                        s_bot.id
+                    )
+                })?;
+                ensure!(
+                    m_bot.enabled == s_bot.enabled && m_bot.name == s_bot.name,
+                    "[{client_name}] QUIESCENT PARITY VIOLATION: bot '{}' on host '{host_name}' diverged (server enabled={} name={:?}, client enabled={} name={:?})",
+                    s_bot.id,
+                    s_bot.enabled,
+                    s_bot.name,
+                    m_bot.enabled,
+                    m_bot.name
+                );
+            }
+
+            // 2. ChatThreads parity: every server thread exists in client merged_snapshot with matching `title` and `archived`.
+            for s_thread in &server_snap.chat_threads {
+                let matched = merged.chat_threads.iter().find(|m| {
+                    qualifies_for_host(&m.id)
+                        && canban_types::unqualified_entity_id(&m.id) == s_thread.id
+                });
+                let m_thread = matched.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[{client_name}] QUIESCENT PARITY VIOLATION: chat thread '{}' on host '{host_name}' missing from client merged_snapshot",
+                        s_thread.id
+                    )
+                })?;
+                ensure!(
+                    m_thread.title == s_thread.title && m_thread.archived == s_thread.archived,
+                    "[{client_name}] QUIESCENT PARITY VIOLATION: chat thread '{}' on host '{host_name}' diverged (server title={:?} archived={}, client title={:?} archived={})",
+                    s_thread.id,
+                    s_thread.title,
+                    s_thread.archived,
+                    m_thread.title,
+                    m_thread.archived
+                );
+            }
+
+            // 3. ChannelBindings parity: every server binding exists in client merged_snapshot with matching `enabled` and `bot_id`.
+            for s_bind in &server_snap.channel_bindings {
+                let matched = merged.channel_bindings.iter().find(|m| {
+                    qualifies_for_host(&m.id)
+                        && canban_types::unqualified_entity_id(&m.id) == s_bind.id
+                });
+                let m_bind = matched.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[{client_name}] QUIESCENT PARITY VIOLATION: channel binding '{}' on host '{host_name}' missing from client merged_snapshot",
+                        s_bind.id
+                    )
+                })?;
+                ensure!(
+                    m_bind.enabled == s_bind.enabled
+                        && canban_types::unqualified_entity_id(&m_bind.bot_id) == s_bind.bot_id,
+                    "[{client_name}] QUIESCENT PARITY VIOLATION: channel binding '{}' on host '{host_name}' diverged",
+                    s_bind.id
+                );
+            }
+
+            // 4. PendingActions parity: every server action exists in client merged_snapshot with matching `status`.
+            for s_act in &server_snap.pending_actions {
+                let matched = merged.pending_actions.iter().find(|m| {
+                    qualifies_for_host(&m.id)
+                        && canban_types::unqualified_entity_id(&m.id) == s_act.id
+                });
+                let m_act = matched.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[{client_name}] QUIESCENT PARITY VIOLATION: pending action '{}' on host '{host_name}' missing from client merged_snapshot",
+                        s_act.id
+                    )
+                })?;
+                ensure!(
+                    m_act.status == s_act.status,
+                    "[{client_name}] QUIESCENT PARITY VIOLATION: pending action '{}' on host '{host_name}' status diverged (server={:?}, client={:?})",
+                    s_act.id,
+                    s_act.status,
+                    m_act.status
+                );
+            }
+        }
+    }
+
+    world.hit("oracle.bots_client_server_parity_checked");
+    Ok(())
+}
+
 /// Verifies the `UntrustedExternal` hard wall invariant against a maximally permissive policy:
 /// `Memory`, `Decision`, and `Config` must NEVER be auto-approved for `UntrustedExternal`.
 fn check_untrusted_hard_wall_policy() -> Result<()> {

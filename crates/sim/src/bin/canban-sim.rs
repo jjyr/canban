@@ -1091,12 +1091,27 @@ const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
     "ui_perf_async.review_stale_checkout",
     "ui_perf_async.board_startup",
     "ui_perf_async.surface_switch_retention",
+    "ui_perf_async.optimistic_ttff_0ms_all_mutations",
+    "ui_perf_async.optimistic_zero_flicker_monotonicity",
+    "ui_perf_async.optimistic_rollback_and_failure_notice",
+    "ui_perf_async.desktop_ux_invariants",
+];
+
+const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "oracle.bots_client_server_parity_checked",
+    "multihost_chat_fastpath.high_latency_single_rtt_create",
+    "multihost_chat_fastpath.high_latency_single_rtt_update_and_read",
+    "multihost_chat_fastpath.high_latency_single_rtt_delete",
+    "multihost_chat_fastpath.mismatched_active_project_immediate_followup",
+    "multihost_chat_fastpath.local_routing_under_remote_active_project",
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {
     [
         FULL_SUITE_REQUIRED_COVERAGE,
         UI_PERF_ASYNC_REQUIRED_COVERAGE,
+        MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE,
     ]
     .concat()
 }
@@ -1246,6 +1261,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::BotRedesignLifecycle => BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::ChatToKanbanDelivery => CHAT_DELIVERY_REQUIRED_COVERAGE,
         Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
+        Scenario::MultihostChatFastpath => MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE,
         Scenario::MultiHostWebPayload => MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE,
         Scenario::WebFlakyReconnectAndStream => WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE,
         Scenario::WebGatewayLifecycle => WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE,
@@ -1275,6 +1291,16 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.no_zombie_replaced_schedules_checked",
     "oracle.github_polling_checked",
     "oracle.bots_invariants_checked",
+    "oracle.bots_client_server_parity_checked",
+    "oracle.interactive_latency_budget_checked",
+    "oracle.interactive_latency_budget_verified",
+    "oracle.latency_budget.card.move",
+    "oracle.latency_budget.card.archive",
+    "oracle.latency_budget.chat.thread.create",
+    "oracle.latency_budget.chat.send",
+    "oracle.latency_budget.bot.create",
+    "oracle.latency_budget.bot.update",
+    "oracle.latency_budget.channel.binding.upsert",
     "chaos.bots.conversation_lifecycle",
     "chaos.bots.dispatch_card_mcp",
     "chaos.bots.chat_send_idempotent",

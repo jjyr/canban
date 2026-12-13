@@ -50,6 +50,69 @@ pub struct RequestKeyAttempt {
     pub effect_marker: Option<String>,
 }
 
+/// Deterministic virtual latency sample recorded for an interactive RPC under DST.
+#[derive(Clone, Debug)]
+pub struct InteractiveOpTiming {
+    pub method: String,
+    pub host: String,
+    pub elapsed_ms: u64,
+    pub budget_ms: u64,
+}
+
+/// Oracle enforcing deterministic virtual latency budgets for interactive operations
+/// (non-blocking async receipts) across randomized chaos runs.
+#[derive(Default, Debug)]
+pub struct InteractiveLatencyBudgetOracle {
+    pub samples: Vec<InteractiveOpTiming>,
+    pub max_observed_ms: BTreeMap<String, u64>,
+}
+
+impl InteractiveLatencyBudgetOracle {
+    pub fn record(
+        &mut self,
+        world: &SimWorld,
+        method: &str,
+        host: &str,
+        elapsed_ms: u64,
+        budget_ms: u64,
+    ) -> Result<()> {
+        ensure!(
+            elapsed_ms <= budget_ms,
+            "INTERACTIVE LATENCY BUDGET VIOLATION: {method} on host '{host}' took {elapsed_ms}ms > budget {budget_ms}ms (expected fast non-blocking async receipt)"
+        );
+        self.samples.push(InteractiveOpTiming {
+            method: method.to_owned(),
+            host: host.to_owned(),
+            elapsed_ms,
+            budget_ms,
+        });
+        self.max_observed_ms
+            .entry(method.to_owned())
+            .and_modify(|cur| *cur = (*cur).max(elapsed_ms))
+            .or_insert(elapsed_ms);
+        world.hit("oracle.interactive_latency_budget_checked");
+        world.hit(&format!("oracle.latency_budget.{method}"));
+        Ok(())
+    }
+
+    pub fn verify_all(&self, world: &SimWorld) -> Result<()> {
+        for s in &self.samples {
+            ensure!(
+                s.elapsed_ms <= s.budget_ms,
+                "INTERACTIVE LATENCY BUDGET VIOLATION (quiescence audit): {} on '{}' took {}ms > budget {}ms",
+                s.method,
+                s.host,
+                s.elapsed_ms,
+                s.budget_ms
+            );
+        }
+        if !self.samples.is_empty() {
+            world.hit("oracle.interactive_latency_budget_verified");
+        }
+        Ok(())
+    }
+}
+
 /// Tracks historical observations across simulation steps to detect regressions
 /// (e.g., revision rollback, `CardRead` regression, lost durable writes, resurrected read
 /// notifications, plaintext secret leaks, or unsafe idle reclamation).
@@ -146,9 +209,23 @@ pub struct InvariantOracle {
     /// Observed `(repo, pr_number) -> baseline reviews+comments request count` after a PR
     /// is observed closed, verifying closed PRs are never repeatedly polled for reviews/comments.
     pub gh_closed_pr_baselines: BTreeMap<(String, u64), u64>,
+    /// Deterministic virtual latency budget tracker for interactive operations.
+    pub interactive_latency: InteractiveLatencyBudgetOracle,
 }
 
 impl InvariantOracle {
+    pub fn record_interactive_latency(
+        &mut self,
+        world: &SimWorld,
+        method: &str,
+        host: &str,
+        elapsed_ms: u64,
+        budget_ms: u64,
+    ) -> Result<()> {
+        self.interactive_latency
+            .record(world, method, host, elapsed_ms, budget_ms)
+    }
+
     pub fn track_secret(&mut self, secret: impl Into<String>) {
         self.tracked_secrets.push(secret.into());
     }
@@ -1285,6 +1362,8 @@ impl InvariantOracle {
         }
         self.check_outbox_drained(world)?;
         self.check_client_server_convergence(world)?;
+        crate::oracle_bots::check_bots_client_server_parity(world)?;
+        self.interactive_latency.verify_all(world)?;
         self.check_ui_quick_merge_oracle(world, true)?;
         if !self.shadow_ui_writes.is_empty() || self.shadow_ui_receipt_count > 0 {
             self.check_ui_committed_writes(world, true)?;

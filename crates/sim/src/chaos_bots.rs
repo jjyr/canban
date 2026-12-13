@@ -275,8 +275,15 @@ fn is_transient_chaos_err(err: &anyhow::Error) -> bool {
     .any(|needle| msg.contains(needle))
 }
 
+/// Deterministic virtual latency budget (ms) for non-blocking interactive server RPCs in chaos.
+const INTERACTIVE_SERVER_RPC_BUDGET_MS: u64 = 500;
+
 /// Executes a single materialized [`BotChaosOp`] against a live host in `world`.
-pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()> {
+pub fn execute_bot_chaos_op(
+    world: &mut SimWorld,
+    oracle: &mut crate::oracle::InvariantOracle,
+    op: &BotChaosOp,
+) -> Result<()> {
     let Some(host) = pick_live_host(world) else {
         return Ok(());
     };
@@ -317,14 +324,26 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                             "title": format!("Chaos General Conv {tag}"),
                         })
                     };
+                    let t0 = world.now_ms();
                     match world.server_call(&host, "chat.thread.create", params) {
-                        Ok(_) => world.hit("chaos.bots.conversation_lifecycle"),
+                        Ok(_) => {
+                            let elapsed = world.now_ms().saturating_sub(t0);
+                            oracle.record_interactive_latency(
+                                world,
+                                "chat.thread.create",
+                                &host,
+                                elapsed,
+                                INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                            )?;
+                            world.hit("chaos.bots.conversation_lifecycle");
+                        }
                         Err(err) if is_transient_chaos_err(&err) => {}
                         Err(err) => return Err(err),
                     }
                 }
                 1 if !convs.is_empty() => {
                     let conv = convs[*thread_pick % convs.len()];
+                    let t0 = world.now_ms();
                     match world.server_call(
                         &host,
                         "chat.thread.update",
@@ -334,19 +353,40 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                             "archived": tag % 4 == 0,
                         }),
                     ) {
-                        Ok(_) => world.hit("chaos.bots.conversation_lifecycle"),
+                        Ok(_) => {
+                            let elapsed = world.now_ms().saturating_sub(t0);
+                            oracle.record_interactive_latency(
+                                world,
+                                "chat.thread.update",
+                                &host,
+                                elapsed,
+                                INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                            )?;
+                            world.hit("chaos.bots.conversation_lifecycle");
+                        }
                         Err(err) if is_transient_chaos_err(&err) => {}
                         Err(err) => return Err(err),
                     }
                 }
                 _ if convs.len() > 1 => {
                     let conv = convs[*thread_pick % convs.len()];
+                    let t0 = world.now_ms();
                     match world.server_call(
                         &host,
                         "chat.thread.delete",
                         json!({ "thread_id": conv.id }),
                     ) {
-                        Ok(_) => world.hit("chaos.bots.conversation_lifecycle"),
+                        Ok(_) => {
+                            let elapsed = world.now_ms().saturating_sub(t0);
+                            oracle.record_interactive_latency(
+                                world,
+                                "chat.thread.delete",
+                                &host,
+                                elapsed,
+                                INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                            )?;
+                            world.hit("chaos.bots.conversation_lifecycle");
+                        }
                         Err(err) if is_transient_chaos_err(&err) => {}
                         Err(err) => return Err(err),
                     }
@@ -354,6 +394,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 _ => {
                     // Fallback to creating a General conversation so the op always exercises lifecycle.
                     if snap.chat_threads.len() < 16 {
+                        let t0 = world.now_ms();
                         match world.server_call(
                             &host,
                             "chat.thread.create",
@@ -362,7 +403,17 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                                 "title": format!("Chaos General Conv {tag}"),
                             }),
                         ) {
-                            Ok(_) => world.hit("chaos.bots.conversation_lifecycle"),
+                            Ok(_) => {
+                                let elapsed = world.now_ms().saturating_sub(t0);
+                                oracle.record_interactive_latency(
+                                    world,
+                                    "chat.thread.create",
+                                    &host,
+                                    elapsed,
+                                    INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                                )?;
+                                world.hit("chaos.bots.conversation_lifecycle");
+                            }
                             Err(err) if is_transient_chaos_err(&err) => {}
                             Err(err) => return Err(err),
                         }
@@ -496,8 +547,17 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 "text": format!("Chaos prompt {tag}"),
                 "trigger_turn": *trigger_turn,
             });
+            let t0 = world.now_ms();
             match world.server_call(&host, "chat.send", params.clone()) {
                 Ok(first) => {
+                    let elapsed = world.now_ms().saturating_sub(t0);
+                    oracle.record_interactive_latency(
+                        world,
+                        "chat.send",
+                        &host,
+                        elapsed,
+                        INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                    )?;
                     // Immediate idempotent replay with identical `client_request_key`.
                     if let Ok(second) = world.server_call(&host, "chat.send", params) {
                         ensure!(
@@ -693,8 +753,17 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 "option_id": if *approve { "allow_once" } else { "reject_once" },
                 "choice": decision,
             });
+            let t0 = world.now_ms();
             match world.server_call(&host, "action.resolve", params.clone()) {
                 Ok(res1) => {
+                    let elapsed = world.now_ms().saturating_sub(t0);
+                    oracle.record_interactive_latency(
+                        world,
+                        "action.resolve",
+                        &host,
+                        elapsed,
+                        INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                    )?;
                     // Replay with same key must be idempotent.
                     if let Ok(res2) = world.server_call(&host, "action.resolve", params) {
                         ensure!(
@@ -756,6 +825,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 1 => json!("plan"),
                 _ => json!("act"),
             };
+            let t0 = world.now_ms();
             match world.server_call(
                 &host,
                 "bot.update",
@@ -766,7 +836,17 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     "mode": mode,
                 }),
             ) {
-                Ok(_) => world.hit("chaos.bots.config_updated"),
+                Ok(_) => {
+                    let elapsed = world.now_ms().saturating_sub(t0);
+                    oracle.record_interactive_latency(
+                        world,
+                        "bot.update",
+                        &host,
+                        elapsed,
+                        INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                    )?;
+                    world.hit("chaos.bots.config_updated");
+                }
                 Err(err) if is_transient_chaos_err(&err) => {}
                 Err(err) => return Err(err),
             }
@@ -1588,6 +1668,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             };
 
             // Part A: Custom Bot CRUD + Direct binding + Owner DM -> outbound Telegram reply.
+            let t0_bot = world.now_ms();
             let custom_bot_res = match world.server_call(
                 &host,
                 "bot.create",
@@ -1597,7 +1678,17 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                     "scope": "specialist",
                 }),
             ) {
-                Ok(v) => v,
+                Ok(v) => {
+                    let elapsed = world.now_ms().saturating_sub(t0_bot);
+                    oracle.record_interactive_latency(
+                        world,
+                        "bot.create",
+                        &host,
+                        elapsed,
+                        INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                    )?;
+                    v
+                }
                 Err(err) if is_transient_chaos_err(&err) => return Ok(()),
                 Err(err) => return Err(err),
             };
@@ -1607,6 +1698,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
             );
             if let Some(custom_bot_id) = custom_bot_res["bot"]["id"].as_str().map(str::to_owned) {
                 let dm_chat_id = format!("chaos-dm-{tag}");
+                let t0_bind = world.now_ms();
                 let binding_res = match world.server_call(
                     &host,
                     "channel.binding.upsert",
@@ -1617,7 +1709,17 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                         "chat_id": dm_chat_id,
                     }),
                 ) {
-                    Ok(v) => Some(v),
+                    Ok(v) => {
+                        let elapsed = world.now_ms().saturating_sub(t0_bind);
+                        oracle.record_interactive_latency(
+                            world,
+                            "channel.binding.upsert",
+                            &host,
+                            elapsed,
+                            INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                        )?;
+                        Some(v)
+                    }
                     Err(err) if is_transient_chaos_err(&err) => None,
                     Err(err) => return Err(err),
                 };

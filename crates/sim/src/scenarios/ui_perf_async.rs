@@ -11,10 +11,21 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use canban_types::{
-    Card, CardEventSummary, HostSummary, ManagedWorktree, Project, Snapshot, Stage,
-    TerminalContext, TerminalEntry, TerminalGitSync, TerminalGitWorktree, Workflow,
+    Bot, BotScope, Card, CardEventSummary, CardResolution, ChannelBinding, ChannelBindingKind,
+    ChatThreadSummary, HostSummary, ManagedWorktree, PendingAction, PendingActionStatus,
+    PermissionPolicy, Project, ScheduleOverlap, ScheduleState, Snapshot, SourceTrust, Stage,
+    TerminalContext, TerminalEntry, TerminalGitSync, TerminalGitWorktree, ThreadOwner, Workflow,
 };
-use canban_ui::{frame, navigation, presenter::Ui, review, terminals};
+use canban_ui::{
+    chats::{DrawerTab, state as chats_state},
+    files::sidebar::{self as files_sidebar, WorkbenchTab},
+    frame, navigation,
+    presenter::{
+        Ui,
+        submission::{self, CommittedWrites, InFlightMutationKind, InFlightMutations},
+    },
+    review, terminals,
+};
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, ViewKind,
     element::{JsEvent, JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
@@ -1423,6 +1434,772 @@ fn surface_switch_retention(world: &mut SimWorld, now_ms: u64, seed: u64) -> Res
     Ok(())
 }
 
+fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
+    let mut snap = build_fixture(1, now_ms);
+    let template_card = snap.cards[0].clone();
+    let mk_card = |id: &str, title: &str, resolved: bool| {
+        let mut c = template_card.clone();
+        c.id = id.into();
+        c.project_id = "proj-1".into();
+        c.title = title.into();
+        c.stage = "todo".into();
+        c.assignee = None;
+        c.archived_at = None;
+        c.removed_at = None;
+        c.hold_auto_merge = false;
+        c.revision = 1;
+        c.resolution = resolved.then(|| CardResolution {
+            resolved_at: now_ms.saturating_sub(1_000),
+            kind: "manual".into(),
+            reason: None,
+            actor: "user".into(),
+        });
+        c
+    };
+    snap.cards.extend([
+        mk_card("card-opt-archive", "Archive target", false),
+        mk_card("card-opt-move", "Move target", false),
+        mk_card("card-opt-resolve", "Resolve target", false),
+        mk_card("card-opt-reopen", "Reopen target", true),
+        mk_card("card-opt-hold", "Hold auto-merge target", false),
+        mk_card("card-opt-assign", "Assign target", false),
+    ]);
+
+    let mk_thread = |id: &str, title: &str, last_seq: u64, read_seq: u64, unread: u64| {
+        ChatThreadSummary {
+            id: id.into(),
+            owner: ThreadOwner::Bot {
+                bot_id: "main".into(),
+            },
+            scope_id: Some("proj-1".into()),
+            bot_id: Some("main".into()),
+            title: title.into(),
+            acp_agent: None,
+            acp_model: None,
+            pinned: false,
+            last_message_at: now_ms,
+            last_sequence: last_seq,
+            last_read_sequence: read_seq,
+            unread_count: unread,
+            last_preview: Some("hello".into()),
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        }
+    };
+    snap.chat_threads = vec![
+        mk_thread("thread-opt-archive", "Archive thread", 1, 1, 0),
+        mk_thread("thread-opt-rename", "Original title", 1, 1, 0),
+        mk_thread("thread-opt-delete", "Delete thread", 1, 1, 0),
+        mk_thread("thread-opt-read", "Unread thread", 5, 2, 3),
+    ];
+
+    snap.pending_actions = vec![PendingAction {
+        id: "act-opt-1".into(),
+        host_id: "local".into(),
+        kind: "bot_ask".into(),
+        status: PendingActionStatus::Open,
+        thread_id: "thread-opt-archive".into(),
+        message_id: None,
+        bot_id: Some("main".into()),
+        scope_id: Some("proj-1".into()),
+        resource_ref: None,
+        acp_session_id: None,
+        source_trust: SourceTrust::TrustedOwner,
+        title: "Approve deployment?".into(),
+        payload: json!({}),
+        expires_at: None,
+        created_at: now_ms,
+        resolved_at: None,
+        resolved_by: None,
+        resolution_request_key: None,
+        resolution: None,
+        host_offline: false,
+    }];
+
+    let mk_bot = |id: &str, slug: &str, name: &str| Bot {
+        id: id.into(),
+        slug: slug.into(),
+        name: name.into(),
+        scope: BotScope::Specialist,
+        scope_id: None,
+        profile_id: "agy".into(),
+        acp_agent: "agy".into(),
+        model: None,
+        mode: None,
+        role_instruction: "Specialist".into(),
+        enabled_toolsets: vec!["core".into()],
+        permission_policy: PermissionPolicy::default(),
+        external_bindings: Default::default(),
+        enabled: true,
+        builtin: false,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    snap.bots = vec![
+        mk_bot("bot-opt-toggle", "toggle-bot", "Toggle Bot"),
+        mk_bot("bot-opt-delete", "delete-bot", "Delete Bot"),
+    ];
+
+    snap.channel_bindings = vec![ChannelBinding {
+        id: "bind-opt-1".into(),
+        account_id: "acc-opt-1".into(),
+        bot_id: "bot-opt-toggle".into(),
+        kind: ChannelBindingKind::default(),
+        chat_id: None,
+        topic_id: None,
+        chat_title: None,
+        policy_override: None,
+        enabled: true,
+        created_at: now_ms,
+        updated_at: now_ms,
+    }];
+
+    let mk_sched = |id: &str, rule_id: &str| ScheduleState {
+        host_id: "local".into(),
+        id: id.into(),
+        project_id: "proj-1".into(),
+        workflow_id: "wf-1".into(),
+        workflow_name: "Daily Flow".into(),
+        filename: "daily.yaml".into(),
+        rule_id: rule_id.into(),
+        cron: "0 9 * * *".into(),
+        timezone: None,
+        overlap: ScheduleOverlap::Skip,
+        creates_card: true,
+        starts_with_script: false,
+        target_column: None,
+        profile_id: None,
+        enabled: true,
+        last_scheduled_at: None,
+        next_run_at: Some(now_ms + 60_000),
+        last_run_id: None,
+        run_count: 0,
+        queued_triggers: 0,
+        updated_at: now_ms,
+    };
+    snap.schedule_states = vec![
+        mk_sched("sched-opt-toggle", "rule-toggle"),
+        mk_sched("sched-opt-delete", "rule-delete"),
+    ];
+    snap
+}
+
+fn optimistic_ux_and_desktop_invariants(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    // 0. Verify `submission::immediate` covers every optimistic write method.
+    for method in [
+        "card.archive",
+        "card.move",
+        "card.resolve",
+        "card.reopen",
+        "card.hold_auto_merge",
+        "card.update",
+        "card.remove",
+        "chat.thread.create",
+        "chat.thread.update",
+        "chat.thread.delete",
+        "chat.mark_read",
+        "action.resolve",
+        "bot.update",
+        "bot.delete",
+        "channel.binding.upsert",
+        "channel.binding.delete",
+        "schedule.toggle",
+        "schedule.delete",
+    ] {
+        ensure!(
+            submission::immediate(method),
+            "submission::immediate({method:?}) must be true for optimistic read-your-writes"
+        );
+    }
+
+    let base_snap = build_optimistic_fixture(now_ms);
+    let mut s = PerfSession::new(now_ms, seed, base_snap.clone(), "board", true)?;
+
+    // Ensure `base_snapshot` inside `Ui` is populated via `accept_snapshot`.
+    let init_snap = base_snap.clone();
+    s.act(move |ui| ui.accept_snapshot(init_snap))?;
+
+    // -------------------------------------------------------------------------
+    // 1. TTFF = 0ms across all 16 optimistic mutations + mid-RTT zero-flicker
+    // -------------------------------------------------------------------------
+    let ops_to_begin: Vec<(&'static str, InFlightMutationKind)> = vec![
+        (
+            "card-opt-archive",
+            InFlightMutationKind::CardArchive {
+                archived_at: now_ms + 10,
+            },
+        ),
+        (
+            "card-opt-move",
+            InFlightMutationKind::CardMove {
+                stage: "in_progress".into(),
+            },
+        ),
+        (
+            "card-opt-resolve",
+            InFlightMutationKind::CardResolve {
+                resolved_at: now_ms + 11,
+            },
+        ),
+        ("card-opt-reopen", InFlightMutationKind::CardReopen),
+        (
+            "card-opt-hold",
+            InFlightMutationKind::CardHoldAutoMerge { hold: true },
+        ),
+        (
+            "card-opt-assign",
+            InFlightMutationKind::CardAssign {
+                assignee: Some("alice".into()),
+            },
+        ),
+        (
+            "thread-opt-archive",
+            InFlightMutationKind::ThreadArchive { archived: true },
+        ),
+        (
+            "thread-opt-rename",
+            InFlightMutationKind::ThreadRename {
+                title: "Renamed Optimistic".into(),
+            },
+        ),
+        ("thread-opt-delete", InFlightMutationKind::ThreadDelete),
+        ("thread-opt-read", InFlightMutationKind::ThreadMarkRead),
+        ("act-opt-1", InFlightMutationKind::ActionResolve),
+        (
+            "bot-opt-toggle",
+            InFlightMutationKind::BotToggle { enabled: false },
+        ),
+        ("bot-opt-delete", InFlightMutationKind::BotDelete),
+        ("bind-opt-1", InFlightMutationKind::ChannelBindingDelete),
+        (
+            "sched-opt-toggle",
+            InFlightMutationKind::ScheduleToggle { enabled: false },
+        ),
+        ("sched-opt-delete", InFlightMutationKind::ScheduleDelete),
+    ];
+
+    let op_ids: Arc<Mutex<Vec<(&'static str, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let op_ids_rec = op_ids.clone();
+    let ops_clone = ops_to_begin.clone();
+    s.act(move |ui| {
+        let mut recorded = op_ids_rec.lock().unwrap();
+        for (entity_id, kind) in ops_clone {
+            let op_id = ui.begin_in_flight(entity_id, kind);
+            recorded.push((entity_id, op_id));
+        }
+    })?;
+
+    let assert_all_16_projected = |snap: &Snapshot, phase: &str| -> Result<()> {
+        ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == "card-opt-archive")
+                .is_some_and(|c| c.archived_at.is_some()),
+            "[{phase}] card.archive not optimistically projected"
+        );
+        ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == "card-opt-move")
+                .is_some_and(|c| c.stage == "in_progress"),
+            "[{phase}] card.move not optimistically projected"
+        );
+        ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == "card-opt-resolve")
+                .is_some_and(|c| c.resolution.is_some()),
+            "[{phase}] card.resolve not optimistically projected"
+        );
+        ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == "card-opt-reopen")
+                .is_some_and(|c| c.resolution.is_none()),
+            "[{phase}] card.reopen not optimistically projected"
+        );
+        ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == "card-opt-hold")
+                .is_some_and(|c| c.hold_auto_merge),
+            "[{phase}] card.hold_auto_merge not optimistically projected"
+        );
+        ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == "card-opt-assign")
+                .is_some_and(|c| c.assignee.as_deref() == Some("alice")),
+            "[{phase}] card.assign not optimistically projected"
+        );
+        ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == "thread-opt-archive")
+                .is_some_and(|t| t.archived),
+            "[{phase}] chat.thread.update(archive) not optimistically projected"
+        );
+        ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == "thread-opt-rename")
+                .is_some_and(|t| t.title == "Renamed Optimistic"),
+            "[{phase}] chat.thread.update(rename) not optimistically projected"
+        );
+        ensure!(
+            !snap
+                .chat_threads
+                .iter()
+                .any(|t| t.id == "thread-opt-delete"),
+            "[{phase}] chat.thread.delete not optimistically projected"
+        );
+        ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == "thread-opt-read")
+                .is_some_and(|t| t.unread_count == 0 && t.last_read_sequence == 5),
+            "[{phase}] chat.mark_read not optimistically projected"
+        );
+        ensure!(
+            snap.pending_actions
+                .iter()
+                .find(|a| a.id == "act-opt-1")
+                .is_some_and(|a| a.status == PendingActionStatus::Resolved),
+            "[{phase}] action.resolve not optimistically projected"
+        );
+        ensure!(
+            snap.bots
+                .iter()
+                .find(|b| b.id == "bot-opt-toggle")
+                .is_some_and(|b| !b.enabled),
+            "[{phase}] bot.update(toggle) not optimistically projected"
+        );
+        ensure!(
+            !snap.bots.iter().any(|b| b.id == "bot-opt-delete"),
+            "[{phase}] bot.delete not optimistically projected"
+        );
+        ensure!(
+            !snap.channel_bindings.iter().any(|b| b.id == "bind-opt-1"),
+            "[{phase}] channel.binding.delete not optimistically projected"
+        );
+        ensure!(
+            snap.schedule_states
+                .iter()
+                .find(|sc| sc.id == "sched-opt-toggle")
+                .is_some_and(|sc| !sc.enabled),
+            "[{phase}] schedule.toggle not optimistically projected"
+        );
+        ensure!(
+            !snap
+                .schedule_states
+                .iter()
+                .any(|sc| sc.id == "sched-opt-delete"),
+            "[{phase}] schedule.delete not optimistically projected"
+        );
+        Ok(())
+    };
+
+    // Assert TTFF = 0ms: every entity is pending AND projected BEFORE any RPC reply!
+    let (count_t0, all_pending_t0, snap_t0) = s.read(|ui| {
+        let count = ui.in_flight_mutation_count();
+        let all_pending = [
+            "card-opt-archive",
+            "card-opt-move",
+            "card-opt-resolve",
+            "card-opt-reopen",
+            "card-opt-hold",
+            "card-opt-assign",
+            "thread-opt-archive",
+            "thread-opt-rename",
+            "thread-opt-delete",
+            "thread-opt-read",
+            "act-opt-1",
+            "bot-opt-toggle",
+            "bot-opt-delete",
+            "bind-opt-1",
+            "sched-opt-toggle",
+            "sched-opt-delete",
+        ]
+        .iter()
+        .all(|id| ui.is_entity_pending_untracked(id));
+        (count, all_pending, ui.snapshot.get_untracked())
+    })?;
+    ensure!(
+        count_t0 == 16 && all_pending_t0,
+        "TTFF=0ms failed: expected 16 pending in-flight mutations, got count={count_t0}, all_pending={all_pending_t0}"
+    );
+    assert_all_16_projected(&snap_t0, "ttff-0ms")?;
+    world.hit("ui_perf_async.optimistic_ttff_0ms_all_mutations");
+
+    // Mid-RTT stale poll injection: inject OLD unmutated server snapshot while all 16 are in-flight.
+    let stale_mid = base_snap.clone();
+    s.act(move |ui| ui.accept_snapshot(stale_mid))?;
+    let snap_after_mid_stale = s.read(|ui| ui.snapshot.get_untracked())?;
+    assert_all_16_projected(&snap_after_mid_stale, "mid-rtt-stale-poll")?;
+
+    // -------------------------------------------------------------------------
+    // 2. Receipt handoff (InFlightMutations -> CommittedWrites) + post-receipt zero-flicker
+    // -------------------------------------------------------------------------
+    let recorded_ops = op_ids.lock().unwrap().clone();
+    let base_for_receipts = base_snap.clone();
+    s.act(move |ui| {
+        // Record server receipts into Layer 2 (`CommittedWrites`) before finishing Layer 1 (`InFlightMutations`).
+        let mut archived_card = base_for_receipts
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-archive")
+            .unwrap()
+            .clone();
+        archived_card.archived_at = Some(now_ms + 10);
+        archived_card.revision += 1;
+        ui.record_committed_write("card.archive", &json!(archived_card), "local");
+
+        let mut moved_card = base_for_receipts
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-move")
+            .unwrap()
+            .clone();
+        moved_card.stage = "in_progress".into();
+        moved_card.revision += 1;
+        ui.record_committed_write("card.move", &json!(moved_card), "local");
+
+        let mut resolved_card = base_for_receipts
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-resolve")
+            .unwrap()
+            .clone();
+        resolved_card.resolution = Some(CardResolution {
+            resolved_at: now_ms + 11,
+            kind: "manual".into(),
+            reason: None,
+            actor: "user".into(),
+        });
+        resolved_card.revision += 1;
+        ui.record_committed_write("card.resolve", &json!(resolved_card), "local");
+
+        let mut reopened_card = base_for_receipts
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-reopen")
+            .unwrap()
+            .clone();
+        reopened_card.resolution = None;
+        reopened_card.revision += 1;
+        ui.record_committed_write("card.reopen", &json!(reopened_card), "local");
+
+        let mut held_card = base_for_receipts
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-hold")
+            .unwrap()
+            .clone();
+        held_card.hold_auto_merge = true;
+        held_card.revision += 1;
+        ui.record_committed_write("card.hold_auto_merge", &json!(held_card), "local");
+
+        let mut assigned_card = base_for_receipts
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-assign")
+            .unwrap()
+            .clone();
+        assigned_card.assignee = Some("alice".into());
+        assigned_card.revision += 1;
+        ui.record_committed_write("card.update", &json!(assigned_card), "local");
+
+        let mut archived_thread = base_for_receipts
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-archive")
+            .unwrap()
+            .clone();
+        archived_thread.archived = true;
+        ui.record_committed_write(
+            "chat.thread.update",
+            &json!({ "thread": archived_thread }),
+            "local",
+        );
+
+        let mut renamed_thread = base_for_receipts
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-rename")
+            .unwrap()
+            .clone();
+        renamed_thread.title = "Renamed Optimistic".into();
+        ui.record_committed_write(
+            "chat.thread.update",
+            &json!({ "thread": renamed_thread }),
+            "local",
+        );
+
+        ui.record_committed_write(
+            "chat.thread.delete",
+            &json!({ "deleted": true, "thread_id": "thread-opt-delete" }),
+            "local",
+        );
+
+        ui.record_committed_write(
+            "chat.mark_read",
+            &json!({ "read_cursor": { "thread_id": "thread-opt-read", "last_read_sequence": 5 } }),
+            "local",
+        );
+
+        let mut resolved_action = base_for_receipts.pending_actions[0].clone();
+        resolved_action.status = PendingActionStatus::Resolved;
+        resolved_action.resolved_at = Some(now_ms + 12);
+        ui.record_committed_write(
+            "action.resolve",
+            &json!({ "action": resolved_action }),
+            "local",
+        );
+
+        let mut toggled_bot = base_for_receipts
+            .bots
+            .iter()
+            .find(|b| b.id == "bot-opt-toggle")
+            .unwrap()
+            .clone();
+        toggled_bot.enabled = false;
+        toggled_bot.updated_at = now_ms + 12;
+        ui.record_committed_write("bot.update", &json!({ "bot": toggled_bot }), "local");
+
+        ui.record_committed_write(
+            "bot.delete",
+            &json!({ "deleted": true, "bot_id": "bot-opt-delete" }),
+            "local",
+        );
+
+        ui.record_committed_write(
+            "channel.binding.delete",
+            &json!({ "deleted": true, "binding_id": "bind-opt-1" }),
+            "local",
+        );
+
+        let mut toggled_sched = base_for_receipts
+            .schedule_states
+            .iter()
+            .find(|sc| sc.id == "sched-opt-toggle")
+            .unwrap()
+            .clone();
+        toggled_sched.enabled = false;
+        toggled_sched.updated_at = now_ms + 12;
+        ui.record_committed_write("schedule.toggle", &json!(toggled_sched), "local");
+
+        ui.record_committed_write(
+            "schedule.delete",
+            &json!({
+                "deleted": true,
+                "project_id": "proj-1",
+                "filename": "daily.yaml",
+                "rule_id": "rule-delete",
+            }),
+            "local",
+        );
+
+        for (_, op_id) in recorded_ops {
+            ui.finish_in_flight(op_id, true, None);
+        }
+    })?;
+
+    // Inject ANOTHER stale server snapshot after receipt handoff (CommittedWrites must hold!).
+    let stale_post = base_snap.clone();
+    s.act(move |ui| ui.accept_snapshot(stale_post))?;
+    let (in_flight_after_ok, snap_after_post_stale) =
+        s.read(|ui| (ui.in_flight_mutation_count(), ui.snapshot.get_untracked()))?;
+    ensure!(
+        in_flight_after_ok == 0,
+        "expected 0 in-flight mutations after receipts, got {in_flight_after_ok}"
+    );
+    assert_all_16_projected(&snap_after_post_stale, "post-receipt-stale-poll")?;
+    world.hit("ui_perf_async.optimistic_zero_flicker_monotonicity");
+
+    // -------------------------------------------------------------------------
+    // 3. Rollback + Explicit Failure Notification Oracle
+    // -------------------------------------------------------------------------
+    let mut s_err = PerfSession::new(now_ms, seed + 1, base_snap.clone(), "board", true)?;
+    let init_err_snap = base_snap.clone();
+    s_err.act(move |ui| {
+        ui.accept_snapshot(init_err_snap);
+        ui.operation_error.set(String::new());
+    })?;
+
+    let err_ops: Arc<Mutex<Vec<(&'static str, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let err_ops_rec = err_ops.clone();
+    s_err.act(move |ui| {
+        let mut list = err_ops_rec.lock().unwrap();
+        for (eid, kind) in [
+            (
+                "card-opt-archive",
+                InFlightMutationKind::CardArchive {
+                    archived_at: now_ms + 20,
+                },
+            ),
+            ("thread-opt-delete", InFlightMutationKind::ThreadDelete),
+            ("bot-opt-delete", InFlightMutationKind::BotDelete),
+            ("bind-opt-1", InFlightMutationKind::ChannelBindingDelete),
+            ("sched-opt-delete", InFlightMutationKind::ScheduleDelete),
+        ] {
+            list.push((eid, ui.begin_in_flight(eid, kind)));
+        }
+    })?;
+
+    let pre_fail_count = s_err.read(|ui| ui.in_flight_mutation_count())?;
+    ensure!(pre_fail_count == 5, "expected 5 in-flight ops before failure");
+
+    // Fail all 5 RPCs with explicit failure notices.
+    let err_ops_to_fail = err_ops.lock().unwrap().clone();
+    s_err.act(move |ui| {
+        for (eid, op_id) in err_ops_to_fail {
+            ui.finish_in_flight(op_id, false, Some(format!("RPC failed for {eid}")));
+        }
+    })?;
+
+    let (post_fail_count, any_still_pending, err_msg, reverted_snap) = s_err.read(|ui| {
+        let still_pending = [
+            "card-opt-archive",
+            "thread-opt-delete",
+            "bot-opt-delete",
+            "bind-opt-1",
+            "sched-opt-delete",
+        ]
+        .iter()
+        .any(|id| ui.is_entity_pending_untracked(id));
+        (
+            ui.in_flight_mutation_count(),
+            still_pending,
+            ui.operation_error.get_untracked(),
+            ui.snapshot.get_untracked(),
+        )
+    })?;
+    ensure!(
+        post_fail_count == 0 && !any_still_pending,
+        "failed mutations leaked pending state: count={post_fail_count}, still_pending={any_still_pending}"
+    );
+    ensure!(
+        !err_msg.is_empty() && err_msg.contains("RPC failed"),
+        "expected non-empty failure notice in ui.operation_error, got {err_msg:?}"
+    );
+    ensure!(
+        reverted_snap
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-archive")
+            .is_some_and(|c| c.archived_at.is_none()),
+        "failed card.archive did not cleanly revert to authoritative server state"
+    );
+    ensure!(
+        reverted_snap
+            .chat_threads
+            .iter()
+            .any(|t| t.id == "thread-opt-delete"),
+        "failed chat.thread.delete did not cleanly restore thread"
+    );
+    ensure!(
+        reverted_snap.bots.iter().any(|b| b.id == "bot-opt-delete"),
+        "failed bot.delete did not cleanly restore bot"
+    );
+    ensure!(
+        reverted_snap
+            .channel_bindings
+            .iter()
+            .any(|b| b.id == "bind-opt-1"),
+        "failed channel.binding.delete did not cleanly restore binding"
+    );
+    ensure!(
+        reverted_snap
+            .schedule_states
+            .iter()
+            .any(|sc| sc.id == "sched-opt-delete"),
+        "failed schedule.delete did not cleanly restore schedule"
+    );
+
+    // Also verify `ui.notify_error` directly populates `ui.operation_error`.
+    s_err.act(|ui| {
+        ui.operation_error.set(String::new());
+        ui.notify_error("explicit-notify-error-check");
+    })?;
+    let direct_err = s_err.read(|ui| ui.operation_error.get_untracked())?;
+    ensure!(
+        direct_err == "explicit-notify-error-check",
+        "ui.notify_error did not set ui.operation_error: got {direct_err:?}"
+    );
+
+    // Verify standalone `InFlightMutations` + `CommittedWrites` unit-level contracts (no #[test]).
+    let mut standalone_inflight = InFlightMutations::default();
+    let op = standalone_inflight.begin("thread-opt-archive", InFlightMutationKind::ThreadArchive { archived: true });
+    ensure!(standalone_inflight.is_entity_pending("thread-opt-archive"));
+    ensure!(standalone_inflight.len() == 1);
+    let mut standalone_snap = base_snap.clone();
+    standalone_inflight.overlay(&mut standalone_snap);
+    ensure!(
+        standalone_snap
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-archive")
+            .is_some_and(|t| t.archived),
+        "standalone InFlightMutations::overlay failed"
+    );
+    ensure!(standalone_inflight.finish(op).is_some());
+    ensure!(standalone_inflight.is_empty());
+
+    let mut standalone_cw = CommittedWrites::default();
+    standalone_cw.record(
+        "chat.thread.delete",
+        &json!({ "deleted": true, "thread_id": "thread-opt-delete" }),
+        "local",
+    );
+    ensure!(standalone_cw.pending_chat_thread_count() == 1);
+    standalone_cw.record(
+        "bot.delete",
+        &json!({ "deleted": true, "bot_id": "bot-opt-delete" }),
+        "local",
+    );
+    ensure!(standalone_cw.pending_bot_count() == 1);
+    standalone_cw.record(
+        "channel.binding.delete",
+        &json!({ "deleted": true, "binding_id": "bind-opt-1" }),
+        "local",
+    );
+    ensure!(standalone_cw.pending_channel_count() == 1);
+    world.hit("ui_perf_async.optimistic_rollback_and_failure_notice");
+
+    // -------------------------------------------------------------------------
+    // 4. Desktop UX Invariants: DrawerTab::Channels + wide window files sidebar
+    // -------------------------------------------------------------------------
+    s_err.act(|ui| {
+        chats_state::switch_drawer_tab(ui, DrawerTab::Channels);
+        ui.narrow.set(false);
+        ui.chats.sidebar_collapsed.set(false);
+        files_sidebar::open_tab(ui, WorkbenchTab::Files);
+    })?;
+    let (drawer_tab, narrow, chats_collapsed) = s_err.read(|ui| {
+        (
+            ui.chats.drawer_tab.get_untracked(),
+            ui.narrow.get_untracked(),
+            ui.chats.sidebar_collapsed.get_untracked(),
+        )
+    })?;
+    ensure!(
+        drawer_tab == DrawerTab::Channels,
+        "DrawerTab::Channels must be selectable, got {drawer_tab:?}"
+    );
+    ensure!(
+        !narrow && !chats_collapsed,
+        "opening files workbench sidebar on wide window (narrow={narrow}) must NOT collapse chats.sidebar_collapsed (chats_collapsed={chats_collapsed})"
+    );
+    world.hit("ui_perf_async.desktop_ux_invariants");
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let config = SimWorldConfig::desktop_default(seed, "ui_perf_async");
     run_with_world(config, |world| {
@@ -1437,6 +2214,7 @@ pub fn run(seed: u64) -> Result<u64> {
         review_regressions(world, now_ms, seed)?;
         startup_regressions(world, now_ms, seed)?;
         surface_switch_retention(world, now_ms, seed)?;
+        optimistic_ux_and_desktop_invariants(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;
         Ok(super::finalize_digest(world))
     })
