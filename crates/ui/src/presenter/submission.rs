@@ -1194,6 +1194,7 @@ impl CommittedWrites {
             !snapshot.chat_threads.iter().any(|t| {
                 &t.id == id
                     && t.title == saved.title
+                    && t.pinned == saved.pinned
                     && t.archived == saved.archived
                     && t.acp_agent == saved.acp_agent
                     && t.acp_model == saved.acp_model

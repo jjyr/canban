@@ -534,7 +534,8 @@ pub fn check_bots_client_server_parity(world: &SimWorld) -> Result<()> {
             // 1. Bots parity: every server bot exists in client merged_snapshot with matching `enabled`.
             for s_bot in &server_snap.bots {
                 let matched = merged.bots.iter().find(|m| {
-                    qualifies_for_host(&m.id) && canban_types::unqualified_entity_id(&m.id) == s_bot.id
+                    qualifies_for_host(&m.id)
+                        && canban_types::unqualified_entity_id(&m.id) == s_bot.id
                 });
                 let m_bot = matched.ok_or_else(|| {
                     anyhow::anyhow!(

@@ -3290,6 +3290,11 @@ pub fn delete_bot(ui: Ui) {
         move |res| match res {
             Ok(_) => {
                 ui.finish_in_flight(op_id, true, None);
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.confirm_delete = false;
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
                 ui.notify("Bot deleted");
             }
             Err(err) => {

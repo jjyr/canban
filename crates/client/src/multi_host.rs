@@ -3334,6 +3334,14 @@ impl MultiHostClient {
                     .unwrap()
                     .insert(tracked_id, host_id.to_owned());
             }
+            if method == "chat.thread.delete"
+                && let Some(id) = res["thread_id"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                let qualified = canban_types::qualify_host_id(host_id, id);
+                let mut owners = self.acknowledged_owners.lock().unwrap();
+                owners.remove(id);
+                owners.remove(&qualified);
+            }
             self.qualify_remote_response(host_id, res);
             if matches!(
                 method,

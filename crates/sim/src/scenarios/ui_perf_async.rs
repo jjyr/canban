@@ -1465,8 +1465,8 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         mk_card("card-opt-assign", "Assign target", false),
     ]);
 
-    let mk_thread = |id: &str, title: &str, last_seq: u64, read_seq: u64, unread: u64| {
-        ChatThreadSummary {
+    let mk_thread =
+        |id: &str, title: &str, last_seq: u64, read_seq: u64, unread: u64| ChatThreadSummary {
             id: id.into(),
             owner: ThreadOwner::Bot {
                 bot_id: "main".into(),
@@ -1486,8 +1486,7 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
             archived: false,
             external_channel: None,
             created_at: now_ms,
-        }
-    };
+        };
     snap.chat_threads = vec![
         mk_thread("thread-opt-archive", "Archive thread", 1, 1, 0),
         mk_thread("thread-opt-rename", "Original title", 1, 1, 0),
@@ -2053,7 +2052,10 @@ fn optimistic_ux_and_desktop_invariants(
     })?;
 
     let pre_fail_count = s_err.read(|ui| ui.in_flight_mutation_count())?;
-    ensure!(pre_fail_count == 5, "expected 5 in-flight ops before failure");
+    ensure!(
+        pre_fail_count == 5,
+        "expected 5 in-flight ops before failure"
+    );
 
     // Fail all 5 RPCs with explicit failure notices.
     let err_ops_to_fail = err_ops.lock().unwrap().clone();
@@ -2135,7 +2137,10 @@ fn optimistic_ux_and_desktop_invariants(
 
     // Verify standalone `InFlightMutations` + `CommittedWrites` unit-level contracts (no #[test]).
     let mut standalone_inflight = InFlightMutations::default();
-    let op = standalone_inflight.begin("thread-opt-archive", InFlightMutationKind::ThreadArchive { archived: true });
+    let op = standalone_inflight.begin(
+        "thread-opt-archive",
+        InFlightMutationKind::ThreadArchive { archived: true },
+    );
     ensure!(standalone_inflight.is_entity_pending("thread-opt-archive"));
     ensure!(standalone_inflight.len() == 1);
     let mut standalone_snap = base_snap.clone();
