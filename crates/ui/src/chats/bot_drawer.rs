@@ -1,7 +1,7 @@
 //! Unified 320px right-hand Bot & Channel Bindings drawer (Create + Edit modes).
 
 use super::channel_state::{self, BindSourceTab, BotPermissionTier, ChannelVerifyStatus};
-use super::state;
+use super::state::{self, DrawerTab};
 use super::view::{acp_agent_selector_list, acp_model_mode_selectors};
 use crate::presenter::Ui;
 use canban_types::{
@@ -59,6 +59,7 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
             .with(|s| !s.create_mode && !s.builtin && !s.is_main && !s.bot_id.is_empty())
     });
     let confirm_delete = computed(move || ui.chats.bot_settings.with(|s| s.confirm_delete));
+    let channel_data = computed(move || build_drawer_channel_data(ui));
 
     view()
         .w(px(320.))
@@ -95,7 +96,16 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
                     ui.chats.drawer_open.set(false);
                 })),
         )
-        .child(scroll().flex_1().min_h(px(0.)).child(bot_drawer_body(ui)))
+        .child(when(
+            move || !create_mode.get(),
+            move || drawer_tab_bar(ui, channel_data),
+        ))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.))
+                .child(bot_drawer_body(ui, channel_data)),
+        )
         .child(
             view()
                 .flex_shrink_0()
@@ -151,9 +161,144 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
         )
 }
 
-fn bot_drawer_body(ui: Ui) -> impl IntoElement {
+fn build_drawer_channel_data(ui: Ui) -> DrawerChannelData {
+    let (is_create, bot_id) = ui
+        .chats
+        .bot_settings
+        .with(|s| (s.create_mode, s.bot_id.clone()));
+    ui.snapshot.with(|snap| {
+        let accounts = snap.channel_accounts.clone();
+        if is_create || bot_id.is_empty() {
+            return DrawerChannelData {
+                bound: Vec::new(),
+                accounts,
+                pairings: Vec::new(),
+            };
+        }
+        let bare_bot = state::strip_host_prefix(&bot_id);
+        let mut bound_account_ids = std::collections::BTreeSet::new();
+        let mut bound = Vec::new();
+        for b in &snap.channel_bindings {
+            if b.bot_id == bot_id || state::strip_host_prefix(&b.bot_id) == bare_bot {
+                bound_account_ids.insert(b.account_id.clone());
+                let acc = snap.channel_accounts.iter().find(|a| a.id == b.account_id);
+                let handle = acc
+                    .map(account_display_handle)
+                    .unwrap_or_else(|| b.account_id.clone());
+                let st = acc
+                    .map(|a| a.status)
+                    .unwrap_or(ChannelAccountStatus::Disconnected);
+                let default_pol = canban_types::ChannelPolicyConfig::default();
+                let pol = acc.map(|a| &a.policy).unwrap_or(&default_pol);
+                let policy_text =
+                    channel_state::policy_summary(channel_state::binding_policy(b, pol));
+                bound.push(BoundChannelRow {
+                    binding: b.clone(),
+                    account_handle: handle,
+                    account_status: st,
+                    policy_text,
+                });
+            }
+        }
+        for acc in &snap.channel_accounts {
+            if acc.default_bot_id == bot_id
+                || state::strip_host_prefix(&acc.default_bot_id) == bare_bot
+            {
+                bound_account_ids.insert(acc.id.clone());
+            }
+        }
+        let pairings = snap
+            .channel_pairings
+            .iter()
+            .filter(|p| {
+                p.status == PairingStatus::Pending && bound_account_ids.contains(&p.account_id)
+            })
+            .cloned()
+            .collect();
+        DrawerChannelData {
+            bound,
+            accounts,
+            pairings,
+        }
+    })
+}
+
+fn drawer_tab_bar(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoElement {
+    let active_tab = ui.chats.drawer_tab;
+    let bound_count = computed(move || channel_data.with(|d| d.bound.len()));
+    let pending_pairings = computed(move || channel_data.with(|d| d.pairings.len()));
+
+    view()
+        .h(px(34.))
+        .px_3()
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .gap_4()
+        .child(drawer_tab_button(
+            "General",
+            move || active_tab.get() == DrawerTab::General,
+            move || state::switch_drawer_tab(ui, DrawerTab::General),
+            view(),
+        ))
+        .child(drawer_tab_button(
+            "Channels",
+            move || active_tab.get() == DrawerTab::Channels,
+            move || state::switch_drawer_tab(ui, DrawerTab::Channels),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(when(
+                    move || bound_count.get() > 0,
+                    move || {
+                        muted(move || bound_count.get().to_string())
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                    },
+                ))
+                .child(when(
+                    move || pending_pairings.get() > 0,
+                    move || status_dot(ATTENTION),
+                )),
+        ))
+        .child(drawer_tab_button(
+            "Schedules",
+            move || active_tab.get() == DrawerTab::Schedules,
+            move || state::switch_drawer_tab(ui, DrawerTab::Schedules),
+            view(),
+        ))
+}
+
+fn drawer_tab_button(
+    title: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_click: impl Fn() + 'static,
+    trailing: impl IntoElement,
+) -> impl IntoElement {
+    press_target()
+        .h_full()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .border_b_1()
+        .border_color(move || if active() { ACCENT } else { CLEAR })
+        .on_press(on_click)
+        .child(
+            label(title)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if active() { TEXT } else { MUTED }),
+        )
+        .child(trailing)
+}
+
+fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoElement {
     let err = computed(move || ui.chats.bot_settings.with(|s| s.error.clone()));
     let create_mode = computed(move || ui.chats.bot_settings.with(|s| s.create_mode));
+    let active_tab = ui.chats.drawer_tab;
     let tier = computed(move || ui.chats.bot_settings.with(|s| s.permission_tier));
     let new_schedule_open = computed(move || ui.chats.bot_settings.with(|s| s.new_schedule_open));
     let schedule_busy = computed(move || ui.chats.bot_settings.with(|s| s.schedule_busy));
@@ -169,68 +314,6 @@ fn bot_drawer_body(ui: Ui) -> impl IntoElement {
         }
         ui.snapshot
             .with(|snap| snap.bots.iter().find(|b| b.id == bot_id).cloned())
-    });
-
-    let channel_data = computed(move || {
-        let (is_create, bot_id) = ui
-            .chats
-            .bot_settings
-            .with(|s| (s.create_mode, s.bot_id.clone()));
-        ui.snapshot.with(|snap| {
-            let accounts = snap.channel_accounts.clone();
-            if is_create || bot_id.is_empty() {
-                return DrawerChannelData {
-                    bound: Vec::new(),
-                    accounts,
-                    pairings: Vec::new(),
-                };
-            }
-            let bare_bot = state::strip_host_prefix(&bot_id);
-            let mut bound_account_ids = std::collections::BTreeSet::new();
-            let mut bound = Vec::new();
-            for b in &snap.channel_bindings {
-                if b.bot_id == bot_id || state::strip_host_prefix(&b.bot_id) == bare_bot {
-                    bound_account_ids.insert(b.account_id.clone());
-                    let acc = snap.channel_accounts.iter().find(|a| a.id == b.account_id);
-                    let handle = acc
-                        .map(account_display_handle)
-                        .unwrap_or_else(|| b.account_id.clone());
-                    let st = acc
-                        .map(|a| a.status)
-                        .unwrap_or(ChannelAccountStatus::Disconnected);
-                    let default_pol = canban_types::ChannelPolicyConfig::default();
-                    let pol = acc.map(|a| &a.policy).unwrap_or(&default_pol);
-                    let policy_text =
-                        channel_state::policy_summary(channel_state::binding_policy(b, pol));
-                    bound.push(BoundChannelRow {
-                        binding: b.clone(),
-                        account_handle: handle,
-                        account_status: st,
-                        policy_text,
-                    });
-                }
-            }
-            for acc in &snap.channel_accounts {
-                if acc.default_bot_id == bot_id
-                    || state::strip_host_prefix(&acc.default_bot_id) == bare_bot
-                {
-                    bound_account_ids.insert(acc.id.clone());
-                }
-            }
-            let pairings = snap
-                .channel_pairings
-                .iter()
-                .filter(|p| {
-                    p.status == PairingStatus::Pending && bound_account_ids.contains(&p.account_id)
-                })
-                .cloned()
-                .collect();
-            DrawerChannelData {
-                bound,
-                accounts,
-                pairings,
-            }
-        })
     });
 
     let schedules = computed(move || {
@@ -251,232 +334,240 @@ fn bot_drawer_body(ui: Ui) -> impl IntoElement {
         })
     });
 
-    view()
-        .p_3()
-        .gap_3()
-        .min_w(px(0.))
-        .child(when(
-            move || !err.get().is_empty(),
-            move || notice(move || err.get(), Tone::Attention),
-        ))
-        .child(
-            view()
-                .gap_1()
-                .child(muted("Name").text_size(px(11.5)))
-                .child(bound_field(
-                    move || ui.chats.bot_settings.with(|s| s.name.clone()),
-                    move |v| {
-                        ui.chats.bot_settings.update(|s| {
-                            s.name = v.to_owned();
-                            s.dirty = true;
-                        });
-                    },
-                    "Bot name",
-                )),
-        )
-        .child(acp_agent_selector_list(
-            ui,
-            move || {
-                if create_mode.get() {
-                    return ui.chats.bot_settings.with(|s| {
-                        if s.acp_agent.is_empty() {
-                            "agy".to_owned()
-                        } else {
-                            s.acp_agent.clone()
-                        }
-                    });
-                }
-                ui.chats.acp_runtimes.with(|rt| {
-                    active_bot
-                        .get()
-                        .map(|b| state::bot_effective_acp_agent(&b, rt))
-                        .unwrap_or_else(|| {
-                            if rt.default_acp_agent.trim().is_empty() {
-                                "agy".to_owned()
-                            } else {
-                                rt.default_acp_agent.clone()
-                            }
-                        })
-                })
-            },
-            move |agent| {
-                let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                if is_create {
-                    ui.chats.bot_settings.update(|s| {
-                        s.acp_agent = agent;
-                        s.model = None;
-                        s.mode = None;
-                        s.dirty = true;
-                    });
-                } else {
-                    let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                    state::update_bot_acp_config(ui, bot_id, Some(agent), None, None);
-                }
-            },
-        ))
-        .child(acp_model_mode_selectors(
-            ui,
-            move || {
-                if create_mode.get() {
-                    return ui.chats.bot_settings.with(|s| {
-                        if s.acp_agent.is_empty() {
-                            "agy".to_owned()
-                        } else {
-                            s.acp_agent.clone()
-                        }
-                    });
-                }
-                ui.chats.acp_runtimes.with(|rt| {
-                    active_bot
-                        .get()
-                        .map(|b| state::bot_effective_acp_agent(&b, rt))
-                        .unwrap_or_else(|| {
-                            if rt.default_acp_agent.trim().is_empty() {
-                                "agy".to_owned()
-                            } else {
-                                rt.default_acp_agent.clone()
-                            }
-                        })
-                })
-            },
-            move || {
-                if create_mode.get() {
-                    ui.chats.bot_settings.with(|s| s.model.clone())
-                } else {
-                    active_bot.get().and_then(|b| b.model)
-                }
-            },
-            move |model| {
-                let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                if is_create {
-                    ui.chats.bot_settings.update(|s| {
-                        s.model = model;
-                        s.dirty = true;
-                    });
-                } else {
-                    let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                    state::update_bot_acp_config(ui, bot_id, None, Some(model), None);
-                }
-            },
-            move || {
-                if create_mode.get() {
-                    ui.chats.bot_settings.with(|s| s.mode.clone())
-                } else {
-                    active_bot.get().and_then(|b| b.mode)
-                }
-            },
-            move |mode| {
-                let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                if is_create {
-                    ui.chats.bot_settings.update(|s| {
-                        s.mode = mode;
-                        s.dirty = true;
-                    });
-                } else {
-                    let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                    state::update_bot_acp_config(ui, bot_id, None, None, Some(mode));
-                }
-            },
-        ))
-        .child(
-            view()
-                .gap_1()
-                .child(muted("Instruction").text_size(px(11.5)))
+    view().p_3().gap_3().min_w(px(0.)).child(dynamic(move || {
+        let effective_tab = if create_mode.get() {
+            DrawerTab::General
+        } else {
+            active_tab.get()
+        };
+        match effective_tab {
+            DrawerTab::General => view()
+                .gap_3()
+                .min_w(px(0.))
+                .child(when(
+                    move || !err.get().is_empty(),
+                    move || notice(move || err.get(), Tone::Attention),
+                ))
                 .child(
-                    nsh_base::input()
-                        .multiline(true)
-                        .value(move || ui.chats.bot_settings.with(|s| s.role_instruction.clone()))
-                        .on_change(move |v: &str| {
+                    view()
+                        .gap_1()
+                        .child(muted("Name").text_size(px(11.5)))
+                        .child(bound_field(
+                            move || ui.chats.bot_settings.with(|s| s.name.clone()),
+                            move |v| {
+                                ui.chats.bot_settings.update(|s| {
+                                    s.name = v.to_owned();
+                                    s.dirty = true;
+                                });
+                            },
+                            "Bot name",
+                        )),
+                )
+                .child(acp_agent_selector_list(
+                    ui,
+                    move || {
+                        if create_mode.get() {
+                            return ui.chats.bot_settings.with(|s| {
+                                if s.acp_agent.is_empty() {
+                                    "agy".to_owned()
+                                } else {
+                                    s.acp_agent.clone()
+                                }
+                            });
+                        }
+                        ui.chats.acp_runtimes.with(|rt| {
+                            active_bot
+                                .get()
+                                .map(|b| state::bot_effective_acp_agent(&b, rt))
+                                .unwrap_or_else(|| {
+                                    if rt.default_acp_agent.trim().is_empty() {
+                                        "agy".to_owned()
+                                    } else {
+                                        rt.default_acp_agent.clone()
+                                    }
+                                })
+                        })
+                    },
+                    move |agent| {
+                        let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
+                        if is_create {
                             ui.chats.bot_settings.update(|s| {
-                                s.role_instruction = v.to_owned();
+                                s.acp_agent = agent;
+                                s.model = None;
+                                s.mode = None;
                                 s.dirty = true;
                             });
+                        } else {
+                            let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                            state::update_bot_acp_config(ui, bot_id, Some(agent), None, None);
+                        }
+                    },
+                ))
+                .child(acp_model_mode_selectors(
+                    ui,
+                    move || {
+                        if create_mode.get() {
+                            return ui.chats.bot_settings.with(|s| {
+                                if s.acp_agent.is_empty() {
+                                    "agy".to_owned()
+                                } else {
+                                    s.acp_agent.clone()
+                                }
+                            });
+                        }
+                        ui.chats.acp_runtimes.with(|rt| {
+                            active_bot
+                                .get()
+                                .map(|b| state::bot_effective_acp_agent(&b, rt))
+                                .unwrap_or_else(|| {
+                                    if rt.default_acp_agent.trim().is_empty() {
+                                        "agy".to_owned()
+                                    } else {
+                                        rt.default_acp_agent.clone()
+                                    }
+                                })
                         })
-                        .min_h(px(84.))
-                        .px_2p5()
-                        .py_2()
-                        .bg(BACKGROUND)
-                        .border_1()
-                        .border_color(BORDER)
-                        .rounded(px(RADIUS))
-                        .text_size(px(12.5))
-                        .text_color(TEXT),
-                ),
-        )
-        .child(
-            view()
-                .gap_1p5()
-                .pt_2()
-                .border_t_1()
-                .border_color(BORDER)
-                .flex_row()
-                .items_center()
-                .justify_between()
+                    },
+                    move || {
+                        if create_mode.get() {
+                            ui.chats.bot_settings.with(|s| s.model.clone())
+                        } else {
+                            active_bot.get().and_then(|b| b.model)
+                        }
+                    },
+                    move |model| {
+                        let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
+                        if is_create {
+                            ui.chats.bot_settings.update(|s| {
+                                s.model = model;
+                                s.dirty = true;
+                            });
+                        } else {
+                            let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                            state::update_bot_acp_config(ui, bot_id, None, Some(model), None);
+                        }
+                    },
+                    move || {
+                        if create_mode.get() {
+                            ui.chats.bot_settings.with(|s| s.mode.clone())
+                        } else {
+                            active_bot.get().and_then(|b| b.mode)
+                        }
+                    },
+                    move |mode| {
+                        let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
+                        if is_create {
+                            ui.chats.bot_settings.update(|s| {
+                                s.mode = mode;
+                                s.dirty = true;
+                            });
+                        } else {
+                            let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                            state::update_bot_acp_config(ui, bot_id, None, None, Some(mode));
+                        }
+                    },
+                ))
                 .child(
-                    muted("Permission")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD),
+                    view()
+                        .gap_1()
+                        .child(muted("Instruction").text_size(px(11.5)))
+                        .child(
+                            nsh_base::input()
+                                .multiline(true)
+                                .value(move || {
+                                    ui.chats.bot_settings.with(|s| s.role_instruction.clone())
+                                })
+                                .on_change(move |v: &str| {
+                                    ui.chats.bot_settings.update(|s| {
+                                        s.role_instruction = v.to_owned();
+                                        s.dirty = true;
+                                    });
+                                })
+                                .min_h(px(84.))
+                                .px_2p5()
+                                .py_2()
+                                .bg(BACKGROUND)
+                                .border_1()
+                                .border_color(BORDER)
+                                .rounded(px(RADIUS))
+                                .text_size(px(12.5))
+                                .text_color(TEXT),
+                        ),
                 )
                 .child(
                     view()
+                        .gap_1p5()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(BORDER)
                         .flex_row()
                         .items_center()
-                        .gap_1()
-                        .child(compact_segment(
-                            "Strict",
-                            None,
-                            move || tier.get() == BotPermissionTier::Strict,
-                            move |_| {
-                                ui.chats.bot_settings.update(|s| {
-                                    s.permission_tier = BotPermissionTier::Strict;
-                                    s.dirty = true;
-                                });
-                            },
-                        ))
-                        .child(compact_segment(
-                            "Balanced",
-                            None,
-                            move || tier.get() == BotPermissionTier::Balanced,
-                            move |_| {
-                                ui.chats.bot_settings.update(|s| {
-                                    s.permission_tier = BotPermissionTier::Balanced;
-                                    s.dirty = true;
-                                });
-                            },
-                        ))
-                        .child(compact_segment(
-                            "Auto",
-                            None,
-                            move || tier.get() == BotPermissionTier::Auto,
-                            move |_| {
-                                ui.chats.bot_settings.update(|s| {
-                                    s.permission_tier = BotPermissionTier::Auto;
-                                    s.dirty = true;
-                                });
-                            },
-                        )),
-                ),
-        )
-        .child(when(
-            move || !create_mode.get(),
-            move || channel_bindings_section(ui, channel_data),
-        ))
-        .child(when(
-            move || !create_mode.get() && !channel_data.with(|d| d.pairings.is_empty()),
-            move || pending_pairings_section(ui, channel_data),
-        ))
-        .child(when(
-            move || !create_mode.get(),
-            move || {
-                schedules_section(
-                    ui,
-                    schedules,
-                    new_schedule_open,
-                    schedule_busy,
-                    schedule_err,
+                        .justify_between()
+                        .child(
+                            muted("Permission")
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(compact_segment(
+                                    "Strict",
+                                    None,
+                                    move || tier.get() == BotPermissionTier::Strict,
+                                    move |_| {
+                                        ui.chats.bot_settings.update(|s| {
+                                            s.permission_tier = BotPermissionTier::Strict;
+                                            s.dirty = true;
+                                        });
+                                    },
+                                ))
+                                .child(compact_segment(
+                                    "Balanced",
+                                    None,
+                                    move || tier.get() == BotPermissionTier::Balanced,
+                                    move |_| {
+                                        ui.chats.bot_settings.update(|s| {
+                                            s.permission_tier = BotPermissionTier::Balanced;
+                                            s.dirty = true;
+                                        });
+                                    },
+                                ))
+                                .child(compact_segment(
+                                    "Auto",
+                                    None,
+                                    move || tier.get() == BotPermissionTier::Auto,
+                                    move |_| {
+                                        ui.chats.bot_settings.update(|s| {
+                                            s.permission_tier = BotPermissionTier::Auto;
+                                            s.dirty = true;
+                                        });
+                                    },
+                                )),
+                        ),
                 )
-            },
-        ))
+                .into_element(),
+            DrawerTab::Channels => view()
+                .gap_3()
+                .min_w(px(0.))
+                .child(channel_bindings_section(ui, channel_data))
+                .child(when(
+                    move || !channel_data.with(|d| d.pairings.is_empty()),
+                    move || pending_pairings_section(ui, channel_data),
+                ))
+                .into_element(),
+            DrawerTab::Schedules => schedules_section(
+                ui,
+                schedules,
+                new_schedule_open,
+                schedule_busy,
+                schedule_err,
+            )
+            .into_element(),
+        }
+    }))
 }
 
 fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoElement {
@@ -484,9 +575,6 @@ fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
 
     view()
         .gap_1p5()
-        .pt_2()
-        .border_t_1()
-        .border_color(BORDER)
         .child(
             view()
                 .flex_row()
@@ -1071,9 +1159,6 @@ fn schedules_section(
 ) -> impl IntoElement {
     view()
         .gap_1p5()
-        .pt_2()
-        .border_t_1()
-        .border_color(BORDER)
         .child(
             view()
                 .flex_row()

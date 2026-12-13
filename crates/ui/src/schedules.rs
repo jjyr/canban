@@ -2238,7 +2238,7 @@ fn bot_schedules_section(ui: Ui) -> impl IntoElement {
                                 crate::chats::state::open_thread(ui, tid.clone());
                                 crate::chats::state::open_drawer(
                                     ui,
-                                    crate::chats::state::DrawerTab::Settings,
+                                    crate::chats::state::DrawerTab::Schedules,
                                 );
                             })
                             .child(

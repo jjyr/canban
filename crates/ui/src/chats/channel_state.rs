@@ -267,6 +267,11 @@ pub fn create_bot(
                     s.error.clear();
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
+                let _ = ui
+                    .chats
+                    .drawer_tab
+                    .try_set(super::state::DrawerTab::Channels);
+                let _ = ui.chats.drawer_open.try_set(true);
                 if !thread_id.is_empty() {
                     let _ = ui.chats.selected_thread.try_set(thread_id.clone());
                     super::state::load_thread_messages(ui, thread_id, false);

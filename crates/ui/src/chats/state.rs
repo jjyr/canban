@@ -164,8 +164,9 @@ pub enum ChiefFilter {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerTab {
     #[default]
-    Settings,
-    Memory,
+    General,
+    Channels,
+    Schedules,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -354,7 +355,7 @@ impl State {
             bot_commands: signal(BotCommandsState::default()),
             bot_commands_event: signal((0, None)),
             drawer_open: signal(false),
-            drawer_tab: signal(DrawerTab::Settings),
+            drawer_tab: signal(DrawerTab::General),
             bot_settings: signal(BotSettingsDraft::default()),
             bot_memory: signal(BotMemoryDraft::default()),
             new_bot_open: signal(false),
@@ -384,7 +385,7 @@ impl State {
             rename_conv_title: signal(String::new()),
             bot_commands: signal(BotCommandsState::default()),
             drawer_open: signal(false),
-            drawer_tab: signal(DrawerTab::Settings),
+            drawer_tab: signal(DrawerTab::General),
             new_bot_open: signal(false),
             composer_focus: signal(0),
             bot_search: signal(String::new()),
@@ -1174,7 +1175,18 @@ pub fn update_bot_acp_config(
     });
 }
 
+fn remote_host_for_thread(ui: Ui, thread_id: &str) -> Option<String> {
+    ui.snapshot.with_untracked(|snap| {
+        let host = snap.host_of(thread_id);
+        (!host.is_empty() && host != "local").then(|| host.to_owned())
+    })
+}
+
 pub fn open_thread(ui: Ui, thread_id: String) {
+    open_thread_inner(ui, thread_id, true);
+}
+
+fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
     let Some(prev_tid) = ui.chats.selected_thread.try_get() else {
         return;
     };
@@ -1220,7 +1232,13 @@ pub fn open_thread(ui: Ui, thread_id: String) {
             ui.navigate("chats");
         }
     });
-    load_thread_messages(ui, thread_id, false);
+    if fetch_messages {
+        let already_initialized = ui
+            .chats
+            .threads
+            .with_untracked(|map| map.get(&thread_id).is_some_and(|st| st.initialized));
+        load_thread_messages(ui, thread_id, already_initialized);
+    }
 }
 
 /// Immediately create a new blank conversation under General (`GLOBAL_PROJECT_ID`) or a Project,
@@ -1270,7 +1288,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                 });
             let _ = ui.chats.threads.try_set(map);
         }
-        open_thread(ui, thread_id);
+        open_thread_inner(ui, thread_id, false);
         if let Some(n) = ui.chats.composer_focus.try_get() {
             let _ = ui.chats.composer_focus.try_set(n.wrapping_add(1));
         }
@@ -1290,71 +1308,71 @@ pub fn create_conversation(ui: Ui, project_id: String) {
         normalized_project.clone()
     };
 
-    dispatch_complete(
-        ui,
-        "chat.thread.create",
-        json!({ "project_id": rpc_project_id }),
-        move |res| match res {
-            Ok(val) => {
-                let created = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
-                let target_tid = created
-                    .as_ref()
-                    .map(|t| t.id.clone())
-                    .or_else(|| val["thread"]["id"].as_str().map(str::to_owned));
-                if let Some(th) = created
-                    && let Some(mut snap) = ui.snapshot.try_get()
-                {
-                    snap.entity_hosts
-                        .entry(th.id.clone())
-                        .or_insert_with(|| target_host.clone());
-                    if !snap.chat_threads.iter().any(|t| t.id == th.id) {
-                        snap.chat_threads.push(ChatThreadSummary {
-                            id: th.id,
-                            owner: th.owner,
-                            scope_id: th.scope_id,
-                            bot_id: th.bot_id,
-                            title: th.title,
-                            pinned: th.pinned,
-                            last_message_at: th.last_message_at,
-                            last_sequence: th.last_sequence,
-                            last_read_sequence: 0,
-                            unread_count: 0,
-                            last_preview: None,
-                            active_acp_state: None,
-                            acp_agent: th.acp_agent,
-                            acp_model: th.acp_model,
-                            archived: th.archived,
-                            external_channel: th.external_channel,
-                            created_at: th.created_at,
+    let mut params = json!({ "project_id": rpc_project_id });
+    if !target_host.is_empty() && target_host != "local" {
+        params["host_id"] = json!(&target_host);
+    }
+
+    dispatch_complete(ui, "chat.thread.create", params, move |res| match res {
+        Ok(val) => {
+            let created = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
+            let target_tid = created
+                .as_ref()
+                .map(|t| t.id.clone())
+                .or_else(|| val["thread"]["id"].as_str().map(str::to_owned));
+            if let Some(th) = created
+                && let Some(mut snap) = ui.snapshot.try_get()
+            {
+                snap.entity_hosts
+                    .entry(th.id.clone())
+                    .or_insert_with(|| target_host.clone());
+                if !snap.chat_threads.iter().any(|t| t.id == th.id) {
+                    snap.chat_threads.push(ChatThreadSummary {
+                        id: th.id,
+                        owner: th.owner,
+                        scope_id: th.scope_id,
+                        bot_id: th.bot_id,
+                        title: th.title,
+                        pinned: th.pinned,
+                        last_message_at: th.last_message_at,
+                        last_sequence: th.last_sequence,
+                        last_read_sequence: 0,
+                        unread_count: 0,
+                        last_preview: None,
+                        active_acp_state: None,
+                        acp_agent: th.acp_agent,
+                        acp_model: th.acp_model,
+                        archived: th.archived,
+                        external_channel: th.external_channel,
+                        created_at: th.created_at,
+                    });
+                }
+                let _ = ui.snapshot.try_set(snap);
+            }
+            if let Some(tid) = target_tid {
+                if let Some(mut map) = ui.chats.threads.try_get() {
+                    map.entry(tid.clone())
+                        .or_insert_with(|| ThreadMessagesState {
+                            messages: Vec::new(),
+                            loading: false,
+                            initialized: true,
+                            highwater_sequence: 0,
+                            error: String::new(),
                         });
-                    }
-                    let _ = ui.snapshot.try_set(snap);
+                    let _ = ui.chats.threads.try_set(map);
                 }
-                if let Some(tid) = target_tid {
-                    if let Some(mut map) = ui.chats.threads.try_get() {
-                        map.entry(tid.clone())
-                            .or_insert_with(|| ThreadMessagesState {
-                                messages: Vec::new(),
-                                loading: false,
-                                initialized: true,
-                                highwater_sequence: 0,
-                                error: String::new(),
-                            });
-                        let _ = ui.chats.threads.try_set(map);
-                    }
-                    open_thread(ui, tid);
-                    if let Some(n) = ui.chats.composer_focus.try_get() {
-                        let _ = ui.chats.composer_focus.try_set(n.wrapping_add(1));
-                    }
-                } else if let Some(e) = ui.chats.epoch.try_get() {
-                    let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+                open_thread_inner(ui, tid, false);
+                if let Some(n) = ui.chats.composer_focus.try_get() {
+                    let _ = ui.chats.composer_focus.try_set(n.wrapping_add(1));
                 }
+            } else if let Some(e) = ui.chats.epoch.try_get() {
+                let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
             }
-            Err(err) => {
-                let _ = ui.operation_error.try_set(err);
-            }
-        },
-    );
+        }
+        Err(err) => {
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
 }
 
 pub fn update_conversation(
@@ -1373,6 +1391,9 @@ pub fn update_conversation(
         (!s.is_empty()).then_some(s)
     });
     let mut params = json!({ "thread_id": thread_id });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
     if let Some(ref t) = trimmed_title {
         params["title"] = json!(t);
     }
@@ -1515,21 +1536,20 @@ pub fn delete_conversation(ui: Ui, thread_id: String) {
         return;
     }
 
-    dispatch_complete(
-        ui,
-        "chat.thread.delete",
-        json!({ "thread_id": thread_id }),
-        move |res| match res {
-            Ok(_) => {
-                let _ = ui.chats.conv_menu_open.try_set(false);
-                remove_local();
-                ui.notify("Conversation deleted");
-            }
-            Err(err) => {
-                let _ = ui.operation_error.try_set(err);
-            }
-        },
-    );
+    let mut params = json!({ "thread_id": thread_id });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
+    dispatch_complete(ui, "chat.thread.delete", params, move |res| match res {
+        Ok(_) => {
+            let _ = ui.chats.conv_menu_open.try_set(false);
+            remove_local();
+            ui.notify("Conversation deleted");
+        }
+        Err(err) => {
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
 }
 
 pub fn open_rename_conversation(ui: Ui, thread_id: String, current_title: String) {
@@ -1557,19 +1577,15 @@ pub fn focus_bot_search(ui: Ui) {
 }
 
 pub fn init(ui: Ui) {
-    // Auto-collapse channel sidebar on narrow windows or when the right workbench opens,
-    // while keeping manual toggles working in either state.
-    let prev_auto = stored((false, false));
+    // Auto-collapse workspace sidebar on narrow windows only,
+    // while keeping manual toggles working and preserving the left sidebar when right workbench opens.
+    let prev_narrow = stored(false);
     effect(move || {
         let narrow = ui.narrow.get();
-        #[cfg(not(target_arch = "wasm32"))]
-        let workbench = ui.files.sidebar_open.get();
-        #[cfg(target_arch = "wasm32")]
-        let workbench = false;
-        let (was_narrow, was_workbench) = prev_auto.replace((narrow, workbench));
-        if (narrow && !was_narrow) || (workbench && !was_workbench) {
+        let was_narrow = prev_narrow.replace(narrow);
+        if narrow && !was_narrow {
             ui.chats.sidebar_collapsed.set(true);
-        } else if !narrow && !workbench && (was_narrow || was_workbench) {
+        } else if !narrow && was_narrow {
             ui.chats.sidebar_collapsed.set(false);
         }
     });
@@ -1816,6 +1832,9 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
         "thread_id": thread_id,
         "limit": 100,
     });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
     if let Some(after) = after_seq {
         // Re-fetch from the last known sequence - 1 so in-place streaming updates on the latest
         // message are picked up cleanly without missing chunks.
@@ -2603,7 +2622,7 @@ pub fn open_create_bot_drawer(ui: Ui) {
             pane.files.sidebar_focused.set(false);
         }
         pane.chats.acp_picker_open.set(false);
-        pane.chats.drawer_tab.set(DrawerTab::Settings);
+        pane.chats.drawer_tab.set(DrawerTab::General);
         pane.chats.drawer_open.set(true);
         pane.chats
             .channel
@@ -2644,7 +2663,7 @@ pub fn open_edit_bot_drawer(ui: Ui, bot_id: String) {
     let Some(bot) = bot else {
         return;
     };
-    open_drawer_for_bot(ui, bot, DrawerTab::Settings);
+    open_drawer_for_bot(ui, bot, DrawerTab::General);
 }
 
 pub fn open_drawer(ui: Ui, tab: DrawerTab) {
@@ -2657,7 +2676,6 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
 }
 
 fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
-    let bot_id = bot.id.clone();
     let is_main = is_main_bot(&bot);
     let builtin = bot.builtin || is_main;
     let loaded = ui
@@ -2674,6 +2692,9 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
     let permission_tier =
         super::channel_state::BotPermissionTier::from_policy(&bot.permission_policy);
     batch(move || {
+        if ui.page.get_untracked() != "chats" {
+            ui.navigate("chats");
+        }
         // Mutual exclusion: opening Bot Drawer closes right Workbench.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2713,9 +2734,6 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             confirm_delete: false,
         });
     });
-    if tab == DrawerTab::Memory {
-        load_bot_memory(ui, bot_id);
-    }
 }
 
 pub fn open_new_bot_modal(ui: Ui, host_id: Option<String>) {
@@ -2892,18 +2910,6 @@ pub fn create_new_bot(ui: Ui) {
 
 pub fn switch_drawer_tab(ui: Ui, tab: DrawerTab) {
     ui.chats.drawer_tab.set(tab);
-    if tab == DrawerTab::Memory {
-        let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-        if !bot_id.is_empty() {
-            let loaded = ui
-                .chats
-                .bot_memory
-                .with_untracked(|m| m.bot_id == bot_id && !m.loading && m.revision > 0);
-            if !loaded {
-                load_bot_memory(ui, bot_id);
-            }
-        }
-    }
 }
 
 pub fn load_bot_memory(ui: Ui, bot_id: String) {

@@ -50,6 +50,7 @@ struct FeedModel {
     thread_id: String,
     bot_id: Option<String>,
     is_main: bool,
+    is_conversation: bool,
     bot_display_name: String,
     bot_enabled: bool,
     bot_names: BTreeMap<String, String>,
@@ -57,6 +58,7 @@ struct FeedModel {
     messages: Vec<ChatMessage>,
     pending_actions: Vec<PendingAction>,
     loading: bool,
+    initialized: bool,
     error: String,
     streaming_phase: Option<(String, u64)>,
     has_acp_runtime: bool,
@@ -85,7 +87,8 @@ fn build_header_model(ui: Ui) -> HeaderModel {
     let drawer_open = ui.chats.drawer_open.get();
     ui.snapshot.with(|snap| {
         let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
-        let is_conversation = thread.is_some_and(|t| t.owner.is_conversation());
+        let is_conversation = thread.is_some_and(|t| t.owner.is_conversation())
+            || state::strip_host_prefix(&thread_id).starts_with("thread:conv-");
         let external_channel = thread.and_then(|t| t.external_channel.clone());
         let bot = state::bot_for_thread(snap, &thread_id);
         let is_main = !is_conversation
@@ -124,18 +127,21 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                 .unwrap_or_else(|| "External chat".to_owned());
             (chat_name.clone(), chat_name)
         } else if is_conversation {
-            let t = thread.expect("checked is_conversation");
-            let raw_title = if t.title.trim().is_empty() {
-                "New conversation".to_owned()
+            if let Some(t) = thread {
+                let raw_title = if t.title.trim().is_empty() {
+                    "New conversation".to_owned()
+                } else {
+                    t.title.clone()
+                };
+                let group_label = match state::conversation_project_id(t) {
+                    Some(ref pid) if state::is_global_project(pid) => "General".to_owned(),
+                    Some(ref pid) => snap.project_display_name(pid),
+                    None => "General".to_owned(),
+                };
+                (format!("{group_label} / {raw_title}"), raw_title)
             } else {
-                t.title.clone()
-            };
-            let group_label = match state::conversation_project_id(t) {
-                Some(ref pid) if state::is_global_project(pid) => "General".to_owned(),
-                Some(ref pid) => snap.project_display_name(pid),
-                None => "General".to_owned(),
-            };
-            (format!("{group_label} / {raw_title}"), raw_title)
+                ("Conversation".to_owned(), "Conversation".to_owned())
+            }
         } else if is_main {
             let name = bot
                 .as_ref()
@@ -153,19 +159,22 @@ fn build_header_model(ui: Ui) -> HeaderModel {
         let (picker_target, acp_pill_label, acp_agent_id) =
             ui.chats.acp_runtimes.with(|runtimes| {
                 if is_conversation {
-                    let t = thread.expect("checked is_conversation");
-                    let agent = state::thread_effective_acp_agent(t, bot.as_ref(), runtimes);
-                    let model = state::thread_effective_acp_model(t, bot.as_ref());
-                    let label = state::thread_acp_pill_label(t, bot.as_ref(), runtimes);
-                    (
-                        Some(AcpPickerTarget::Conversation {
-                            thread_id: t.id.clone(),
-                            acp_agent: agent.clone(),
-                            model,
-                        }),
-                        label,
-                        agent,
-                    )
+                    if let Some(t) = thread {
+                        let agent = state::thread_effective_acp_agent(t, bot.as_ref(), runtimes);
+                        let model = state::thread_effective_acp_model(t, bot.as_ref());
+                        let label = state::thread_acp_pill_label(t, bot.as_ref(), runtimes);
+                        (
+                            Some(AcpPickerTarget::Conversation {
+                                thread_id: t.id.clone(),
+                                acp_agent: agent.clone(),
+                                model,
+                            }),
+                            label,
+                            agent,
+                        )
+                    } else {
+                        (None, String::new(), String::new())
+                    }
                 } else if let Some(b) = &bot {
                     let agent = state::bot_effective_acp_agent(b, runtimes);
                     let label = state::bot_acp_pill_label(b, runtimes);
@@ -906,7 +915,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                     if h.drawer_open {
                         ui.chats.drawer_open.set(false);
                     } else {
-                        state::open_drawer(ui, DrawerTab::Settings);
+                        state::open_drawer(ui, DrawerTab::General);
                     }
                 }))
                 .into_element()
@@ -1226,7 +1235,8 @@ fn message_feed(ui: Ui) -> impl IntoElement {
         let installed_runtime_count = runtimes.installed_count();
         ui.snapshot.with(|snap| {
             let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
-            let is_conversation = thread.is_some_and(|t| t.owner.is_conversation());
+            let is_conversation = thread.is_some_and(|t| t.owner.is_conversation())
+                || state::strip_host_prefix(&thread_id).starts_with("thread:conv-");
             let bot = state::bot_for_thread(snap, &thread_id);
             let is_main = !is_conversation
                 && (state::is_main_thread_id(&thread_id)
@@ -1275,6 +1285,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 thread_id,
                 bot_id,
                 is_main,
+                is_conversation,
                 bot_display_name,
                 bot_enabled,
                 bot_names,
@@ -1282,6 +1293,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 messages: thread_state.messages,
                 pending_actions,
                 loading: thread_state.loading,
+                initialized: thread_state.initialized,
                 error: thread_state.error,
                 streaming_phase,
                 has_acp_runtime,
@@ -1332,34 +1344,50 @@ fn message_feed(ui: Ui) -> impl IntoElement {
 
                             if !f.error.is_empty() {
                                 let retry_tid = f.thread_id.clone();
-                                container = container.child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .child(notice(f.error.clone(), Tone::Attention)),
-                                        )
-                                        .child(compact_action(
-                                            "Retry",
-                                            Variant::Secondary,
-                                            move |_| {
-                                                state::load_thread_messages(
-                                                    ui,
-                                                    retry_tid.clone(),
-                                                    false,
-                                                );
-                                            },
-                                        )),
-                                );
+                                let archive_tid = f.thread_id.clone();
+                                let mut banner = view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(notice(f.error.clone(), Tone::Attention)),
+                                    )
+                                    .child(compact_action(
+                                        "Retry",
+                                        Variant::Secondary,
+                                        move |_| {
+                                            state::load_thread_messages(
+                                                ui,
+                                                retry_tid.clone(),
+                                                false,
+                                            );
+                                        },
+                                    ));
+                                if f.is_conversation {
+                                    banner = banner.child(compact_action(
+                                        "Archive",
+                                        Variant::Quiet,
+                                        move |_| {
+                                            state::update_conversation(
+                                                ui,
+                                                archive_tid.clone(),
+                                                None,
+                                                Some(true),
+                                                None,
+                                                None,
+                                            );
+                                        },
+                                    ));
+                                }
+                                container = container.child(banner);
                             }
 
                             if f.messages.is_empty() {
-                                if f.loading {
+                                if f.loading && !f.initialized {
                                     container = container.child(
                                         view()
                                             .py_8()

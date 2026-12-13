@@ -565,9 +565,17 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     && (m.selected_thread == bot.thread_id
                         || (bot.is_main && state::is_main_thread_id(&m.selected_thread)));
                 let tid = bot.thread_id.clone();
-                col = col.child(bot_row_item(bot.clone(), selected, move || {
-                    state::open_thread(ui.focused_pane(), tid.clone());
-                }));
+                let bid = bot.bot_id.clone();
+                col = col.child(bot_row_item(
+                    bot.clone(),
+                    selected,
+                    move || {
+                        state::open_thread(ui.focused_pane(), tid.clone());
+                    },
+                    move || {
+                        state::open_edit_bot_drawer(ui.focused_pane(), bid.clone());
+                    },
+                ));
                 for grp in bot.groups {
                     let grp_selected = on_chats && m.selected_thread == grp.thread_id;
                     let gtid = grp.thread_id.clone();
@@ -617,12 +625,23 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
             for conv in m.general_conversations {
                 let selected = on_chats && m.selected_thread == conv.thread_id;
                 let tid = conv.thread_id.clone();
+                let tid_archive = conv.thread_id.clone();
                 col = col.child(conversation_item(
                     conv.title,
                     selected,
                     conv.unread_count,
                     conv.streaming,
                     move || state::open_thread(ui.focused_pane(), tid.clone()),
+                    move || {
+                        state::update_conversation(
+                            ui.focused_pane(),
+                            tid_archive.clone(),
+                            None,
+                            Some(true),
+                            None,
+                            None,
+                        );
+                    },
                 ));
             }
 
@@ -686,12 +705,23 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     for conv in project.conversations {
                         let selected = on_chats && m.selected_thread == conv.thread_id;
                         let tid = conv.thread_id.clone();
+                        let tid_archive = conv.thread_id.clone();
                         col = col.child(view().pl_3().child(conversation_item(
                             conv.title,
                             selected,
                             conv.unread_count,
                             conv.streaming,
                             move || state::open_thread(ui.focused_pane(), tid.clone()),
+                            move || {
+                                state::update_conversation(
+                                    ui.focused_pane(),
+                                    tid_archive.clone(),
+                                    None,
+                                    Some(true),
+                                    None,
+                                    None,
+                                );
+                            },
                         )));
                     }
                 }
@@ -848,57 +878,14 @@ fn project_heading_row(
         .child(actions)
 }
 
-fn bot_row_item(bot: BotRow, selected: bool, on_click: impl Fn() + 'static) -> impl IntoElement {
+fn bot_row_item(
+    bot: BotRow,
+    selected: bool,
+    on_click: impl Fn() + 'static,
+    on_settings: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
     let icon_kind = crate::profiles::agent_icon(&bot.acp_agent.trim().to_ascii_lowercase());
-    let mut row = press_target()
-        .w_full()
-        .min_h(px(28.))
-        .px_2()
-        .py_1()
-        .rounded(px(6.))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_1p5()
-        .bg(if selected { INSET } else { CLEAR })
-        .hover(|s| s.bg(INSET))
-        .focus(|s| s.border_1().border_color(ACCENT))
-        .on_press(on_click)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .min_w(px(0.))
-                .flex_1()
-                .child(
-                    icon_tinted(
-                        icon_kind,
-                        if !bot.enabled {
-                            MUTED
-                        } else if selected || bot.is_main {
-                            ACCENT
-                        } else {
-                            MUTED
-                        },
-                    )
-                    .w(px(13.))
-                    .h(px(13.))
-                    .flex_shrink_0(),
-                )
-                .child(
-                    label(bot.display_name)
-                        .text_size(px(12.5))
-                        .text_color(if bot.enabled { TEXT } else { MUTED })
-                        .font_weight(if selected || bot.is_main {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .truncate()
-                        .min_w(px(0.)),
-                ),
-        );
+    let hovered = signal(false);
 
     let mut right = view().flex_row().items_center().gap_1().flex_shrink_0();
     for plat in bot.platforms {
@@ -934,8 +921,81 @@ fn bot_row_item(bot: BotRow, selected: bool, on_click: impl Fn() + 'static) -> i
             },
         ));
     }
-    row = row.child(right);
-    row
+
+    view()
+        .w_full()
+        .min_h(px(28.))
+        .pr_1()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_0p5()
+        .bg(move || {
+            if selected || hovered.get() {
+                INSET
+            } else {
+                CLEAR
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(
+            press_target()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(28.))
+                .pl_2()
+                .pr_1()
+                .py_1()
+                .rounded(px(6.))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .on_press(on_click)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .child(
+                            icon_tinted(
+                                icon_kind,
+                                if !bot.enabled {
+                                    MUTED
+                                } else if selected || bot.is_main {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                },
+                            )
+                            .w(px(13.))
+                            .h(px(13.))
+                            .flex_shrink_0(),
+                        )
+                        .child(
+                            label(bot.display_name)
+                                .text_size(px(12.5))
+                                .text_color(if bot.enabled { TEXT } else { MUTED })
+                                .font_weight(if selected || bot.is_main {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .truncate()
+                                .min_w(px(0.)),
+                        ),
+                )
+                .child(right),
+        )
+        .child(when(
+            move || hovered.get(),
+            move || mini_icon_btn(Icon::Settings, "Bot Settings", false, on_settings.clone()),
+        ))
 }
 
 fn external_group_item(
@@ -1000,19 +1060,21 @@ fn conversation_item(
     unread_count: usize,
     streaming: bool,
     on_click: impl Fn() + 'static,
+    on_archive: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
-    let mut row = press_target()
-        .w_full()
+    let hovered = signal(false);
+    let mut main_row = press_target()
+        .flex_1()
+        .min_w(px(0.))
         .min_h(px(26.))
-        .px_2()
+        .pl_2()
+        .pr_1()
         .py_0p5()
         .rounded(px(6.))
         .flex_row()
         .items_center()
         .justify_between()
         .gap_1p5()
-        .bg(if selected { INSET } else { CLEAR })
-        .hover(|s| s.bg(INSET))
         .focus(|s| s.border_1().border_color(ACCENT))
         .on_press(on_click)
         .child(
@@ -1041,10 +1103,40 @@ fn conversation_item(
                 ),
         );
     if streaming {
-        row = row.child(live_dot(ACCENT));
+        main_row = main_row.child(live_dot(ACCENT));
     }
     if unread_count > 0 {
-        row = row.child(status(unread_count.to_string(), Tone::Info));
+        main_row = main_row.child(status(unread_count.to_string(), Tone::Info));
     }
-    row
+
+    view()
+        .w_full()
+        .min_h(px(26.))
+        .pr_1()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_0p5()
+        .bg(move || {
+            if selected || hovered.get() {
+                INSET
+            } else {
+                CLEAR
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(main_row)
+        .child(when(
+            move || hovered.get(),
+            move || {
+                mini_icon_btn(
+                    Icon::Archive,
+                    "Archive conversation",
+                    false,
+                    on_archive.clone(),
+                )
+            },
+        ))
 }

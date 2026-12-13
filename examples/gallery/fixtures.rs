@@ -6851,7 +6851,7 @@ pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
     option_c_chats(ui, false);
     ui.chats
         .drawer_tab
-        .set(canban_ui::chats::state::DrawerTab::Settings);
+        .set(canban_ui::chats::state::DrawerTab::General);
     ui.chats
         .bot_settings
         .set(canban_ui::chats::state::BotSettingsDraft {
