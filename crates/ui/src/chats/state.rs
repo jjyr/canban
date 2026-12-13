@@ -4,9 +4,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
-    GLOBAL_PROJECT_ID, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction,
-    PendingActionStatus, PermissionPreset, Profile, Project, ResourceRef, Snapshot, ThreadOwner,
-    bot_thread_id, is_global_project_id,
+    GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
+    PendingAction, PendingActionStatus, PermissionPreset, Profile, Project, ResourceRef, Snapshot,
+    ThreadOwner, bot_thread_id, is_global_project_id,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -464,6 +464,8 @@ pub struct MachineProjectGroup<P> {
     pub host_id: String,
     pub machine_name: String,
     pub offline: bool,
+    pub offline_connection: Option<HostConnectionState>,
+    pub next_retry_at: Option<u64>,
     pub projects: Vec<P>,
 }
 
@@ -504,6 +506,14 @@ where
                 }
             });
         let offline = summary.is_some_and(|h| h.is_offline());
+        let (offline_connection, next_retry_at) = if offline {
+            (
+                summary.map(|h| h.connection.clone()),
+                summary.and_then(|h| h.next_retry_at),
+            )
+        } else {
+            (None, None)
+        };
 
         let Some(item) = build_project(project, &machine_name) else {
             continue;
@@ -516,6 +526,8 @@ where
                     host_id: host_id.to_owned(),
                     machine_name,
                     offline,
+                    offline_connection,
+                    next_retry_at,
                     projects: Vec::new(),
                 },
             })

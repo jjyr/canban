@@ -1709,6 +1709,7 @@ pub fn terminal_workspace() -> canban_types::Snapshot {
             last_synced_at: None,
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         },
     );
     for t in &mut s.terminals {
@@ -3420,6 +3421,7 @@ pub fn multi_host_workspace(
         last_synced_at: Some(now()),
         pending_mutations: 0,
         sync_conflicts: 0,
+        next_retry_at: None,
     };
 
     let remote_summary = HostSummary {
@@ -3451,6 +3453,7 @@ pub fn multi_host_workspace(
         last_synced_at: Some(now().saturating_sub(if offline_remote { 300_000 } else { 800 })),
         pending_mutations: 0,
         sync_conflicts: 0,
+        next_retry_at: None,
     };
 
     local

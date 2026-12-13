@@ -1510,6 +1510,22 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
                     for machine in m.machines {
                         let mut mach_col = view().w_full().min_w(px(0.)).gap_2();
+                        let is_reconnecting = matches!(
+                            machine.offline_connection,
+                            Some(
+                                canban_types::HostConnectionState::Connecting
+                                    | canban_types::HostConnectionState::Reconnecting { .. }
+                            )
+                        );
+                        let can_retry = machine.offline
+                            && !is_reconnecting
+                            && !matches!(
+                                machine.offline_connection,
+                                Some(canban_types::HostConnectionState::KeyMismatch { .. })
+                            );
+                        let offline_host_id = machine.host_id.clone();
+                        let offline_conn = machine.offline_connection.clone();
+                        let offline_retry_at = machine.next_retry_at;
                         let machine_header = view()
                             .w_full()
                             .min_w(px(0.))
@@ -1531,7 +1547,13 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                             .w(px(7.))
                                             .h(px(7.))
                                             .rounded_full()
-                                            .bg(if machine.offline { MUTED } else { SUCCESS })
+                                            .bg(if !machine.offline {
+                                                SUCCESS
+                                            } else if is_reconnecting {
+                                                ACCENT
+                                            } else {
+                                                MUTED
+                                            })
                                             .flex_shrink_0(),
                                     )
                                     .child(
@@ -1544,11 +1566,56 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                             .min_w(px(0.)),
                                     ),
                             )
-                            .children(
-                                machine
-                                    .offline
-                                    .then(|| status_pill("Offline", Tone::Neutral)),
-                            );
+                            .children(machine.offline.then(move || {
+                                let conn = offline_conn.unwrap_or_else(|| {
+                                    canban_types::HostConnectionState::Offline {
+                                        error: String::new(),
+                                        cached_at: None,
+                                    }
+                                });
+                                let live_text = crate::hosts::live_offline_status_text(
+                                    ui,
+                                    conn,
+                                    offline_retry_at,
+                                );
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(status(
+                                        live_text,
+                                        if is_reconnecting {
+                                            Tone::Info
+                                        } else {
+                                            Tone::Neutral
+                                        },
+                                    ))
+                                    .children(can_retry.then(move || {
+                                        let hid = offline_host_id.clone();
+                                        press_target()
+                                            .px_2()
+                                            .min_h(px(28.))
+                                            .rounded(px(6.))
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .active(|s| s.opacity(0.72))
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Retry now",
+                                            )))
+                                            .child(
+                                                text("Retry")
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ACCENT),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                crate::hosts::reconnect_host(ui, Some(hid.clone()));
+                                            })
+                                    }))
+                            }));
                         mach_col = mach_col.child(machine_header);
 
                         for project in machine.projects {

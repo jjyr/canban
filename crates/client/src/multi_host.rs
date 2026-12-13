@@ -271,6 +271,8 @@ impl RemoteHostSlot {
             last_synced_at: self.last_synced_at.or_else(|| self.cached_at()),
             pending_mutations: outbox.pending_count(),
             sync_conflicts: outbox.conflict_count(),
+            next_retry_at: (self.next_retry_at > 0 && self.client.is_none())
+                .then_some(self.next_retry_at),
         }
     }
 
@@ -1314,6 +1316,7 @@ impl MultiHostClient {
             last_synced_at,
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         }
     }
 
@@ -1355,6 +1358,64 @@ impl MultiHostClient {
             host_id: host_id.to_owned(),
             event,
         });
+    }
+
+    fn schedule_host_retry(&self, host_id: &str, epoch: u64, delay: Duration) {
+        let deadline = self.now_ms().saturating_add(delay.as_millis() as u64);
+        let changed = {
+            let mut guard = self.hosts.write().unwrap();
+            if let Some(slot) = guard.get_mut(host_id)
+                && slot.saved.enabled
+                && slot.supervisor_epoch == epoch
+                && slot.client.is_none()
+                && !slot.updating
+                && !is_halted_connection_state(&slot.connection)
+            {
+                let prev = slot.next_retry_at;
+                slot.next_retry_at = deadline;
+                prev != deadline
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit_host(
+                host_id,
+                AppEvent::Changed {
+                    topic: "host",
+                    card_id: None,
+                },
+            );
+        }
+    }
+
+    fn mark_slot_dialing(&self, host_id: &str, epoch: u64) {
+        let changed = {
+            let mut guard = self.hosts.write().unwrap();
+            if let Some(slot) = guard.get_mut(host_id)
+                && slot.saved.enabled
+                && slot.supervisor_epoch == epoch
+                && slot.client.is_none()
+                && !slot.updating
+            {
+                let had_retry = slot.next_retry_at != 0;
+                let was_connecting = matches!(slot.connection, HostConnectionState::Connecting);
+                slot.next_retry_at = 0;
+                slot.connection = HostConnectionState::Connecting;
+                had_retry || !was_connecting
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit_host(
+                host_id,
+                AppEvent::Changed {
+                    topic: "host",
+                    card_id: None,
+                },
+            );
+        }
     }
 
     fn persist_locked(&self, hosts: &BTreeMap<String, RemoteHostSlot>) -> Result<()> {
@@ -1470,11 +1531,12 @@ impl MultiHostClient {
                 if !slot.saved.enabled || slot.updating {
                     continue;
                 }
+                let had_retry = slot.next_retry_at != 0;
                 slot.next_retry_at = 0;
                 if slot.client.is_some() {
                     slot.clear_connection(HostConnectionState::Connecting);
                     changed.push(id.clone());
-                } else if !matches!(slot.connection, HostConnectionState::Connecting) {
+                } else if !matches!(slot.connection, HostConnectionState::Connecting) || had_retry {
                     slot.connection = HostConnectionState::Connecting;
                     changed.push(id.clone());
                 }
@@ -5525,6 +5587,7 @@ async fn host_supervisor_task(
                 let Some(rc) = weak_client.upgrade() else {
                     return;
                 };
+                rc.mark_slot_dialing(&host_id, epoch);
                 match rc.connect_slot_async(&host_id).await {
                     Ok((c, conn_gen)) => {
                         let marker = rc
@@ -5553,19 +5616,27 @@ async fn host_supervisor_task(
                         return;
                     }
                     if err.downcast_ref::<ApiMismatchError>().is_some() {
+                        if let Some(rc) = weak_client.upgrade() {
+                            rc.schedule_host_retry(&host_id, epoch, API_MISMATCH_RETRY_DELAY);
+                        }
                         tokio::select! {
                             biased;
                             _ = shutdown_rx.changed() => { return; }
                             _ = notify.notified() => { backoff = Duration::from_millis(250); }
                             _ = tokio::time::sleep(API_MISMATCH_RETRY_DELAY) => {}
                         }
-                    } else if is_auth_error(&err) {
+                    } else if is_auth_error(&err)
+                        || err.downcast_ref::<HostKeyMismatchError>().is_some()
+                    {
                         tokio::select! {
                             biased;
                             _ = shutdown_rx.changed() => { return; }
                             _ = notify.notified() => {}
                         }
                     } else {
+                        if let Some(rc) = weak_client.upgrade() {
+                            rc.schedule_host_retry(&host_id, epoch, backoff);
+                        }
                         tokio::select! {
                             biased;
                             _ = shutdown_rx.changed() => { return; }
@@ -5640,6 +5711,9 @@ async fn host_supervisor_task(
                         _ = notify.notified() => { backoff = Duration::from_millis(250); }
                     }
                 } else {
+                    if let Some(rc) = weak_client.upgrade() {
+                        rc.schedule_host_retry(&host_id, epoch, backoff);
+                    }
                     tokio::select! {
                         biased;
                         _ = shutdown_rx.changed() => { return; }

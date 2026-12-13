@@ -296,6 +296,8 @@ pub struct HostSummary {
     pub pending_mutations: usize,
     #[serde(default)]
     pub sync_conflicts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<u64>,
 }
 
 impl HostSummary {

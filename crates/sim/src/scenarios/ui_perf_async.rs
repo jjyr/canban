@@ -922,6 +922,7 @@ fn build_fixture_at(scale: usize, now_ms: u64, project_id: &str, root: &str) -> 
         last_synced_at: Some(now_ms),
         pending_mutations: 0,
         sync_conflicts: 0,
+        next_retry_at: None,
     };
     host_summaries.insert("local".into(), local_host);
 

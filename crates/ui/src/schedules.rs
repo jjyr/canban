@@ -3929,6 +3929,7 @@ mod tests {
                 last_synced_at: None,
                 pending_mutations: 0,
                 sync_conflicts: 0,
+                next_retry_at: None,
             },
         );
 
@@ -4017,6 +4018,7 @@ mod tests {
                 last_synced_at: None,
                 pending_mutations: 0,
                 sync_conflicts: 0,
+                next_retry_at: None,
             },
         );
         ui.snapshot.set(local);

@@ -977,6 +977,7 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         last_synced_at: Some(now_ms),
         pending_mutations: 0,
         sync_conflicts: 0,
+        next_retry_at: None,
     };
     let connected = || HostConnectionState::Connected {
         rtt_ms: 12,

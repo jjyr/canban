@@ -725,6 +725,7 @@ fn quick_open_shows_host_names_on_duplicate_and_unique_multi_host_entries() {
             last_synced_at: None,
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         },
     );
 
@@ -808,6 +809,7 @@ fn quick_open_shows_host_names_on_duplicate_and_unique_multi_host_entries() {
             last_synced_at: None,
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         },
     );
 

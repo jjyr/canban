@@ -335,6 +335,7 @@ pub fn host_summaries() -> Vec<HostSummary> {
             last_synced_at: None,
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         }]
     })
 }

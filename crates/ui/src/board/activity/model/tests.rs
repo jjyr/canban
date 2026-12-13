@@ -380,6 +380,7 @@ fn remote_host_display_name_and_offline_tooltip() {
             last_synced_at: Some(100),
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         },
     );
 

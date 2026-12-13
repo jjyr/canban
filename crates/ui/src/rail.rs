@@ -10,7 +10,8 @@
 use crate::chats::state::{self, MachineProjectGroup};
 use crate::presenter::*;
 use canban_types::{
-    AcpSessionState, ChannelAccountStatus, GLOBAL_PROJECT_ID, MAIN_THREAD_ID, bot_thread_id,
+    AcpSessionState, ChannelAccountStatus, GLOBAL_PROJECT_ID, HostConnectionState, MAIN_THREAD_ID,
+    bot_thread_id,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
@@ -649,7 +650,14 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
 
             // 3. Machine -> Projects [▦] [⑂] [+]
             for machine in m.machines {
-                col = col.child(machine_heading(machine.machine_name, machine.offline));
+                col = col.child(machine_heading(
+                    ui,
+                    machine.host_id,
+                    machine.machine_name,
+                    machine.offline,
+                    machine.offline_connection,
+                    machine.next_retry_at,
+                ));
                 for project in machine.projects {
                     let pid_board = project.project_id.clone();
                     let pid_diff = project.project_id.clone();
@@ -817,7 +825,64 @@ fn section_heading_row(
     .child(trailing)
 }
 
-fn machine_heading(machine_name: String, offline: bool) -> impl IntoElement {
+fn machine_heading(
+    ui: Ui,
+    host_id: String,
+    machine_name: String,
+    offline: bool,
+    offline_connection: Option<HostConnectionState>,
+    next_retry_at: Option<u64>,
+) -> impl IntoElement {
+    let is_reconnecting = matches!(
+        offline_connection,
+        Some(HostConnectionState::Connecting | HostConnectionState::Reconnecting { .. })
+    );
+    let can_retry = offline
+        && !is_reconnecting
+        && !matches!(
+            offline_connection,
+            Some(HostConnectionState::KeyMismatch { .. })
+        );
+    let offline_trailing = offline.then(move || {
+        let conn = offline_connection.unwrap_or_else(|| HostConnectionState::Offline {
+            error: String::new(),
+            cached_at: None,
+        });
+        let status_text = crate::hosts::live_offline_status_text(ui, conn, next_retry_at);
+        let hid = host_id.clone();
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                muted(status_text)
+                    .text_size(px(10.))
+                    .text_color(if is_reconnecting { ACCENT } else { MUTED })
+                    .tabular_nums()
+                    .flex_shrink_0(),
+            )
+            .children(can_retry.then(move || {
+                press_target()
+                    .px_1()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(CARD_HOVER))
+                    .tooltip(hint_tooltip("Retry now").placement(Placement::Right))
+                    .accessibility_label(Some(SharedString::from("Retry now")))
+                    .child(
+                        muted("Retry")
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ACCENT),
+                    )
+                    .on_press(move |_: &()| {
+                        crate::hosts::reconnect_host(ui, Some(hid.clone()));
+                    })
+            }))
+    });
+
     view()
         .mt_2()
         .pt_2p5()
@@ -836,7 +901,13 @@ fn machine_heading(machine_name: String, offline: bool) -> impl IntoElement {
                 .gap_1p5()
                 .min_w(px(0.))
                 .flex_1()
-                .child(status_dot(if offline { MUTED } else { SUCCESS }))
+                .child(status_dot(if !offline {
+                    SUCCESS
+                } else if is_reconnecting {
+                    ACCENT
+                } else {
+                    MUTED
+                }))
                 .child(
                     muted(machine_name.to_uppercase())
                         .text_size(px(10.))
@@ -845,12 +916,7 @@ fn machine_heading(machine_name: String, offline: bool) -> impl IntoElement {
                         .min_w(px(0.)),
                 ),
         )
-        .children(offline.then(|| {
-            muted("Offline")
-                .text_size(px(10.))
-                .text_color(MUTED)
-                .flex_shrink_0()
-        }))
+        .children(offline_trailing)
 }
 
 fn project_heading_row(

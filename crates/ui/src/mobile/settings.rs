@@ -237,18 +237,60 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         let (conn_label, conn_tone) = host_connection_status(&host);
                         let (_, badge_fg) = tone_colors(conn_tone);
                         let hid = host.id.clone();
-                        let subtitle = if let Some((err, _)) = host_error_detail(&host) {
+                        let err_info = host_error_detail(&host);
+                        let err_is_danger = err_info.as_ref().is_some_and(|(_, d)| *d);
+                        let has_err = err_info.is_some();
+                        let project_count = host.project_count;
+                        let is_offline = host.is_offline();
+                        let live_offline = is_offline.then(|| {
+                            crate::hosts::live_offline_status_text(
+                                ui,
+                                host.connection.clone(),
+                                host.next_retry_at,
+                            )
+                        });
+                        let static_subtitle = if let Some((err, _)) = err_info {
                             err
                         } else {
                             format!(
                                 "{conn_label} · {} project{}",
-                                host.project_count,
-                                if host.project_count == 1 { "" } else { "s" }
+                                project_count,
+                                if project_count == 1 { "" } else { "s" }
                             )
                         };
-                        let err_is_danger =
-                            host_error_detail(&host).is_some_and(|(_, is_danger)| is_danger);
-                        let has_err = host_error_detail(&host).is_some();
+                        let subtitle_el = if let Some(live_fn) = live_offline {
+                            text(move || {
+                                let status = live_fn();
+                                SharedString::from(format!(
+                                    "{status} · {} project{}",
+                                    project_count,
+                                    if project_count == 1 { "" } else { "s" }
+                                ))
+                            })
+                            .text_size(px(13.))
+                            .text_color(if err_is_danger {
+                                DANGER
+                            } else if has_err {
+                                ATTENTION
+                            } else {
+                                MUTED
+                            })
+                            .tabular_nums()
+                            .truncate()
+                            .into_element()
+                        } else {
+                            text(static_subtitle)
+                                .text_size(px(13.))
+                                .text_color(if err_is_danger {
+                                    DANGER
+                                } else if has_err {
+                                    ATTENTION
+                                } else {
+                                    MUTED
+                                })
+                                .truncate()
+                                .into_element()
+                        };
 
                         press_target()
                             .w_full()
@@ -286,18 +328,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                     .text_color(TEXT)
                                                     .truncate(),
                                             )
-                                            .child(
-                                                text(subtitle)
-                                                    .text_size(px(13.))
-                                                    .text_color(if err_is_danger {
-                                                        DANGER
-                                                    } else if has_err {
-                                                        ATTENTION
-                                                    } else {
-                                                        MUTED
-                                                    })
-                                                    .truncate(),
-                                            ),
+                                            .child(subtitle_el),
                                     ),
                             )
                             .child(disclosure_chevron())
@@ -1114,6 +1145,25 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                         );
                     let err_detail = host_error_detail(&host);
 
+                    let status_badge = if host.is_offline() {
+                        let live_fn = crate::hosts::live_offline_status_text(
+                            ui,
+                            host.connection.clone(),
+                            host.next_retry_at,
+                        );
+                        if matches!(
+                            host.connection,
+                            HostConnectionState::Connecting
+                                | HostConnectionState::Reconnecting { .. }
+                        ) {
+                            live_status(live_fn, conn_tone)
+                        } else {
+                            status(live_fn, conn_tone)
+                        }
+                    } else {
+                        status(conn_label, conn_tone)
+                    };
+
                     let status_row = view()
                         .w_full()
                         .min_h(px(48.))
@@ -1124,7 +1174,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                         .justify_between()
                         .gap_2()
                         .child(text("Status").text_size(px(MOBILE_BODY)).text_color(TEXT))
-                        .child(status(conn_label, conn_tone))
+                        .child(status_badge)
                         .into_element();
 
                     let address_row = view()

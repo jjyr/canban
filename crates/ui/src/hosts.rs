@@ -96,6 +96,7 @@ pub fn effective_hosts(ui: Ui) -> Vec<HostSummary> {
         last_synced_at: None,
         pending_mutations: 0,
         sync_conflicts: 0,
+        next_retry_at: None,
     }]
 }
 
@@ -404,6 +405,83 @@ pub(crate) fn status_tone(summary: &HostSummary) -> Tone {
     }
 }
 
+pub(crate) fn retry_countdown_secs(next_retry_at: Option<u64>, now_ms: u64) -> Option<u64> {
+    let target = next_retry_at?;
+    if target <= now_ms {
+        return None;
+    }
+    Some((target - now_ms).div_ceil(1000).max(1))
+}
+
+pub(crate) fn format_host_offline_status_parts(
+    connection: &HostConnectionState,
+    next_retry_at: Option<u64>,
+    now_ms: u64,
+) -> String {
+    match connection {
+        HostConnectionState::Connecting | HostConnectionState::Reconnecting { .. } => {
+            "Reconnecting…".to_owned()
+        }
+        HostConnectionState::Updating { version } => {
+            let ver = version.trim();
+            if ver.is_empty() {
+                "Updating…".to_owned()
+            } else {
+                format!("Updating to {ver}…")
+            }
+        }
+        HostConnectionState::AuthFailed { .. } => "Auth required".to_owned(),
+        HostConnectionState::KeyMismatch { .. } => "Key mismatch".to_owned(),
+        HostConnectionState::ApiMismatch { .. } => {
+            if let Some(secs) = retry_countdown_secs(next_retry_at, now_ms) {
+                format!("API mismatch · Retry in {secs}s")
+            } else {
+                "API mismatch".to_owned()
+            }
+        }
+        HostConnectionState::Offline { .. } => {
+            if let Some(secs) = retry_countdown_secs(next_retry_at, now_ms) {
+                format!("Offline · Retry in {secs}s")
+            } else {
+                "Offline".to_owned()
+            }
+        }
+        HostConnectionState::Connected { .. } => connection.short_status(),
+    }
+}
+
+pub fn format_host_offline_status(summary: &HostSummary, now_ms: u64) -> String {
+    format_host_offline_status_parts(&summary.connection, summary.next_retry_at, now_ms)
+}
+
+/// Returns a reactive status label closure that runs a lightweight 1s local interval
+/// ONLY while `next_retry_at` is set on an offline connection, cleaning up automatically
+/// when the host reconnects or the owning view unmounts.
+pub(crate) fn live_offline_status_text(
+    ui: Ui,
+    connection: HostConnectionState,
+    next_retry_at: Option<u64>,
+) -> impl Fn() -> SharedString + 'static {
+    let tick = if !connection.is_connected() && next_retry_at.is_some() {
+        let now_sig = signal(ui.now_ms());
+        let timer = set_interval(Duration::from_secs(1), move || {
+            let _ = now_sig.try_set(ui.now_ms());
+        });
+        cleanup(move || drop(timer));
+        Some(now_sig)
+    } else {
+        None
+    };
+    move || {
+        let now_ms = tick.map_or_else(|| ui.now_ms(), |sig| sig.get());
+        SharedString::from(format_host_offline_status_parts(
+            &connection,
+            next_retry_at,
+            now_ms,
+        ))
+    }
+}
+
 pub(crate) fn host_status_badge(summary: &HostSummary) -> View {
     let tone = status_tone(summary);
     let label = summary.connection.short_status();
@@ -411,6 +489,26 @@ pub(crate) fn host_status_badge(summary: &HostSummary) -> View {
         live_status(label, tone)
     } else {
         status(label, tone)
+    }
+}
+
+pub(crate) fn host_status_badge_live(ui: Ui, summary: &HostSummary) -> View {
+    let tone = status_tone(summary);
+    if summary.is_updating() {
+        live_status(summary.connection.short_status(), tone)
+    } else if summary.is_offline() {
+        let text_fn =
+            live_offline_status_text(ui, summary.connection.clone(), summary.next_retry_at);
+        if matches!(
+            summary.connection,
+            HostConnectionState::Connecting | HostConnectionState::Reconnecting { .. }
+        ) {
+            live_status(text_fn, tone)
+        } else {
+            status(text_fn, tone)
+        }
+    } else {
+        status(summary.connection.short_status(), tone)
     }
 }
 
@@ -742,6 +840,7 @@ impl PartialEq for PopoverHostRow {
             && self.summary.max_agents == other.summary.max_agents
             && self.summary.pending_mutations == other.summary.pending_mutations
             && self.summary.sync_conflicts == other.summary.sync_conflicts
+            && self.summary.next_retry_at == other.summary.next_retry_at
             && self.err_opt == other.err_opt
             && self.status_key == other.status_key
             && self.is_conn == other.is_conn
@@ -843,25 +942,63 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                         let is_local = h.is_local;
                                         let is_conn = row_entry.is_conn;
                                         let is_upd = row_entry.is_upd;
-                                        let hid_status = h.id.clone();
-                                        let initial_status = row_entry.initial_status.clone();
-                                        let status_text = move || {
-                                            effective_hosts(ui)
-                                                .into_iter()
-                                                .find(|row| row.id == hid_status)
-                                                .map(|row| {
-                                                    SharedString::from(
-                                                        row.connection.short_status(),
-                                                    )
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    SharedString::from(initial_status.clone())
-                                                })
-                                        };
                                         let status_chip = if is_upd {
-                                            live_status(status_text, tone)
+                                            let hid_status = h.id.clone();
+                                            let initial_status = row_entry.initial_status.clone();
+                                            live_status(
+                                                move || {
+                                                    effective_hosts(ui)
+                                                        .into_iter()
+                                                        .find(|row| row.id == hid_status)
+                                                        .map(|row| {
+                                                            SharedString::from(
+                                                                row.connection.short_status(),
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            SharedString::from(
+                                                                initial_status.clone(),
+                                                            )
+                                                        })
+                                                },
+                                                tone,
+                                            )
+                                        } else if !is_conn {
+                                            let text_fn = live_offline_status_text(
+                                                ui,
+                                                h.connection.clone(),
+                                                h.next_retry_at,
+                                            );
+                                            if matches!(
+                                                h.connection,
+                                                HostConnectionState::Connecting
+                                                    | HostConnectionState::Reconnecting { .. }
+                                            ) {
+                                                live_status(text_fn, tone)
+                                            } else {
+                                                status(text_fn, tone)
+                                            }
                                         } else {
-                                            status(status_text, tone)
+                                            let hid_status = h.id.clone();
+                                            let initial_status = row_entry.initial_status.clone();
+                                            status(
+                                                move || {
+                                                    effective_hosts(ui)
+                                                        .into_iter()
+                                                        .find(|row| row.id == hid_status)
+                                                        .map(|row| {
+                                                            SharedString::from(
+                                                                row.connection.short_status(),
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            SharedString::from(
+                                                                initial_status.clone(),
+                                                            )
+                                                        })
+                                                },
+                                                tone,
+                                            )
                                         };
 
                                         let mut actions =
@@ -897,7 +1034,7 @@ pub fn popover(ui: Ui) -> impl IntoElement {
                                                     ));
                                                 }
                                                 actions = actions.child(compact_action(
-                                                    "Reconnect",
+                                                    if is_conn { "Reconnect" } else { "Retry now" },
                                                     if is_conn {
                                                         Variant::Quiet
                                                     } else {
@@ -1231,7 +1368,8 @@ struct OfflineBannerModel {
     is_updating: bool,
     pending_mutations: usize,
     sync_conflicts: usize,
-    detail: String,
+    connection: HostConnectionState,
+    next_retry_at: Option<u64>,
     mismatch_sum: Option<HostSummary>,
 }
 
@@ -1258,10 +1396,14 @@ pub fn offline_banner(ui: Ui) -> impl IntoElement {
         let is_updating = host_sum.as_ref().is_some_and(HostSummary::is_updating);
         let pending_mutations = host_sum.as_ref().map(|h| h.pending_mutations).unwrap_or(0);
         let sync_conflicts = host_sum.as_ref().map(|h| h.sync_conflicts).unwrap_or(0);
-        let detail = host_sum
+        let connection = host_sum
             .as_ref()
-            .map(|h| h.connection.short_status())
-            .unwrap_or_else(|| "Offline · Cached".into());
+            .map(|h| h.connection.clone())
+            .unwrap_or_else(|| HostConnectionState::Offline {
+                error: String::new(),
+                cached_at: None,
+            });
+        let next_retry_at = host_sum.as_ref().and_then(|h| h.next_retry_at);
         let mismatch_sum =
             host_sum.filter(|h| matches!(h.connection, HostConnectionState::ApiMismatch { .. }));
         OfflineBannerModel {
@@ -1270,7 +1412,8 @@ pub fn offline_banner(ui: Ui) -> impl IntoElement {
             is_updating,
             pending_mutations,
             sync_conflicts,
-            detail,
+            connection,
+            next_retry_at,
             mismatch_sum,
         }
     });
@@ -1290,7 +1433,8 @@ pub fn offline_banner(ui: Ui) -> impl IntoElement {
                     is_updating,
                     pending_mutations,
                     sync_conflicts,
-                    detail,
+                    connection,
+                    next_retry_at,
                     mismatch_sum,
                 } = banner_model.get();
                 let hid_rec = host_id.clone();
@@ -1315,7 +1459,7 @@ pub fn offline_banner(ui: Ui) -> impl IntoElement {
                         ));
                     }
                     trailing = trailing.child(compact_action(
-                        "Reconnect",
+                        "Retry now",
                         Variant::Secondary,
                         move |_| {
                             reconnect_host(ui, Some(hid_rec.clone()));
@@ -1338,14 +1482,10 @@ pub fn offline_banner(ui: Ui) -> impl IntoElement {
                 } else {
                     format!(" · {sync_counts}")
                 };
-                let banner_text = if is_updating {
-                    format!(
-                        "{host_name} is updating ({detail}) · showing cached data · edits sync when it reconnects{suffix}"
-                    )
-                } else {
-                    format!(
-                        "{host_name} is offline ({detail}) · showing cached data · edits sync when it reconnects{suffix}"
-                    )
+                let live_detail = live_offline_status_text(ui, connection, next_retry_at);
+                let banner_text = move || {
+                    let detail = live_detail();
+                    SharedString::from(format!("{host_name} · {detail}{suffix}"))
                 };
                 view()
                     .px_4()
@@ -1404,6 +1544,7 @@ fn finish_host_registration(
             last_synced_at: Some(canban_types::now()),
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         };
         ui.hosts.update(|list| {
             if list.is_empty() {
@@ -3036,8 +3177,16 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                             ));
                         }
                         controls = controls.child(compact_action(
-                            "Reconnect",
-                            Variant::Quiet,
+                            if h.is_offline() {
+                                "Retry now"
+                            } else {
+                                "Reconnect"
+                            },
+                            if h.is_offline() {
+                                Variant::Secondary
+                            } else {
+                                Variant::Quiet
+                            },
                             move |_| reconnect_host(ui, Some(hid_rec.clone())),
                         ));
                     }
@@ -3104,7 +3253,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                                 .child(live_dot(dot_color_for_tone(tone)))
                                 .child(label(h.name.clone()).font_weight(FontWeight::SEMIBOLD))
                                 .child(badge(h.transport_label.clone()))
-                                .child(host_status_badge(h)),
+                                .child(host_status_badge_live(ui, h)),
                         )
                         .child(controls),
                 )

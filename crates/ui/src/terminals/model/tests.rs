@@ -2547,6 +2547,7 @@ fn visible_project_tree_groups_by_host_and_shows_empty_remote_hosts_and_projects
             last_synced_at: None,
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         },
     );
 
@@ -2617,6 +2618,7 @@ fn visible_project_tree_groups_by_host_and_shows_empty_remote_hosts_and_projects
             last_synced_at: None,
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         },
     );
     // Third host with zero projects and zero terminals must still render a HostHeader.
@@ -2644,6 +2646,7 @@ fn visible_project_tree_groups_by_host_and_shows_empty_remote_hosts_and_projects
             last_synced_at: None,
             pending_mutations: 0,
             sync_conflicts: 0,
+            next_retry_at: None,
         },
     );
 
