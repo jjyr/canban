@@ -5,8 +5,11 @@
 //! routing + policy evaluation ([`router`]), and UTF-16-exact Telegram HTML formatting and
 //! code-fence-preserving chunking ([`formatting`]).
 
+pub mod discord;
+pub mod feishu;
 pub mod formatting;
 pub mod router;
+pub mod slack;
 pub mod telegram;
 
 pub use formatting::{chunk_utf16, escape_telegram_html, markdown_to_telegram_html, utf16_len};
