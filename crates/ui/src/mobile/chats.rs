@@ -19,17 +19,17 @@ use super::{
 use crate::chats::{
     commands as chat_commands,
     state::{
-        self as chat_state, AcpRuntimesState, bot_acp_pill_label, bot_effective_acp_agent,
-        has_available_acp_runtime, is_main_bot, is_main_bot_id, is_main_thread_id,
-        strip_host_prefix,
+        self as chat_state, AcpRuntimesState, ThreadMessagesState, bot_acp_pill_label,
+        bot_effective_acp_agent, has_available_acp_runtime, is_main_bot, is_main_bot_id,
+        is_main_thread_id, strip_host_prefix,
     },
 };
 use crate::presenter::*;
 use canban_types::{
-    AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, BotSchedule,
-    ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary,
+    AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, ChatContentPart,
+    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, PendingAction, PendingActionStatus,
-    PermissionPolicy, PermissionPreset, RichEmbed, ThreadOwner, next_chat_follow_state,
+    RichEmbed, ThreadOwner, next_chat_follow_state,
 };
 #[cfg(target_arch = "wasm32")]
 use canban_types::{ChatCacheMergeOutcome, ChatSyncPlan, MAX_MESSAGES_PER_THREAD};
@@ -879,6 +879,34 @@ fn onboarding_checklist(m: &ChatsListModel, state: MobileState) -> View {
         .child(hairline_divider())
 }
 
+fn remote_host_for_entity(ui: Ui, entity_id: &str) -> Option<String> {
+    if let Some((host, _)) = canban_types::split_qualified_host_id(entity_id) {
+        return (host != "local" && !host.is_empty()).then(|| host.to_owned());
+    }
+    ui.snapshot.with_untracked(|s| {
+        let host = s.host_of(entity_id);
+        (host != "local" && !host.is_empty()).then(|| host.to_owned())
+    })
+}
+
+fn seed_empty_thread_cache(ui: Ui, thread_id: &str) {
+    ui.chats.threads.update(|map| {
+        map.entry(thread_id.to_owned())
+            .or_insert_with(|| ThreadMessagesState {
+                messages: Vec::new(),
+                loading: false,
+                initialized: true,
+                highwater_sequence: 0,
+                error: String::new(),
+            });
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::init_chat_cache();
+        crate::backend_web::store_chat_full_page(thread_id, Vec::new());
+    }
+}
+
 fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) {
     trigger_haptic(Haptic::Selection);
     if !crate::backend::is_connected() {
@@ -907,39 +935,87 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
         ui.snapshot.update(|s| {
             s.chat_threads.push(summary);
         });
+        seed_empty_thread_cache(ui, &thread_id);
         state.push_chat(thread_id);
         return;
     }
 
+    let target_host = remote_host_for_entity(ui, &project_id).or_else(|| {
+        if is_global_project(&project_id) {
+            let hosts = ui.hosts.get_untracked();
+            let op_host = ui
+                .snapshot
+                .with_untracked(|s| chat_state::operating_host_id(&hosts, s));
+            (op_host != "local" && !op_host.is_empty()).then_some(op_host)
+        } else {
+            None
+        }
+    });
+    let mut params = json!({ "project_id": project_id });
+    if let Some(ref host) = target_host {
+        params["host_id"] = json!(host);
+    }
+
     let pid_for_host = project_id.clone();
-    dispatch_complete(
-        ui,
-        "chat.thread.create",
-        json!({ "project_id": project_id }),
-        move |res| match res {
-            Ok(val) => {
-                if let Some(raw_tid) = val["thread"]["id"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+    dispatch_complete(ui, "chat.thread.create", params, move |res| match res {
+        Ok(val) => {
+            let created_thread = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
+            let raw_tid_opt = created_thread
+                .as_ref()
+                .map(|t| t.id.as_str())
+                .or_else(|| val["thread"]["id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(raw_tid) = raw_tid_opt {
+                let tid = if raw_tid.contains("::") {
+                    raw_tid.to_owned()
+                } else if let Some(ref host) = target_host {
+                    canban_types::qualify_host_id(host, raw_tid)
+                } else if let Some((host, _)) = canban_types::split_qualified_host_id(&pid_for_host)
                 {
-                    let tid = if raw_tid.contains("::") {
-                        raw_tid.to_owned()
-                    } else if let Some((host, _)) =
-                        canban_types::split_qualified_host_id(&pid_for_host)
-                    {
-                        canban_types::qualify_host_id(host, raw_tid)
-                    } else {
-                        raw_tid.to_owned()
-                    };
-                    state.push_chat(tid);
+                    canban_types::qualify_host_id(host, raw_tid)
+                } else {
+                    raw_tid.to_owned()
+                };
+                if let Some(th) = created_thread
+                    && let Some(mut snap) = ui.snapshot.try_get()
+                {
+                    if let Some(ref host) = target_host {
+                        snap.entity_hosts
+                            .entry(tid.clone())
+                            .or_insert_with(|| host.clone());
+                    }
+                    if !snap.chat_threads.iter().any(|t| t.id == tid) {
+                        snap.chat_threads.push(ChatThreadSummary {
+                            id: tid.clone(),
+                            owner: th.owner,
+                            scope_id: th.scope_id,
+                            bot_id: th.bot_id,
+                            title: th.title,
+                            acp_agent: th.acp_agent,
+                            acp_model: th.acp_model,
+                            pinned: th.pinned,
+                            last_message_at: th.last_message_at,
+                            last_sequence: th.last_sequence,
+                            last_read_sequence: 0,
+                            unread_count: 0,
+                            last_preview: None,
+                            active_acp_state: None,
+                            archived: th.archived,
+                            external_channel: th.external_channel,
+                            created_at: th.created_at,
+                        });
+                    }
+                    let _ = ui.snapshot.try_set(snap);
                 }
+                seed_empty_thread_cache(ui, &tid);
+                state.push_chat(tid);
             }
-            Err(err) => {
-                let _ = ui.operation_error.try_set(err);
-            }
-        },
-    );
+        }
+        Err(err) => {
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
 }
 
 fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> AnyElement {
@@ -1564,7 +1640,6 @@ struct ChatThreadViewModel {
     bot_acp_agent: String,
     bot_model: Option<String>,
     bot_mode: Option<String>,
-    bot_permission_preset: PermissionPreset,
     bot_enabled: bool,
     title: String,
     subtitle: Option<String>,
@@ -1661,9 +1736,20 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
     ui.snapshot.with(|s| {
         let thread = s.chat_threads.iter().find(|t| t.id == thread_id);
         let is_conversation = thread.is_some_and(|t| t.owner.is_conversation());
-        let bot = thread
-            .and_then(|t| t.bot_id.as_deref())
-            .and_then(|bid| s.bots.iter().find(|b| b.id == bid))
+        let owner_bot_id = thread.and_then(|t| match &t.owner {
+            ThreadOwner::Bot { bot_id } => Some(bot_id.as_str()),
+            _ => None,
+        });
+        let thread_bot_id = thread
+            .and_then(|t| t.external_channel.as_ref().map(|e| e.bound_bot_id.as_str()))
+            .or_else(|| thread.and_then(|t| t.bot_id.as_deref()))
+            .or(owner_bot_id);
+        let bot = thread_bot_id
+            .and_then(|bid| {
+                s.bots
+                    .iter()
+                    .find(|b| b.id == bid || strip_host_prefix(&b.id) == strip_host_prefix(bid))
+            })
             .or_else(|| {
                 if is_main_thread_id(thread_id) || is_conversation {
                     s.bots.iter().find(|b| is_main_bot(b))
@@ -1750,9 +1836,6 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                 .unwrap_or_else(|| bot_acp_agent.clone())
         };
         let supports_image = chat_state::bot_supports_image(&runtimes, bot);
-        let bot_permission_preset = bot
-            .map(|b| b.permission_policy.preset())
-            .unwrap_or(PermissionPreset::Strict);
         let bot_enabled = if is_conversation {
             true
         } else {
@@ -1802,11 +1885,12 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
 
         ChatThreadViewModel {
             thread_id: thread_id.to_owned(),
-            bot_id: bot.map(|b| b.id.clone()),
+            bot_id: bot
+                .map(|b| b.id.clone())
+                .or_else(|| thread_bot_id.map(str::to_owned)),
             bot_acp_agent,
             bot_model,
             bot_mode,
-            bot_permission_preset,
             bot_enabled,
             title,
             subtitle,
@@ -1827,6 +1911,26 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
     })
 }
 
+fn open_thread_settings(
+    ui: Ui,
+    state: MobileState,
+    m: &ChatThreadViewModel,
+    bot_settings_open: Signal<bool>,
+) {
+    chat_state::refresh_acp_runtimes(ui);
+    if m.is_conversation {
+        bot_settings_open.set(true);
+    } else {
+        let bid = m
+            .external_channel
+            .as_ref()
+            .map(|ext| ext.bound_bot_id.clone())
+            .or_else(|| m.bot_id.clone())
+            .unwrap_or_else(|| MAIN_BOT_ID.to_owned());
+        state.open_sheet(MobileSheet::BotSettings(bid));
+    }
+}
+
 fn archive_conversation(ui: Ui, state: MobileState, thread_id: String, open: Signal<bool>) {
     trigger_haptic(Haptic::Selection);
     if !crate::backend::is_connected() {
@@ -1841,21 +1945,27 @@ fn archive_conversation(ui: Ui, state: MobileState, thread_id: String, open: Sig
         state.pop();
         return;
     }
-    dispatch_complete(
-        ui,
-        "chat.thread.update",
-        json!({ "thread_id": thread_id, "archived": true }),
-        move |res| match res {
-            Ok(_) => {
-                let _ = open.try_set(false);
-                ui.notify("Conversation archived");
-                state.pop();
+    let mut params = json!({ "thread_id": thread_id, "archived": true });
+    if let Some(host) = remote_host_for_entity(ui, &thread_id) {
+        params["host_id"] = json!(host);
+    }
+    let tid_done = thread_id;
+    dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
+        Ok(_) => {
+            if let Some(mut snap) = ui.snapshot.try_get() {
+                if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == tid_done) {
+                    t.archived = true;
+                }
+                let _ = ui.snapshot.try_set(snap);
             }
-            Err(err) => {
-                let _ = ui.operation_error.try_set(err);
-            }
-        },
-    );
+            let _ = open.try_set(false);
+            ui.notify("Conversation archived");
+            state.pop();
+        }
+        Err(err) => {
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
 }
 
 fn thread_settings_sheet_body(
@@ -1868,259 +1978,78 @@ fn thread_settings_sheet_body(
     let agent_sig = signal(m.bot_acp_agent.clone());
     let model_sig = signal(m.bot_model.clone().unwrap_or_default());
     let mode_sig = signal(m.bot_mode.clone().unwrap_or_default());
-    let preset_sig = signal(m.bot_permission_preset);
     let saving = signal(false);
     let err_sig = signal(String::new());
     let confirm_delete = signal(false);
-    let new_sched_open = signal(false);
-    let sched_name_sig = signal(String::new());
-    let sched_cron_sig = signal("0 9 * * *".to_owned());
-    let sched_prompt_sig = signal(String::new());
-    let sched_busy = signal(false);
-    let sched_err = signal(String::new());
 
-    let bot_id = m.bot_id.clone().unwrap_or_else(|| MAIN_BOT_ID.to_owned());
     let thread_id = m.thread_id.clone();
-    let is_conversation = m.is_conversation;
 
     let close_all = Rc::new(move || {
         let _ = open.try_set(false);
         let _ = ui.chats.drawer_open.try_set(false);
     });
 
-    if is_conversation {
-        let tid_save = thread_id.clone();
-        let tid_archive = thread_id.clone();
-        let tid_del = thread_id.clone();
-        let close_save = close_all.clone();
-        let close_for_rt = close_all.clone();
-        let close_del = close_all.clone();
-
-        let save_conv = move || {
-            let new_title = title_sig.get_untracked().trim().to_owned();
-            if new_title.is_empty() || saving.get_untracked() {
-                return;
-            }
-            let new_agent = agent_sig.get_untracked().trim().to_owned();
-            let new_model = model_sig.get_untracked().trim().to_owned();
-            trigger_haptic(Haptic::Selection);
-            err_sig.set(String::new());
-
-            if !crate::backend::is_connected() {
-                let tid_local = tid_save.clone();
-                ui.snapshot.update(|s| {
-                    if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_local) {
-                        t.title = new_title.clone();
-                        t.acp_agent = (!new_agent.is_empty()).then_some(new_agent.clone());
-                        t.acp_model = (!new_model.is_empty()).then_some(new_model.clone());
-                    }
-                });
-                close_save();
-                return;
-            }
-
-            saving.set(true);
-            let mut params = json!({
-                "thread_id": tid_save,
-                "title": new_title,
-                "acp_model": if new_model.is_empty() { Value::Null } else { json!(new_model) },
-            });
-            if !new_agent.is_empty() {
-                params["acp_agent"] = json!(new_agent);
-            }
-            let close_done = close_save.clone();
-            dispatch_complete(ui, "chat.thread.update", params, move |res| {
-                let _ = saving.try_set(false);
-                match res {
-                    Ok(_) => close_done(),
-                    Err(err) => {
-                        let _ = err_sig.try_set(err);
-                    }
-                }
-            });
-        };
-
-        return view()
-            .w_full()
-            .gap_4()
-            .child(when(
-                move || !err_sig.with(String::is_empty),
-                move || notice(move || err_sig.get(), Tone::Danger),
-            ))
-            .child(
-                view()
-                    .w_full()
-                    .gap_1p5()
-                    .child(section_header("TITLE", None))
-                    .child(mobile_field(title_sig, "Conversation title")),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .gap_1p5()
-                    .child(section_header("ENGINE", None))
-                    .child(acp_runtime_picker_list(
-                        ui,
-                        state,
-                        agent_sig,
-                        Some(Rc::new(move |_agent: String| {
-                            model_sig.set(String::new());
-                        })),
-                        Some(close_for_rt),
-                    )),
-            )
-            .child(acp_capability_selectors(
-                ui, agent_sig, model_sig, mode_sig, false,
-            ))
-            .child(
-                mobile_button("Save", Variant::Primary, move |_| save_conv())
-                    .disabled(move || saving.get() || title_sig.with(|s| s.trim().is_empty())),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(mobile_inline_button(
-                        "Archive",
-                        Variant::Secondary,
-                        move |_| {
-                            archive_conversation(ui, state, tid_archive.clone(), open);
-                        },
-                    ))
-                    .child(dynamic(move || {
-                        if confirm_delete.get() {
-                            let tid_d = tid_del.clone();
-                            let close_d = close_del.clone();
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(mobile_inline_button("Cancel", Variant::Quiet, move |_| {
-                                    confirm_delete.set(false)
-                                }))
-                                .child(mobile_inline_button(
-                                    "Confirm Delete",
-                                    Variant::Danger,
-                                    move |_| {
-                                        if !crate::backend::is_connected() {
-                                            let tid_local = tid_d.clone();
-                                            ui.snapshot.update(|s| {
-                                                s.chat_threads.retain(|t| t.id != tid_local);
-                                            });
-                                            close_d();
-                                            ui.notify("Conversation deleted");
-                                            state.pop();
-                                            return;
-                                        }
-                                        let close_ok = close_d.clone();
-                                        dispatch_complete(
-                                            ui,
-                                            "chat.thread.delete",
-                                            json!({ "thread_id": tid_d }),
-                                            move |res| match res {
-                                                Ok(_) => {
-                                                    close_ok();
-                                                    ui.notify("Conversation deleted");
-                                                    state.pop();
-                                                }
-                                                Err(err) => {
-                                                    let _ = err_sig.try_set(err);
-                                                }
-                                            },
-                                        );
-                                    },
-                                ))
-                                .into_element()
-                        } else {
-                            mobile_inline_button("Delete", Variant::Danger, move |_| {
-                                confirm_delete.set(true);
-                            })
-                            .into_element()
-                        }
-                    })),
-            )
-            .into_element();
+    if !m.is_conversation {
+        return view().into_element();
     }
 
-    let save_bot = {
-        let bid = bot_id.clone();
-        let close_cb = close_all.clone();
-        move || {
-            if saving.get_untracked() {
-                return;
-            }
-            let new_agent = agent_sig.get_untracked().trim().to_owned();
-            let new_model = model_sig.get_untracked().trim().to_owned();
-            let new_mode = mode_sig.get_untracked().trim().to_owned();
-            let new_preset = preset_sig.get_untracked();
-            trigger_haptic(Haptic::Selection);
-            err_sig.set(String::new());
+    let tid_save = thread_id.clone();
+    let tid_archive = thread_id.clone();
+    let tid_del = thread_id.clone();
+    let close_save = close_all.clone();
+    let close_for_rt = close_all.clone();
+    let close_del = close_all;
 
-            if !crate::backend::is_connected() {
-                let bid_local = bid.clone();
-                ui.snapshot.update(|s| {
-                    if let Some(b) = s.bots.iter_mut().find(|b| b.id == bid_local) {
-                        if !new_agent.is_empty() {
-                            b.acp_agent = new_agent.clone();
-                            b.profile_id = new_agent.clone();
-                        }
-                        b.model = (!new_model.is_empty()).then_some(new_model.clone());
-                        b.mode = (!new_mode.is_empty()).then_some(new_mode.clone());
-                        b.permission_policy = PermissionPolicy::from_preset(new_preset);
-                    }
-                });
-                close_cb();
-                return;
-            }
+    let save_conv = move || {
+        let new_title = title_sig.get_untracked().trim().to_owned();
+        if new_title.is_empty() || saving.get_untracked() {
+            return;
+        }
+        let new_agent = agent_sig.get_untracked().trim().to_owned();
+        let new_model = model_sig.get_untracked().trim().to_owned();
+        trigger_haptic(Haptic::Selection);
+        err_sig.set(String::new());
 
-            saving.set(true);
-            let mut params = json!({
-                "bot_id": bid,
-                "permission_mode": new_preset.as_str(),
-                "model": if new_model.is_empty() { Value::Null } else { json!(new_model) },
-                "mode": if new_mode.is_empty() { Value::Null } else { json!(new_mode) },
-            });
-            if !new_agent.is_empty() {
-                params["acp_agent"] = json!(new_agent);
-            }
-            let close_done = close_cb.clone();
-            dispatch_complete(ui, "bot.update", params, move |res| {
-                let _ = saving.try_set(false);
-                match res {
-                    Ok(_) => close_done(),
-                    Err(err) => {
-                        let _ = err_sig.try_set(err);
-                    }
+        if !crate::backend::is_connected() {
+            let tid_local = tid_save.clone();
+            ui.snapshot.update(|s| {
+                if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_local) {
+                    t.title = new_title.clone();
+                    t.acp_agent = (!new_agent.is_empty()).then_some(new_agent.clone());
+                    t.acp_model = (!new_model.is_empty()).then_some(new_model.clone());
                 }
             });
+            close_save();
+            return;
         }
+
+        saving.set(true);
+        let mut params = json!({
+            "thread_id": tid_save,
+            "title": new_title,
+            "acp_model": if new_model.is_empty() { Value::Null } else { json!(new_model) },
+        });
+        if !new_agent.is_empty() {
+            params["acp_agent"] = json!(new_agent);
+        }
+        if let Some(host) = remote_host_for_entity(ui, &tid_save) {
+            params["host_id"] = json!(host);
+        }
+        let close_done = close_save.clone();
+        dispatch_complete(ui, "chat.thread.update", params, move |res| {
+            let _ = saving.try_set(false);
+            match res {
+                Ok(_) => close_done(),
+                Err(err) => {
+                    let _ = err_sig.try_set(err);
+                }
+            }
+        });
     };
-
-    let bot_id_for_scheds = bot_id.clone();
-    let schedules = computed(move || {
-        let bare = strip_host_prefix(&bot_id_for_scheds);
-        ui.snapshot.with(|snap| {
-            snap.bot_schedules
-                .iter()
-                .filter(|sc| {
-                    sc.bot_id == bot_id_for_scheds || strip_host_prefix(&sc.bot_id) == bare
-                })
-                .cloned()
-                .collect::<Vec<BotSchedule>>()
-        })
-    });
-
-    let bid_sched = bot_id.clone();
-    let close_for_rt = close_all.clone();
 
     view()
         .w_full()
+        .min_w(px(0.))
         .gap_4()
         .child(when(
             move || !err_sig.with(String::is_empty),
@@ -2129,6 +2058,15 @@ fn thread_settings_sheet_body(
         .child(
             view()
                 .w_full()
+                .min_w(px(0.))
+                .gap_1p5()
+                .child(section_header("TITLE", None))
+                .child(mobile_field(title_sig, "Conversation title")),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
                 .gap_1p5()
                 .child(section_header("ENGINE", None))
                 .child(acp_runtime_picker_list(
@@ -2137,199 +2075,99 @@ fn thread_settings_sheet_body(
                     agent_sig,
                     Some(Rc::new(move |_agent: String| {
                         model_sig.set(String::new());
-                        mode_sig.set(String::new());
                     })),
                     Some(close_for_rt),
                 )),
         )
         .child(acp_capability_selectors(
-            ui, agent_sig, model_sig, mode_sig, true,
+            ui, agent_sig, model_sig, mode_sig, false,
         ))
         .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_header("PERMISSION MODE", None))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(mobile_chip(
-                            "Strict",
-                            None,
-                            move || preset_sig.get() == PermissionPreset::Strict,
-                            move |_| preset_sig.set(PermissionPreset::Strict),
-                        ))
-                        .child(mobile_chip(
-                            "Auto",
-                            None,
-                            move || preset_sig.get() == PermissionPreset::Auto,
-                            move |_| preset_sig.set(PermissionPreset::Auto),
-                        )),
-                ),
+            mobile_button("Save", Variant::Primary, move |_| save_conv())
+                .disabled(move || saving.get() || title_sig.with(|s| s.trim().is_empty())),
         )
         .child(
             view()
                 .w_full()
-                .gap_2()
+                .min_w(px(0.))
                 .pt_2()
                 .border_t_1()
                 .border_color(BORDER)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(section_header("SCHEDULES", None))
-                        .child(mobile_inline_button(
-                            move || {
-                                if new_sched_open.get() {
-                                    "Cancel"
-                                } else {
-                                    "+ Add"
-                                }
-                            },
-                            Variant::Quiet,
-                            move |_| {
-                                new_sched_open.update(|v| *v = !*v);
-                                sched_err.set(String::new());
-                            },
-                        )),
-                )
-                .child(when(
-                    move || !sched_err.with(String::is_empty),
-                    move || notice(move || sched_err.get(), Tone::Danger),
-                ))
-                .child(when(
-                    move || new_sched_open.get(),
-                    move || {
-                        let bid_c = bid_sched.clone();
-                        view()
-                            .w_full()
-                            .gap_2()
-                            .pb_2()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .child(mobile_field(sched_name_sig, "Schedule name"))
-                            .child(mobile_field(sched_cron_sig, "0 9 * * *"))
-                            .child(
-                                mobile_field(sched_prompt_sig, "Prompt")
-                                    .multiline(true)
-                                    .min_h(px(84.)),
-                            )
-                            .child(
-                                mobile_button("Create Schedule", Variant::Primary, move |_| {
-                                    let nm = sched_name_sig.get_untracked().trim().to_owned();
-                                    let cr = sched_cron_sig.get_untracked().trim().to_owned();
-                                    let pr = sched_prompt_sig.get_untracked().trim().to_owned();
-                                    if nm.is_empty() || cr.is_empty() || pr.is_empty() {
-                                        sched_err.set("Name, cron, and prompt are required".into());
-                                        return;
-                                    }
-                                    sched_busy.set(true);
-                                    sched_err.set(String::new());
-                                    dispatch_complete(
-                                        ui,
-                                        "bot.schedule.create",
-                                        json!({
-                                            "bot_id": bid_c,
-                                            "scope_id": GLOBAL_PROJECT_ID,
-                                            "name": nm,
-                                            "cron": cr,
-                                            "prompt": pr,
-                                            "enabled": true,
-                                        }),
-                                        move |res| {
-                                            let _ = sched_busy.try_set(false);
-                                            match res {
-                                                Ok(_) => {
-                                                    let _ = new_sched_open.try_set(false);
-                                                    let _ = sched_name_sig.try_set(String::new());
-                                                    let _ = sched_cron_sig
-                                                        .try_set("0 9 * * *".to_owned());
-                                                    let _ = sched_prompt_sig.try_set(String::new());
-                                                    ui.notify("Schedule created");
-                                                }
-                                                Err(err) => {
-                                                    let _ = sched_err.try_set(err);
-                                                }
-                                            }
-                                        },
-                                    );
-                                })
-                                .disabled(move || sched_busy.get()),
-                            )
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(mobile_inline_button(
+                    "Archive",
+                    Variant::Secondary,
+                    move |_| {
+                        archive_conversation(ui, state, tid_archive.clone(), open);
                     },
                 ))
                 .child(dynamic(move || {
-                    let list = schedules.get();
-                    if list.is_empty() {
-                        return mobile_footnote("No schedules").into_element();
-                    }
-                    let rows: Vec<AnyElement> = list
-                        .into_iter()
-                        .map(|sc| {
-                            let sid_t = sc.id.clone();
-                            let sid_d = sc.id.clone();
-                            let next_on = !sc.enabled;
-                            view()
-                                .w_full()
-                                .py_2()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .gap_0p5()
-                                        .child(mobile_title(sc.name).truncate())
-                                        .child(
-                                            mobile_footnote(sc.cron)
-                                                .font_family(MONO_FONT)
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_shrink_0()
-                                        .child(mobile_chip(
-                                            if sc.enabled { "On" } else { "Off" },
-                                            None,
-                                            move || sc.enabled,
-                                            move |_| {
-                                                chat_state::toggle_bot_schedule(
-                                                    ui,
-                                                    sid_t.clone(),
-                                                    next_on,
-                                                );
-                                            },
-                                        ))
-                                        .child(
-                                            compact_action("×", Variant::Quiet, move |_| {
-                                                chat_state::delete_bot_schedule(ui, sid_d.clone());
-                                            })
-                                            .min_w(px(44.))
-                                            .min_h(px(44.))
-                                            .active(|s| s.opacity(0.72)),
-                                        ),
-                                )
-                                .into_element()
+                    if confirm_delete.get() {
+                        let tid_d = tid_del.clone();
+                        let close_d = close_del.clone();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(mobile_inline_button("Cancel", Variant::Quiet, move |_| {
+                                confirm_delete.set(false)
+                            }))
+                            .child(mobile_inline_button(
+                                "Confirm Delete",
+                                Variant::Danger,
+                                move |_| {
+                                    if !crate::backend::is_connected() {
+                                        let tid_local = tid_d.clone();
+                                        ui.snapshot.update(|s| {
+                                            s.chat_threads.retain(|t| t.id != tid_local);
+                                        });
+                                        close_d();
+                                        ui.notify("Conversation deleted");
+                                        state.pop();
+                                        return;
+                                    }
+                                    let mut params = json!({ "thread_id": tid_d });
+                                    if let Some(host) = remote_host_for_entity(ui, &tid_d) {
+                                        params["host_id"] = json!(host);
+                                    }
+                                    let tid_done = tid_d.clone();
+                                    let close_ok = close_d.clone();
+                                    dispatch_complete(
+                                        ui,
+                                        "chat.thread.delete",
+                                        params,
+                                        move |res| match res {
+                                            Ok(_) => {
+                                                if let Some(mut snap) = ui.snapshot.try_get() {
+                                                    snap.chat_threads.retain(|t| t.id != tid_done);
+                                                    let _ = ui.snapshot.try_set(snap);
+                                                }
+                                                if let Some(mut map) = ui.chats.threads.try_get() {
+                                                    map.remove(&tid_done);
+                                                    let _ = ui.chats.threads.try_set(map);
+                                                }
+                                                close_ok();
+                                                ui.notify("Conversation deleted");
+                                                state.pop();
+                                            }
+                                            Err(err) => {
+                                                let _ = err_sig.try_set(err);
+                                            }
+                                        },
+                                    );
+                                },
+                            ))
+                            .into_element()
+                    } else {
+                        mobile_inline_button("Delete", Variant::Danger, move |_| {
+                            confirm_delete.set(true);
                         })
-                        .collect();
-                    hairline_list_inset(rows, 0.0).into_element()
+                        .into_element()
+                    }
                 })),
-        )
-        .child(
-            mobile_button("Save", Variant::Primary, move |_| save_bot())
-                .disabled(move || saving.get()),
         )
         .into_element()
 }
@@ -2343,9 +2181,8 @@ fn handle_workbench_action(
 ) {
     trigger_haptic(Haptic::Selection);
     match action {
-        "bot_settings" | "switch_engine" | "rename" | "delete" => {
-            chat_state::refresh_acp_runtimes(ui);
-            bot_settings_open.set(true);
+        "bot_settings" | "channel_bindings" | "switch_engine" | "rename" | "delete" => {
+            open_thread_settings(ui, state, m, bot_settings_open);
         }
         "archive" => {
             if m.is_conversation {
@@ -2425,7 +2262,11 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             .map(|st| st.messages.clone())
             .unwrap_or_default()
     });
-    let initially_hydrated = !initial_msgs.is_empty();
+    let already_initialized_empty = ui.chats.threads.with_untracked(|map| {
+        map.get(&thread_id)
+            .is_some_and(|st| st.initialized && st.messages.is_empty())
+    });
+    let initially_hydrated = !initial_msgs.is_empty() || already_initialized_empty;
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
     let visible_limit = signal(10_usize);
     let hydrated = signal(initially_hydrated);
@@ -2447,7 +2288,13 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     let expanded_tools: Signal<BTreeSet<String>> = signal(BTreeSet::new());
     let initial_drawer_open = if ui.chats.drawer_open.get_untracked() {
         ui.chats.drawer_open.set(false);
-        true
+        let m_init = model.get_untracked();
+        if m_init.is_conversation {
+            true
+        } else {
+            open_thread_settings(ui, state, &m_init, signal(false));
+            false
+        }
     } else {
         false
     };
@@ -2562,6 +2409,12 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         let tid = m.thread_id.clone();
         let seq = m.last_sequence;
         let r_tick = retry_tick.get();
+        let seeded_empty = seq == 0
+            && r_tick == 0
+            && ui.chats.threads.with_untracked(|map| {
+                map.get(&tid)
+                    .is_some_and(|st| st.initialized && st.messages.is_empty())
+            });
         #[cfg(target_arch = "wasm32")]
         let sync_plan = {
             let gap_tick = delta_gap_tick.get();
@@ -2581,6 +2434,13 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 .with_untracked(|list| list.iter().map(|msg| msg.sequence).max().unwrap_or(0));
             let key_changed = prev.as_ref() != Some(&fetch_key);
             let seq_behind = seq > local_max_seq;
+            if seeded_empty && !gap_tick_changed && !retry_triggered {
+                last_fetch_state.replace(Some(fetch_key));
+                loading.set(false);
+                load_error.set(String::new());
+                hydrated.set(true);
+                return;
+            }
             let plan = crate::backend_web::plan_chat_thread_sync(
                 &tid,
                 seq,
@@ -2594,7 +2454,12 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             plan
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = r_tick;
+        if seeded_empty {
+            loading.set(false);
+            load_error.set(String::new());
+            hydrated.set(true);
+            return;
+        }
 
         let ticket = fetch_epoch.get().wrapping_add(1);
         fetch_epoch.replace(ticket);
@@ -2616,8 +2481,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             let cached = crate::backend_web::cached_chat_messages(&tid);
             if !cached.is_empty() && messages.with_untracked(Vec::is_empty) {
                 messages.set(cached.clone());
-                hydrated.set(true);
             }
+            hydrated.set(true);
             loading.set(false);
             load_error.set(String::new());
             let last_seq = cached.last().map(|msg| msg.sequence).unwrap_or(seq);
@@ -3126,8 +2991,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 )
                                 .on_press(move |_: &()| {
                                     trigger_haptic(Haptic::Selection);
-                                    chat_state::refresh_acp_runtimes(ui);
-                                    bot_settings_open.set(true);
+                                    let m = model.get_untracked();
+                                    open_thread_settings(ui, state, &m, bot_settings_open);
                                 })
                                 .into_element()
                         })),
@@ -3150,8 +3015,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 .child(icon_tinted(Icon::Settings, MUTED).w(px(18.)).h(px(18.)))
                                 .on_press(move |_: &()| {
                                     trigger_haptic(Haptic::Selection);
-                                    chat_state::refresh_acp_runtimes(ui);
-                                    bot_settings_open.set(true);
+                                    let m = model.get_untracked();
+                                    open_thread_settings(ui, state, &m, bot_settings_open);
                                 }),
                         ),
                 ),
@@ -3278,11 +3143,13 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 let (bg, fg) = tone_colors(Tone::Danger);
                                 view()
                                     .w_full()
+                                    .min_w(px(0.))
                                     .px_3()
                                     .py_2()
                                     .rounded(px(8.))
                                     .bg(bg)
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
@@ -3294,25 +3161,63 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                             .text_color(fg),
                                     )
                                     .child(
-                                        press_target()
-                                            .min_h(px(44.))
-                                            .min_w(px(64.))
-                                            .px_3()
-                                            .rounded(px(8.))
+                                        view()
+                                            .flex_row()
                                             .items_center()
-                                            .justify_center()
-                                            .active(|s| s.opacity(0.72))
+                                            .gap_1()
+                                            .flex_shrink_0()
                                             .child(
-                                                text("Retry")
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(fg),
+                                                press_target()
+                                                    .min_h(px(44.))
+                                                    .min_w(px(44.))
+                                                    .px_2p5()
+                                                    .rounded(px(8.))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .active(|s| s.opacity(0.72))
+                                                    .child(
+                                                        text("Retry")
+                                                            .text_size(px(13.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(fg),
+                                                    )
+                                                    .on_press(move |_: &()| {
+                                                        trigger_haptic(Haptic::Selection);
+                                                        load_error.set(String::new());
+                                                        retry_tick
+                                                            .update(|n| *n = n.wrapping_add(1));
+                                                    }),
                                             )
-                                            .on_press(move |_: &()| {
-                                                trigger_haptic(Haptic::Selection);
-                                                load_error.set(String::new());
-                                                retry_tick.update(|n| *n = n.wrapping_add(1));
-                                            }),
+                                            .child(when(
+                                                move || model.with(|m| m.is_conversation),
+                                                move || {
+                                                    press_target()
+                                                        .min_h(px(44.))
+                                                        .min_w(px(44.))
+                                                        .px_2p5()
+                                                        .rounded(px(8.))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .active(|s| s.opacity(0.72))
+                                                        .child(
+                                                            text("Archive")
+                                                                .text_size(px(13.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(fg),
+                                                        )
+                                                        .on_press(move |_: &()| {
+                                                            let tid = model.with_untracked(|m| {
+                                                                m.thread_id.clone()
+                                                            });
+                                                            archive_conversation(
+                                                                ui,
+                                                                state,
+                                                                tid,
+                                                                bot_settings_open,
+                                                            );
+                                                        })
+                                                },
+                                            )),
                                     )
                             },
                         ))
@@ -3985,22 +3890,21 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         .child(dynamic(move || {
             if bot_settings_open.get() {
                 let m = model.get_untracked();
-                let sheet_title = if m.is_conversation {
-                    "Conversation Settings".to_owned()
+                if m.is_conversation {
+                    let close_cb: Rc<dyn Fn()> = Rc::new(move || {
+                        let _ = bot_settings_open.try_set(false);
+                        let _ = ui.chats.drawer_open.try_set(false);
+                    });
+                    mobile_sheet(
+                        "Conversation Settings".to_owned(),
+                        false,
+                        close_cb,
+                        thread_settings_sheet_body(ui, state, m, bot_settings_open),
+                    )
+                    .into_element()
                 } else {
-                    "Bot Settings".to_owned()
-                };
-                let close_cb: Rc<dyn Fn()> = Rc::new(move || {
-                    let _ = bot_settings_open.try_set(false);
-                    let _ = ui.chats.drawer_open.try_set(false);
-                });
-                mobile_sheet(
-                    sheet_title,
-                    false,
-                    close_cb,
-                    thread_settings_sheet_body(ui, state, m, bot_settings_open),
-                )
-                .into_element()
+                    view().hidden().into_element()
+                }
             } else {
                 view().hidden().into_element()
             }
@@ -4041,6 +3945,20 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             }
             let is_conv = m.is_conversation;
             let mut items: Vec<MenuItem> = Vec::new();
+            if !is_conv {
+                let m_bot = m.clone();
+                items.push(MenuItem::new("Bot Settings").symbol("gearshape").on_select(
+                    move || {
+                        handle_workbench_action(
+                            ui,
+                            state,
+                            &m_bot,
+                            "bot_settings",
+                            bot_settings_open,
+                        )
+                    },
+                ));
+            }
             let m_eng = m.clone();
             items.push(
                 MenuItem::new("Switch Engine / Model")
@@ -4134,10 +4052,14 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     .into_element();
             }
             let is_conv = m.is_conversation;
-            let mut items = vec![MenuButtonItem::new(
+            let mut items = Vec::new();
+            if !is_conv {
+                items.push(MenuButtonItem::new("bot_settings", "Bot Settings"));
+            }
+            items.push(MenuButtonItem::new(
                 "switch_engine",
                 "Switch Engine / Model",
-            )];
+            ));
             if is_conv {
                 items.push(MenuButtonItem::new("rename", "Rename"));
                 items.push(MenuButtonItem::new("archive", "Archive"));

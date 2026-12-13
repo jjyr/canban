@@ -9,8 +9,8 @@ use super::{
     },
 };
 use crate::chats::state::{
-    self as chat_state, AcpRuntimesState, bot_acp_pill_label, bot_effective_acp_agent, is_main_bot,
-    is_main_bot_id, is_main_thread_id, strip_host_prefix,
+    self as chat_state, AcpRuntimesState, ThreadMessagesState, bot_acp_pill_label,
+    bot_effective_acp_agent, is_main_bot, is_main_bot_id, is_main_thread_id, strip_host_prefix,
 };
 use crate::presenter::Ui;
 use canban_types::{
@@ -957,6 +957,10 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                     let created_bot = serde_json::from_value::<Bot>(val["bot"].clone()).ok();
                     let created_thread =
                         serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
+                    let new_bid = created_bot
+                        .as_ref()
+                        .map(|b| b.id.clone())
+                        .or_else(|| val["bot"]["id"].as_str().map(str::to_owned));
                     let new_tid = created_thread
                         .as_ref()
                         .map(|t| t.id.clone())
@@ -1004,10 +1008,31 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                         }
                         let _ = ui.snapshot.try_set(snap);
                     }
+                    if let Some(ref tid) = new_tid {
+                        ui.chats.threads.update(|map| {
+                            map.entry(tid.clone())
+                                .or_insert_with(|| ThreadMessagesState {
+                                    messages: Vec::new(),
+                                    loading: false,
+                                    initialized: true,
+                                    highwater_sequence: 0,
+                                    error: String::new(),
+                                });
+                        });
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            crate::backend_web::init_chat_cache();
+                            crate::backend_web::store_chat_full_page(tid, Vec::new());
+                        }
+                    }
                     crate::presenter::refresh(ui);
-                    state.close_sheet();
                     if let Some(tid) = new_tid {
                         state.push_chat(tid);
+                    }
+                    if let Some(bid) = new_bid {
+                        state.open_sheet(MobileSheet::BotSettings(bid));
+                    } else {
+                        state.close_sheet();
                     }
                 }
                 Err(err) => {
