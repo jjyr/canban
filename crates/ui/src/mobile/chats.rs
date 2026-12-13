@@ -678,6 +678,7 @@ struct ChatsListModel {
     bots: Vec<super::bots::BotListRow>,
     general: Option<ConversationGroup>,
     machines: Vec<MachineProjectSection>,
+    archived_conversations: Vec<ConversationRow>,
 }
 
 fn thread_conversation_project_id(thread: &ChatThreadSummary) -> Option<&str> {
@@ -713,9 +714,10 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
 
         let mut general_rows: Vec<ConversationRow> = Vec::new();
         let mut by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
+        let mut archived_conversations: Vec<ConversationRow> = Vec::new();
 
         for thread in s.chat_threads.iter() {
-            if thread.archived || !thread.owner.is_conversation() {
+            if !thread.owner.is_conversation() {
                 continue;
             }
             let raw_pid = thread_conversation_project_id(thread);
@@ -756,7 +758,9 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
                 needs_you,
                 active_state,
             };
-            if let Some(proj) = matched_project {
+            if thread.archived {
+                archived_conversations.push(row);
+            } else if let Some(proj) = matched_project {
                 by_project.entry(proj.id.clone()).or_default().push(row);
             } else {
                 general_rows.push(row);
@@ -780,6 +784,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
         for list in by_project.values_mut() {
             sort_convs(list);
         }
+        sort_convs(&mut archived_conversations);
 
         let general = (!search_active || !general_rows.is_empty()).then(|| ConversationGroup {
             project_id: GLOBAL_PROJECT_ID.to_owned(),
@@ -814,6 +819,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             bots,
             general,
             machines,
+            archived_conversations,
         }
     })
 }
@@ -1338,9 +1344,280 @@ fn acp_capability_selectors(
     })
 }
 
+fn restore_archived_conversation(ui: Ui, thread_id: String) {
+    trigger_haptic(Haptic::Selection);
+    if !crate::backend::is_connected() {
+        let tid = thread_id.clone();
+        ui.snapshot.update(|s| {
+            if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid) {
+                t.archived = false;
+            }
+        });
+        ui.notify("Conversation unarchived");
+        return;
+    }
+    if ui.is_entity_pending_untracked(&thread_id) {
+        return;
+    }
+    let op_id = ui.begin_in_flight(
+        thread_id.clone(),
+        InFlightMutationKind::ThreadArchive { archived: false },
+    );
+    let mut params = json!({ "thread_id": thread_id, "archived": false });
+    if let Some(host) = remote_host_for_entity(ui, &thread_id) {
+        params["host_id"] = json!(host);
+    }
+    dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
+        Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
+            ui.notify("Conversation unarchived");
+        }
+        Err(err) => {
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to unarchive conversation: {err}")),
+            );
+        }
+    });
+}
+
+fn archived_conversation_row(
+    ui: Ui,
+    row: ConversationRow,
+    now_ms: u64,
+    state: MobileState,
+    open: Signal<bool>,
+) -> AnyElement {
+    let tid_open = row.thread_id.clone();
+    let tid_restore = row.thread_id.clone();
+    let tid_dis = row.thread_id.clone();
+    let preview_text = row
+        .preview
+        .as_deref()
+        .map(|raw| format_plain_preview(raw, 72))
+        .filter(|s| !s.is_empty());
+    let ts = if row.last_message_at > 0 {
+        row.last_message_at
+    } else {
+        row.created_at
+    };
+    let age_text = (ts > 0).then(|| compact_age(now_ms, ts));
+    let meta = match age_text {
+        Some(age) => format!("{} · {age}", row.group_label),
+        None => row.group_label,
+    };
+    let a11y_title = row.title.clone();
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(px(56.))
+        .py_2()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2p5()
+        .child(
+            press_target()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(44.))
+                .overflow_hidden()
+                .justify_center()
+                .gap_0p5()
+                .active(|s| s.opacity(0.72))
+                .accessibility_label(Some(SharedString::from(a11y_title)))
+                .child(mobile_title(row.title).truncate().min_w(px(0.)))
+                .child(
+                    mobile_footnote(meta)
+                        .tabular_nums()
+                        .truncate()
+                        .min_w(px(0.)),
+                )
+                .children(preview_text.map(|preview| {
+                    text(preview)
+                        .text_size(px(11.5))
+                        .text_color(MUTED)
+                        .opacity(0.78)
+                        .truncate()
+                        .min_w(px(0.))
+                }))
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    let _ = open.try_set(false);
+                    state.push_chat(tid_open.clone());
+                }),
+        )
+        .child(
+            mobile_inline_button("Restore", Variant::Secondary, move |_| {
+                restore_archived_conversation(ui, tid_restore.clone());
+            })
+            .flex_shrink_0()
+            .disabled(move || ui.is_entity_pending(&tid_dis)),
+        )
+        .into_element()
+}
+
+fn archived_conversations_sheet_body(
+    ui: Ui,
+    state: MobileState,
+    model: Memo<ChatsListModel>,
+    search: Signal<String>,
+    open: Signal<bool>,
+) -> impl IntoElement {
+    let search_bar = view()
+        .w_full()
+        .min_w(px(0.))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            mobile_field(search, "Search archived conversations…")
+                .flex_1()
+                .min_w(px(0.))
+                .return_key_type(ReturnKeyType::Search),
+        )
+        .child(when(
+            move || !search.with(String::is_empty),
+            move || {
+                press_target()
+                    .w(px(44.))
+                    .h(px(44.))
+                    .rounded(px(8.))
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .active(|s| s.opacity(0.72))
+                    .accessibility_label(Some(SharedString::from("Clear search")))
+                    .child(icon_tinted(Icon::Close, MUTED).w(px(16.)).h(px(16.)))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        search.set(String::new());
+                    })
+            },
+        ));
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .gap_3()
+        .child(search_bar)
+        .child(dynamic(move || {
+            let m = model.get();
+            let now_ms = ui.now_ms();
+            let query = search.get();
+            let q = query.trim();
+
+            if m.archived_conversations.is_empty() {
+                return empty_state(
+                    Icon::Archive,
+                    Tone::Neutral,
+                    "No archived conversations",
+                    "",
+                    None,
+                )
+                .into_element();
+            }
+
+            let rows: Vec<AnyElement> = m
+                .archived_conversations
+                .into_iter()
+                .filter(|row| conversation_matches_query(row, None, q))
+                .map(|row| archived_conversation_row(ui, row, now_ms, state, open))
+                .collect();
+
+            if rows.is_empty() {
+                return empty_state(
+                    Icon::Search,
+                    Tone::Neutral,
+                    "No matching conversations",
+                    "",
+                    None,
+                )
+                .into_element();
+            }
+
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .child(hairline_divider())
+                .child(hairline_list_inset(rows, 0.0))
+                .child(hairline_divider())
+                .into_element()
+        }))
+}
+
+fn archived_conversations_entry_row(
+    count: usize,
+    archived_open: Signal<bool>,
+    archived_search: Signal<String>,
+) -> View {
+    let row = press_target()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(px(48.))
+        .px_4()
+        .py_2p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .active(|s| s.bg(INSET).opacity(0.72))
+        .accessibility_label(Some(SharedString::from(format!(
+            "Archived conversations, {count}"
+        ))))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    icon_tinted(Icon::Archive, MUTED)
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0(),
+                )
+                .child(mobile_title("Archived").truncate().min_w(px(0.))),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .child(
+                    view().px_1p5().py_0p5().rounded_full().bg(INSET).child(
+                        text(count.to_string())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED)
+                            .tabular_nums(),
+                    ),
+                )
+                .child(disclosure_chevron()),
+        )
+        .on_press(move |_: &()| {
+            trigger_haptic(Haptic::Selection);
+            archived_search.set(String::new());
+            archived_open.set(true);
+        });
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .child(hairline_divider())
+        .child(row)
+        .child(hairline_divider())
+}
+
 /// Root `Chats` tab screen.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let model = computed(move || build_chats_list_model(ui));
+    let archived_open = signal(false);
+    let archived_search = signal(String::new());
 
     let list_view = scroll()
         .w_full()
@@ -1427,20 +1704,28 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .machines
                         .iter()
                         .any(|mach| mach.projects.iter().any(|p| !p.conversations.is_empty()));
+                    let archived_count = m.archived_conversations.len();
+
                     if m.search_active
                         && m.bots.is_empty()
                         && !has_general_convs
                         && !has_machine_convs
                     {
-                        return col
-                            .child(empty_state(
-                                Icon::Search,
-                                Tone::Neutral,
-                                "No matching chats",
-                                "",
-                                None,
-                            ))
-                            .into_element();
+                        col = col.child(empty_state(
+                            Icon::Search,
+                            Tone::Neutral,
+                            "No matching chats",
+                            "",
+                            None,
+                        ));
+                        if archived_count > 0 {
+                            col = col.child(archived_conversations_entry_row(
+                                archived_count,
+                                archived_open,
+                                archived_search,
+                            ));
+                        }
+                        return col.into_element();
                     }
 
                     if !m.bots.is_empty() || !m.search_active {
@@ -1683,6 +1968,14 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         col = col.child(mach_col);
                     }
 
+                    if archived_count > 0 {
+                        col = col.child(archived_conversations_entry_row(
+                            archived_count,
+                            archived_open,
+                            archived_search,
+                        ));
+                    }
+
                     col.into_element()
                 })),
         );
@@ -1694,6 +1987,28 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .min_h(px(0.))
         .bg(BACKGROUND)
         .child(list_view)
+        .child(dynamic(move || {
+            if archived_open.get() {
+                let close_cb: Rc<dyn Fn()> = Rc::new(move || {
+                    let _ = archived_open.try_set(false);
+                });
+                mobile_sheet(
+                    "Archived Conversations".to_owned(),
+                    false,
+                    close_cb,
+                    archived_conversations_sheet_body(
+                        ui,
+                        state,
+                        model,
+                        archived_search,
+                        archived_open,
+                    ),
+                )
+                .into_element()
+            } else {
+                view().hidden().into_element()
+            }
+        }))
 }
 
 #[derive(Clone, PartialEq)]
