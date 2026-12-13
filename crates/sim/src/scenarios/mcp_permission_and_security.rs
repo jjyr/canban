@@ -61,18 +61,51 @@ pub fn run(seed: u64) -> Result<u64> {
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
 
-        // Confirm `bot.create` is retired and configure `MAIN_BOT_ID` with permissive policy first.
-        let retired_create = world
+        // Verify unified custom `bot.create` (`builtin: false`) succeeds, `scope: "project"` is
+        // rejected, and `main` (`builtin: true`) cannot be deleted or disabled.
+        let created_custom = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({ "name": "Security Custom Bot", "scope": "specialist" }),
+        )?;
+        ensure!(
+            created_custom["bot"]["builtin"].as_bool() == Some(false),
+            "custom bot must have builtin=false: {created_custom}"
+        );
+        let custom_bot_id = created_custom["bot"]["id"]
+            .as_str()
+            .context("custom bot id")?
+            .to_owned();
+        let retired_project = world
             .server_call(
                 "local-server",
                 "bot.create",
-                json!({ "name": "Retired Bot", "scope": "specialist" }),
+                json!({ "name": "Retired Project Bot", "scope": "project" }),
             )
-            .expect_err("bot.create must be rejected as retired");
+            .expect_err("bot.create with scope=project must be rejected");
         ensure!(
-            retired_create.to_string().contains("retired"),
-            "unexpected bot.create error: {retired_create:#}"
+            retired_project.to_string().contains("retired"),
+            "unexpected project bot.create error: {retired_project:#}"
         );
+        let _ = world
+            .server_call(
+                "local-server",
+                "bot.delete",
+                json!({ "bot_id": MAIN_BOT_ID }),
+            )
+            .expect_err("bot.delete on built-in main must be rejected");
+        let _ = world
+            .server_call(
+                "local-server",
+                "bot.update",
+                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+            )
+            .expect_err("disabling built-in main must be rejected");
+        world.server_call(
+            "local-server",
+            "bot.delete",
+            json!({ "bot_id": custom_bot_id }),
+        )?;
 
         let permissive_policy = PermissionPolicy {
             read: PermissionMode::AutoApprove,

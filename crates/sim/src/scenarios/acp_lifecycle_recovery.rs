@@ -682,23 +682,59 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 6. Explicit `agy` profile resolution (zero silent fallback to `codex`) +
         //    native `codex app-server` wire framing, streaming, image input & env isolation.
-        // 6a. Retired `bot.create` must fail cleanly, and unknown explicit `profile_id` MUST error
-        //     cleanly instead of silently falling back.
-        let retired_create = world
+        // 6a. Unified custom `bot.create` (`builtin: false`) succeeds, `scope: "project"` is
+        //     rejected, `main` (`builtin: true`) cannot be deleted/disabled, and unknown explicit
+        //     `profile_id` MUST error cleanly instead of silently falling back.
+        let created_custom = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "RecoveryCustomBot",
+                "slug": format!("recovery-bot-{seed}"),
+                "scope": "specialist",
+            }),
+        )?;
+        ensure!(
+            created_custom["bot"]["builtin"].as_bool() == Some(false),
+            "custom bot must have builtin=false: {created_custom}"
+        );
+        let custom_bot_id = created_custom["bot"]["id"]
+            .as_str()
+            .context("custom bot id")?
+            .to_owned();
+        let retired_project = world
             .server_call(
                 "local-server",
                 "bot.create",
                 json!({
-                    "name": "RetiredCustomBot",
-                    "slug": format!("retired-bot-{seed}"),
-                    "scope": "specialist",
+                    "name": "RetiredProjectBot",
+                    "scope": "project",
                 }),
             )
-            .expect_err("bot.create must return retired error");
+            .expect_err("bot.create with scope=project must return retired error");
         ensure!(
-            retired_create.to_string().contains("retired"),
-            "bot.create must report retired error, got: {retired_create:#}"
+            retired_project.to_string().contains("retired"),
+            "bot.create(scope=project) must report retired error, got: {retired_project:#}"
         );
+        let _ = world
+            .server_call(
+                "local-server",
+                "bot.delete",
+                json!({ "bot_id": canban_bots::MAIN_BOT_ID }),
+            )
+            .expect_err("bot.delete on built-in main must be rejected");
+        let _ = world
+            .server_call(
+                "local-server",
+                "bot.update",
+                json!({ "bot_id": canban_bots::MAIN_BOT_ID, "enabled": false }),
+            )
+            .expect_err("disabling built-in main must be rejected");
+        world.server_call(
+            "local-server",
+            "bot.delete",
+            json!({ "bot_id": custom_bot_id }),
+        )?;
         let bad_conv = world.server_call(
             "local-server",
             "chat.thread.create",

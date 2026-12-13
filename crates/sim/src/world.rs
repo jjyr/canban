@@ -6,6 +6,7 @@
 //! a single-threaded `turmoil::Sim` stepped deterministically via `sim.step()`.
 use crate::{
     acp_fake::SimAcpTransport,
+    channel_fake::SimChannelTransport,
     clock::TurmoilClock,
     exec::SimExec,
     github::{SimGitHub, SimGitHubHost},
@@ -939,6 +940,7 @@ pub struct SimServerHandle {
     pub home: PathBuf,
     pub herdr: Arc<SimHerdr>,
     pub acp: Arc<SimAcpTransport>,
+    pub channel_transport: Arc<SimChannelTransport>,
     pub web_push: Arc<SimWebPushTransport>,
     pub github: Arc<SimGitHubHost>,
     pub exec: Arc<SimExec>,
@@ -1129,9 +1131,11 @@ impl SimWorld {
                 )),
                 Arc::clone(&failpoints),
             ));
+            let channel_transport = Arc::new(SimChannelTransport::new());
             let web_push = Arc::new(SimWebPushTransport::new());
             let h_herdr = herdr.clone();
             let h_acp = Arc::clone(&acp);
+            let h_channel_transport = Arc::clone(&channel_transport);
             let h_web_push = Arc::clone(&web_push);
             let h_github = host_github.clone();
             let h_exec = exec.clone();
@@ -1165,6 +1169,7 @@ impl SimWorld {
                 let clock = h_clock.clone();
                 let herdr = h_herdr.clone();
                 let acp = Arc::clone(&h_acp);
+                let channel_transport = Arc::clone(&h_channel_transport);
                 let web_push = Arc::clone(&h_web_push);
                 let host_github = h_github.clone();
                 let exec = h_exec.clone();
@@ -1211,7 +1216,7 @@ impl SimWorld {
                         failpoints: Some(failpoints),
                         noise_rng: Some(noise_rng),
                         acp_transport: Some(acp),
-                        channel_transport_factory: None,
+                        channel_transport_factory: Some(channel_transport),
                     };
                     let server = AppServer::open_with_env(home, PathBuf::from("/bin/echo"), env)
                         .map_err(|e| format!("open_with_env({host_label}): {e:#}"))?;
@@ -1286,6 +1291,7 @@ impl SimWorld {
                     home,
                     herdr,
                     acp,
+                    channel_transport,
                     web_push,
                     github: host_github,
                     exec,
@@ -1925,6 +1931,13 @@ impl SimWorld {
     pub fn acp(&self, name: &str) -> Option<Arc<SimAcpTransport>> {
         let key = self.resolve_server_name(name);
         self.servers.get(key).map(|s| Arc::clone(&s.acp))
+    }
+
+    pub fn channel_transport(&self, name: &str) -> Option<Arc<SimChannelTransport>> {
+        let key = self.resolve_server_name(name);
+        self.servers
+            .get(key)
+            .map(|s| Arc::clone(&s.channel_transport))
     }
 
     pub fn web_push(&self, name: &str) -> Option<Arc<SimWebPushTransport>> {

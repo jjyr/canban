@@ -30,6 +30,8 @@ use crate::{
     world::SimWorld,
 };
 use canban_app_server::WebPushSendOutcome;
+use canban_bot_connector::{InboundEvent, TELEGRAM_MAX_UTF16_UNITS};
+use canban_bots::ChannelPlatform;
 
 /// Materialized deterministic Bot/Chat/ACP/MCP operation for Chaos DST replay & shrinking.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +100,10 @@ pub enum BotChaosOp {
         host_pick: usize,
         tag: u32,
     },
+    ChannelChaosOp {
+        op_pick: u8,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
@@ -161,6 +167,10 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
         },
         16 => BotChaosOp::WebMobilePayloadProbe {
             host_pick: rng.random_range(0..8),
+            tag,
+        },
+        19 | 20 => BotChaosOp::ChannelChaosOp {
+            op_pick: rng.random_range(0..2),
             tag,
         },
         _ => BotChaosOp::ProjectBotGitObserve {
@@ -1566,9 +1576,298 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 *tag,
             )?;
         }
+        BotChaosOp::ChannelChaosOp { op_pick, tag } => {
+            let Some(account_id) = ensure_chaos_channel_account(world, &host)? else {
+                return Ok(());
+            };
+            let Some(channel) = world.channel_transport(&host) else {
+                return Ok(());
+            };
+            let Some(acp) = world.acp(&host) else {
+                return Ok(());
+            };
+
+            // Part A: Custom Bot CRUD + Direct binding + Owner DM -> outbound Telegram reply.
+            let custom_bot_res = match world.server_call(
+                &host,
+                "bot.create",
+                json!({
+                    "name": format!("Chaos Bot {tag}"),
+                    "slug": format!("chaos-bot-{tag}"),
+                    "scope": "specialist",
+                }),
+            ) {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            ensure!(
+                custom_bot_res["bot"]["builtin"].as_bool() == Some(false),
+                "CHAOS CHANNELS: custom bot must have builtin=false: {custom_bot_res}"
+            );
+            if let Some(custom_bot_id) = custom_bot_res["bot"]["id"].as_str().map(str::to_owned) {
+                let dm_chat_id = format!("chaos-dm-{tag}");
+                let binding_res = match world.server_call(
+                    &host,
+                    "channel.binding.upsert",
+                    json!({
+                        "account_id": account_id,
+                        "bot_id": custom_bot_id,
+                        "kind": "direct",
+                        "chat_id": dm_chat_id,
+                    }),
+                ) {
+                    Ok(v) => Some(v),
+                    Err(err) if is_transient_chaos_err(&err) => None,
+                    Err(err) => return Err(err),
+                };
+                let binding_id = binding_res
+                    .as_ref()
+                    .and_then(|v| v["binding"]["id"].as_str())
+                    .map(str::to_owned);
+
+                if let Some(srv) = world.server(&host) {
+                    let now_ms = srv.now_ms();
+                    let outbound_before = channel.recorded_for(&account_id).len();
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("Chaos Telegram reply {tag} 🦀") }
+                        })],
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    channel.push_inbound(InboundEvent {
+                        update_id: 0,
+                        account_id: account_id.clone(),
+                        platform: ChannelPlatform::Telegram,
+                        chat_id: dm_chat_id.clone(),
+                        topic_id: None,
+                        chat_title: None,
+                        is_group: false,
+                        message_id: format!("chaos-in-{tag}"),
+                        sender_user_id: "chaos-owner".to_owned(),
+                        sender_username: Some("chaos_owner".to_owned()),
+                        sender_display_name: "Chaos Owner".to_owned(),
+                        sender_is_bot: false,
+                        bot_hop_count: 0,
+                        mentions_bot: false,
+                        reply_to_bot: false,
+                        text: format!("Chaos owner ping {tag}"),
+                        received_at_ms: now_ms,
+                    });
+                    match srv.poll_channels_once() {
+                        Ok(_) => {}
+                        Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                        Err(err) => return Err(err),
+                    }
+                    let _ = world.wait_until(5_000, |_| {
+                        Ok(channel.recorded_for(&account_id).len() > outbound_before)
+                    });
+                    let ops = channel.recorded_for(&account_id);
+                    let delivered_for_chat = ops.iter().any(|op| {
+                        op.chat_id == dm_chat_id
+                            && op.utf16_len <= TELEGRAM_MAX_UTF16_UNITS
+                            && !op.text.is_empty()
+                    });
+                    if delivered_for_chat {
+                        world.hit("chaos.channels.telegram_lifecycle");
+                    }
+                }
+
+                if (*op_pick % 2) == 0 {
+                    if let Some(bid) = binding_id {
+                        let _ = world.server_call(
+                            &host,
+                            "channel.binding.delete",
+                            json!({ "binding_id": bid }),
+                        );
+                    }
+                    let _ =
+                        world.server_call(&host, "bot.delete", json!({ "bot_id": custom_bot_id }));
+                }
+            }
+
+            // Part B: Unknown DM pairing + approve/reject + unmentioned group ambient + bot-loop guard.
+            let Some(srv) = world.server(&host) else {
+                return Ok(());
+            };
+
+            // 1. Unknown DM -> creates pairing request + `PendingAction(kind: channel_pairing)`,
+            //    then approve or reject cleanly.
+            let peer_id = format!("chaos-peer-{tag}");
+            let peer_chat_id = format!("chaos-peer-chat-{tag}");
+            let now_ms = srv.now_ms();
+            channel.push_inbound(InboundEvent {
+                update_id: 0,
+                account_id: account_id.clone(),
+                platform: ChannelPlatform::Telegram,
+                chat_id: peer_chat_id,
+                topic_id: None,
+                chat_title: None,
+                is_group: false,
+                message_id: format!("pair-in-{tag}"),
+                sender_user_id: peer_id.clone(),
+                sender_username: Some(format!("peer_{tag}")),
+                sender_display_name: format!("Peer {tag}"),
+                sender_is_bot: false,
+                bot_hop_count: 0,
+                mentions_bot: false,
+                reply_to_bot: false,
+                text: format!("Request pairing {tag}"),
+                received_at_ms: now_ms,
+            });
+            match srv.poll_channels_once() {
+                Ok(_) => {}
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+
+            let pairings_val = match world.server_call(
+                &host,
+                "channel.pairing.list",
+                json!({ "account_id": account_id, "status": "pending" }),
+            ) {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let mut resolved_pairing = false;
+            if let Some(arr) = pairings_val["pairings"].as_array()
+                && let Some(p) = arr
+                    .iter()
+                    .find(|p| p["peer_user_id"].as_str() == Some(peer_id.as_str()))
+                && let Some(pid) = p["id"].as_str()
+            {
+                let method = if (*op_pick % 2) == 0 {
+                    "channel.pairing.approve"
+                } else {
+                    "channel.pairing.reject"
+                };
+                match world.server_call(&host, method, json!({ "pairing_id": pid })) {
+                    Ok(_) => resolved_pairing = true,
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                }
+            }
+
+            // 2. Unmentioned group chatter + bot-loop message at `max_bot_hops` must NOT trigger ACP.
+            let prompts_before: usize = acp
+                .state()
+                .lock()
+                .unwrap()
+                .sessions
+                .values()
+                .map(|s| s.prompt_history.len())
+                .sum();
+            let Some(srv) = world.server(&host) else {
+                return Ok(());
+            };
+            let now_ms = srv.now_ms();
+            channel.push_inbound(InboundEvent {
+                update_id: 0,
+                account_id: account_id.clone(),
+                platform: ChannelPlatform::Telegram,
+                chat_id: "chaos-group-ops".to_owned(),
+                topic_id: None,
+                chat_title: Some("Chaos Ops".to_owned()),
+                is_group: true,
+                message_id: format!("grp-amb-{tag}"),
+                sender_user_id: format!("member-{tag}"),
+                sender_username: None,
+                sender_display_name: format!("Member {tag}"),
+                sender_is_bot: false,
+                bot_hop_count: 0,
+                mentions_bot: false,
+                reply_to_bot: false,
+                text: format!("ambient group note {tag}"),
+                received_at_ms: now_ms,
+            });
+            channel.push_inbound(InboundEvent {
+                update_id: 0,
+                account_id: account_id.clone(),
+                platform: ChannelPlatform::Telegram,
+                chat_id: "chaos-group-ops".to_owned(),
+                topic_id: None,
+                chat_title: Some("Chaos Ops".to_owned()),
+                is_group: true,
+                message_id: format!("grp-loop-{tag}"),
+                sender_user_id: "other-bot".to_owned(),
+                sender_username: Some("other_bot".to_owned()),
+                sender_display_name: "Other Bot".to_owned(),
+                sender_is_bot: true,
+                bot_hop_count: 2,
+                mentions_bot: true,
+                reply_to_bot: true,
+                text: "@canban_sim_bot loop guard test".to_owned(),
+                received_at_ms: now_ms + 1,
+            });
+            match srv.poll_channels_once() {
+                Ok(_) => {}
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            let _ = world.advance(std::time::Duration::from_millis(100));
+            let prompts_after: usize = acp
+                .state()
+                .lock()
+                .unwrap()
+                .sessions
+                .values()
+                .map(|s| s.prompt_history.len())
+                .sum();
+            ensure!(
+                prompts_after == prompts_before,
+                "CHAOS CHANNELS: unmentioned group or bot-loop message must trigger 0 ACP turns"
+            );
+
+            if resolved_pairing {
+                world.hit("chaos.channels.pairing_and_group_guard");
+            }
+        }
     }
 
     Ok(())
+}
+
+fn ensure_chaos_channel_account(world: &mut SimWorld, host: &str) -> Result<Option<String>> {
+    let list_val = match world.server_call(host, "channel.account.list", json!({})) {
+        Ok(v) => v,
+        Err(err) if is_transient_chaos_err(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if let Some(existing) = list_val["accounts"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|a| a["id"].as_str())
+    {
+        return Ok(Some(existing.to_owned()));
+    }
+    let created = match world.server_call(
+        host,
+        "channel.account.create",
+        json!({
+            "platform": "telegram",
+            "name": "Chaos Telegram",
+            "token": "7555555:AAH-chaos-sim-secret-token",
+            "default_bot_id": MAIN_BOT_ID,
+            "policy": {
+                "dm_policy": "pairing",
+                "dm_scope": "unified_main",
+                "group_policy": "open",
+                "group_sender_policy": "everyone_untrusted",
+                "group_trigger": "mention_only",
+                "owner_user_ids": ["chaos-owner"],
+                "allowlisted_user_ids": [],
+                "ambient_buffer_limit": 20,
+                "max_bot_hops": 2,
+            },
+        }),
+    ) {
+        Ok(v) => v,
+        Err(err) if is_transient_chaos_err(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    Ok(created["account"]["id"].as_str().map(str::to_owned))
 }
 
 fn run_web_chat_cache_sync_and_outbox(

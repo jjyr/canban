@@ -838,6 +838,7 @@ dependencies = [
  "anyhow",
  "canban-acp",
  "canban-app-server",
+ "canban-bot-connector",
  "canban-bots",
  "canban-client",
  "canban-context",

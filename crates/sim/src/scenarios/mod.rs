@@ -2,6 +2,8 @@ pub mod acp_lifecycle_recovery;
 pub mod bot_kanban_decoupling;
 pub mod bot_redesign_lifecycle;
 pub mod card_automation;
+pub mod channel_security_and_formatting;
+pub mod channel_telegram_lifecycle;
 pub mod chaos;
 pub mod chat_to_kanban_delivery;
 pub mod client_pages;
@@ -78,6 +80,8 @@ pub enum Scenario {
     WebFlakyReconnectAndStream,
     WebGatewayLifecycle,
     WorkflowBotAcpExecution,
+    ChannelTelegramLifecycle,
+    ChannelSecurityAndFormatting,
     Chaos,
 }
 
@@ -111,6 +115,8 @@ impl Scenario {
         Scenario::WebFlakyReconnectAndStream,
         Scenario::WebGatewayLifecycle,
         Scenario::WorkflowBotAcpExecution,
+        Scenario::ChannelTelegramLifecycle,
+        Scenario::ChannelSecurityAndFormatting,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -144,6 +150,8 @@ impl Scenario {
             Scenario::WebFlakyReconnectAndStream => "web_flaky_reconnect_and_stream",
             Scenario::WebGatewayLifecycle => "web_gateway_lifecycle",
             Scenario::WorkflowBotAcpExecution => "workflow_bot_acp_execution",
+            Scenario::ChannelTelegramLifecycle => "channel_telegram_lifecycle",
+            Scenario::ChannelSecurityAndFormatting => "channel_security_and_formatting",
             Scenario::Chaos => "chaos",
         }
     }
@@ -197,9 +205,15 @@ impl Scenario {
             "workflow_bot_acp_execution" | "workflow_bot_acp" | "bot_acp" => {
                 Ok(Scenario::WorkflowBotAcpExecution)
             }
+            "channel_telegram_lifecycle" | "channel_lifecycle" => {
+                Ok(Scenario::ChannelTelegramLifecycle)
+            }
+            "channel_security_and_formatting" | "channel_security" => {
+                Ok(Scenario::ChannelSecurityAndFormatting)
+            }
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => bail!(
-                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, multi_host_web_payload, web_flaky_reconnect_and_stream, web_gateway_lifecycle, workflow_bot_acp_execution, chaos"
+                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, multi_host_web_payload, web_flaky_reconnect_and_stream, web_gateway_lifecycle, workflow_bot_acp_execution, channel_telegram_lifecycle, channel_security_and_formatting, chaos"
             ),
         }
     }
@@ -236,6 +250,8 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::WebFlakyReconnectAndStream => web_flaky_reconnect_and_stream::run(seed),
         Scenario::WebGatewayLifecycle => web_gateway_lifecycle::run(seed),
         Scenario::WorkflowBotAcpExecution => workflow_bot_acp_execution::run(seed),
+        Scenario::ChannelTelegramLifecycle => channel_telegram_lifecycle::run(seed),
+        Scenario::ChannelSecurityAndFormatting => channel_security_and_formatting::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

@@ -861,8 +861,9 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         host_offline: false,
     };
 
-    // 1. Phantom badge regression: retired custom-bot thread, archived conversation, and card thread
-    //    must contribute 0 to both `visible_chats_unread_count` and `needs_you_count`.
+    // 1. Phantom badge regression: archived conversation and card thread must contribute 0
+    //    to both `visible_chats_unread_count` and `needs_you_count`, while active custom Bots
+    //    are first-class visible threads and DO contribute their unread/action counts.
     let mut snap = Snapshot {
         chat_threads: vec![
             make_thread(
@@ -909,12 +910,14 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
     };
 
     ensure!(
-        canban_ui::chats::visible_chats_unread_count(&snap) == 0,
-        "retired custom-bot, archived, and card threads must contribute 0 unread"
+        canban_ui::chats::visible_chats_unread_count(&snap) == 5,
+        "custom-bot thread contributes 5 unread while archived and card threads contribute 0 (got {})",
+        canban_ui::chats::visible_chats_unread_count(&snap)
     );
     ensure!(
-        canban_ui::chats::needs_you_count(&snap) == 0,
-        "open actions on retired custom-bot, archived, or card threads must contribute 0 to needs_you_count"
+        canban_ui::chats::needs_you_count(&snap) == 1,
+        "open action on custom-bot thread contributes 1 while archived/card actions contribute 0 (got {})",
+        canban_ui::chats::needs_you_count(&snap)
     );
 
     // Adding visible MAIN_THREAD_ID and active General conversation must be counted accurately.
@@ -946,13 +949,13 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         .push(make_action("act-general", "thread:conv:general-1"));
 
     ensure!(
-        canban_ui::chats::visible_chats_unread_count(&snap) == 3,
-        "visible_chats_unread_count must sum only visible threads (expected 3, got {})",
+        canban_ui::chats::visible_chats_unread_count(&snap) == 8,
+        "visible_chats_unread_count must sum only visible threads (expected 8, got {})",
         canban_ui::chats::visible_chats_unread_count(&snap)
     );
     ensure!(
-        canban_ui::chats::needs_you_count(&snap) == 2,
-        "needs_you_count must count only visible open actions (expected 2, got {})",
+        canban_ui::chats::needs_you_count(&snap) == 3,
+        "needs_you_count must count only visible open actions (expected 3, got {})",
         canban_ui::chats::needs_you_count(&snap)
     );
 

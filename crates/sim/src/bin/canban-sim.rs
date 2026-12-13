@@ -1041,6 +1041,13 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "workflow_bot_acp.cancel_verified",
     "workflow_bot_acp.agent_open_routed_verified",
     "workflow_bot_acp.zero_pty_agents_verified",
+    "channel.offset_crash_recovery_verified",
+    "channel.dm_scope_isolation_verified",
+    "channel.binding_precedence_verified",
+    "channel.dual_write_failpoints_verified",
+    "channel.pairing_expiry_and_approval_verified",
+    "channel.group_security_ambient_and_loop_guard_verified",
+    "channel.utf16_chunking_and_html_fallback_verified",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1214,6 +1221,19 @@ const WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE: &[&str] = &[
     "workflow_bot_acp.zero_pty_agents_verified",
 ];
 
+const CHANNEL_TELEGRAM_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
+    "channel.offset_crash_recovery_verified",
+    "channel.dm_scope_isolation_verified",
+    "channel.binding_precedence_verified",
+    "channel.dual_write_failpoints_verified",
+];
+
+const CHANNEL_SECURITY_AND_FORMATTING_REQUIRED_COVERAGE: &[&str] = &[
+    "channel.pairing_expiry_and_approval_verified",
+    "channel.group_security_ambient_and_loop_guard_verified",
+    "channel.utf16_chunking_and_html_fallback_verified",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
@@ -1230,6 +1250,8 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::WebFlakyReconnectAndStream => WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE,
         Scenario::WebGatewayLifecycle => WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::WorkflowBotAcpExecution => WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE,
+        Scenario::ChannelTelegramLifecycle => CHANNEL_TELEGRAM_LIFECYCLE_REQUIRED_COVERAGE,
+        Scenario::ChannelSecurityAndFormatting => CHANNEL_SECURITY_AND_FORMATTING_REQUIRED_COVERAGE,
         _ => &[],
     }
 }
@@ -1264,6 +1286,8 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.git_observe_dedup",
     "chaos.bots.global_observe_skipped",
     "chaos.bots.commands_listed",
+    "chaos.channels.telegram_lifecycle",
+    "chaos.channels.pairing_and_group_guard",
     "chaos.web.pair_and_push",
     "chaos.web.mobile_payload_budget",
     "chaos.web.flaky_queue_and_delta",

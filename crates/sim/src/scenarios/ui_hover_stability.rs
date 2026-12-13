@@ -749,7 +749,7 @@ fn validate_fixture(surface: Surface, mounted: &Mounted) -> Result<()> {
             "Refresh Claude subscription usage",
         ],
         Surface::LiveActivity => &["Close Live Activity", "Mark read"],
-        Surface::Rail => &["Chats", "Board", "Schedules"],
+        Surface::Rail => &["Search workspace", "Schedules", "Settings"],
         Surface::Schedules => &["Run now"],
         _ => &[],
     };

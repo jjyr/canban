@@ -14,8 +14,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
+use canban_bot_connector::{TELEGRAM_MAX_UTF16_UNITS, utf16_len};
 use canban_bots::{
-    BotScope, ChatContentPart, ChatMessage, PendingAction, PendingActionStatus, SourceTrust,
+    BotScope, ChatContentPart, ChatMessage, ChatSenderKind, PendingAction, PendingActionStatus,
+    SourceTrust,
 };
 use canban_mcp::{
     McpActorKind, McpCapabilityDomain, McpPermissionPolicy, McpSourceTrust, McpTokenClaims,
@@ -69,8 +71,10 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
                     bot.slug
                 );
                 ensure!(
-                    bot.enabled,
-                    "[{host_name}] MAIN BOT DISABLED VIOLATION: host-autonomous main bot must stay enabled"
+                    bot.builtin && bot.enabled,
+                    "[{host_name}] MAIN BOT INVARIANT VIOLATION: built-in main bot must always have builtin=true && enabled=true (builtin={}, enabled={})",
+                    bot.builtin,
+                    bot.enabled
                 );
             }
         }
@@ -172,7 +176,18 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
                     last_msg_seq
                 );
             }
+            let is_bot_direct_thread =
+                thread.id == canban_bots::MAIN_THREAD_ID || thread.id.starts_with("thread:bot:");
             for msg in &messages {
+                if is_bot_direct_thread {
+                    ensure!(
+                        msg.sender_kind != ChatSenderKind::External,
+                        "[{host_name}] CHANNEL ISOLATION VIOLATION: external message '{}' (sender='{}') leaked into bot thread '{}'",
+                        msg.id,
+                        msg.sender_id,
+                        thread.id
+                    );
+                }
                 for part in &msg.parts {
                     match part {
                         ChatContentPart::ActionCard(card) => {
@@ -325,6 +340,98 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
                         resolved_event_ids.insert(aid.to_owned()),
                         "[{host_name}] DUPLICATE ACTION EXECUTION: action '{}' emitted multiple bot.action_resolved events",
                         aid
+                    );
+                }
+            }
+        }
+        // 6b. Channel connector invariants:
+        //     - Every `SimChannelTransport` outbound op has `utf16_len <= TELEGRAM_MAX_UTF16_UNITS`
+        //       and non-empty text.
+        //     - Zero raw bot tokens appear in `Snapshot` JSON (`channel_accounts`).
+        //     - Ambient buffer rows per `(account_id, chat_id, topic_id)` never exceed policy limit.
+        for op in handle.channel_transport.recorded() {
+            ensure!(
+                !op.text.is_empty(),
+                "[{host_name}] CHANNEL OUTBOUND EMPTY VIOLATION: op {} to chat '{}' had empty text",
+                op.message_id,
+                op.chat_id
+            );
+            let actual_utf16 = utf16_len(&op.text);
+            ensure!(
+                op.utf16_len <= TELEGRAM_MAX_UTF16_UNITS
+                    && actual_utf16 <= TELEGRAM_MAX_UTF16_UNITS,
+                "[{host_name}] CHANNEL UTF-16 LIMIT VIOLATION: op {} to chat '{}' exceeded {} UTF-16 units (recorded={}, actual={})",
+                op.message_id,
+                op.chat_id,
+                TELEGRAM_MAX_UTF16_UNITS,
+                op.utf16_len,
+                actual_utf16
+            );
+        }
+
+        if !snap.channel_accounts.is_empty() {
+            let accounts_json = serde_json::to_value(&snap.channel_accounts)?;
+            if let Some(arr) = accounts_json.as_array() {
+                for acc_val in arr {
+                    if let Some(obj) = acc_val.as_object() {
+                        ensure!(
+                            !obj.contains_key("token")
+                                && !obj.contains_key("bot_token")
+                                && !obj.contains_key("raw_token"),
+                            "[{host_name}] CHANNEL TOKEN LEAK VIOLATION: Snapshot channel_accounts exposed raw token field: {acc_val}"
+                        );
+                    }
+                    if let Some(hint) = acc_val.get("token_hint").and_then(|v| v.as_str()) {
+                        ensure!(
+                            !hint.contains(":AA") && (hint.contains('•') || hint.contains('*')),
+                            "[{host_name}] CHANNEL TOKEN HINT VIOLATION: token_hint appears unmasked: '{hint}'"
+                        );
+                    }
+                }
+            }
+
+            let mut max_limit_by_account: BTreeMap<&str, usize> = BTreeMap::new();
+            for acc in &snap.channel_accounts {
+                max_limit_by_account.insert(acc.id.as_str(), acc.policy.ambient_buffer_limit);
+            }
+            for binding in &snap.channel_bindings {
+                if let Some(ov) = &binding.policy_override {
+                    let entry = max_limit_by_account
+                        .entry(binding.account_id.as_str())
+                        .or_insert(ov.ambient_buffer_limit);
+                    *entry = (*entry).max(ov.ambient_buffer_limit);
+                }
+            }
+
+            let db_path = handle.home.join("canban.sqlite");
+            if db_path.exists()
+                && let Ok(conn) = rusqlite::Connection::open_with_flags(
+                    &db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                && let Ok(mut stmt) = conn.prepare(
+                    "SELECT account_id, chat_id, COALESCE(topic_id, ''), COUNT(*) \
+                     FROM channel_ambient_messages \
+                     GROUP BY account_id, chat_id, COALESCE(topic_id, '')",
+                )
+                && let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+            {
+                for row in rows.flatten() {
+                    let (acc_id, chat_id, topic_id, count) = row;
+                    let limit = max_limit_by_account
+                        .get(acc_id.as_str())
+                        .copied()
+                        .unwrap_or(canban_bots::DEFAULT_AMBIENT_BUFFER_LIMIT);
+                    ensure!(
+                        (count as usize) <= limit,
+                        "[{host_name}] CHANNEL AMBIENT BUFFER BOUND VIOLATION: ({acc_id}, {chat_id}, {topic_id}) has {count} rows > limit {limit}"
                     );
                 }
             }

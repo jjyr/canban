@@ -115,23 +115,59 @@ pub fn run(seed: u64) -> Result<u64> {
             "bot_kanban_decoupling must start with zero projects and zero cards"
         );
 
-        // 1. Verify retired `bot.create` is rejected cleanly, and create a General (`__global__`)
-        //    Conversation backed by `MAIN_BOT_ID`.
-        let retired_err = world
+        // 1. Verify unified custom `bot.create` (`builtin: false`) succeeds, project-scoped `bot.create`
+        //    is still rejected, and `main` (`builtin: true`) cannot be deleted or disabled.
+        let custom_created = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Decoupled Specialist",
+                "slug": "decoupled-specialist",
+                "scope": "specialist",
+            }),
+        )?;
+        ensure!(
+            custom_created["bot"]["builtin"].as_bool() == Some(false),
+            "custom bot must have builtin=false: {custom_created}"
+        );
+        let custom_bot_id = custom_created["bot"]["id"]
+            .as_str()
+            .context("custom bot id")?
+            .to_owned();
+        let retired_proj = world
             .server_call(
                 "local-server",
                 "bot.create",
                 json!({
-                    "name": "Retired Specialist",
-                    "slug": "retired-specialist",
-                    "scope": "specialist",
+                    "name": "Retired Project Bot",
+                    "scope": "project",
+                    "scope_id": "proj-retired",
                 }),
             )
-            .expect_err("bot.create must be rejected as retired");
+            .expect_err("bot.create with scope=project must be rejected");
         ensure!(
-            retired_err.to_string().contains("retired"),
-            "bot.create must return retired error, got: {retired_err:#}"
+            retired_proj.to_string().contains("retired"),
+            "bot.create(scope=project) must return retired error, got: {retired_proj:#}"
         );
+        let _ = world
+            .server_call(
+                "local-server",
+                "bot.delete",
+                json!({ "bot_id": MAIN_BOT_ID }),
+            )
+            .expect_err("bot.delete on built-in main must be rejected");
+        let _ = world
+            .server_call(
+                "local-server",
+                "bot.update",
+                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+            )
+            .expect_err("disabling built-in main must be rejected");
+        world.server_call(
+            "local-server",
+            "bot.delete",
+            json!({ "bot_id": custom_bot_id }),
+        )?;
 
         let conv = world.server_call(
             "local-server",

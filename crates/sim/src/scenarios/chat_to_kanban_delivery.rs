@@ -142,11 +142,48 @@ pub fn run(seed: u64) -> Result<u64> {
                     "scope_id": pid,
                 }),
             )
-            .expect_err("bot.create must reject retired custom/project bots");
+            .expect_err("bot.create must reject retired project bots");
         ensure!(
             rejected_proj_bot.to_string().contains("retired"),
-            "unexpected error rejecting bot.create: {rejected_proj_bot:#}"
+            "unexpected error rejecting project bot.create: {rejected_proj_bot:#}"
         );
+        // Unified custom Bot creation succeeds (`builtin: false`), while `main` cannot be deleted/disabled.
+        let created_custom = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Delivery Helper Bot",
+                "slug": "delivery-helper",
+                "scope": "specialist",
+            }),
+        )?;
+        ensure!(
+            created_custom["bot"]["builtin"].as_bool() == Some(false),
+            "custom bot must have builtin=false: {created_custom}"
+        );
+        let custom_bot_id = created_custom["bot"]["id"]
+            .as_str()
+            .context("custom bot id")?
+            .to_owned();
+        let _ = world
+            .server_call(
+                "local-server",
+                "bot.delete",
+                json!({ "bot_id": MAIN_BOT_ID }),
+            )
+            .expect_err("bot.delete on built-in main must be rejected");
+        let _ = world
+            .server_call(
+                "local-server",
+                "bot.update",
+                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+            )
+            .expect_err("disabling built-in main must be rejected");
+        world.server_call(
+            "local-server",
+            "bot.delete",
+            json!({ "bot_id": custom_bot_id }),
+        )?;
         // Verify zero legacy engineering role bots (`developer`, `reviewer`, `planner`, `merger`)
         // are auto-seeded on fresh startup.
         let specialist_bots =
