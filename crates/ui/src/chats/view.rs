@@ -4,9 +4,8 @@ use super::state::{
 use crate::files::sidebar::WorkbenchTab;
 use crate::presenter::Ui;
 use canban_types::{
-    AcpSessionState, ActionCard, ActionCardOption, BotSchedule, ChatContentPart, ChatMessage,
-    ChatMessageStatus, ChatSenderKind, GLOBAL_PROJECT_ID, MAIN_THREAD_ID, PendingAction,
-    PendingActionStatus, PermissionPreset, RichEmbed,
+    ActionCard, ActionCardOption, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
+    ExternalChannelMeta, GLOBAL_PROJECT_ID, PendingAction, PendingActionStatus, RichEmbed,
 };
 use canban_ui_kit::{markdown::MarkdownInput, tokens::*, *};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
@@ -14,66 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const FEED_MAX_WIDTH: f32 = 780.;
-const SIDEBAR_WIDTH: f32 = 224.;
 const GROUP_WINDOW_MS: u64 = 300_000;
-
-#[cfg(target_os = "macos")]
-const SIDEBAR_TOGGLE_KEY: &str = "mod+\\";
-#[cfg(not(target_os = "macos"))]
-const SIDEBAR_TOGGLE_KEY: &str = "ctrl+\\";
-
-#[cfg(target_os = "macos")]
-const SIDEBAR_TOGGLE_TOOLTIP: &str = "Toggle sidebar · ⌘\\";
-#[cfg(not(target_os = "macos"))]
-const SIDEBAR_TOGGLE_TOOLTIP: &str = "Toggle sidebar · Ctrl+\\";
-
-#[cfg(target_os = "macos")]
-const BOT_SEARCH_KEY: &str = "mod+f";
-#[cfg(not(target_os = "macos"))]
-const BOT_SEARCH_KEY: &str = "ctrl+f";
-
-#[cfg(target_os = "macos")]
-const BOT_SEARCH_TOOLTIP: &str = "Search conversations · ⌘F";
-#[cfg(not(target_os = "macos"))]
-const BOT_SEARCH_TOOLTIP: &str = "Search conversations · Ctrl+F";
-
-#[derive(Clone, PartialEq, Eq)]
-struct MainBotRow {
-    thread_id: String,
-    display_name: String,
-    acp_agent: String,
-    active_state: Option<AcpSessionState>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct ConversationRow {
-    thread_id: String,
-    title: String,
-    unread_count: u64,
-    active_state: Option<AcpSessionState>,
-    last_message_at: u64,
-    created_at: u64,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct ConversationGroup {
-    project_id: String,
-    heading: String,
-    add_accessibility_label: String,
-    conversations: Vec<ConversationRow>,
-}
-
-type MachineProjectSection = state::MachineProjectGroup<ConversationGroup>;
-
-#[derive(Clone, PartialEq, Eq)]
-struct SidebarModel {
-    main: Option<MainBotRow>,
-    general: Option<ConversationGroup>,
-    machines: Vec<MachineProjectSection>,
-    needs_you: usize,
-    selected_thread: String,
-    search_active: bool,
-}
 
 #[derive(Clone, PartialEq, Eq)]
 enum AcpPickerTarget {
@@ -95,8 +35,10 @@ struct HeaderModel {
     thread_id: String,
     title: String,
     conv_title: String,
-    is_main: bool,
+    has_bot: bool,
     is_conversation: bool,
+    external_channel: Option<ExternalChannelMeta>,
+    bound_bot_label: Option<String>,
     picker_target: Option<AcpPickerTarget>,
     acp_pill_label: String,
     acp_agent_id: String,
@@ -138,163 +80,50 @@ fn acp_runtime_icon(agent_id: &str) -> Icon {
     crate::profiles::agent_icon(&agent_id.trim().to_ascii_lowercase())
 }
 
-fn main_matches_query(display_name: &str, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let fields = vec![display_name.to_owned(), "bot".to_owned(), "main".to_owned()];
-    canban_ui_kit::search::score(&fields, query).is_some()
-}
-
-fn conversation_matches_query(title: &str, group_name: &str, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let fields = vec![title.to_owned(), group_name.to_owned()];
-    canban_ui_kit::search::score(&fields, query).is_some()
-}
-
-fn build_sidebar_model(ui: Ui) -> SidebarModel {
-    let selected_thread = ui.chats.selected_thread.get();
-    let query = ui.chats.bot_search.get().trim().to_owned();
-    let search_active = !query.is_empty();
-    let hosts = ui.hosts.get();
-    let runtimes = ui.chats.acp_runtimes.get();
-    ui.snapshot.with(|snap| {
-        let needs_you = state::needs_you_count(snap);
-        let operating_host = state::operating_host_id(&hosts, snap);
-
-        let main_bot = snap
-            .bots
-            .iter()
-            .find(|b| state::is_operating_host_main_bot(snap, &operating_host, b));
-        let main_thread_id = state::find_main_thread_id(snap);
-        let main_thread = snap
-            .chat_threads
-            .iter()
-            .find(|t| t.id == main_thread_id || state::is_main_thread_id(&t.id));
-        let main_display = main_bot
-            .map(state::bot_display_name)
-            .unwrap_or_else(|| "Bot".to_owned());
-        let main = if main_matches_query(&main_display, &query) {
-            Some(MainBotRow {
-                thread_id: main_thread_id,
-                display_name: main_display,
-                acp_agent: main_bot
-                    .map(|b| state::bot_effective_acp_agent(b, &runtimes))
-                    .unwrap_or_else(|| {
-                        if runtimes.default_acp_agent.trim().is_empty() {
-                            "agy".to_owned()
-                        } else {
-                            runtimes.default_acp_agent.clone()
-                        }
-                    }),
-                active_state: main_thread.and_then(|t| t.active_acp_state),
-            })
-        } else {
-            None
-        };
-
-        let mut convs_by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
-        for t in &snap.chat_threads {
-            if t.archived || !t.owner.is_conversation() {
-                continue;
-            }
-            let Some(pid) = state::conversation_project_id(t) else {
-                continue;
-            };
-            let title = if t.title.trim().is_empty() {
-                "New conversation".to_owned()
-            } else {
-                t.title.clone()
-            };
-            convs_by_project
-                .entry(pid)
-                .or_default()
-                .push(ConversationRow {
-                    thread_id: t.id.clone(),
-                    title,
-                    unread_count: t.unread_count,
-                    active_state: t.active_acp_state,
-                    last_message_at: t.last_message_at,
-                    created_at: t.created_at,
-                });
-        }
-        for list in convs_by_project.values_mut() {
-            list.sort_by(|a, b| {
-                b.last_message_at
-                    .cmp(&a.last_message_at)
-                    .then_with(|| b.created_at.cmp(&a.created_at))
-                    .then_with(|| a.thread_id.cmp(&b.thread_id))
-            });
-        }
-
-        let general_convs: Vec<ConversationRow> = convs_by_project
-            .remove(GLOBAL_PROJECT_ID)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| conversation_matches_query(&c.title, "General", &query))
-            .collect();
-        let general = (!search_active || !general_convs.is_empty()).then(|| ConversationGroup {
-            project_id: GLOBAL_PROJECT_ID.to_owned(),
-            heading: "GENERAL".to_owned(),
-            add_accessibility_label: "New General conversation".to_owned(),
-            conversations: general_convs,
-        });
-
-        let machines = state::group_projects_by_machine(snap, &hosts, |project, machine_name| {
-            let mut convs = convs_by_project.remove(&project.id).unwrap_or_default();
-            let bare = state::strip_host_prefix(&project.id);
-            if bare != project.id
-                && let Some(extra) = convs_by_project.remove(bare)
-            {
-                convs.extend(extra);
-                convs.sort_by(|a, b| {
-                    b.last_message_at
-                        .cmp(&a.last_message_at)
-                        .then_with(|| b.created_at.cmp(&a.created_at))
-                        .then_with(|| a.thread_id.cmp(&b.thread_id))
-                });
-            }
-            let search_scope = format!("{} {machine_name}", project.name);
-            let filtered: Vec<ConversationRow> = convs
-                .into_iter()
-                .filter(|c| conversation_matches_query(&c.title, &search_scope, &query))
-                .collect();
-            if search_active && filtered.is_empty() {
-                return None;
-            }
-            Some(ConversationGroup {
-                project_id: project.id.clone(),
-                heading: project.name.clone(),
-                add_accessibility_label: format!("New {} conversation", project.name),
-                conversations: filtered,
-            })
-        });
-
-        SidebarModel {
-            main,
-            general,
-            machines,
-            needs_you,
-            selected_thread,
-            search_active,
-        }
-    })
-}
-
 fn build_header_model(ui: Ui) -> HeaderModel {
     let thread_id = ui.chats.selected_thread.get();
     let drawer_open = ui.chats.drawer_open.get();
     ui.snapshot.with(|snap| {
         let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
         let is_conversation = thread.is_some_and(|t| t.owner.is_conversation());
+        let external_channel = thread.and_then(|t| t.external_channel.clone());
         let bot = state::bot_for_thread(snap, &thread_id);
         let is_main = !is_conversation
+            && external_channel.is_none()
             && (state::is_main_thread_id(&thread_id)
                 || bot.as_ref().is_some_and(state::is_main_bot));
+        let has_bot = !is_conversation && (is_main || bot.is_some());
 
-        let (title, conv_title) = if is_conversation {
+        let bound_bot_label = external_channel.as_ref().map(|ext| {
+            if let Some(handle) = ext
+                .account_handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("@{}", handle.trim_start_matches('@'))
+            } else if let Some(b) = &bot {
+                state::bot_display_name(b)
+            } else {
+                ext.bound_bot_id.clone()
+            }
+        });
+
+        let (title, conv_title) = if let Some(ext) = &external_channel {
+            let chat_name = ext
+                .chat_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    thread
+                        .map(|t| t.title.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "External chat".to_owned());
+            (chat_name.clone(), chat_name)
+        } else if is_conversation {
             let t = thread.expect("checked is_conversation");
             let raw_title = if t.title.trim().is_empty() {
                 "New conversation".to_owned()
@@ -313,6 +142,8 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                 .map(state::bot_display_name)
                 .unwrap_or_else(|| state::main_display_name(snap));
             (name, String::new())
+        } else if let Some(b) = &bot {
+            (state::bot_display_name(b), String::new())
         } else if let Some(t) = thread {
             (t.title.clone(), t.title.clone())
         } else {
@@ -357,8 +188,10 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             thread_id,
             title,
             conv_title,
-            is_main,
+            has_bot,
             is_conversation,
+            external_channel,
+            bound_bot_label,
             picker_target,
             acp_pill_label,
             acp_agent_id,
@@ -965,173 +798,122 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
             })
         })
     });
-    let collapsed = computed(move || ui.chats.sidebar_collapsed.get());
     view()
         .flex_1()
         .min_w(px(0.))
         .h_full()
+        .pl_2()
+        .pr_3()
         .flex_row()
         .items_center()
+        .gap_2()
         .window_drag(true)
-        .child(when(
-            move || !collapsed.get(),
-            move || {
-                // Left section aligned flush with channel_sidebar's right edge on both macOS and Linux.
-                view()
-                    .w(move || px(crate::frame::chrome_sidebar_column_width(ui, SIDEBAR_WIDTH)))
-                    .h_full()
-                    .flex_shrink_0()
-                    .px_1p5()
-                    .border_r_1()
-                    .border_color(BORDER)
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .window_drag(false)
-                    .child(chrome_button(
-                        Icon::Sidebar,
-                        SIDEBAR_TOGGLE_TOOLTIP,
-                        move |_| state::toggle_sidebar(ui),
-                    ))
-                    .child(
-                        label("Chats")
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.))
-                            .truncate()
-                            .min_w(px(0.)),
-                    )
-            },
-        ))
-        .child(
-            // Right section aligned flush with main chat area: optional sidebar toggle + Bot Name + unified ACP dropdown pill + Bot Settings.
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .pl(move || px(if collapsed.get() { 4. } else { 12. }))
-                .pr_3()
+        .child(dynamic(move || {
+            let h = header.get();
+            let mut left = view()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .window_drag(true)
-                .child(when(
-                    move || collapsed.get(),
-                    move || {
-                        chrome_button(Icon::Sidebar, SIDEBAR_TOGGLE_TOOLTIP, move |_| {
-                            state::toggle_sidebar(ui)
-                        })
-                    },
-                ))
-                .child(dynamic(move || {
-                    let h = header.get();
-                    let mut left = view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .min_w(px(0.))
-                        .window_drag(false)
-                        .child(
-                            label(h.title.clone())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(13.5))
-                                .truncate()
-                                .min_w(px(0.)),
-                        );
-                    if let Some(target) = h.picker_target {
-                        left = left.child(acp_runtime_dropdown_pill(
-                            ui,
-                            target,
-                            h.acp_pill_label,
-                            h.acp_agent_id,
-                        ));
-                    }
-                    left.into_element()
+                .min_w(px(0.))
+                .window_drag(false);
+            if let Some(ext) = h.external_channel {
+                let plat = if ext.platform.eq_ignore_ascii_case("telegram")
+                    || ext.platform.eq_ignore_ascii_case("tg")
+                {
+                    "TG".to_owned()
+                } else {
+                    ext.platform.to_ascii_uppercase()
+                };
+                let trigger = if ext.trigger_mode.eq_ignore_ascii_case("always") {
+                    "Always"
+                } else {
+                    "Mention only"
+                };
+                left = left
+                    .child(status(plat, Tone::Info))
+                    .child(
+                        label(h.title.clone())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.5))
+                            .truncate()
+                            .min_w(px(0.)),
+                    )
+                    .child(
+                        muted(format!("· {trigger}"))
+                            .text_size(px(11.5))
+                            .flex_shrink_0(),
+                    );
+                if let Some(bot_lbl) = h.bound_bot_label {
+                    left = left.child(status(bot_lbl, Tone::Neutral));
+                }
+            } else {
+                left = left.child(
+                    label(h.title.clone())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.5))
+                        .truncate()
+                        .min_w(px(0.)),
+                );
+                if let Some(target) = h.picker_target {
+                    left = left.child(acp_runtime_dropdown_pill(
+                        ui,
+                        target,
+                        h.acp_pill_label,
+                        h.acp_agent_id,
+                    ));
+                }
+            }
+            left.into_element()
+        }))
+        .child(dynamic(move || {
+            let Some(wt) = latest_worktree.get() else {
+                return view().into_element();
+            };
+            let chip_label = format!("⎇ {}", wt.branch);
+            view()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .window_drag(false)
+                .child(compact_action(chip_label, Variant::Quiet, move |_| {
+                    crate::files::sidebar::open_worktree_tab(ui, wt.clone(), WorkbenchTab::Diff);
                 }))
-                .child(dynamic(move || {
-                    let Some(wt) = latest_worktree.get() else {
-                        return view().into_element();
-                    };
-                    let chip_label = format!("⎇ {}", wt.branch);
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_shrink_0()
-                        .window_drag(false)
-                        .child(compact_action(chip_label, Variant::Quiet, move |_| {
-                            crate::files::sidebar::open_worktree_tab(
-                                ui,
-                                wt.clone(),
-                                WorkbenchTab::Diff,
-                            );
-                        }))
-                        .into_element()
+                .into_element()
+        }))
+        .child(view().flex_1().h_full().window_drag(true))
+        .child(dynamic(move || {
+            let h = header.get();
+            if h.is_conversation {
+                return view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .window_drag(false)
+                    .child(conversation_menu_button(ui, h.thread_id, h.conv_title))
+                    .into_element();
+            }
+            if !h.has_bot {
+                return view().into_element();
+            }
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .window_drag(false)
+                .child(chrome_button(Icon::Settings, "Bot Settings", move |_| {
+                    if h.drawer_open {
+                        ui.chats.drawer_open.set(false);
+                    } else {
+                        state::open_drawer(ui, DrawerTab::Settings);
+                    }
                 }))
-                .child(view().flex_1().h_full().window_drag(true))
-                .child(dynamic(move || {
-                    let h = header.get();
-                    if h.is_conversation {
-                        return view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .window_drag(false)
-                            .child(conversation_menu_button(ui, h.thread_id, h.conv_title))
-                            .into_element();
-                    }
-                    if !h.is_main {
-                        return view().into_element();
-                    }
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .window_drag(false)
-                        .child(chrome_button(Icon::Settings, "Bot Settings", move |_| {
-                            if h.drawer_open {
-                                ui.chats.drawer_open.set(false);
-                            } else {
-                                state::open_drawer(ui, DrawerTab::Settings);
-                            }
-                        }))
-                        .into_element()
-                })),
-        )
+                .into_element()
+        }))
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
-    effect(move || {
-        let active = ui.page.get() == "chats"
-            && ui.pane_is_active()
-            && !ui.quick_open.get()
-            && ui.utility_popup.get().is_empty()
-            && !ui.chats.rename_conv_open.get();
-        if !active {
-            return;
-        }
-        on_key_with(
-            SIDEBAR_TOGGLE_KEY,
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                over_focused: nsh_core::keymap::OverFocused::Always,
-                ..Default::default()
-            },
-            move |_| state::toggle_sidebar(ui),
-        );
-        if !ui.files.sidebar_focused.get() && !ui.chats.drawer_open.get() {
-            on_key_with(
-                BOT_SEARCH_KEY,
-                KeyOptions {
-                    when: nsh_core::keymap::When::Always,
-                    over_focused: nsh_core::keymap::OverFocused::Always,
-                    ..Default::default()
-                },
-                move |_| state::focus_bot_search(ui),
-            );
-        }
-    });
-
     view()
         .relative()
         .flex_1()
@@ -1144,10 +926,6 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .flex_row()
-                .child(when(
-                    move || !ui.chats.sidebar_collapsed.get(),
-                    move || channel_sidebar(ui),
-                ))
                 .child(
                     view()
                         .flex_1()
@@ -1161,415 +939,13 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 )
                 .child(when(
                     move || ui.chats.drawer_open.get(),
-                    move || bot_drawer(ui),
+                    move || super::bot_drawer::bot_drawer(ui),
                 )),
         )
         .child(when(
             move || ui.chats.rename_conv_open.get(),
             move || rename_conversation_modal(ui),
         ))
-}
-
-fn channel_sidebar(ui: Ui) -> impl IntoElement {
-    let model = computed(move || build_sidebar_model(ui));
-    let search_ref = element_ref();
-    let search_focused = signal(false);
-    search_ref.on_focus_in(move || search_focused.set(true));
-    search_ref.on_focus_out(move || search_focused.set(false));
-
-    effect(move || {
-        let ticket = ui.chats.bot_search_focus.get();
-        let handled = ui.chats.bot_search_focus_handled.with(|n| *n);
-        if ticket != handled {
-            ui.chats.bot_search_focus_handled.replace(ticket);
-            spawn(async move {
-                next_frame().await;
-                search_ref.focus();
-            });
-        }
-    });
-
-    effect(move || {
-        if !search_focused.get() {
-            return;
-        }
-        on_key_with(
-            "escape",
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                over_focused: nsh_core::keymap::OverFocused::Always,
-                ..Default::default()
-            },
-            move |_| {
-                if !ui.chats.bot_search.with_untracked(String::is_empty) {
-                    ui.chats.bot_search.set(String::new());
-                }
-                ui.chats.composer_focus.update(|n| *n += 1);
-            },
-        );
-    });
-
-    let search_bar = view()
-        .w_full()
-        .flex_shrink_0()
-        .px_2()
-        .py_1p5()
-        .border_b_1()
-        .border_color(BORDER)
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .child(
-            view().tooltip(hint_tooltip(BOT_SEARCH_TOOLTIP)).child(
-                icon_tinted(Icon::Search, MUTED)
-                    .w(px(13.))
-                    .h(px(13.))
-                    .flex_shrink_0(),
-            ),
-        )
-        .child(
-            nsh_base::input()
-                .element_ref(&search_ref)
-                .value(move || ui.chats.bot_search.get())
-                .on_change(move |v: &str| ui.chats.bot_search.set(v.to_owned()))
-                .placeholder("Search conversations…")
-                .label("Search conversations")
-                .min_h(px(24.))
-                .px_0p5()
-                .py_0p5()
-                .bg(CLEAR)
-                .text_size(px(12.5))
-                .text_color(TEXT)
-                .min_w(px(0.))
-                .flex_1(),
-        )
-        .child(when(
-            move || !ui.chats.bot_search.with(String::is_empty),
-            move || {
-                view().tooltip(hint_tooltip("Clear search")).child(
-                    press_target()
-                        .w(px(18.))
-                        .h(px(18.))
-                        .rounded(px(4.))
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(INSET))
-                        .accessibility_label("Clear search")
-                        .on_press(move |_: &()| {
-                            ui.chats.bot_search.set(String::new());
-                            search_ref.focus();
-                        })
-                        .child(icon_tinted(Icon::Close, MUTED).w(px(11.)).h(px(11.))),
-                )
-            },
-        ));
-
-    view()
-        .w(px(SIDEBAR_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .flex_col()
-        .bg(SURFACE)
-        .border_r_1()
-        .border_color(BORDER)
-        .child(search_bar)
-        .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
-            let m = model.get();
-            let mut col = view().p_2().gap_0p5().min_w(px(0.));
-
-            let mut any_rendered = m.main.is_some();
-            if let Some(main) = m.main {
-                let selected = m.selected_thread == main.thread_id
-                    || state::is_main_thread_id(&m.selected_thread);
-                let tid = main.thread_id.clone();
-                col = col.child(channel_item(
-                    main.display_name,
-                    acp_runtime_icon(&main.acp_agent),
-                    selected,
-                    m.needs_you,
-                    main.active_state.is_some_and(AcpSessionState::is_active),
-                    true,
-                    true,
-                    move || state::open_thread(ui, tid.clone()),
-                ));
-            } else if !m.search_active {
-                let tid = MAIN_THREAD_ID.to_owned();
-                let selected = state::is_main_thread_id(&m.selected_thread);
-                col = col.child(channel_item(
-                    "Bot",
-                    Icon::MessageSquare,
-                    selected,
-                    m.needs_you,
-                    false,
-                    true,
-                    true,
-                    move || state::open_thread(ui, tid.clone()),
-                ));
-            }
-
-            if let Some(general) = m.general {
-                any_rendered = true;
-                let project_id = general.project_id.clone();
-                col = col.child(sidebar_section_heading(
-                    general.heading,
-                    general.add_accessibility_label,
-                    move || {
-                        state::create_conversation(ui, project_id.clone());
-                    },
-                ));
-                for conv in general.conversations {
-                    let selected = m.selected_thread == conv.thread_id;
-                    let tid = conv.thread_id.clone();
-                    col = col.child(channel_item(
-                        conv.title,
-                        Icon::MessageSquare,
-                        selected,
-                        conv.unread_count as usize,
-                        conv.active_state.is_some_and(AcpSessionState::is_active),
-                        false,
-                        true,
-                        move || state::open_thread(ui, tid.clone()),
-                    ));
-                }
-            }
-
-            for machine in m.machines {
-                any_rendered = true;
-                col = col.child(sidebar_machine_heading(
-                    machine.machine_name,
-                    machine.offline,
-                ));
-                for project in machine.projects {
-                    let project_id = project.project_id.clone();
-                    col = col.child(sidebar_project_heading(
-                        project.heading,
-                        project.add_accessibility_label,
-                        move || {
-                            state::create_conversation(ui, project_id.clone());
-                        },
-                    ));
-                    for conv in project.conversations {
-                        let selected = m.selected_thread == conv.thread_id;
-                        let tid = conv.thread_id.clone();
-                        col = col.child(view().pl_2().child(channel_item(
-                            conv.title,
-                            Icon::MessageSquare,
-                            selected,
-                            conv.unread_count as usize,
-                            conv.active_state.is_some_and(AcpSessionState::is_active),
-                            false,
-                            true,
-                            move || state::open_thread(ui, tid.clone()),
-                        )));
-                    }
-                }
-            }
-
-            if m.search_active && !any_rendered {
-                col = col.child(
-                    view().px_2().py_3().child(
-                        muted("No matching conversations")
-                            .text_size(px(12.))
-                            .text_color(MUTED),
-                    ),
-                );
-            }
-
-            col.into_element()
-        })))
-}
-
-fn sidebar_machine_heading(machine_name: String, offline: bool) -> impl IntoElement {
-    view()
-        .mt_2()
-        .pt_2p5()
-        .pb_1()
-        .px_2()
-        .border_t_1()
-        .border_color(BORDER)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_1p5()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .min_w(px(0.))
-                .flex_1()
-                .child(status_dot(if offline { MUTED } else { SUCCESS }))
-                .child(
-                    muted(machine_name.to_uppercase())
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .min_w(px(0.)),
-                ),
-        )
-        .children(offline.then(|| {
-            muted("Offline")
-                .text_size(px(10.))
-                .text_color(MUTED)
-                .flex_shrink_0()
-        }))
-}
-
-fn sidebar_project_heading(
-    title: impl Into<SharedString>,
-    add_tooltip: impl Into<SharedString>,
-    on_add: impl Fn() + 'static,
-) -> impl IntoElement {
-    let title: SharedString = title.into();
-    let add_tooltip: SharedString = add_tooltip.into();
-    view()
-        .pt_1p5()
-        .pb_0p5()
-        .pl_3()
-        .pr_1()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_1()
-        .child(
-            label(title)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(MUTED)
-                .truncate()
-                .min_w(px(0.)),
-        )
-        .child(
-            view().tooltip(hint_tooltip(add_tooltip.clone())).child(
-                press_target()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded(px(4.))
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .accessibility_label(add_tooltip)
-                    .on_press(on_add)
-                    .child(icon_tinted(Icon::Plus, MUTED).w(px(12.)).h(px(12.))),
-            ),
-        )
-}
-
-fn sidebar_section_heading(
-    title: impl Into<SharedString>,
-    add_tooltip: impl Into<SharedString>,
-    on_add: impl Fn() + 'static,
-) -> impl IntoElement {
-    let title: SharedString = title.into();
-    let add_tooltip: SharedString = add_tooltip.into();
-    view()
-        .pt_3()
-        .pb_1()
-        .pl_2()
-        .pr_1()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_1()
-        .child(
-            muted(title)
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate()
-                .min_w(px(0.)),
-        )
-        .child(
-            view().tooltip(hint_tooltip(add_tooltip.clone())).child(
-                press_target()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded(px(4.))
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .accessibility_label(add_tooltip)
-                    .on_press(on_add)
-                    .child(icon_tinted(Icon::Plus, MUTED).w(px(12.)).h(px(12.))),
-            ),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn channel_item(
-    title: impl Into<SharedString>,
-    leading_icon: Icon,
-    selected: bool,
-    badge_count: usize,
-    streaming: bool,
-    is_main: bool,
-    enabled: bool,
-    on_click: impl Fn() + 'static,
-) -> impl IntoElement {
-    let title: SharedString = title.into();
-    let mut row = press_target()
-        .w_full()
-        .min_h(px(30.))
-        .px_2()
-        .py_1()
-        .rounded(px(6.))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_1p5()
-        .bg(if selected { INSET } else { CLEAR })
-        .hover(|s| s.bg(INSET))
-        .focus(|s| s.border_1().border_color(ACCENT))
-        .on_press(on_click)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .min_w(px(0.))
-                .flex_1()
-                .child(
-                    icon_tinted(
-                        leading_icon,
-                        if !enabled {
-                            MUTED
-                        } else if selected || is_main {
-                            ACCENT
-                        } else {
-                            MUTED
-                        },
-                    )
-                    .w(px(13.))
-                    .h(px(13.))
-                    .flex_shrink_0(),
-                )
-                .child(
-                    label(title)
-                        .text_size(px(13.))
-                        .text_color(if enabled { TEXT } else { MUTED })
-                        .font_weight(if selected || is_main {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .truncate()
-                        .min_w(px(0.)),
-                ),
-        );
-
-    if !enabled {
-        row = row.child(status("Disabled", Tone::Neutral));
-    } else if streaming {
-        row = row.child(live_dot(ACCENT));
-    }
-    if enabled && badge_count > 0 {
-        row = row.child(status(
-            badge_count.to_string(),
-            if is_main { Tone::Attention } else { Tone::Info },
-        ));
-    }
-    row
 }
 
 #[derive(Clone, PartialEq)]
@@ -1745,6 +1121,7 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
         );
     }
 
+    let is_pairing = act.kind == "channel_pairing";
     view()
         .w_full()
         .py_1p5()
@@ -1761,6 +1138,7 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
                 .gap_1p5()
                 .min_w(px(0.))
                 .flex_1()
+                .children(is_pairing.then(|| status("TG", Tone::Info)))
                 .child(
                     label(act.title)
                         .font_weight(FontWeight::MEDIUM)
@@ -2453,21 +1831,33 @@ fn render_message(
         )
         .child(hover_meta)
     } else {
-        let source_tag: Option<String> = match msg.sender_kind {
-            ChatSenderKind::System => Some("System".to_owned()),
-            ChatSenderKind::Bot => {
-                let msg_bare = state::strip_host_prefix(&msg.sender_id);
-                let thread_bare = thread_bot_id.map(state::strip_host_prefix);
-                if thread_bare.is_some_and(|tb| tb != msg_bare) {
-                    Some(format!("From {sender_label}"))
-                } else if thread_bare.is_none() && !grouped {
-                    Some(sender_label)
-                } else {
-                    None
+        let is_external =
+            msg.sender_kind == ChatSenderKind::External || msg.external_sender.is_some();
+        let source_tag: Option<String> = if is_external {
+            Some(
+                msg.external_sender
+                    .as_ref()
+                    .map(|m| m.display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(sender_label),
+            )
+        } else {
+            match msg.sender_kind {
+                ChatSenderKind::System => Some("System".to_owned()),
+                ChatSenderKind::Bot => {
+                    let msg_bare = state::strip_host_prefix(&msg.sender_id);
+                    let thread_bare = thread_bot_id.map(state::strip_host_prefix);
+                    if thread_bare.is_some_and(|tb| tb != msg_bare) {
+                        Some(format!("From {sender_label}"))
+                    } else if thread_bare.is_none() && !grouped {
+                        Some(sender_label)
+                    } else {
+                        None
+                    }
                 }
+                ChatSenderKind::Agent if thread_bot_id.is_none() && !grouped => Some(sender_label),
+                _ => None,
             }
-            ChatSenderKind::Agent if thread_bot_id.is_none() && !grouped => Some(sender_label),
-            _ => None,
         };
 
         let status_el: Option<AnyElement> = match msg.status {
@@ -2487,14 +1877,18 @@ fn render_message(
             None
         };
 
-        if source_tag.is_some() || status_el.is_some() {
-            let mut left_meta = view().flex_row().items_center().gap_2();
+        if source_tag.is_some() || is_external || status_el.is_some() {
+            let mut left_meta = view().flex_row().items_center().gap_1p5();
             if let Some(tag) = source_tag {
                 left_meta = left_meta.child(
                     muted(tag)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(11.5)),
+                        .text_size(px(11.5))
+                        .text_color(if is_external { TEXT } else { MUTED }),
                 );
+            }
+            if is_external {
+                left_meta = left_meta.child(status("external", Tone::Neutral));
             }
             if let Some(el) = status_el {
                 left_meta = left_meta.child(el);
@@ -4404,15 +3798,44 @@ fn composer(ui: Ui) -> impl IntoElement {
             .unwrap_or_default()
     });
 
+    let composer_placeholder = computed(move || {
+        let tid = ui.chats.selected_thread.get();
+        ui.snapshot.with(|snap| {
+            let thread = snap.chat_threads.iter().find(|t| t.id == tid);
+            if let Some(ext) = thread.and_then(|t| t.external_channel.as_ref()) {
+                let chat_title = ext
+                    .chat_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| thread.map(|t| t.title.trim()).filter(|s| !s.is_empty()))
+                    .unwrap_or("chat");
+                if let Some(handle) = ext
+                    .account_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let h = handle.trim_start_matches('@');
+                    return format!("Reply as @{h} to {chat_title}…");
+                }
+                return format!("Reply to {chat_title}…");
+            }
+            "Message, #Card, #file, or /command…".to_owned()
+        })
+    });
+
     let (source, reference_error) = crate::references::attach_with_commands(
         ui,
         editor,
-        editor.embedded_source(
-            ui.chats.draft,
-            "Message",
-            "Message, #Card, #file, or /command…",
-            9,
-        ),
+        editor
+            .embedded_source(
+                ui.chats.draft,
+                "Message",
+                "Message, #Card, #file, or /command…",
+                9,
+            )
+            .placeholder(move || Some(SharedString::from(composer_placeholder.get()))),
         ui.chats.draft,
         scope_project,
         crate::references::ReferenceFormat::Markdown,
@@ -4816,7 +4239,7 @@ fn composer(ui: Ui) -> impl IntoElement {
         )
 }
 
-fn acp_agent_selector_list(
+pub(super) fn acp_agent_selector_list(
     ui: Ui,
     selected_id: impl Fn() -> String + Copy + 'static,
     on_select: impl Fn(String) + Copy + 'static,
@@ -4920,7 +4343,7 @@ fn acp_agent_selector_list(
         }))
 }
 
-fn acp_model_mode_selectors(
+pub(super) fn acp_model_mode_selectors(
     ui: Ui,
     selected_agent: impl Fn() -> String + Copy + 'static,
     selected_model: impl Fn() -> Option<String> + Copy + 'static,
@@ -5020,393 +4443,6 @@ fn acp_model_mode_selectors(
         }
         col.into_element()
     })
-}
-
-fn bot_drawer(ui: Ui) -> impl IntoElement {
-    let saving = computed(move || ui.chats.bot_settings.with(|s| s.saving));
-    view()
-        .w(px(320.))
-        .h_full()
-        .flex_shrink_0()
-        .bg(SURFACE)
-        .border_l_1()
-        .border_color(BORDER)
-        .flex_col()
-        .child(
-            view()
-                .h(px(40.))
-                .px_3()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(BORDER)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    label("Bot Settings")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(13.)),
-                )
-                .child(chrome_button(Icon::Close, "Close", move |_| {
-                    ui.chats.drawer_open.set(false);
-                })),
-        )
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.))
-                .child(bot_settings_panel(ui)),
-        )
-        .child(
-            view()
-                .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(BORDER)
-                .bg(SURFACE)
-                .flex_row()
-                .justify_end()
-                .child(
-                    compact_action("Save", Variant::Primary, move |_| {
-                        state::save_bot_settings(ui);
-                    })
-                    .disabled(move || saving.get()),
-                ),
-        )
-}
-
-fn bot_settings_panel(ui: Ui) -> impl IntoElement {
-    let err = computed(move || ui.chats.bot_settings.with(|s| s.error.clone()));
-    let preset = computed(move || ui.chats.bot_settings.with(|s| s.permission_preset));
-    let new_schedule_open = computed(move || ui.chats.bot_settings.with(|s| s.new_schedule_open));
-    let schedule_busy = computed(move || ui.chats.bot_settings.with(|s| s.schedule_busy));
-    let schedule_err = computed(move || ui.chats.bot_settings.with(|s| s.schedule_error.clone()));
-    let active_bot = computed(move || {
-        let bot_id = ui.chats.bot_settings.with(|s| s.bot_id.clone());
-        ui.snapshot
-            .with(|snap| snap.bots.iter().find(|b| b.id == bot_id).cloned())
-    });
-    let schedules = computed(move || {
-        let bot_id = ui.chats.bot_settings.with(|s| s.bot_id.clone());
-        let bare = state::strip_host_prefix(&bot_id);
-        ui.snapshot.with(|snap| {
-            snap.bot_schedules
-                .iter()
-                .filter(|sc| sc.bot_id == bot_id || state::strip_host_prefix(&sc.bot_id) == bare)
-                .cloned()
-                .collect::<Vec<BotSchedule>>()
-        })
-    });
-
-    view()
-        .p_3()
-        .gap_3()
-        .min_w(px(0.))
-        .child(when(
-            move || !err.get().is_empty(),
-            move || notice(move || err.get(), Tone::Attention),
-        ))
-        .child(
-            view()
-                .gap_1()
-                .child(muted("Name").text_size(px(11.5)))
-                .child(bound_field(
-                    move || ui.chats.bot_settings.with(|s| s.name.clone()),
-                    move |v| {
-                        ui.chats.bot_settings.update(|s| {
-                            s.name = v.to_owned();
-                            s.dirty = true;
-                        });
-                    },
-                    "Bot name",
-                )),
-        )
-        .child(acp_agent_selector_list(
-            ui,
-            move || {
-                ui.chats.acp_runtimes.with(|rt| {
-                    active_bot
-                        .get()
-                        .map(|b| state::bot_effective_acp_agent(&b, rt))
-                        .unwrap_or_else(|| {
-                            if rt.default_acp_agent.trim().is_empty() {
-                                "agy".to_owned()
-                            } else {
-                                rt.default_acp_agent.clone()
-                            }
-                        })
-                })
-            },
-            move |agent| {
-                let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                state::update_bot_acp_config(ui, bot_id, Some(agent), None, None);
-            },
-        ))
-        .child(acp_model_mode_selectors(
-            ui,
-            move || {
-                ui.chats.acp_runtimes.with(|rt| {
-                    active_bot
-                        .get()
-                        .map(|b| state::bot_effective_acp_agent(&b, rt))
-                        .unwrap_or_else(|| {
-                            if rt.default_acp_agent.trim().is_empty() {
-                                "agy".to_owned()
-                            } else {
-                                rt.default_acp_agent.clone()
-                            }
-                        })
-                })
-            },
-            move || active_bot.get().and_then(|b| b.model),
-            move |model| {
-                let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                state::update_bot_acp_config(ui, bot_id, None, Some(model), None);
-            },
-            move || active_bot.get().and_then(|b| b.mode),
-            move |mode| {
-                let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                state::update_bot_acp_config(ui, bot_id, None, None, Some(mode));
-            },
-        ))
-        .child(
-            view()
-                .gap_1()
-                .child(muted("Role Instruction").text_size(px(11.5)))
-                .child(
-                    nsh_base::input()
-                        .multiline(true)
-                        .value(move || ui.chats.bot_settings.with(|s| s.role_instruction.clone()))
-                        .on_change(move |v: &str| {
-                            ui.chats.bot_settings.update(|s| {
-                                s.role_instruction = v.to_owned();
-                                s.dirty = true;
-                            });
-                        })
-                        .min_h(px(96.))
-                        .px_2p5()
-                        .py_2()
-                        .bg(BACKGROUND)
-                        .border_1()
-                        .border_color(BORDER)
-                        .rounded(px(RADIUS))
-                        .text_size(px(12.5))
-                        .text_color(TEXT),
-                ),
-        )
-        .child(
-            view()
-                .gap_1p5()
-                .pt_2()
-                .border_t_1()
-                .border_color(BORDER)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    muted("Permission Mode")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(compact_segment(
-                            "Strict",
-                            None,
-                            move || preset.get() == PermissionPreset::Strict,
-                            move |_| {
-                                ui.chats.bot_settings.update(|s| {
-                                    s.permission_preset = PermissionPreset::Strict;
-                                    s.dirty = true;
-                                });
-                            },
-                        ))
-                        .child(compact_segment(
-                            "Auto",
-                            None,
-                            move || preset.get() == PermissionPreset::Auto,
-                            move |_| {
-                                ui.chats.bot_settings.update(|s| {
-                                    s.permission_preset = PermissionPreset::Auto;
-                                    s.dirty = true;
-                                });
-                            },
-                        )),
-                ),
-        )
-        .child(
-            view()
-                .gap_1p5()
-                .pt_2()
-                .border_t_1()
-                .border_color(BORDER)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            muted("Schedules")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(compact_action(
-                            move || {
-                                if new_schedule_open.get() {
-                                    "Cancel"
-                                } else {
-                                    "+ Add"
-                                }
-                            },
-                            Variant::Quiet,
-                            move |_| {
-                                ui.chats.bot_settings.update(|s| {
-                                    s.new_schedule_open = !s.new_schedule_open;
-                                    s.schedule_error.clear();
-                                });
-                            },
-                        )),
-                )
-                .child(when(
-                    move || !schedule_err.get().is_empty(),
-                    move || notice(move || schedule_err.get(), Tone::Attention),
-                ))
-                .child(when(
-                    move || new_schedule_open.get(),
-                    move || {
-                        view()
-                            .py_2()
-                            .gap_2()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .child(bound_field(
-                                move || ui.chats.bot_settings.with(|s| s.new_schedule_name.clone()),
-                                move |v| {
-                                    ui.chats.bot_settings.update(|s| {
-                                        s.new_schedule_name = v.to_owned();
-                                        s.schedule_error.clear();
-                                    });
-                                },
-                                "Schedule name",
-                            ))
-                            .child(bound_field(
-                                move || ui.chats.bot_settings.with(|s| s.new_schedule_cron.clone()),
-                                move |v| {
-                                    ui.chats.bot_settings.update(|s| {
-                                        s.new_schedule_cron = v.to_owned();
-                                        s.schedule_error.clear();
-                                    });
-                                },
-                                "0 9 * * *",
-                            ))
-                            .child(
-                                nsh_base::input()
-                                    .multiline(true)
-                                    .placeholder("Prompt")
-                                    .value(move || {
-                                        ui.chats
-                                            .bot_settings
-                                            .with(|s| s.new_schedule_prompt.clone())
-                                    })
-                                    .on_change(move |v: &str| {
-                                        ui.chats.bot_settings.update(|s| {
-                                            s.new_schedule_prompt = v.to_owned();
-                                            s.schedule_error.clear();
-                                        });
-                                    })
-                                    .min_h(px(64.))
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .bg(BACKGROUND)
-                                    .border_1()
-                                    .border_color(BORDER)
-                                    .rounded(px(RADIUS))
-                                    .text_size(px(12.))
-                                    .text_color(TEXT),
-                            )
-                            .child(
-                                view().flex_row().justify_end().child(
-                                    compact_action(
-                                        "Create Schedule",
-                                        Variant::Primary,
-                                        move |_| {
-                                            state::create_bot_schedule(ui);
-                                        },
-                                    )
-                                    .disabled(move || schedule_busy.get()),
-                                ),
-                            )
-                    },
-                ))
-                .child(dynamic(move || {
-                    let list = schedules.get();
-                    if list.is_empty() {
-                        return muted("No schedules").text_size(px(12.)).into_element();
-                    }
-                    let mut col = view().gap_0();
-                    for sc in list {
-                        let sid_toggle = sc.id.clone();
-                        let sid_del = sc.id.clone();
-                        let next_enabled = !sc.enabled;
-                        col = col.child(
-                            view()
-                                .py_1p5()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .min_w(px(0.))
-                                        .flex_1()
-                                        .gap_0()
-                                        .child(
-                                            label(sc.name)
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            muted(sc.cron)
-                                                .font_family(MONO_FONT)
-                                                .text_size(px(11.))
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_shrink_0()
-                                        .child(compact_segment(
-                                            if sc.enabled { "On" } else { "Off" },
-                                            None,
-                                            move || sc.enabled,
-                                            move |_| {
-                                                state::toggle_bot_schedule(
-                                                    ui,
-                                                    sid_toggle.clone(),
-                                                    next_enabled,
-                                                );
-                                            },
-                                        ))
-                                        .child(compact_action("×", Variant::Quiet, move |_| {
-                                            state::delete_bot_schedule(ui, sid_del.clone());
-                                        })),
-                                ),
-                        );
-                    }
-                    col.into_element()
-                })),
-        )
 }
 
 fn rename_conversation_modal(ui: Ui) -> impl IntoElement {

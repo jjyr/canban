@@ -202,6 +202,22 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         ui.snapshot
             .with(|s| s.schedule_states.len() + s.bot_schedules.len())
     });
+    let channels_summary_memo = computed(move || {
+        ui.snapshot.with(|s| {
+            let connected = s
+                .channel_accounts
+                .iter()
+                .filter(|a| a.status == canban_types::ChannelAccountStatus::Connected)
+                .count();
+            let total = s.channel_accounts.len();
+            let pending = s
+                .channel_pairings
+                .iter()
+                .filter(|p| p.status == canban_types::PairingStatus::Pending)
+                .count();
+            (connected, total, pending)
+        })
+    });
 
     scroll().size_full().bg(BACKGROUND).child(
         view()
@@ -598,7 +614,69 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     })
                     .into_element();
 
-                let pref_rows: Vec<AnyElement> = vec![theme_row.into_element(), schedules_row];
+                let (ch_connected, ch_total, ch_pending) = channels_summary_memo.get();
+                let ch_count_label = if ch_total > 0 {
+                    Some(format!("{ch_connected}/{ch_total}"))
+                } else {
+                    None
+                };
+                let channels_row = press_target()
+                    .w_full()
+                    .min_h(px(50.))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.72))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(icon_tinted(Icon::Inbox, ACCENT).w(px(17.)).h(px(17.)))
+                            .child(
+                                text("Channels")
+                                    .text_size(px(15.5))
+                                    .text_color(TEXT)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .children((ch_pending > 0).then(|| {
+                                view()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(ACCENT_FILL)
+                                    .child(
+                                        text(ch_pending.to_string())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ON_ACCENT)
+                                            .tabular_nums(),
+                                    )
+                            }))
+                            .children(ch_count_label.map(|lbl| mobile_footnote(lbl).tabular_nums()))
+                            .child(disclosure_chevron()),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        state.push_channels();
+                    })
+                    .into_element();
+
+                let pref_rows: Vec<AnyElement> =
+                    vec![theme_row.into_element(), schedules_row, channels_row];
                 let prefs_section = view()
                     .w_full()
                     .child(view().px_4().child(section_header("PREFERENCES", None)))

@@ -1,0 +1,764 @@
+//! Reactive state and non-blocking async RPC dispatchers for Bots, Channel Accounts,
+//! Channel Bindings, and DM Pairings (WASM-safe; uses `canban_types` DTOs only).
+
+use crate::presenter::Ui;
+use canban_types::{
+    ChannelBinding, ChannelPolicyConfig, DmPolicy, DmScope, GroupPolicy, GroupSenderPolicy,
+    GroupTrigger, MAIN_BOT_ID, MAIN_THREAD_ID, PermissionMode, PermissionPolicy, bot_thread_id,
+};
+use nsh_core::prelude::*;
+use serde_json::json;
+use std::collections::BTreeSet;
+
+/// Three-tier permission selector shown in the Desktop Bot Drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BotPermissionTier {
+    #[default]
+    Strict,
+    Balanced,
+    Auto,
+}
+
+impl BotPermissionTier {
+    pub fn from_policy(policy: &PermissionPolicy) -> Self {
+        if policy.dispatch == PermissionMode::AutoApprove
+            && policy.decision == PermissionMode::AutoApprove
+            && policy.config == PermissionMode::AutoApprove
+        {
+            Self::Auto
+        } else if policy.dispatch == PermissionMode::AutoApprove {
+            Self::Balanced
+        } else {
+            Self::Strict
+        }
+    }
+
+    pub fn to_policy(self) -> PermissionPolicy {
+        match self {
+            Self::Strict => PermissionPolicy::strict(),
+            Self::Balanced => PermissionPolicy {
+                read: PermissionMode::AutoApprove,
+                memory: PermissionMode::AutoApprove,
+                dispatch: PermissionMode::AutoApprove,
+                decision: PermissionMode::RequireApproval,
+                config: PermissionMode::RequireApproval,
+            },
+            Self::Auto => PermissionPolicy::auto(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BindSourceTab {
+    #[default]
+    Existing,
+    NewTelegram,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChannelVerifyStatus {
+    #[default]
+    Idle,
+    Verifying,
+    Verified {
+        bot_user_id: String,
+        bot_username: Option<String>,
+        display_name: Option<String>,
+    },
+    Failed(String),
+}
+
+impl ChannelVerifyStatus {
+    pub fn verified_handle(&self) -> Option<String> {
+        match self {
+            Self::Verified {
+                bot_username,
+                display_name,
+                bot_user_id,
+            } => {
+                if let Some(u) = bot_username.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(format!("@{}", u.trim().trim_start_matches('@')))
+                } else if let Some(d) = display_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(d.trim().to_owned())
+                } else {
+                    Some(bot_user_id.clone())
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelBindDraft {
+    pub open: bool,
+    pub tab: BindSourceTab,
+    pub existing_account_id: String,
+    pub token: String,
+    pub account_name: String,
+    pub verify: ChannelVerifyStatus,
+    pub dm_scope: DmScope,
+    pub dm_policy: DmPolicy,
+    pub group_policy: GroupPolicy,
+    pub group_trigger: GroupTrigger,
+    pub group_sender_policy: GroupSenderPolicy,
+    pub busy: bool,
+    pub error: String,
+}
+
+impl ChannelBindDraft {
+    pub fn to_policy(&self) -> ChannelPolicyConfig {
+        ChannelPolicyConfig {
+            dm_policy: self.dm_policy,
+            dm_scope: self.dm_scope,
+            group_policy: self.group_policy,
+            group_sender_policy: self.group_sender_policy,
+            group_trigger: self.group_trigger,
+            ..ChannelPolicyConfig::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ChannelState {
+    pub bind_draft: Signal<ChannelBindDraft>,
+    pub busy_ids: Signal<BTreeSet<String>>,
+    pub settings_add_open: Signal<bool>,
+    pub settings_token: Signal<String>,
+    pub settings_name: Signal<String>,
+    pub settings_verify: Signal<ChannelVerifyStatus>,
+    pub settings_busy: Signal<bool>,
+    pub settings_error: Signal<String>,
+}
+
+impl ChannelState {
+    pub fn new() -> Self {
+        Self {
+            bind_draft: signal(ChannelBindDraft::default()),
+            busy_ids: signal(BTreeSet::new()),
+            settings_add_open: signal(false),
+            settings_token: signal(String::new()),
+            settings_name: signal(String::new()),
+            settings_verify: signal(ChannelVerifyStatus::Idle),
+            settings_busy: signal(false),
+            settings_error: signal(String::new()),
+        }
+    }
+
+    pub fn for_pane(self) -> Self {
+        Self {
+            bind_draft: signal(ChannelBindDraft::default()),
+            ..self
+        }
+    }
+}
+
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn mark_busy(ui: Ui, id: &str, active: bool) {
+    let key = id.to_owned();
+    if let Some(mut set) = ui.chats.channel.busy_ids.try_get() {
+        if active {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+        let _ = ui.chats.channel.busy_ids.try_set(set);
+    }
+}
+
+pub fn is_busy(ui: Ui, id: &str) -> bool {
+    ui.chats.channel.busy_ids.with(|set| set.contains(id))
+}
+
+pub fn open_bind_panel(ui: Ui) {
+    let default_existing = ui.snapshot.with_untracked(|s| {
+        s.channel_accounts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_default()
+    });
+    let tab = if default_existing.is_empty() {
+        BindSourceTab::NewTelegram
+    } else {
+        BindSourceTab::Existing
+    };
+    ui.chats.channel.bind_draft.set(ChannelBindDraft {
+        open: true,
+        tab,
+        existing_account_id: default_existing,
+        ..ChannelBindDraft::default()
+    });
+}
+
+pub fn close_bind_panel(ui: Ui) {
+    ui.chats.channel.bind_draft.update(|d| {
+        d.open = false;
+        d.token.clear();
+        d.verify = ChannelVerifyStatus::Idle;
+        d.error.clear();
+        d.busy = false;
+    });
+}
+
+pub fn create_bot(
+    ui: Ui,
+    name: String,
+    acp_agent: String,
+    model: Option<String>,
+    mode: Option<String>,
+    role_instruction: String,
+    permission: BotPermissionTier,
+) {
+    let trimmed_name = name.trim().to_owned();
+    if trimmed_name.is_empty() {
+        ui.chats.bot_settings.update(|s| {
+            s.error = "Bot name is required".to_owned();
+        });
+        return;
+    }
+    ui.chats.bot_settings.update(|s| {
+        s.saving = true;
+        s.error.clear();
+    });
+    let policy = permission.to_policy();
+    let mut params = json!({
+        "name": trimmed_name,
+        "scope": "global",
+        "acp_agent": acp_agent,
+        "role_instruction": role_instruction,
+        "permission_policy": policy,
+    });
+    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+        params["model"] = json!(m);
+    }
+    if let Some(m) = mode.filter(|s| !s.trim().is_empty()) {
+        params["mode"] = json!(m);
+    }
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async("bot.create", params, None).await;
+        match res {
+            Ok(val) => {
+                let bot_id = val["bot"]["id"].as_str().unwrap_or_default().to_owned();
+                let thread_id = val["thread"]["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if bot_id.is_empty() {
+                            MAIN_THREAD_ID.to_owned()
+                        } else {
+                            bot_thread_id(&bot_id)
+                        }
+                    });
+                crate::presenter::refresh(ui);
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.dirty = false;
+                    s.create_mode = false;
+                    s.bot_id = bot_id.clone();
+                    s.slug = val["bot"]["slug"].as_str().unwrap_or_default().to_owned();
+                    s.builtin = false;
+                    s.is_main = false;
+                    s.error.clear();
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+                if !thread_id.is_empty() {
+                    let _ = ui.chats.selected_thread.try_set(thread_id.clone());
+                    super::state::load_thread_messages(ui, thread_id, false);
+                }
+                ui.notify("Bot created");
+            }
+            Err(err) => {
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.error = format!("{err:#}");
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+            }
+        }
+    });
+}
+
+pub fn delete_bot(ui: Ui, bot_id: String) {
+    let bare = super::state::strip_host_prefix(&bot_id);
+    if bare.is_empty() || bare == MAIN_BOT_ID {
+        return;
+    }
+    let is_protected = ui.snapshot.with_untracked(|s| {
+        s.bots
+            .iter()
+            .find(|b| b.id == bot_id || super::state::strip_host_prefix(&b.id) == bare)
+            .is_some_and(|b| b.builtin || super::state::is_main_bot(b))
+    });
+    if is_protected {
+        return;
+    }
+    ui.chats.bot_settings.update(|s| {
+        s.saving = true;
+        s.error.clear();
+    });
+    ui.spawn(async move {
+        let res =
+            crate::backend::call_routed_async("bot.delete", json!({ "bot_id": bot_id }), None)
+                .await;
+        match res {
+            Ok(_) => {
+                let _ = ui.chats.drawer_open.try_set(false);
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.confirm_delete = false;
+                    s.error.clear();
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+                crate::presenter::refresh(ui);
+                super::state::open_thread(ui, MAIN_THREAD_ID.to_owned());
+                ui.notify("Bot deleted");
+            }
+            Err(err) => {
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.error = format!("{err:#}");
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+            }
+        }
+    });
+}
+
+pub fn verify_channel_token(ui: Ui, token: String, for_settings: bool) {
+    let trimmed = token.trim().to_owned();
+    if trimmed.is_empty() {
+        let status = ChannelVerifyStatus::Failed("Token is required".to_owned());
+        if for_settings {
+            ui.chats.channel.settings_verify.set(status);
+        } else {
+            ui.chats.channel.bind_draft.update(|d| d.verify = status);
+        }
+        return;
+    }
+    if for_settings {
+        ui.chats
+            .channel
+            .settings_verify
+            .set(ChannelVerifyStatus::Verifying);
+        ui.chats.channel.settings_error.set(String::new());
+    } else {
+        ui.chats.channel.bind_draft.update(|d| {
+            d.verify = ChannelVerifyStatus::Verifying;
+            d.error.clear();
+        });
+    }
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async(
+            "channel.account.verify",
+            json!({ "platform": "telegram", "token": trimmed }),
+            None,
+        )
+        .await;
+        let next = match res {
+            Ok(val) => {
+                let bot_user_id = val["bot_user_id"].as_str().unwrap_or_default().to_owned();
+                let bot_username = val["bot_username"].as_str().map(str::to_owned);
+                let display_name = val["display_name"].as_str().map(str::to_owned);
+                ChannelVerifyStatus::Verified {
+                    bot_user_id,
+                    bot_username,
+                    display_name,
+                }
+            }
+            Err(err) => ChannelVerifyStatus::Failed(format!("{err:#}")),
+        };
+        if for_settings {
+            let _ = ui.chats.channel.settings_verify.try_set(next);
+        } else if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
+            d.verify = next;
+            let _ = ui.chats.channel.bind_draft.try_set(d);
+        }
+    });
+}
+
+pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
+    let draft = ui.chats.channel.bind_draft.get_untracked();
+    if draft.busy || bot_id.is_empty() {
+        return;
+    }
+    let token = draft.token.trim().to_owned();
+    if token.is_empty() {
+        ui.chats.channel.bind_draft.update(|d| {
+            d.error = "Telegram bot token is required".to_owned();
+        });
+        return;
+    }
+    let name = if !draft.account_name.trim().is_empty() {
+        draft.account_name.trim().to_owned()
+    } else if let Some(handle) = draft.verify.verified_handle() {
+        handle
+    } else {
+        "Telegram".to_owned()
+    };
+    let policy = draft.to_policy();
+    ui.chats.channel.bind_draft.update(|d| {
+        d.busy = true;
+        d.token.clear();
+        d.error.clear();
+    });
+    ui.spawn(async move {
+        let create_res = crate::backend::call_routed_async(
+            "channel.account.create",
+            json!({
+                "platform": "telegram",
+                "name": name,
+                "token": token,
+                "default_bot_id": bot_id,
+                "policy": policy,
+                "verify": true,
+            }),
+            None,
+        )
+        .await;
+        let account_id = match create_res {
+            Ok(val) => val["account"]["id"].as_str().unwrap_or_default().to_owned(),
+            Err(err) => {
+                if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
+                    d.busy = false;
+                    d.error = format!("{err:#}");
+                    let _ = ui.chats.channel.bind_draft.try_set(d);
+                }
+                return;
+            }
+        };
+        if account_id.is_empty() {
+            if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
+                d.busy = false;
+                d.error = "Channel account created without an ID".to_owned();
+                let _ = ui.chats.channel.bind_draft.try_set(d);
+            }
+            return;
+        }
+        let bind_res = crate::backend::call_routed_async(
+            "channel.binding.upsert",
+            json!({
+                "account_id": account_id,
+                "bot_id": bot_id,
+                "kind": "account",
+                "policy_override": policy,
+            }),
+            None,
+        )
+        .await;
+        match bind_res {
+            Ok(_) => {
+                let _ = ui
+                    .chats
+                    .channel
+                    .bind_draft
+                    .try_set(ChannelBindDraft::default());
+                crate::presenter::refresh(ui);
+                ui.notify("Telegram channel bound");
+            }
+            Err(err) => {
+                if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
+                    d.busy = false;
+                    d.error = format!("{err:#}");
+                    let _ = ui.chats.channel.bind_draft.try_set(d);
+                }
+                crate::presenter::refresh(ui);
+            }
+        }
+    });
+}
+
+pub fn bind_existing_channel(ui: Ui, bot_id: String) {
+    let draft = ui.chats.channel.bind_draft.get_untracked();
+    if draft.busy || bot_id.is_empty() {
+        return;
+    }
+    let account_id = draft.existing_account_id.trim().to_owned();
+    if account_id.is_empty() {
+        ui.chats.channel.bind_draft.update(|d| {
+            d.error = "Select a channel account".to_owned();
+        });
+        return;
+    }
+    let policy = draft.to_policy();
+    ui.chats.channel.bind_draft.update(|d| {
+        d.busy = true;
+        d.token.clear();
+        d.error.clear();
+    });
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async(
+            "channel.binding.upsert",
+            json!({
+                "account_id": account_id,
+                "bot_id": bot_id,
+                "kind": "account",
+                "policy_override": policy,
+            }),
+            None,
+        )
+        .await;
+        match res {
+            Ok(_) => {
+                let _ = ui
+                    .chats
+                    .channel
+                    .bind_draft
+                    .try_set(ChannelBindDraft::default());
+                crate::presenter::refresh(ui);
+                ui.notify("Channel bound");
+            }
+            Err(err) => {
+                if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
+                    d.busy = false;
+                    d.error = format!("{err:#}");
+                    let _ = ui.chats.channel.bind_draft.try_set(d);
+                }
+            }
+        }
+    });
+}
+
+pub fn unbind_channel(ui: Ui, binding_id: String) {
+    if binding_id.is_empty() {
+        return;
+    }
+    let key = format!("unbind:{binding_id}");
+    if is_busy(ui, &key) {
+        return;
+    }
+    mark_busy(ui, &key, true);
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async(
+            "channel.binding.delete",
+            json!({ "binding_id": binding_id }),
+            None,
+        )
+        .await;
+        mark_busy(ui, &key, false);
+        match res {
+            Ok(_) => {
+                crate::presenter::refresh(ui);
+                ui.notify("Channel unbound");
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(format!("{err:#}"));
+            }
+        }
+    });
+}
+
+pub fn create_channel_account_from_settings(ui: Ui) {
+    if ui.chats.channel.settings_busy.get_untracked() {
+        return;
+    }
+    let token = ui
+        .chats
+        .channel
+        .settings_token
+        .get_untracked()
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        ui.chats
+            .channel
+            .settings_error
+            .set("Telegram bot token is required".to_owned());
+        return;
+    }
+    let raw_name = ui.chats.channel.settings_name.get_untracked();
+    let verify = ui.chats.channel.settings_verify.get_untracked();
+    let name = if !raw_name.trim().is_empty() {
+        raw_name.trim().to_owned()
+    } else if let Some(handle) = verify.verified_handle() {
+        handle
+    } else {
+        "Telegram".to_owned()
+    };
+    ui.chats.channel.settings_busy.set(true);
+    ui.chats.channel.settings_token.set(String::new());
+    ui.chats.channel.settings_error.set(String::new());
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async(
+            "channel.account.create",
+            json!({
+                "platform": "telegram",
+                "name": name,
+                "token": token,
+                "default_bot_id": MAIN_BOT_ID,
+                "verify": true,
+            }),
+            None,
+        )
+        .await;
+        let _ = ui.chats.channel.settings_busy.try_set(false);
+        match res {
+            Ok(_) => {
+                let _ = ui.chats.channel.settings_add_open.try_set(false);
+                let _ = ui.chats.channel.settings_token.try_set(String::new());
+                let _ = ui.chats.channel.settings_name.try_set(String::new());
+                let _ = ui
+                    .chats
+                    .channel
+                    .settings_verify
+                    .try_set(ChannelVerifyStatus::Idle);
+                crate::presenter::refresh(ui);
+                ui.notify("Telegram account added");
+            }
+            Err(err) => {
+                let _ = ui.chats.channel.settings_error.try_set(format!("{err:#}"));
+            }
+        }
+    });
+}
+
+pub fn test_channel_account(ui: Ui, account_id: String) {
+    if account_id.is_empty() {
+        return;
+    }
+    let key = format!("test:{account_id}");
+    if is_busy(ui, &key) {
+        return;
+    }
+    mark_busy(ui, &key, true);
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async(
+            "channel.account.test",
+            json!({ "account_id": account_id }),
+            None,
+        )
+        .await;
+        mark_busy(ui, &key, false);
+        match res {
+            Ok(val) => {
+                crate::presenter::refresh(ui);
+                if val["ok"].as_bool().unwrap_or(false) {
+                    ui.notify("Channel connection verified");
+                } else {
+                    let msg = val["account"]["last_error"]
+                        .as_str()
+                        .unwrap_or("Channel test failed");
+                    let _ = ui.operation_error.try_set(msg.to_owned());
+                }
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(format!("{err:#}"));
+            }
+        }
+    });
+}
+
+pub fn delete_channel_account(ui: Ui, account_id: String) {
+    if account_id.is_empty() {
+        return;
+    }
+    let key = format!("del:{account_id}");
+    if is_busy(ui, &key) {
+        return;
+    }
+    mark_busy(ui, &key, true);
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async(
+            "channel.account.delete",
+            json!({ "account_id": account_id }),
+            None,
+        )
+        .await;
+        mark_busy(ui, &key, false);
+        match res {
+            Ok(_) => {
+                crate::presenter::refresh(ui);
+                ui.notify("Channel account deleted");
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(format!("{err:#}"));
+            }
+        }
+    });
+}
+
+pub fn approve_pairing(ui: Ui, pairing_id: String) {
+    if pairing_id.is_empty() {
+        return;
+    }
+    let key = format!("pair:{pairing_id}");
+    if is_busy(ui, &key) {
+        return;
+    }
+    mark_busy(ui, &key, true);
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async(
+            "channel.pairing.approve",
+            json!({ "pairing_id": pairing_id }),
+            None,
+        )
+        .await;
+        mark_busy(ui, &key, false);
+        match res {
+            Ok(_) => {
+                crate::presenter::refresh(ui);
+                ui.notify("Pairing approved");
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(format!("{err:#}"));
+            }
+        }
+    });
+}
+
+pub fn reject_pairing(ui: Ui, pairing_id: String) {
+    if pairing_id.is_empty() {
+        return;
+    }
+    let key = format!("pair:{pairing_id}");
+    if is_busy(ui, &key) {
+        return;
+    }
+    mark_busy(ui, &key, true);
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async(
+            "channel.pairing.reject",
+            json!({ "pairing_id": pairing_id }),
+            None,
+        )
+        .await;
+        mark_busy(ui, &key, false);
+        match res {
+            Ok(_) => {
+                crate::presenter::refresh(ui);
+                ui.notify("Pairing rejected");
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(format!("{err:#}"));
+            }
+        }
+    });
+}
+
+pub fn policy_summary(policy: &ChannelPolicyConfig) -> String {
+    let scope = match policy.dm_scope {
+        DmScope::UnifiedMain => "Unified",
+        DmScope::PerPeer => "Isolated",
+    };
+    let group = match policy.group_policy {
+        GroupPolicy::Allowlist => "Allowlist",
+        GroupPolicy::Open => "Open",
+    };
+    let trigger = match policy.group_trigger {
+        GroupTrigger::MentionOnly => "Mention only",
+        GroupTrigger::Always => "Always",
+    };
+    format!("{scope} · {group} · {trigger}")
+}
+
+pub fn binding_policy<'a>(
+    binding: &'a ChannelBinding,
+    account_policy: &'a ChannelPolicyConfig,
+) -> &'a ChannelPolicyConfig {
+    binding.policy_override.as_ref().unwrap_or(account_policy)
+}

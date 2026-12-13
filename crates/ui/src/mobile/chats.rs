@@ -28,7 +28,7 @@ use crate::presenter::*;
 use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, BotSchedule,
     ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThreadSummary,
-    GLOBAL_PROJECT_ID, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus,
+    ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, PendingAction, PendingActionStatus,
     PermissionPolicy, PermissionPreset, RichEmbed, ThreadOwner, next_chat_follow_state,
 };
 #[cfg(target_arch = "wasm32")]
@@ -258,17 +258,6 @@ fn format_plain_preview(raw: &str, max_chars: usize) -> String {
     }
     out.push('…');
     out
-}
-
-fn main_bot_matches_query(row: &MainBotRow, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let mut fields = vec!["Bot".to_owned(), "main".to_owned(), row.acp_label.clone()];
-    if let Some(preview) = &row.preview {
-        fields.push(preview.clone());
-    }
-    canban_ui_kit::search::score(&fields, query).is_some()
 }
 
 fn conversation_matches_query(
@@ -658,18 +647,6 @@ pub(crate) fn badge_count(ui: Ui) -> usize {
 }
 
 #[derive(Clone, PartialEq)]
-struct MainBotRow {
-    thread_id: String,
-    acp_agent: String,
-    acp_label: String,
-    needs_you: usize,
-    unread: u64,
-    preview: Option<String>,
-    last_message_at: u64,
-    active_state: Option<AcpSessionState>,
-}
-
-#[derive(Clone, PartialEq)]
 struct ConversationRow {
     thread_id: String,
     title: String,
@@ -698,7 +675,7 @@ struct ChatsListModel {
     installed_acp_count: usize,
     show_onboarding: bool,
     search_active: bool,
-    main: Option<MainBotRow>,
+    bots: Vec<super::bots::BotListRow>,
     general: Option<ConversationGroup>,
     machines: Vec<MachineProjectSection>,
 }
@@ -731,61 +708,8 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
     let search_active = !query.is_empty();
     let hosts = ui.hosts.get();
     ui.snapshot.with(|s| {
-        let total_open_actions = crate::chats::needs_you_count(s);
         let operating_host = chat_state::operating_host_id(&hosts, s);
-
-        let main_bot = s
-            .bots
-            .iter()
-            .find(|b| is_main_bot(b) && s.host_of(&b.id) == operating_host)
-            .or_else(|| s.bots.iter().find(|b| is_main_bot(b)));
-
-        let main_thread = s
-            .chat_threads
-            .iter()
-            .find(|t| {
-                s.host_of(&t.id) == operating_host
-                    && (is_main_thread_id(&t.id) || t.bot_id.as_deref().is_some_and(is_main_bot_id))
-            })
-            .or_else(|| s.chat_threads.iter().find(|t| is_main_thread_id(&t.id)));
-
-        let main_thread_id = main_thread.map(|t| t.id.clone()).unwrap_or_else(|| {
-            let found = chat_state::find_main_thread_id(s);
-            if found.trim().is_empty() {
-                MAIN_THREAD_ID.to_owned()
-            } else {
-                found
-            }
-        });
-        let main_active_state = s
-            .acp_sessions
-            .iter()
-            .find(|a| a.thread_id == main_thread_id && a.state.is_active())
-            .map(|a| a.state)
-            .or_else(|| main_thread.and_then(|t| t.active_acp_state));
-
-        let default_agent = if runtimes.default_acp_agent.trim().is_empty() {
-            "agy".to_owned()
-        } else {
-            runtimes.default_acp_agent.clone()
-        };
-        let main_acp_agent = main_bot
-            .map(|b| bot_effective_acp_agent(b, &runtimes))
-            .unwrap_or_else(|| default_agent.clone());
-        let main_acp_label = main_bot
-            .map(|b| bot_acp_pill_label(b, &runtimes))
-            .unwrap_or_else(|| default_agent.clone());
-
-        let mut main = Some(MainBotRow {
-            thread_id: main_thread_id,
-            acp_agent: main_acp_agent,
-            acp_label: main_acp_label,
-            needs_you: total_open_actions,
-            unread: main_thread.map(|t| t.unread_count).unwrap_or(0),
-            preview: main_thread.and_then(|t| t.last_preview.clone()),
-            last_message_at: main_thread.map(|t| t.last_message_at).unwrap_or(0),
-            active_state: main_active_state,
-        });
+        let bots = super::bots::build_bots_list(s, &runtimes, &operating_host, &query);
 
         let mut general_rows: Vec<ConversationRow> = Vec::new();
         let mut by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
@@ -849,11 +773,6 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
         };
 
         if search_active {
-            if let Some(m) = &main
-                && !main_bot_matches_query(m, &query)
-            {
-                main = None;
-            }
             general_rows.retain(|row| conversation_matches_query(row, None, &query));
         }
 
@@ -892,7 +811,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             installed_acp_count,
             show_onboarding,
             search_active,
-            main,
+            bots,
             general,
             machines,
         }
@@ -1021,125 +940,6 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
             }
         },
     );
-}
-
-fn main_bot_row(row: MainBotRow, now_ms: u64, state: MobileState) -> AnyElement {
-    let tid = row.thread_id.clone();
-    let is_active = row.active_state.is_some_and(|st| st.is_active());
-    let preview_text = row
-        .preview
-        .as_deref()
-        .map(|raw| format_plain_preview(raw, 72))
-        .filter(|s| !s.is_empty());
-    let provider_icon = crate::profiles::agent_icon(&row.acp_agent);
-    let age_text = (row.last_message_at > 0).then(|| compact_age(now_ms, row.last_message_at));
-
-    let secondary_row: Option<AnyElement> = if let Some(preview) = preview_text {
-        Some(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .min_w(px(0.))
-                .child(
-                    view()
-                        .w(px(2.))
-                        .h(px(11.))
-                        .rounded_full()
-                        .bg(BORDER)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    text(preview)
-                        .text_size(px(11.5))
-                        .text_color(MUTED)
-                        .opacity(0.78)
-                        .truncate()
-                        .flex_1()
-                        .min_w(px(0.)),
-                )
-                .into_element(),
-        )
-    } else if !row.acp_label.trim().is_empty() {
-        Some(mobile_footnote(row.acp_label).truncate().into_element())
-    } else {
-        None
-    };
-
-    press_target()
-        .w_full()
-        .min_h(px(58.))
-        .px_4()
-        .py_2p5()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .active(|s| s.bg(INSET).opacity(0.72))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .gap_0p5()
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.))
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .children(is_active.then(|| live_dot(ACCENT)))
-                        .child(
-                            icon_tinted(provider_icon, ACCENT)
-                                .w(px(15.))
-                                .h(px(15.))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            mobile_title("Bot")
-                                .text_color(ACCENT)
-                                .truncate()
-                                .flex_1()
-                                .min_w(px(0.)),
-                        )
-                        .children(
-                            age_text.map(|age| mobile_footnote(age).tabular_nums().flex_shrink_0()),
-                        ),
-                )
-                .children(secondary_row),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .flex_shrink_0()
-                .children((row.needs_you > 0).then(|| {
-                    view().px_2().py_0p5().rounded_full().bg(ACCENT_FILL).child(
-                        text(format!("Needs You {}", row.needs_you))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ON_ACCENT)
-                            .tabular_nums(),
-                    )
-                }))
-                .children((row.needs_you == 0 && row.unread > 0).then(|| {
-                    view().px_1p5().py_0p5().rounded_full().bg(INSET).child(
-                        text(row.unread.to_string())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .tabular_nums(),
-                    )
-                }))
-                .child(icon_tinted(Icon::Forward, MUTED).w(px(14.)).h(px(14.))),
-        )
-        .on_press(move |_: &()| {
-            trigger_haptic(Haptic::Selection);
-            state.push_chat(tid.clone());
-        })
-        .into_element()
 }
 
 fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> AnyElement {
@@ -1557,7 +1357,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .iter()
                         .any(|mach| mach.projects.iter().any(|p| !p.conversations.is_empty()));
                     if m.search_active
-                        && m.main.is_none()
+                        && m.bots.is_empty()
                         && !has_general_convs
                         && !has_machine_convs
                     {
@@ -1572,14 +1372,9 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .into_element();
                     }
 
-                    if let Some(main) = m.main {
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .child(hairline_divider())
-                                .child(main_bot_row(main, now_ms, state))
-                                .child(hairline_divider()),
-                        );
+                    if !m.bots.is_empty() || !m.search_active {
+                        col =
+                            col.child(super::bots::render_bots_section(ui, state, m.bots, now_ms));
                     }
 
                     if let Some(general) = m.general {
@@ -1785,6 +1580,59 @@ struct ChatThreadViewModel {
     open_actions: Vec<PendingAction>,
     shell_terminal_id: Option<String>,
     bot_names: BTreeMap<String, (String, bool)>,
+    external_channel: Option<ExternalChannelMeta>,
+}
+
+fn format_external_platform_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "telegram" | "tg" => "Telegram".to_owned(),
+        "slack" | "sl" => "Slack".to_owned(),
+        "discord" | "dc" => "Discord".to_owned(),
+        other if !other.is_empty() => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Channel".to_owned(),
+            }
+        }
+        _ => "Telegram".to_owned(),
+    }
+}
+
+fn format_external_trigger_label(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "always" => "Always",
+        _ => "Mention only",
+    }
+}
+
+fn external_channel_header_lines(
+    ext: &ExternalChannelMeta,
+    fallback_title: &str,
+) -> (String, String) {
+    let raw_title = ext
+        .chat_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_title.trim());
+    let line1 = if raw_title.is_empty() {
+        "#group".to_owned()
+    } else {
+        format!("#{}", raw_title.trim_start_matches('#'))
+    };
+    let platform = format_external_platform_name(&ext.platform);
+    let trigger = format_external_trigger_label(&ext.trigger_mode);
+    let line2 = match ext
+        .account_handle
+        .as_deref()
+        .map(|h| h.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        Some(handle) => format!("{platform} · {trigger} · @{handle}"),
+        None => format!("{platform} · {trigger}"),
+    };
+    (line1, line2)
 }
 
 fn format_thread_acp_label(
@@ -1950,6 +1798,8 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .map(|b| (b.id.clone(), (b.name.clone(), is_main_bot(b))))
             .collect();
 
+        let external_channel = thread.and_then(|t| t.external_channel.clone());
+
         ChatThreadViewModel {
             thread_id: thread_id.to_owned(),
             bot_id: bot.map(|b| b.id.clone()),
@@ -1972,6 +1822,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             open_actions,
             shell_terminal_id,
             bot_names,
+            external_channel,
         }
     })
 }
@@ -3997,7 +3848,26 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                     .value(move || draft.get())
                                     .on_change(move |v: &str| draft.set(v.to_owned()))
                                     .multiline(true)
-                                    .placeholder("Message #Card, #file, or /command…")
+                                    .placeholder(move || {
+                                        let m = model.get();
+                                        if let Some(ext) = m.external_channel {
+                                            let handle = ext
+                                                .account_handle
+                                                .as_deref()
+                                                .map(|h| h.trim().trim_start_matches('@'))
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or("bot");
+                                            let chat = ext
+                                                .chat_title
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or(&m.title);
+                                            format!("Reply as @{handle} to {chat}…")
+                                        } else {
+                                            "Message #Card, #file, or /command…".to_owned()
+                                        }
+                                    })
                                     .w_full()
                                     .min_w(px(0.))
                                     .min_h(px(44.))
@@ -4143,13 +4013,32 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         .header_shadow_visible(false)
         .hides_bottom_bar_when_pushed(true)
         .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
-        .title(move || model.get().title)
+        .title(move || {
+            let m = model.get();
+            if let Some(ref ext) = m.external_channel {
+                external_channel_header_lines(ext, &m.title).0
+            } else {
+                m.title
+            }
+        })
         .on_dismiss(move |_: &()| state.pop())
         .child(body);
 
     if is_ios() {
         page = page.header_right_items(move || {
             let m = model.get();
+            if let Some(ext) = m.external_channel {
+                let bound_bot_id = ext.bound_bot_id;
+                return vec![
+                    HeaderItem::symbol("gearshape")
+                        .key("chat-bot-settings")
+                        .label("Bot Settings")
+                        .on_press(move || {
+                            trigger_haptic(Haptic::Selection);
+                            state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
+                        }),
+                ];
+            }
             let is_conv = m.is_conversation;
             let mut items: Vec<MenuItem> = Vec::new();
             let m_eng = m.clone();
@@ -4224,7 +4113,27 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         });
     } else if is_android() {
         page = page.header_right(dynamic(move || {
-            let is_conv = model.get().is_conversation;
+            let m = model.get();
+            if let Some(ext) = m.external_channel {
+                let bound_bot_id = ext.bound_bot_id;
+                return press_target()
+                    .w(px(44.))
+                    .h(px(44.))
+                    .min_w(px(44.))
+                    .min_h(px(44.))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.opacity(0.65))
+                    .accessibility_label(Some(SharedString::from("Bot Settings")))
+                    .child(icon_tinted(Icon::Settings, ACCENT).w(px(20.)).h(px(20.)))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
+                    })
+                    .into_element();
+            }
+            let is_conv = m.is_conversation;
             let mut items = vec![MenuButtonItem::new(
                 "switch_engine",
                 "Switch Engine / Model",
@@ -4255,9 +4164,10 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         .justify_center()
                         .child(icon_tinted(Icon::More, ACCENT).w(px(21.)).h(px(21.))),
                 )
+                .into_element()
         }));
     } else {
-        // Gallery / desktop phone preview / mobile WebUI header with Back button + title/subtitle + `⋯` menu.
+        // Gallery / desktop phone preview / mobile WebUI header with Back button + title/subtitle + `⋯` or `[⚙]` button.
         page = page.header(
             view()
                 .w_full()
@@ -4292,26 +4202,55 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 )
                 .child(dynamic(move || {
                     let m = model.get();
+                    let (line1, line2) = if let Some(ref ext) = m.external_channel {
+                        let (l1, l2) = external_channel_header_lines(ext, &m.title);
+                        (l1, Some(l2))
+                    } else {
+                        (m.title, m.subtitle)
+                    };
                     view()
                         .flex_1()
                         .min_w(px(0.))
                         .overflow_hidden()
                         .items_center()
                         .child(
-                            text(m.title)
+                            text(line1)
                                 .text_size(px(15.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(TEXT)
-                                .truncate(),
+                                .truncate()
+                                .min_w(px(0.)),
                         )
-                        .children(
-                            m.subtitle.map(|sub| {
-                                text(sub).text_size(px(11.5)).text_color(MUTED).truncate()
-                            }),
-                        )
+                        .children(line2.map(|sub| {
+                            text(sub)
+                                .text_size(px(11.5))
+                                .text_color(MUTED)
+                                .truncate()
+                                .min_w(px(0.))
+                        }))
                 }))
                 .child(view().flex_shrink_0().child(dynamic(move || {
-                    let is_conv = model.get().is_conversation;
+                    let m = model.get();
+                    if let Some(ext) = m.external_channel {
+                        let bound_bot_id = ext.bound_bot_id;
+                        return press_target()
+                            .w(px(44.))
+                            .h(px(44.))
+                            .min_w(px(44.))
+                            .min_h(px(44.))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .active(|s| s.opacity(0.72))
+                            .accessibility_label(Some(SharedString::from("Bot Settings")))
+                            .child(icon_tinted(Icon::Settings, ACCENT).w(px(19.)).h(px(19.)))
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
+                            })
+                            .into_element();
+                    }
+                    let is_conv = m.is_conversation;
                     let mut items = vec![MenuButtonItem::new(
                         "switch_engine",
                         "Switch Engine / Model",
@@ -4342,6 +4281,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 .justify_center()
                                 .child(icon_tinted(Icon::More, ACCENT).w(px(20.)).h(px(20.))),
                         )
+                        .into_element()
                 }))),
         );
     }
@@ -4443,6 +4383,7 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
         );
     }
 
+    let is_channel_pairing = act.kind == "channel_pairing";
     view()
         .w_full()
         .min_w(px(0.))
@@ -4459,13 +4400,36 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
                 .justify_between()
                 .gap_2()
                 .child(
-                    text(act.title.clone())
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(TEXT)
-                        .truncate()
+                    view()
                         .flex_1()
-                        .min_w(px(0.)),
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .children(is_channel_pairing.then(|| {
+                            view()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(INSET)
+                                .flex_shrink_0()
+                                .child(
+                                    text("TG")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(MONO_FONT)
+                                        .text_color(ACCENT),
+                                )
+                        }))
+                        .child(
+                            text(act.title.clone())
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(TEXT)
+                                .truncate()
+                                .flex_1()
+                                .min_w(px(0.)),
+                        ),
                 )
                 .children(host_offline.then(|| status_pill("Host offline", Tone::Attention))),
         )
@@ -4939,7 +4903,66 @@ fn render_mobile_message(
         );
     }
 
-    if !is_user {
+    let is_external = msg.sender_kind == ChatSenderKind::External || msg.external_sender.is_some();
+    if is_external {
+        let ext_name = msg
+            .external_sender
+            .as_ref()
+            .map(|meta| meta.display_name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                msg.external_sender
+                    .as_ref()
+                    .and_then(|meta| meta.handle.as_deref())
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(|h| format!("@{}", h.trim_start_matches('@')))
+            })
+            .unwrap_or_else(|| sender_name.clone());
+        row = row.child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text(ext_name)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(TEXT)
+                                .truncate()
+                                .min_w(px(0.)),
+                        )
+                        .child(
+                            view()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(INSET)
+                                .min_w(px(0.))
+                                .flex_shrink_0()
+                                .child(
+                                    text("external")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(MUTED),
+                                ),
+                        )
+                        .children(status_pill_opt.map(|(s, t)| status_pill(s, t))),
+                )
+                .child(mobile_footnote(compact_age(now_ms, msg.created_at)).flex_shrink_0()),
+        );
+    } else if !is_user {
         let source_tag: Option<String> = match msg.sender_kind {
             ChatSenderKind::System => Some("System".to_owned()),
             ChatSenderKind::Bot => {
@@ -6004,6 +6027,20 @@ pub(crate) fn pending_action_options(act: &PendingAction) -> Vec<ActionCardOptio
         if !parsed.is_empty() {
             return parsed;
         }
+    }
+    if act.kind == "channel_pairing" {
+        return vec![
+            ActionCardOption {
+                id: "approve".to_owned(),
+                label: "Approve".to_owned(),
+                style: Some("primary".to_owned()),
+            },
+            ActionCardOption {
+                id: "reject".to_owned(),
+                label: "Reject".to_owned(),
+                style: Some("danger".to_owned()),
+            },
+        ];
     }
     vec![
         ActionCardOption {

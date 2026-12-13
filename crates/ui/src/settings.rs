@@ -4,13 +4,14 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 use serde_json::json;
 
-pub const SECTION_COUNT: usize = 11;
+pub const SECTION_COUNT: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SectionId {
     Appearance,
     Terminal,
     Environment,
+    Channels,
     GitHub,
     Hosts,
     Updates,
@@ -26,6 +27,7 @@ impl SectionId {
         Self::Appearance,
         Self::Terminal,
         Self::Environment,
+        Self::Channels,
         Self::GitHub,
         Self::Hosts,
         Self::Updates,
@@ -41,6 +43,7 @@ impl SectionId {
             Self::Appearance => "appearance",
             Self::Terminal => "terminal",
             Self::Environment => "environment",
+            Self::Channels => "channels",
             Self::GitHub => "github",
             Self::Hosts => "hosts",
             Self::Updates => "updates",
@@ -57,6 +60,7 @@ impl SectionId {
             "appearance" | "theme" => Some(Self::Appearance),
             "terminal" | "terminal-env" => Some(Self::Terminal),
             "environment" => Some(Self::Environment),
+            "channels" | "telegram" | "channel" => Some(Self::Channels),
             "github" | "github-account" => Some(Self::GitHub),
             "hosts" => Some(Self::Hosts),
             "updates" => Some(Self::Updates),
@@ -78,6 +82,7 @@ impl SectionId {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
             Self::Environment => "Environment & Secrets",
+            Self::Channels => "Channels",
             Self::GitHub => "GitHub",
             Self::Hosts => "Hosts & Pairing",
             Self::Updates => "Updates",
@@ -1054,6 +1059,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                         SectionId::Terminal => terminal_section(ui).into_element(),
                                         SectionId::Environment => {
                                             global_env_section(ui).into_element()
+                                        }
+                                        SectionId::Channels => {
+                                            crate::channels_settings::section_view(ui)
+                                                .into_element()
                                         }
                                         SectionId::GitHub => github_section(ui).into_element(),
                                         SectionId::Hosts => {

@@ -362,6 +362,15 @@ fn pane_screen(ui: Ui) -> View {
                         .window_drag(true)
                         .pl(move || px(if left { chrome_left_padding() } else { 8. }))
                         .pr(move || px(if left { chrome_right_padding() } else { 8. }))
+                        .children(left.then(|| {
+                            #[cfg(target_os = "macos")]
+                            let tip = "Toggle sidebar · ⌘\\";
+                            #[cfg(not(target_os = "macos"))]
+                            let tip = "Toggle sidebar · Ctrl+\\";
+                            chrome_button(Icon::Sidebar, tip, move |_| {
+                                crate::chats::state::toggle_sidebar(ui);
+                            })
+                        }))
                         .child(crate::navigation::controls(ui))
                         .child(crate::panes::compact_switch(ui))
                         .on_press_down(move || ui.focus_pane())

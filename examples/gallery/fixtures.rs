@@ -6855,14 +6855,20 @@ pub fn option_c_chats_bot_settings(ui: canban_ui::presenter::Ui) {
     ui.chats
         .bot_settings
         .set(canban_ui::chats::state::BotSettingsDraft {
+            create_mode: false,
             bot_id: MAIN_BOT_ID.into(),
             slug: "main".into(),
             is_main: true,
+            builtin: true,
             enabled: true,
             name: "Bot".into(),
+            acp_agent: "agy".into(),
+            model: None,
+            mode: None,
             role_instruction:
                 "Coordinate projects, surface pending actions, and route bots across hosts.".into(),
             permission_preset: PermissionPreset::Strict,
+            permission_tier: canban_ui::chats::channel_state::BotPermissionTier::Strict,
             saving: false,
             dirty: false,
             error: String::new(),

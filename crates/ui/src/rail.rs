@@ -1,95 +1,1050 @@
-//! Compact 56pt primary navigation rail, shared by desktop and Gallery.
+//! Unified 240px single workspace sidebar, shared by desktop shell and Gallery.
+//!
+//! Replaces the legacy 56pt icon rail + 224pt inner chats sidebar with one persistent,
+//! collapsible (`⌘\`) workspace sidebar:
+//! - Top: Unified `[🔍 Search…  ⌘K]` bar (opens Quick Open)
+//! - Body: `BOTS [+]` (default `Bot` + user Bots + platform badges + nested `#group` threads),
+//!   `GENERAL [▦] [+]`, and `Machine -> Projects [▦] [⑂] [+]` + nested conversations
+//! - Footer (36pt): `Schedules (N)` + `Insights` + `Updates` + `Settings`
+
+use crate::chats::state::{self, MachineProjectGroup};
 use crate::presenter::*;
+use canban_types::{
+    AcpSessionState, ChannelAccountStatus, GLOBAL_PROJECT_ID, MAIN_THREAD_ID, bot_thread_id,
+};
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
+use std::collections::BTreeMap;
+
+pub const WORKSPACE_SIDEBAR_WIDTH: f32 = 240.;
+
+#[cfg(target_os = "macos")]
+const SIDEBAR_TOGGLE_KEY: &str = "mod+\\";
+#[cfg(not(target_os = "macos"))]
+const SIDEBAR_TOGGLE_KEY: &str = "ctrl+\\";
+
+#[derive(Clone, PartialEq, Eq)]
+struct PlatformBadge {
+    label: String,
+    status: ChannelAccountStatus,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ExternalGroupRow {
+    thread_id: String,
+    title: String,
+    unread_count: usize,
+    streaming: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BotRow {
+    bot_id: String,
+    thread_id: String,
+    display_name: String,
+    acp_agent: String,
+    is_main: bool,
+    enabled: bool,
+    streaming: bool,
+    badge_count: usize,
+    platforms: Vec<PlatformBadge>,
+    groups: Vec<ExternalGroupRow>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConversationRow {
+    thread_id: String,
+    title: String,
+    unread_count: usize,
+    streaming: bool,
+    last_message_at: u64,
+    created_at: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProjectRow {
+    project_id: String,
+    name: String,
+    repo_backed: bool,
+    pending_review_count: usize,
+    conversations: Vec<ConversationRow>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WorkspaceSidebarModel {
+    bots: Vec<BotRow>,
+    general_conversations: Vec<ConversationRow>,
+    machines: Vec<MachineProjectGroup<ProjectRow>>,
+    active_page: String,
+    active_project: String,
+    selected_thread: String,
+}
+
+fn status_dot_color(st: ChannelAccountStatus) -> ThemeColor {
+    match st {
+        ChannelAccountStatus::Connected => SUCCESS,
+        ChannelAccountStatus::Connecting | ChannelAccountStatus::RateLimited => ATTENTION,
+        ChannelAccountStatus::AuthError => DANGER,
+        ChannelAccountStatus::Disconnected => MUTED,
+    }
+}
+
+fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
+    let pane = ui.focused_pane();
+    let active_page = pane.page.get();
+    let active_project = pane.project.get();
+    let selected_thread = pane.chats.selected_thread.get();
+    let hosts = ui.hosts.get();
+    let runtimes = ui.chats.acp_runtimes.get();
+    let st_review = pane.review_state;
+    let _draft_rev = st_review.draft_store_revision.get();
+    let active_draft_scope = st_review.active_draft_scope.get();
+    let active_draft_len = st_review.pending_comments.with(Vec::len);
+
+    ui.snapshot.with(|snap| {
+        let operating_host = state::operating_host_id(&hosts, snap);
+        let needs_you = state::needs_you_count(snap);
+
+        // Group external channel threads (`external_channel.is_some()`) by bound bot_id.
+        let mut ext_groups_by_bot: BTreeMap<String, Vec<ExternalGroupRow>> = BTreeMap::new();
+        for t in &snap.chat_threads {
+            if t.archived {
+                continue;
+            }
+            let Some(ext) = t.external_channel.as_ref() else {
+                continue;
+            };
+            let title = ext
+                .chat_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if t.title.trim().is_empty() {
+                        "External chat".to_owned()
+                    } else {
+                        t.title.clone()
+                    }
+                });
+            let key = state::strip_host_prefix(&ext.bound_bot_id).to_owned();
+            ext_groups_by_bot
+                .entry(key)
+                .or_default()
+                .push(ExternalGroupRow {
+                    thread_id: t.id.clone(),
+                    title,
+                    unread_count: t.unread_count as usize,
+                    streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
+                });
+        }
+
+        // Collect all visible bots: operating-host main bot pinned first, then user-created bots.
+        let mut bots_list: Vec<&canban_types::Bot> = Vec::new();
+        if let Some(main_bot) = snap
+            .bots
+            .iter()
+            .find(|b| state::is_operating_host_main_bot(snap, &operating_host, b))
+        {
+            bots_list.push(main_bot);
+        }
+        let mut custom_bots: Vec<&canban_types::Bot> = snap
+            .bots
+            .iter()
+            .filter(|b| {
+                !b.builtin && !state::is_main_bot(b) && snap.host_of(&b.id) == operating_host
+            })
+            .collect();
+        custom_bots.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        bots_list.extend(custom_bots);
+
+        let mut bots = Vec::with_capacity(bots_list.len().max(1));
+        for b in bots_list {
+            let is_main = b.builtin || state::is_main_bot(b);
+            let bare_id = state::strip_host_prefix(&b.id).to_owned();
+            let thread_id = if is_main {
+                state::find_main_thread_id(snap)
+            } else {
+                snap.chat_threads
+                    .iter()
+                    .find(|t| {
+                        !t.archived
+                            && t.external_channel.is_none()
+                            && (t.bot_id.as_deref() == Some(b.id.as_str())
+                                || state::strip_host_prefix(&t.id) == bot_thread_id(&bare_id))
+                    })
+                    .map(|t| t.id.clone())
+                    .unwrap_or_else(|| bot_thread_id(&b.id))
+            };
+            let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
+            let streaming = thread
+                .and_then(|t| t.active_acp_state)
+                .is_some_and(AcpSessionState::is_active);
+            let unread = thread.map(|t| t.unread_count as usize).unwrap_or(0);
+            let badge_count = if is_main {
+                needs_you.max(unread)
+            } else {
+                let bot_actions = snap
+                    .pending_actions
+                    .iter()
+                    .filter(|a| {
+                        state::is_visible_pending_action(snap, a) && a.thread_id == thread_id
+                    })
+                    .count();
+                bot_actions.max(unread)
+            };
+
+            // Platform status badges from bound channel accounts or default_bot_id.
+            let mut seen_acc = std::collections::BTreeSet::new();
+            let mut platforms = Vec::new();
+            for bind in &snap.channel_bindings {
+                if !bind.enabled {
+                    continue;
+                }
+                if (bind.bot_id == b.id || state::strip_host_prefix(&bind.bot_id) == bare_id)
+                    && seen_acc.insert(bind.account_id.clone())
+                    && let Some(acc) = snap
+                        .channel_accounts
+                        .iter()
+                        .find(|a| a.id == bind.account_id)
+                {
+                    platforms.push(PlatformBadge {
+                        label: match acc.platform {
+                            canban_types::ChannelPlatform::Telegram => "TG".to_owned(),
+                        },
+                        status: acc.status,
+                    });
+                }
+            }
+            for acc in &snap.channel_accounts {
+                if !acc.enabled {
+                    continue;
+                }
+                if (acc.default_bot_id == b.id
+                    || state::strip_host_prefix(&acc.default_bot_id) == bare_id)
+                    && seen_acc.insert(acc.id.clone())
+                {
+                    platforms.push(PlatformBadge {
+                        label: match acc.platform {
+                            canban_types::ChannelPlatform::Telegram => "TG".to_owned(),
+                        },
+                        status: acc.status,
+                    });
+                }
+            }
+
+            let groups = ext_groups_by_bot.remove(&bare_id).unwrap_or_default();
+            bots.push(BotRow {
+                bot_id: b.id.clone(),
+                thread_id,
+                display_name: state::bot_display_name(b),
+                acp_agent: state::bot_effective_acp_agent(b, &runtimes),
+                is_main,
+                enabled: b.enabled,
+                streaming,
+                badge_count,
+                platforms,
+                groups,
+            });
+        }
+
+        if bots.is_empty() {
+            bots.push(BotRow {
+                bot_id: "main".to_owned(),
+                thread_id: MAIN_THREAD_ID.to_owned(),
+                display_name: "Bot".to_owned(),
+                acp_agent: if runtimes.default_acp_agent.trim().is_empty() {
+                    "agy".to_owned()
+                } else {
+                    runtimes.default_acp_agent.clone()
+                },
+                is_main: true,
+                enabled: true,
+                streaming: false,
+                badge_count: needs_you,
+                platforms: Vec::new(),
+                groups: Vec::new(),
+            });
+        }
+        // Attach any leftover unmatched external groups under the first (main) bot.
+        if !ext_groups_by_bot.is_empty()
+            && let Some(first) = bots.first_mut()
+        {
+            for list in ext_groups_by_bot.into_values() {
+                first.groups.extend(list);
+            }
+        }
+
+        // Collect General & Project conversations.
+        let mut convs_by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
+        for t in &snap.chat_threads {
+            if t.archived || !t.owner.is_conversation() {
+                continue;
+            }
+            let Some(pid) = state::conversation_project_id(t) else {
+                continue;
+            };
+            let title = if t.title.trim().is_empty() {
+                "New conversation".to_owned()
+            } else {
+                t.title.clone()
+            };
+            convs_by_project
+                .entry(pid)
+                .or_default()
+                .push(ConversationRow {
+                    thread_id: t.id.clone(),
+                    title,
+                    unread_count: t.unread_count as usize,
+                    streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
+                    last_message_at: t.last_message_at,
+                    created_at: t.created_at,
+                });
+        }
+        for list in convs_by_project.values_mut() {
+            list.sort_by(|a, b| {
+                b.last_message_at
+                    .cmp(&a.last_message_at)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| a.thread_id.cmp(&b.thread_id))
+            });
+        }
+
+        let general_conversations = convs_by_project
+            .remove(GLOBAL_PROJECT_ID)
+            .unwrap_or_default();
+
+        let machines = state::group_projects_by_machine(snap, &hosts, |project, _machine_name| {
+            let mut convs = convs_by_project.remove(&project.id).unwrap_or_default();
+            let bare = state::strip_host_prefix(&project.id);
+            if bare != project.id
+                && let Some(extra) = convs_by_project.remove(bare)
+            {
+                convs.extend(extra);
+                convs.sort_by(|a, b| {
+                    b.last_message_at
+                        .cmp(&a.last_message_at)
+                        .then_with(|| b.created_at.cmp(&a.created_at))
+                        .then_with(|| a.thread_id.cmp(&b.thread_id))
+                });
+            }
+            let repo_backed = !project.directory.trim().is_empty()
+                || project.github.is_some()
+                || project.detected_github.is_some();
+            let host = snap.project_host(&project.id);
+            let pending_review_count = if repo_backed {
+                st_review.draft_store.with(|store| {
+                    crate::review::model::rail_pending_count_pure(
+                        active_draft_scope.as_ref(),
+                        active_draft_len,
+                        store,
+                        host,
+                        &project.id,
+                        &active_page,
+                    )
+                })
+            } else {
+                0
+            };
+            Some(ProjectRow {
+                project_id: project.id.clone(),
+                name: project.name.clone(),
+                repo_backed,
+                pending_review_count,
+                conversations: convs,
+            })
+        });
+
+        WorkspaceSidebarModel {
+            bots,
+            general_conversations,
+            machines,
+            active_page,
+            active_project,
+            selected_thread,
+        }
+    })
+}
 
 pub fn sidebar(ui: Ui) -> impl IntoElement {
-    let chats_actionable = computed(move || {
-        ui.snapshot.with(|s| {
-            let needs_you = crate::chats::needs_you_count(s);
-            let unread = crate::chats::visible_chats_unread_count(s);
-            needs_you.max(unread)
-        })
+    // Global `⌘\` / `Ctrl+\` toggle shortcut works across all workspace pages.
+    effect(move || {
+        let active = !ui.quick_open.get()
+            && ui.utility_popup.get().is_empty()
+            && !ui.chats.rename_conv_open.get();
+        if !active {
+            return;
+        }
+        on_key_with(
+            SIDEBAR_TOGGLE_KEY,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| state::toggle_sidebar(ui),
+        );
     });
 
+    when(
+        move || !ui.chats.sidebar_collapsed.get(),
+        move || sidebar_body(ui),
+    )
+}
+
+fn sidebar_body(ui: Ui) -> impl IntoElement {
+    let model = computed(move || build_workspace_sidebar_model(ui));
+
+    let search_bar = view()
+        .w_full()
+        .flex_shrink_0()
+        .px_2()
+        .py_1p5()
+        .border_b_1()
+        .border_color(BORDER)
+        .child(
+            press_target()
+                .w_full()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(6.))
+                .bg(INSET)
+                .hover(|s| s.bg(SELECTED))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .accessibility_label("Search workspace")
+                .on_press(move |_: &()| {
+                    ui.focused_pane().show_search(false);
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w(px(0.))
+                        .child(
+                            icon_tinted(Icon::Search, MUTED)
+                                .w(px(13.))
+                                .h(px(13.))
+                                .flex_shrink_0(),
+                        )
+                        .child(muted("Search…").text_size(px(12.)).truncate()),
+                )
+                .child(
+                    muted(crate::commands::shortcuts::QUICK_OPEN_DISPLAY)
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.5))
+                        .flex_shrink_0(),
+                ),
+        );
+
+    let footer = view()
+        .h(px(36.))
+        .w_full()
+        .flex_shrink_0()
+        .px_2()
+        .border_t_1()
+        .border_color(BORDER)
+        .bg(SURFACE)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .child({
+            let active = computed(move || ui.focused_pane().page.get() == "schedules");
+            let count = computed(move || crate::schedules::attention_count(ui));
+            press_target()
+                .h(px(26.))
+                .px_1p5()
+                .rounded(px(6.))
+                .bg(move || if active.get() { INSET } else { CLEAR })
+                .hover(|s| s.bg(INSET))
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .accessibility_label("Schedules")
+                .on_press(move |_: &()| {
+                    crate::schedules::open(ui.focused_pane(), None, None);
+                })
+                .child(
+                    icon_tinted(
+                        Icon::Clock,
+                        move || {
+                            if active.get() { ACCENT } else { MUTED }
+                        },
+                    )
+                    .w(px(13.))
+                    .h(px(13.))
+                    .flex_shrink_0(),
+                )
+                .child(
+                    label("Schedules")
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || if active.get() { TEXT } else { MUTED }),
+                )
+                .child(when(
+                    move || count.get() > 0,
+                    move || status(move || count.get().to_string(), Tone::Attention),
+                ))
+        })
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .flex_shrink_0()
+                .child(footer_icon_btn(
+                    Icon::Insights,
+                    "Insights",
+                    move || ui.focused_pane().page.get() == "insights",
+                    move || ui.focused_pane().navigate("insights"),
+                ))
+                .child(crate::updates::rail(ui))
+                .child(footer_icon_btn(
+                    Icon::Settings,
+                    "Settings",
+                    move || ui.focused_pane().page.get() == "settings",
+                    move || {
+                        crate::utilities::close(ui);
+                        ui.focused_pane().navigate("settings");
+                    },
+                )),
+        );
+
     view()
-        .w(px(56.))
+        .w(px(WORKSPACE_SIDEBAR_WIDTH))
         .h_full()
         .flex_shrink_0()
-        .pt_3()
-        .pb_2()
-        .items_center()
-        .gap_2()
+        .flex_col()
         .bg(SURFACE)
         .border_r_1()
         .border_color(BORDER)
-        .child(icon_action(
-            Icon::Search,
-            format!(
-                "Quick Open · {}",
-                crate::commands::shortcuts::QUICK_OPEN_DISPLAY
+        .child(search_bar)
+        .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
+            let m = model.get();
+            let on_chats = m.active_page == "chats";
+            let on_board = matches!(
+                m.active_page.as_str(),
+                "board"
+                    | "card"
+                    | "new-project"
+                    | "new-card"
+                    | "drafts"
+                    | "archive"
+                    | "workflows"
+                    | "project-location"
+            );
+            let on_review = m.active_page == "review";
+            let mut col = view().p_2().gap_0p5().min_w(px(0.));
+
+            // 1. BOTS [+]
+            col = col.child(section_heading_row(
+                "BOTS",
+                false,
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .child(mini_icon_btn(Icon::Plus, "New Bot", false, move || {
+                        crate::chats::open_create_bot_drawer(ui);
+                    })),
+            ));
+
+            for bot in m.bots {
+                let selected = on_chats
+                    && (m.selected_thread == bot.thread_id
+                        || (bot.is_main && state::is_main_thread_id(&m.selected_thread)));
+                let tid = bot.thread_id.clone();
+                col = col.child(bot_row_item(bot.clone(), selected, move || {
+                    state::open_thread(ui.focused_pane(), tid.clone());
+                }));
+                for grp in bot.groups {
+                    let grp_selected = on_chats && m.selected_thread == grp.thread_id;
+                    let gtid = grp.thread_id.clone();
+                    col = col.child(view().pl_3().child(external_group_item(
+                        grp.title,
+                        grp_selected,
+                        grp.unread_count,
+                        grp.streaming,
+                        move || state::open_thread(ui.focused_pane(), gtid.clone()),
+                    )));
+                }
+            }
+
+            // 2. GENERAL [▦] [+]
+            let general_board_active =
+                on_board && (m.active_project.is_empty() || m.active_project == GLOBAL_PROJECT_ID);
+            col = col.child(section_heading_row(
+                "GENERAL",
+                true,
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .child(mini_icon_btn(
+                        Icon::Board,
+                        "Open All-Projects Board",
+                        general_board_active,
+                        move || {
+                            let pane = ui.focused_pane();
+                            pane.project.set(GLOBAL_PROJECT_ID.to_owned());
+                            pane.open_board();
+                        },
+                    ))
+                    .child(mini_icon_btn(
+                        Icon::Plus,
+                        "New General conversation",
+                        false,
+                        move || {
+                            state::create_conversation(
+                                ui.focused_pane(),
+                                GLOBAL_PROJECT_ID.to_owned(),
+                            );
+                        },
+                    )),
+            ));
+
+            for conv in m.general_conversations {
+                let selected = on_chats && m.selected_thread == conv.thread_id;
+                let tid = conv.thread_id.clone();
+                col = col.child(conversation_item(
+                    conv.title,
+                    selected,
+                    conv.unread_count,
+                    conv.streaming,
+                    move || state::open_thread(ui.focused_pane(), tid.clone()),
+                ));
+            }
+
+            // 3. Machine -> Projects [▦] [⑂] [+]
+            for machine in m.machines {
+                col = col.child(machine_heading(machine.machine_name, machine.offline));
+                for project in machine.projects {
+                    let pid_board = project.project_id.clone();
+                    let pid_diff = project.project_id.clone();
+                    let pid_conv = project.project_id.clone();
+                    let proj_board_active = on_board && m.active_project == project.project_id;
+                    let proj_diff_active = on_review && m.active_project == project.project_id;
+
+                    let mut actions = view().flex_row().items_center().gap_0p5().flex_shrink_0();
+                    actions = actions.child(mini_icon_btn(
+                        Icon::Board,
+                        format!("Open {} Board", project.name),
+                        proj_board_active,
+                        move || {
+                            ui.focused_pane().select_project(pid_board.clone());
+                        },
+                    ));
+                    if project.repo_backed {
+                        let pending = project.pending_review_count;
+                        actions = actions.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(mini_icon_btn(
+                                    Icon::Compare,
+                                    format!("Open {} Git Diff", project.name),
+                                    proj_diff_active,
+                                    move || {
+                                        let pane = ui.focused_pane();
+                                        pane.project.set(pid_diff.clone());
+                                        crate::review::open_compare(pane);
+                                    },
+                                ))
+                                .children(
+                                    (pending > 0)
+                                        .then(|| status(pending.to_string(), Tone::Attention)),
+                                ),
+                        );
+                    }
+                    actions = actions.child(mini_icon_btn(
+                        Icon::Plus,
+                        format!("New {} conversation", project.name),
+                        false,
+                        move || {
+                            state::create_conversation(ui.focused_pane(), pid_conv.clone());
+                        },
+                    ));
+
+                    col = col.child(project_heading_row(
+                        project.name,
+                        proj_board_active || proj_diff_active,
+                        actions,
+                    ));
+
+                    for conv in project.conversations {
+                        let selected = on_chats && m.selected_thread == conv.thread_id;
+                        let tid = conv.thread_id.clone();
+                        col = col.child(view().pl_3().child(conversation_item(
+                            conv.title,
+                            selected,
+                            conv.unread_count,
+                            conv.streaming,
+                            move || state::open_thread(ui.focused_pane(), tid.clone()),
+                        )));
+                    }
+                }
+            }
+
+            col.into_element()
+        })))
+        .child(footer)
+}
+
+fn footer_icon_btn(
+    icon_kind: Icon,
+    tooltip_text: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    view().tooltip(hint_tooltip(tooltip_text)).child(
+        press_target()
+            .w(px(26.))
+            .h(px(26.))
+            .rounded(px(6.))
+            .items_center()
+            .justify_center()
+            .bg(move || if active() { INSET } else { CLEAR })
+            .hover(|s| s.bg(INSET))
+            .focus(|s| s.border_1().border_color(ACCENT))
+            .accessibility_label(tooltip_text)
+            .on_press(on_click)
+            .child(
+                icon_tinted(icon_kind, move || if active() { ACCENT } else { MUTED })
+                    .w(px(14.))
+                    .h(px(14.)),
             ),
-            move || ui.focused_pane().quick_open.get() && !ui.focused_pane().project_picker.get(),
-            || 0,
-            move |_| ui.focused_pane().show_search(false),
-        ))
-        .child(icon_action(
-            Icon::MessageSquare,
-            "Chats".into(),
-            move || ui.focused_pane().page.get() == "chats",
-            move || chats_actionable.get(),
-            move |_| ui.focused_pane().navigate("chats"),
-        ))
-        .child(icon_action(
-            Icon::Board,
-            "Board".into(),
-            move || {
-                matches!(
-                    ui.focused_pane().page.get().as_str(),
-                    "board"
-                        | "card"
-                        | "new-project"
-                        | "new-card"
-                        | "drafts"
-                        | "archive"
-                        | "workflows"
-                        | "project-location"
+    )
+}
+
+fn mini_icon_btn(
+    icon_kind: Icon,
+    tooltip_text: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let tip: SharedString = tooltip_text.into();
+    view().tooltip(hint_tooltip(tip.clone())).child(
+        press_target()
+            .w(px(20.))
+            .h(px(20.))
+            .rounded(px(4.))
+            .items_center()
+            .justify_center()
+            .bg(if active { INSET } else { CLEAR })
+            .hover(|s| s.bg(INSET))
+            .focus(|s| s.border_1().border_color(ACCENT))
+            .accessibility_label(tip)
+            .on_press(on_click)
+            .child(
+                icon_tinted(icon_kind, if active { ACCENT } else { MUTED })
+                    .w(px(12.))
+                    .h(px(12.)),
+            ),
+    )
+}
+
+fn section_heading_row(
+    title: &'static str,
+    top_divider: bool,
+    trailing: impl IntoElement,
+) -> impl IntoElement {
+    let mut row = view()
+        .pl_2()
+        .pr_1()
+        .pb_1()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1();
+    if top_divider {
+        row = row.mt_2().pt_2p5().border_t_1().border_color(BORDER);
+    } else {
+        row = row.pt_1();
+    }
+    row.child(
+        muted(title)
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .truncate()
+            .min_w(px(0.)),
+    )
+    .child(trailing)
+}
+
+fn machine_heading(machine_name: String, offline: bool) -> impl IntoElement {
+    view()
+        .mt_2()
+        .pt_2p5()
+        .pb_1()
+        .px_2()
+        .border_t_1()
+        .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .flex_1()
+                .child(status_dot(if offline { MUTED } else { SUCCESS }))
+                .child(
+                    muted(machine_name.to_uppercase())
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .min_w(px(0.)),
+                ),
+        )
+        .children(offline.then(|| {
+            muted("Offline")
+                .text_size(px(10.))
+                .text_color(MUTED)
+                .flex_shrink_0()
+        }))
+}
+
+fn project_heading_row(
+    title: String,
+    highlighted: bool,
+    actions: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .pt_1p5()
+        .pb_0p5()
+        .pl_2p5()
+        .pr_1()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .child(
+            label(title)
+                .text_size(px(12.))
+                .font_weight(if highlighted {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if highlighted { TEXT } else { MUTED })
+                .truncate()
+                .min_w(px(0.)),
+        )
+        .child(actions)
+}
+
+fn bot_row_item(bot: BotRow, selected: bool, on_click: impl Fn() + 'static) -> impl IntoElement {
+    let icon_kind = crate::profiles::agent_icon(&bot.acp_agent.trim().to_ascii_lowercase());
+    let mut row = press_target()
+        .w_full()
+        .min_h(px(28.))
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .bg(if selected { INSET } else { CLEAR })
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(on_click)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .flex_1()
+                .child(
+                    icon_tinted(
+                        icon_kind,
+                        if !bot.enabled {
+                            MUTED
+                        } else if selected || bot.is_main {
+                            ACCENT
+                        } else {
+                            MUTED
+                        },
+                    )
+                    .w(px(13.))
+                    .h(px(13.))
+                    .flex_shrink_0(),
                 )
+                .child(
+                    label(bot.display_name)
+                        .text_size(px(12.5))
+                        .text_color(if bot.enabled { TEXT } else { MUTED })
+                        .font_weight(if selected || bot.is_main {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .truncate()
+                        .min_w(px(0.)),
+                ),
+        );
+
+    let mut right = view().flex_row().items_center().gap_1().flex_shrink_0();
+    for plat in bot.platforms {
+        right = right.child(
+            view()
+                .px_1()
+                .py_0p5()
+                .rounded(px(4.))
+                .bg(INSET)
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .child(status_dot(status_dot_color(plat.status)))
+                .child(
+                    muted(plat.label)
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
+        );
+    }
+    if !bot.enabled {
+        right = right.child(status("Off", Tone::Neutral));
+    } else if bot.streaming {
+        right = right.child(live_dot(ACCENT));
+    }
+    if bot.enabled && bot.badge_count > 0 {
+        right = right.child(status(
+            bot.badge_count.to_string(),
+            if bot.is_main {
+                Tone::Attention
+            } else {
+                Tone::Info
             },
-            || 0,
-            move |_| ui.focused_pane().open_board(),
-        ))
-        .child(icon_action(
-            Icon::Compare,
-            "Git".into(),
-            move || ui.focused_pane().page.get() == "review",
-            move || crate::review::rail_pending_comment_count(ui),
-            move |_| crate::review::open_compare(ui.focused_pane()),
-        ))
-        .child(icon_action(
-            Icon::Clock,
-            "Schedules".into(),
-            move || ui.focused_pane().page.get() == "schedules",
-            move || crate::schedules::attention_count(ui),
-            move |_| crate::schedules::open(ui.focused_pane(), None, None),
-        ))
-        .child(icon_action(
-            Icon::Insights,
-            "Insights".into(),
-            move || ui.focused_pane().page.get() == "insights",
-            || 0,
-            move |_| ui.focused_pane().navigate("insights"),
-        ))
-        .child(view().flex_1())
-        .child(crate::updates::rail(ui))
-        .child(icon_action(
-            Icon::Settings,
-            "Settings".into(),
-            move || ui.focused_pane().page.get() == "settings",
-            || 0,
-            move |_| {
-                crate::utilities::close(ui);
-                ui.focused_pane().navigate("settings");
-            },
-        ))
+        ));
+    }
+    row = row.child(right);
+    row
+}
+
+fn external_group_item(
+    title: String,
+    selected: bool,
+    unread_count: usize,
+    streaming: bool,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut row = press_target()
+        .w_full()
+        .min_h(px(26.))
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .bg(if selected { INSET } else { CLEAR })
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(on_click)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .min_w(px(0.))
+                .flex_1()
+                .child(
+                    muted("#")
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .text_color(if selected { ACCENT } else { MUTED })
+                        .flex_shrink_0(),
+                )
+                .child(
+                    label(title)
+                        .text_size(px(12.))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .truncate()
+                        .min_w(px(0.)),
+                ),
+        );
+    if streaming {
+        row = row.child(live_dot(ACCENT));
+    }
+    if unread_count > 0 {
+        row = row.child(status(unread_count.to_string(), Tone::Info));
+    }
+    row
+}
+
+fn conversation_item(
+    title: String,
+    selected: bool,
+    unread_count: usize,
+    streaming: bool,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut row = press_target()
+        .w_full()
+        .min_h(px(26.))
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .bg(if selected { INSET } else { CLEAR })
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(on_click)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .flex_1()
+                .child(
+                    icon_tinted(Icon::MessageSquare, if selected { ACCENT } else { MUTED })
+                        .w(px(12.))
+                        .h(px(12.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    label(title)
+                        .text_size(px(12.))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .truncate()
+                        .min_w(px(0.)),
+                ),
+        );
+    if streaming {
+        row = row.child(live_dot(ACCENT));
+    }
+    if unread_count > 0 {
+        row = row.child(status(unread_count.to_string(), Tone::Info));
+    }
+    row
 }

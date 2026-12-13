@@ -1,7 +1,9 @@
 //! Mobile UI (`Chats`, `Board`, `Settings`, QR/URI pairing, pushed `Chat`, `Card`,
 //! `Terminal`, `Schedules`, & `HostDetail` routes) shared across iOS, Android, and Desktop Gallery phone scenes.
 pub mod board;
+pub(crate) mod bots;
 pub mod card;
+pub(crate) mod channels;
 pub mod chats;
 pub mod chrome;
 pub mod diff;
@@ -101,6 +103,7 @@ pub enum MobileRoute {
         host_id: String,
     },
     Schedules,
+    Channels,
 }
 
 impl MobileRoute {
@@ -111,6 +114,7 @@ impl MobileRoute {
             Self::Terminal { terminal_id } => format!("term:{terminal_id}"),
             Self::HostDetail { host_id } => format!("host:{host_id}"),
             Self::Schedules => "schedules".to_owned(),
+            Self::Channels => "channels".to_owned(),
         }
     }
 }
@@ -129,6 +133,9 @@ pub enum MobileSheet {
     ProjectPicker,
     Rework(String),
     ThemePicker,
+    CreateBot,
+    BotSettings(String),
+    BindChannel(String),
 }
 
 impl MobileSheet {
@@ -256,6 +263,10 @@ impl MobileState {
 
     pub fn push_schedules(self) {
         self.push_route(MobileRoute::Schedules);
+    }
+
+    pub fn push_channels(self) {
+        self.push_route(MobileRoute::Channels);
     }
 
     pub fn pop(self) {
@@ -602,6 +613,18 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
             "Theme".into(),
             settings::theme_picker_sheet_body(ui, state).into_element(),
         ),
+        MobileSheet::CreateBot => (
+            "New Bot".into(),
+            bots::create_bot_sheet_body(ui, state).into_element(),
+        ),
+        MobileSheet::BotSettings(bot_id) => (
+            "Bot Settings".into(),
+            bots::bot_settings_sheet_body(ui, state, bot_id).into_element(),
+        ),
+        MobileSheet::BindChannel(bot_id) => (
+            "Bind Channel".into(),
+            channels::bind_channel_sheet_body(ui, state, bot_id).into_element(),
+        ),
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()
 }
@@ -845,6 +868,7 @@ fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyEle
             settings::host_detail_page(ui, state, host_id).into_element()
         }
         MobileRoute::Schedules => schedules::pushed_page(ui, state).into_element(),
+        MobileRoute::Channels => channels::screen(ui, state).into_element(),
     }
 }
 

@@ -15,6 +15,8 @@ pub(crate) mod cache;
 pub mod card;
 #[cfg(not(target_arch = "wasm32"))]
 mod card_actions;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod channels_settings;
 pub mod chats;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod commands;

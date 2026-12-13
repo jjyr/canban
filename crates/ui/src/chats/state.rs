@@ -228,13 +228,19 @@ pub struct ThreadMessagesState {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BotSettingsDraft {
+    pub create_mode: bool,
     pub bot_id: String,
     pub slug: String,
     pub is_main: bool,
+    pub builtin: bool,
     pub enabled: bool,
     pub name: String,
+    pub acp_agent: String,
+    pub model: Option<String>,
+    pub mode: Option<String>,
     pub role_instruction: String,
     pub permission_preset: PermissionPreset,
+    pub permission_tier: super::channel_state::BotPermissionTier,
     pub saving: bool,
     pub dirty: bool,
     pub error: String,
@@ -317,6 +323,7 @@ pub struct State {
     pub bot_search: Signal<String>,
     pub bot_search_focus: Signal<u64>,
     pub bot_search_focus_handled: Stored<u64>,
+    pub channel: super::channel_state::ChannelState,
     request_seq: Stored<u64>,
 }
 
@@ -357,6 +364,7 @@ impl State {
             bot_search: signal(String::new()),
             bot_search_focus: signal(0),
             bot_search_focus_handled: stored(0),
+            channel: super::channel_state::ChannelState::new(),
             request_seq: stored(0),
         }
     }
@@ -382,6 +390,7 @@ impl State {
             bot_search: signal(String::new()),
             bot_search_focus: signal(0),
             bot_search_focus_handled: stored(0),
+            channel: self.channel.for_pane(),
             ..self
         }
     }
@@ -399,10 +408,14 @@ impl Default for State {
     }
 }
 
-/// Whether a chat thread is visible in the `Chats` surface (excludes archived threads,
-/// retired legacy custom-bot threads, and card threads).
+/// Whether a chat thread is visible in the `Chats` surface (excludes archived threads
+/// and card threads; includes Bots, external channel threads, and conversations).
 pub fn is_visible_chat_thread(thread: &ChatThreadSummary) -> bool {
-    !thread.archived && (is_main_thread_id(&thread.id) || thread.owner.is_conversation())
+    !thread.archived
+        && (is_main_thread_id(&thread.id)
+            || thread.owner.is_conversation()
+            || matches!(thread.owner, ThreadOwner::Bot { .. })
+            || thread.external_channel.is_some())
 }
 
 /// Total unread message count across threads actually visible in `Chats`.
@@ -419,6 +432,9 @@ pub fn visible_chats_unread_count(snapshot: &Snapshot) -> usize {
 pub fn is_visible_pending_action(snapshot: &Snapshot, action: &PendingAction) -> bool {
     if action.status != PendingActionStatus::Open {
         return false;
+    }
+    if action.kind == "channel_pairing" {
+        return true;
     }
     let tid = action.thread_id.trim();
     if tid.is_empty() || is_main_thread_id(tid) {
@@ -828,11 +844,21 @@ pub fn fallback_bot_thread_id(bot_id: &str) -> String {
 }
 
 pub fn bot_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<Bot> {
-    if let Some(summary) = snapshot.chat_threads.iter().find(|t| t.id == thread_id)
-        && let Some(bot_id) = summary.bot_id.as_deref()
-        && let Some(bot) = snapshot.bots.iter().find(|b| b.id == bot_id)
-    {
-        return Some(bot.clone());
+    if let Some(summary) = snapshot.chat_threads.iter().find(|t| t.id == thread_id) {
+        if let Some(bot_id) = summary.bot_id.as_deref()
+            && let Some(bot) = snapshot.bots.iter().find(|b| b.id == bot_id)
+        {
+            return Some(bot.clone());
+        }
+        if let Some(ext) = summary.external_channel.as_ref()
+            && !ext.bound_bot_id.is_empty()
+            && let Some(bot) = snapshot.bots.iter().find(|b| {
+                b.id == ext.bound_bot_id
+                    || strip_host_prefix(&b.id) == strip_host_prefix(&ext.bound_bot_id)
+            })
+        {
+            return Some(bot.clone());
+        }
     }
     if is_main_thread_id(thread_id) {
         let target_host = canban_types::split_qualified_host_id(thread_id)
@@ -2544,14 +2570,96 @@ pub fn toggle_thinking_expanded(ui: Ui, key: String) {
     });
 }
 
+pub fn open_create_bot_drawer(ui: Ui) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let pane = ui.focused_pane();
+    #[cfg(target_arch = "wasm32")]
+    let pane = ui;
+    let loaded = pane
+        .chats
+        .acp_runtimes
+        .with_untracked(|s| s.loaded || s.loading);
+    if !loaded {
+        refresh_acp_runtimes(pane);
+    }
+    let default_agent = pane.chats.acp_runtimes.with_untracked(|r| {
+        if !r.default_acp_agent.trim().is_empty() {
+            r.default_acp_agent.clone()
+        } else {
+            r.runtimes
+                .iter()
+                .find(|rt| rt.installed)
+                .map(|rt| rt.id.clone())
+                .unwrap_or_else(|| "agy".to_owned())
+        }
+    });
+    batch(move || {
+        if pane.page.get_untracked() != "chats" {
+            pane.navigate("chats");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            pane.files.sidebar_open.set(false);
+            pane.files.sidebar_focused.set(false);
+        }
+        pane.chats.acp_picker_open.set(false);
+        pane.chats.drawer_tab.set(DrawerTab::Settings);
+        pane.chats.drawer_open.set(true);
+        pane.chats
+            .channel
+            .bind_draft
+            .set(super::channel_state::ChannelBindDraft::default());
+        pane.chats.bot_settings.set(BotSettingsDraft {
+            create_mode: true,
+            bot_id: String::new(),
+            slug: String::new(),
+            is_main: false,
+            builtin: false,
+            enabled: true,
+            name: String::new(),
+            acp_agent: default_agent,
+            model: None,
+            mode: None,
+            role_instruction: String::new(),
+            permission_preset: PermissionPreset::Strict,
+            permission_tier: super::channel_state::BotPermissionTier::Strict,
+            saving: false,
+            dirty: false,
+            error: String::new(),
+            new_schedule_open: false,
+            new_schedule_name: String::new(),
+            new_schedule_cron: "0 9 * * *".to_owned(),
+            new_schedule_prompt: String::new(),
+            schedule_busy: false,
+            schedule_error: String::new(),
+            confirm_delete: false,
+        });
+    });
+}
+
+pub fn open_edit_bot_drawer(ui: Ui, bot_id: String) {
+    let bot = ui
+        .snapshot
+        .with_untracked(|s| s.bots.iter().find(|b| b.id == bot_id).cloned());
+    let Some(bot) = bot else {
+        return;
+    };
+    open_drawer_for_bot(ui, bot, DrawerTab::Settings);
+}
+
 pub fn open_drawer(ui: Ui, tab: DrawerTab) {
     let tid = ui.chats.selected_thread.get_untracked();
     let bot = ui.snapshot.with_untracked(|s| bot_for_thread(s, &tid));
     let Some(bot) = bot else {
         return;
     };
+    open_drawer_for_bot(ui, bot, tab);
+}
+
+fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
     let bot_id = bot.id.clone();
     let is_main = is_main_bot(&bot);
+    let builtin = bot.builtin || is_main;
     let loaded = ui
         .chats
         .acp_runtimes
@@ -2559,6 +2667,12 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
     if !loaded {
         refresh_acp_runtimes(ui);
     }
+    let acp_agent = ui
+        .chats
+        .acp_runtimes
+        .with_untracked(|rt| bot_effective_acp_agent(&bot, rt));
+    let permission_tier =
+        super::channel_state::BotPermissionTier::from_policy(&bot.permission_policy);
     batch(move || {
         // Mutual exclusion: opening Bot Drawer closes right Workbench.
         #[cfg(not(target_arch = "wasm32"))]
@@ -2569,14 +2683,24 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
         ui.chats.acp_picker_open.set(false);
         ui.chats.drawer_tab.set(tab);
         ui.chats.drawer_open.set(true);
+        ui.chats
+            .channel
+            .bind_draft
+            .set(super::channel_state::ChannelBindDraft::default());
         ui.chats.bot_settings.set(BotSettingsDraft {
+            create_mode: false,
             bot_id: bot.id.clone(),
             slug: bot.slug.clone(),
             is_main,
+            builtin,
             enabled: bot.enabled,
             name: bot.name.clone(),
+            acp_agent,
+            model: bot.model.clone(),
+            mode: bot.mode.clone(),
             role_instruction: bot.role_instruction.clone(),
             permission_preset: bot.permission_policy.preset(),
+            permission_tier,
             saving: false,
             dirty: false,
             error: String::new(),
@@ -2836,7 +2960,22 @@ pub fn load_bot_memory(ui: Ui, bot_id: String) {
 
 pub fn save_bot_settings(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
-    if draft.bot_id.is_empty() || draft.saving {
+    if draft.saving {
+        return;
+    }
+    if draft.create_mode {
+        super::channel_state::create_bot(
+            ui,
+            draft.name,
+            draft.acp_agent,
+            draft.model,
+            draft.mode,
+            draft.role_instruction,
+            draft.permission_tier,
+        );
+        return;
+    }
+    if draft.bot_id.is_empty() {
         return;
     }
     ui.chats.bot_settings.update(|s| {
@@ -2847,7 +2986,7 @@ pub fn save_bot_settings(ui: Ui) {
         "bot_id": draft.bot_id,
         "name": draft.name.trim(),
         "role_instruction": draft.role_instruction,
-        "permission_mode": draft.permission_preset.as_str(),
+        "permission_policy": draft.permission_tier.to_policy(),
     });
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
