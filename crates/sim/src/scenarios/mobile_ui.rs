@@ -3,7 +3,9 @@ use anyhow::{Context, Result, ensure};
 use canban_terminal::{AccessoryKey, MobileTerminalSink, mobile_bar::encode_accessory_key};
 use canban_types::{
     ActionCard, ActionCardOption, AppEvent, ChatContentPart, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, ResourceRef, RichEmbed, Snapshot,
+    ChatSenderKind, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState, HostSummary,
+    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus, Project, ResourceRef,
+    RichEmbed, Snapshot, SourceTrust, ThreadOwner, qualify_host_id,
 };
 use canban_ui::{
     chats::state::ThreadMessagesState,
@@ -358,6 +360,11 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     world.hit("client_pages.comment_draft_survives_sync");
     verify_standalone(now_ms, &terminal_id, &frames)?;
     verify_mobile_chat_refresh_and_embeds(now_ms, card_id, project_id, &frames[0])?;
+    let template_project = frames[0]
+        .projects
+        .first()
+        .context("simulated snapshot must contain at least one project")?;
+    verify_chats_badge_and_machine_hierarchy(now_ms, template_project)?;
     world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
     verify_mobile_keyboard_sink()?;
     let mut output = super::terminal_reading::TerminalReading::new();
@@ -798,6 +805,254 @@ fn verify_mobile_chat_refresh_and_embeds(
     ensure!(
         mounted.contains_text("Done"),
         "mobile chat live RichEmbed(kind='card') did not update to 'Done' stage on snapshot transition"
+    );
+
+    Ok(())
+}
+
+fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Project) -> Result<()> {
+    let make_thread = |id: &str,
+                       owner: ThreadOwner,
+                       scope_id: Option<&str>,
+                       bot_id: Option<&str>,
+                       archived: bool,
+                       unread_count: u64| ChatThreadSummary {
+        id: id.to_owned(),
+        owner,
+        scope_id: scope_id.map(str::to_owned),
+        bot_id: bot_id.map(str::to_owned),
+        title: id.to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: unread_count,
+        last_read_sequence: 0,
+        unread_count,
+        last_preview: None,
+        active_acp_state: None,
+        archived,
+        created_at: now_ms,
+    };
+
+    let make_action = |id: &str, thread_id: &str| PendingAction {
+        id: id.to_owned(),
+        host_id: "local".to_owned(),
+        kind: "permission".to_owned(),
+        status: PendingActionStatus::Open,
+        thread_id: thread_id.to_owned(),
+        message_id: None,
+        bot_id: None,
+        scope_id: None,
+        resource_ref: None,
+        acp_session_id: None,
+        source_trust: SourceTrust::default(),
+        title: format!("Action {id}"),
+        payload: Value::Null,
+        expires_at: None,
+        created_at: now_ms,
+        resolved_at: None,
+        resolved_by: None,
+        resolution_request_key: None,
+        resolution: None,
+        host_offline: false,
+    };
+
+    // 1. Phantom badge regression: retired custom-bot thread, archived conversation, and card thread
+    //    must contribute 0 to both `visible_chats_unread_count` and `needs_you_count`.
+    let mut snap = Snapshot {
+        chat_threads: vec![
+            make_thread(
+                "thread:bot:legacy-custom",
+                ThreadOwner::Bot {
+                    bot_id: "legacy-custom".to_owned(),
+                },
+                None,
+                Some("legacy-custom"),
+                false,
+                5,
+            ),
+            make_thread(
+                "thread:conv:archived-1",
+                ThreadOwner::Resource(ResourceRef::new(
+                    "conversation",
+                    "archived-1".to_owned(),
+                    Some(GLOBAL_PROJECT_ID.to_owned()),
+                )),
+                Some(GLOBAL_PROJECT_ID),
+                None,
+                true,
+                3,
+            ),
+            make_thread(
+                "thread:card:card-1",
+                ThreadOwner::Resource(ResourceRef::new(
+                    "card",
+                    "card-1".to_owned(),
+                    Some("proj-local".to_owned()),
+                )),
+                Some("proj-local"),
+                None,
+                false,
+                4,
+            ),
+        ],
+        pending_actions: vec![
+            make_action("act-legacy-bot", "thread:bot:legacy-custom"),
+            make_action("act-archived-conv", "thread:conv:archived-1"),
+            make_action("act-card-thread", "thread:card:card-1"),
+        ],
+        ..Default::default()
+    };
+
+    ensure!(
+        canban_ui::chats::visible_chats_unread_count(&snap) == 0,
+        "retired custom-bot, archived, and card threads must contribute 0 unread"
+    );
+    ensure!(
+        canban_ui::chats::needs_you_count(&snap) == 0,
+        "open actions on retired custom-bot, archived, or card threads must contribute 0 to needs_you_count"
+    );
+
+    // Adding visible MAIN_THREAD_ID and active General conversation must be counted accurately.
+    snap.chat_threads.push(make_thread(
+        MAIN_THREAD_ID,
+        ThreadOwner::Bot {
+            bot_id: MAIN_BOT_ID.to_owned(),
+        },
+        None,
+        Some(MAIN_BOT_ID),
+        false,
+        2,
+    ));
+    snap.chat_threads.push(make_thread(
+        "thread:conv:general-1",
+        ThreadOwner::Resource(ResourceRef::new(
+            "conversation",
+            "general-1".to_owned(),
+            Some(GLOBAL_PROJECT_ID.to_owned()),
+        )),
+        Some(GLOBAL_PROJECT_ID),
+        None,
+        false,
+        1,
+    ));
+    snap.pending_actions
+        .push(make_action("act-main", MAIN_THREAD_ID));
+    snap.pending_actions
+        .push(make_action("act-general", "thread:conv:general-1"));
+
+    ensure!(
+        canban_ui::chats::visible_chats_unread_count(&snap) == 3,
+        "visible_chats_unread_count must sum only visible threads (expected 3, got {})",
+        canban_ui::chats::visible_chats_unread_count(&snap)
+    );
+    ensure!(
+        canban_ui::chats::needs_you_count(&snap) == 2,
+        "needs_you_count must count only visible open actions (expected 2, got {})",
+        canban_ui::chats::needs_you_count(&snap)
+    );
+
+    // 2. 2-level Machine -> Projects hierarchy grouping: local first, then remote alphabetically.
+    let make_host = |id: &str, name: &str, is_local: bool, conn: HostConnectionState| HostSummary {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        is_local,
+        transport_label: if is_local { "local" } else { "relay" }.to_owned(),
+        endpoint_label: String::new(),
+        ssh_target: None,
+        server_id: None,
+        server_pubkey_fingerprint: None,
+        connection: conn,
+        active_agents: 0,
+        max_agents: 2,
+        project_count: 1,
+        reconnect_count: 0,
+        last_synced_at: Some(now_ms),
+        pending_mutations: 0,
+        sync_conflicts: 0,
+    };
+    let connected = || HostConnectionState::Connected {
+        rtt_ms: 12,
+        api_version: 1,
+        version: String::new(),
+        platform: String::new(),
+    };
+    let hosts = vec![
+        make_host(
+            "z-box",
+            "Zeta Box",
+            false,
+            HostConnectionState::Offline {
+                error: "unreachable".to_owned(),
+                cached_at: Some(now_ms),
+            },
+        ),
+        make_host("devpc", "devpc", false, connected()),
+        make_host("local", "Mac Studio", true, connected()),
+    ];
+    for h in &hosts {
+        snap.host_summaries.insert(h.id.clone(), h.clone());
+    }
+
+    let make_project = |id: &str, name: &str| -> Project {
+        let mut proj = template_project.clone();
+        proj.id = id.to_owned();
+        proj.name = name.to_owned();
+        proj.directory = format!("/tmp/{name}");
+        proj.created_at = now_ms;
+        proj
+    };
+    let z_proj_id = qualify_host_id("z-box", "proj-z");
+    let devpc_proj_a = qualify_host_id("devpc", "proj-a");
+    let devpc_proj_b = qualify_host_id("devpc", "proj-b");
+    snap.projects = vec![
+        make_project(&z_proj_id, "zeta-app"),
+        make_project(&devpc_proj_a, "canban-remote"),
+        make_project("proj-local", "canban-local"),
+        make_project(&devpc_proj_b, "infra"),
+    ];
+
+    let grouped =
+        canban_ui::chats::group_projects_by_machine(&snap, &hosts, |p, _| Some(p.name.clone()));
+    ensure!(
+        grouped.len() == 3,
+        "expected 3 machine sections, got {}",
+        grouped.len()
+    );
+    ensure!(
+        grouped[0].host_id == "local"
+            && grouped[0].machine_name == "Mac Studio"
+            && !grouped[0].offline
+            && grouped[0].projects == vec!["canban-local".to_owned()],
+        "local machine must be first with its projects, got {:?}",
+        grouped[0]
+    );
+    ensure!(
+        grouped[1].host_id == "devpc"
+            && grouped[1].machine_name == "devpc"
+            && !grouped[1].offline
+            && grouped[1].projects == vec!["canban-remote".to_owned(), "infra".to_owned()],
+        "devpc must appear second alphabetically with its projects, got {:?}",
+        grouped[1]
+    );
+    ensure!(
+        grouped[2].host_id == "z-box"
+            && grouped[2].machine_name == "Zeta Box"
+            && grouped[2].offline
+            && grouped[2].projects == vec!["zeta-app".to_owned()],
+        "offline remote machine must appear last alphabetically, got {:?}",
+        grouped[2]
+    );
+
+    // Search filtering: machines with zero matching projects must be omitted.
+    let filtered = canban_ui::chats::group_projects_by_machine(&snap, &hosts, |p, machine| {
+        (p.name.contains("canban") || machine == "devpc").then(|| p.name.clone())
+    });
+    ensure!(
+        filtered.len() == 2 && filtered.iter().all(|m| m.host_id != "z-box"),
+        "machines with zero matching projects must be hidden, got {:?}",
+        filtered
     );
 
     Ok(())

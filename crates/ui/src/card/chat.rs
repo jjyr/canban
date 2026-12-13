@@ -1338,7 +1338,9 @@ fn render_action_card(ui: Ui, card: &ActionCard, live_action: Option<&PendingAct
             .pt_1();
         for opt in options {
             let aid = card.action_id.clone();
+            let aid_busy = card.action_id.clone();
             let opt_id = opt.id.clone();
+            let opt_label = opt.label.clone();
             let variant = match opt.style.as_deref() {
                 Some("primary") => Variant::Primary,
                 Some("danger") => Variant::Danger,
@@ -1346,25 +1348,16 @@ fn render_action_card(ui: Ui, card: &ActionCard, live_action: Option<&PendingAct
             };
             btn_row = btn_row.child(
                 compact_action(opt.label.clone(), variant, move |_| {
-                    let req_key = format!("ui-act:{aid}:{opt_id}");
-                    let approved = matches!(
-                        opt_id.as_str(),
-                        "approve" | "allow" | "allow_once" | "allow_always" | "dispatch"
-                    );
-                    dispatch(
+                    crate::chats::resolve_action(
                         ui,
-                        "action.resolve",
-                        json!({
-                            "action_id": aid,
-                            "resolution_request_key": req_key,
-                            "option_id": opt_id,
-                            "decision": opt_id,
-                            "choice": opt_id,
-                            "approved": approved,
-                        }),
+                        aid.clone(),
+                        opt_id.clone(),
+                        opt_label.clone(),
                     );
                 })
-                .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
+                .disabled(move || {
+                    host_offline || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))
+                }),
             );
         }
         block = block.child(btn_row);

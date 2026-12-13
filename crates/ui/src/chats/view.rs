@@ -63,10 +63,13 @@ struct ConversationGroup {
     conversations: Vec<ConversationRow>,
 }
 
+type MachineProjectSection = state::MachineProjectGroup<ConversationGroup>;
+
 #[derive(Clone, PartialEq, Eq)]
 struct SidebarModel {
     main: Option<MainBotRow>,
-    groups: Vec<ConversationGroup>,
+    general: Option<ConversationGroup>,
+    machines: Vec<MachineProjectSection>,
     needs_you: usize,
     selected_thread: String,
     search_active: bool,
@@ -226,23 +229,20 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
             });
         }
 
-        let mut groups = Vec::new();
         let general_convs: Vec<ConversationRow> = convs_by_project
             .remove(GLOBAL_PROJECT_ID)
             .unwrap_or_default()
             .into_iter()
             .filter(|c| conversation_matches_query(&c.title, "General", &query))
             .collect();
-        if !search_active || !general_convs.is_empty() {
-            groups.push(ConversationGroup {
-                project_id: GLOBAL_PROJECT_ID.to_owned(),
-                heading: "GENERAL".to_owned(),
-                add_accessibility_label: "New General conversation".to_owned(),
-                conversations: general_convs,
-            });
-        }
+        let general = (!search_active || !general_convs.is_empty()).then(|| ConversationGroup {
+            project_id: GLOBAL_PROJECT_ID.to_owned(),
+            heading: "GENERAL".to_owned(),
+            add_accessibility_label: "New General conversation".to_owned(),
+            conversations: general_convs,
+        });
 
-        for project in &snap.projects {
+        let machines = state::group_projects_by_machine(snap, &hosts, |project, machine_name| {
             let mut convs = convs_by_project.remove(&project.id).unwrap_or_default();
             let bare = state::strip_host_prefix(&project.id);
             if bare != project.id
@@ -256,24 +256,26 @@ fn build_sidebar_model(ui: Ui) -> SidebarModel {
                         .then_with(|| a.thread_id.cmp(&b.thread_id))
                 });
             }
-            let display = snap.project_display_name(&project.id);
+            let search_scope = format!("{} {machine_name}", project.name);
             let filtered: Vec<ConversationRow> = convs
                 .into_iter()
-                .filter(|c| conversation_matches_query(&c.title, &display, &query))
+                .filter(|c| conversation_matches_query(&c.title, &search_scope, &query))
                 .collect();
-            if !search_active || !filtered.is_empty() {
-                groups.push(ConversationGroup {
-                    project_id: project.id.clone(),
-                    heading: display.to_uppercase(),
-                    add_accessibility_label: format!("New {} conversation", project.name),
-                    conversations: filtered,
-                });
+            if search_active && filtered.is_empty() {
+                return None;
             }
-        }
+            Some(ConversationGroup {
+                project_id: project.id.clone(),
+                heading: project.name.clone(),
+                add_accessibility_label: format!("New {} conversation", project.name),
+                conversations: filtered,
+            })
+        });
 
         SidebarModel {
             main,
-            groups,
+            general,
+            machines,
             needs_you,
             selected_thread,
             search_active,
@@ -1305,17 +1307,17 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                 ));
             }
 
-            for group in m.groups {
+            if let Some(general) = m.general {
                 any_rendered = true;
-                let project_id = group.project_id.clone();
+                let project_id = general.project_id.clone();
                 col = col.child(sidebar_section_heading(
-                    group.heading,
-                    group.add_accessibility_label,
+                    general.heading,
+                    general.add_accessibility_label,
                     move || {
                         state::create_conversation(ui, project_id.clone());
                     },
                 ));
-                for conv in group.conversations {
+                for conv in general.conversations {
                     let selected = m.selected_thread == conv.thread_id;
                     let tid = conv.thread_id.clone();
                     col = col.child(channel_item(
@@ -1331,6 +1333,38 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
                 }
             }
 
+            for machine in m.machines {
+                any_rendered = true;
+                col = col.child(sidebar_machine_heading(
+                    machine.machine_name,
+                    machine.offline,
+                ));
+                for project in machine.projects {
+                    let project_id = project.project_id.clone();
+                    col = col.child(sidebar_project_heading(
+                        project.heading,
+                        project.add_accessibility_label,
+                        move || {
+                            state::create_conversation(ui, project_id.clone());
+                        },
+                    ));
+                    for conv in project.conversations {
+                        let selected = m.selected_thread == conv.thread_id;
+                        let tid = conv.thread_id.clone();
+                        col = col.child(view().pl_2().child(channel_item(
+                            conv.title,
+                            Icon::MessageSquare,
+                            selected,
+                            conv.unread_count as usize,
+                            conv.active_state.is_some_and(AcpSessionState::is_active),
+                            false,
+                            true,
+                            move || state::open_thread(ui, tid.clone()),
+                        )));
+                    }
+                }
+            }
+
             if m.search_active && !any_rendered {
                 col = col.child(
                     view().px_2().py_3().child(
@@ -1343,6 +1377,83 @@ fn channel_sidebar(ui: Ui) -> impl IntoElement {
 
             col.into_element()
         })))
+}
+
+fn sidebar_machine_heading(machine_name: String, offline: bool) -> impl IntoElement {
+    view()
+        .mt_2()
+        .pt_2p5()
+        .pb_1()
+        .px_2()
+        .border_t_1()
+        .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .flex_1()
+                .child(status_dot(if offline { MUTED } else { SUCCESS }))
+                .child(
+                    muted(machine_name.to_uppercase())
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .min_w(px(0.)),
+                ),
+        )
+        .children(offline.then(|| {
+            muted("Offline")
+                .text_size(px(10.))
+                .text_color(MUTED)
+                .flex_shrink_0()
+        }))
+}
+
+fn sidebar_project_heading(
+    title: impl Into<SharedString>,
+    add_tooltip: impl Into<SharedString>,
+    on_add: impl Fn() + 'static,
+) -> impl IntoElement {
+    let title: SharedString = title.into();
+    let add_tooltip: SharedString = add_tooltip.into();
+    view()
+        .pt_1p5()
+        .pb_0p5()
+        .pl_3()
+        .pr_1()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .child(
+            label(title)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(MUTED)
+                .truncate()
+                .min_w(px(0.)),
+        )
+        .child(
+            view().tooltip(hint_tooltip(add_tooltip.clone())).child(
+                press_target()
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(4.))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(INSET))
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .accessibility_label(add_tooltip)
+                    .on_press(on_add)
+                    .child(icon_tinted(Icon::Plus, MUTED).w(px(12.)).h(px(12.))),
+            ),
+        )
 }
 
 fn sidebar_section_heading(
@@ -1488,12 +1599,14 @@ fn needs_you_strip(ui: Ui) -> impl IntoElement {
                 if !is_main && act.thread_id != thread_id {
                     continue;
                 }
-                if act.status == PendingActionStatus::Open {
+                if state::is_visible_pending_action(snap, act) {
                     seen_open_ids.with(|s| {
                         s.insert(act.id.clone());
                     });
                     open_actions.push(act.clone());
-                } else if seen_open_ids.with(|s| s.contains(&act.id)) {
+                } else if act.status != PendingActionStatus::Open
+                    && seen_open_ids.with(|s| s.contains(&act.id))
+                {
                     resolved_actions.push(act.clone());
                 }
             }
@@ -1779,10 +1892,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
             let bot_id = bot.as_ref().map(|b| b.id.clone());
             let has_projects = !snap.projects.is_empty();
             let has_schedules = !snap.bot_schedules.is_empty() || !snap.schedule_states.is_empty();
-            let has_open_needs = snap
-                .pending_actions
-                .iter()
-                .any(|a| a.status == PendingActionStatus::Open);
+            let has_open_needs = state::needs_you_count(snap) > 0;
             FeedModel {
                 thread_id,
                 bot_id,

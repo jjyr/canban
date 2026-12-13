@@ -6,9 +6,11 @@ pub mod state;
 mod view;
 
 pub use state::{
-    ChatImageAttachment, ChiefFilter, DrawerTab, QueuedChatMessage, State, create_conversation,
-    delete_conversation, init, needs_you_count, open_chief, open_main, open_thread, resolve_action,
-    send_message, update_conversation,
+    ChatImageAttachment, ChiefFilter, DrawerTab, MachineProjectGroup, QueuedChatMessage, State,
+    create_conversation, delete_conversation, group_projects_by_machine, init,
+    is_visible_chat_thread, is_visible_pending_action, needs_you_count, open_chief, open_main,
+    open_thread, resolve_action, send_message, set_action_card_status, update_conversation,
+    visible_chats_unread_count,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use view::render_subagent_group;

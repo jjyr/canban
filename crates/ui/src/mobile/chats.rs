@@ -10,10 +10,10 @@
 use super::{
     CardSegment, MobileSheet, MobileState, MobileTab,
     chrome::{
-        MOBILE_BODY, disclosure_chevron, empty_state, hairline_divider, hairline_list_inset,
-        is_android, is_ios, is_mobile_os, mobile_button, mobile_field, mobile_footnote,
-        mobile_inline_button, mobile_sheet, mobile_title, offline_sync_banner, section_header,
-        tab_scroll_bottom_pad, trigger_haptic,
+        MOBILE_BODY, MOBILE_SECTION, disclosure_chevron, empty_state, hairline_divider,
+        hairline_list_inset, is_android, is_ios, is_mobile_os, mobile_button, mobile_field,
+        mobile_footnote, mobile_inline_button, mobile_sheet, mobile_title, offline_sync_banner,
+        section_header, tab_scroll_bottom_pad, trigger_haptic,
     },
 };
 use crate::chats::{
@@ -271,11 +271,20 @@ fn main_bot_matches_query(row: &MainBotRow, query: &str) -> bool {
     canban_ui_kit::search::score(&fields, query).is_some()
 }
 
-fn conversation_matches_query(row: &ConversationRow, query: &str) -> bool {
+fn conversation_matches_query(
+    row: &ConversationRow,
+    extra_scope: Option<&str>,
+    query: &str,
+) -> bool {
     if query.is_empty() {
         return true;
     }
     let mut fields = vec![row.title.clone(), row.group_label.clone()];
+    if let Some(scope) = extra_scope
+        && !scope.is_empty()
+    {
+        fields.push(scope.to_owned());
+    }
     if let Some(preview) = &row.preview {
         fields.push(preview.clone());
     }
@@ -643,7 +652,7 @@ fn images_json(images: &[MobileImageAttachment]) -> Vec<Value> {
 pub(crate) fn badge_count(ui: Ui) -> usize {
     ui.snapshot.with(|s| {
         let needs_you = crate::chats::needs_you_count(s);
-        let unread: usize = s.chat_threads.iter().map(|t| t.unread_count as usize).sum();
+        let unread = crate::chats::visible_chats_unread_count(s);
         needs_you.max(unread)
     })
 }
@@ -681,6 +690,8 @@ struct ConversationGroup {
     conversations: Vec<ConversationRow>,
 }
 
+type MachineProjectSection = chat_state::MachineProjectGroup<ConversationGroup>;
+
 #[derive(Clone, PartialEq)]
 struct ChatsListModel {
     has_acp_runtime: bool,
@@ -688,7 +699,8 @@ struct ChatsListModel {
     show_onboarding: bool,
     search_active: bool,
     main: Option<MainBotRow>,
-    groups: Vec<ConversationGroup>,
+    general: Option<ConversationGroup>,
+    machines: Vec<MachineProjectSection>,
 }
 
 fn thread_conversation_project_id(thread: &ChatThreadSummary) -> Option<&str> {
@@ -719,11 +731,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
     let search_active = !query.is_empty();
     let hosts = ui.hosts.get();
     ui.snapshot.with(|s| {
-        let total_open_actions = s
-            .pending_actions
-            .iter()
-            .filter(|a| a.status.is_open())
-            .count();
+        let total_open_actions = crate::chats::needs_you_count(s);
         let operating_host = chat_state::operating_host_id(&hosts, s);
 
         let main_bot = s
@@ -846,10 +854,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             {
                 main = None;
             }
-            general_rows.retain(|row| conversation_matches_query(row, &query));
-            for list in by_project.values_mut() {
-                list.retain(|row| conversation_matches_query(row, &query));
-            }
+            general_rows.retain(|row| conversation_matches_query(row, None, &query));
         }
 
         sort_convs(&mut general_rows);
@@ -857,27 +862,28 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             sort_convs(list);
         }
 
-        let mut groups: Vec<ConversationGroup> = Vec::new();
-        if !search_active || !general_rows.is_empty() {
-            groups.push(ConversationGroup {
-                project_id: GLOBAL_PROJECT_ID.to_owned(),
-                label: "General".to_owned(),
-                heading: "GENERAL".to_owned(),
-                conversations: general_rows,
-            });
-        }
-        for project in s.projects.iter() {
-            let convs = by_project.remove(&project.id).unwrap_or_default();
-            if search_active && convs.is_empty() {
-                continue;
+        let general = (!search_active || !general_rows.is_empty()).then(|| ConversationGroup {
+            project_id: GLOBAL_PROJECT_ID.to_owned(),
+            label: "General".to_owned(),
+            heading: "GENERAL".to_owned(),
+            conversations: general_rows,
+        });
+
+        let machines = chat_state::group_projects_by_machine(s, &hosts, |project, machine_name| {
+            let mut convs = by_project.remove(&project.id).unwrap_or_default();
+            if search_active {
+                convs.retain(|row| conversation_matches_query(row, Some(machine_name), &query));
+                if convs.is_empty() {
+                    return None;
+                }
             }
-            groups.push(ConversationGroup {
+            Some(ConversationGroup {
                 project_id: project.id.clone(),
                 label: project.name.clone(),
-                heading: project.name.to_uppercase(),
+                heading: project.name.clone(),
                 conversations: convs,
-            });
-        }
+            })
+        });
 
         let show_onboarding = !has_acp_runtime;
 
@@ -887,7 +893,8 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             show_onboarding,
             search_active,
             main,
-            groups,
+            general,
+            machines,
         }
     })
 }
@@ -1540,9 +1547,18 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         col = col.child(onboarding_checklist(&m, state));
                     }
 
+                    let has_general_convs = m
+                        .general
+                        .as_ref()
+                        .is_some_and(|g| !g.conversations.is_empty());
+                    let has_machine_convs = m
+                        .machines
+                        .iter()
+                        .any(|mach| mach.projects.iter().any(|p| !p.conversations.is_empty()));
                     if m.search_active
                         && m.main.is_none()
-                        && m.groups.iter().all(|g| g.conversations.is_empty())
+                        && !has_general_convs
+                        && !has_machine_convs
                     {
                         return col
                             .child(empty_state(
@@ -1565,13 +1581,8 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         );
                     }
 
-                    for group in m.groups {
-                        let pid = group.project_id.clone();
-                        let a11y_label = if is_global_project(&group.project_id) {
-                            "New General conversation".to_owned()
-                        } else {
-                            format!("New {} conversation", group.label)
-                        };
+                    if let Some(general) = m.general {
+                        let pid = general.project_id.clone();
                         let new_conv_btn = press_target()
                             .w(px(44.))
                             .h(px(44.))
@@ -1582,15 +1593,17 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .active(|s| s.bg(INSET).opacity(0.72))
                             .disabled(move || ui.is_method_pending("chat.thread.create"))
                             .disabled_style(|s| s.opacity(0.4))
-                            .accessibility_label(Some(SharedString::from(a11y_label)))
+                            .accessibility_label(Some(SharedString::from(
+                                "New General conversation",
+                            )))
                             .child(icon_tinted(Icon::Plus, ACCENT).w(px(18.)).h(px(18.)))
                             .on_press(move |_: &()| {
                                 create_and_open_conversation(ui, state, pid.clone());
                             })
                             .into_element();
 
-                        if !group.conversations.is_empty() {
-                            let rows: Vec<AnyElement> = group
+                        if !general.conversations.is_empty() {
+                            let rows: Vec<AnyElement> = general
                                 .conversations
                                 .into_iter()
                                 .map(|row| conversation_row(row, now_ms, state))
@@ -1601,7 +1614,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         .w_full()
                                         .gap_1()
                                         .child(view().px_3().child(section_header(
-                                            group.heading,
+                                            general.heading,
                                             Some(new_conv_btn),
                                         )))
                                         .child(hairline_divider())
@@ -1615,12 +1628,124 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         .w_full()
                                         .gap_1()
                                         .child(view().px_3().child(section_header(
-                                            group.heading,
+                                            general.heading,
                                             Some(new_conv_btn),
                                         )))
                                         .child(hairline_divider()),
                                 );
                         }
+                    }
+
+                    for machine in m.machines {
+                        let mut mach_col = view().w_full().min_w(px(0.)).gap_2();
+                        let machine_header = view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .px_4()
+                            .pt_1()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .child(
+                                        view()
+                                            .w(px(7.))
+                                            .h(px(7.))
+                                            .rounded_full()
+                                            .bg(if machine.offline { MUTED } else { SUCCESS })
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text(machine.machine_name.to_uppercase())
+                                            .text_size(px(MOBILE_SECTION))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .letter_spacing(px(0.6))
+                                            .text_color(MUTED)
+                                            .truncate()
+                                            .min_w(px(0.)),
+                                    ),
+                            )
+                            .children(
+                                machine
+                                    .offline
+                                    .then(|| status_pill("Offline", Tone::Neutral)),
+                            );
+                        mach_col = mach_col.child(machine_header);
+
+                        for project in machine.projects {
+                            let pid = project.project_id.clone();
+                            let a11y_label = format!("New {} conversation", project.label);
+                            let new_conv_btn = press_target()
+                                .w(px(44.))
+                                .h(px(44.))
+                                .rounded(px(8.))
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .active(|s| s.bg(INSET).opacity(0.72))
+                                .disabled(move || ui.is_method_pending("chat.thread.create"))
+                                .disabled_style(|s| s.opacity(0.4))
+                                .accessibility_label(Some(SharedString::from(a11y_label)))
+                                .child(icon_tinted(Icon::Plus, ACCENT).w(px(18.)).h(px(18.)))
+                                .on_press(move |_: &()| {
+                                    create_and_open_conversation(ui, state, pid.clone());
+                                });
+
+                            let proj_header = view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .min_h(px(44.))
+                                .pl_5()
+                                .pr_2()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text(project.heading)
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT)
+                                        .truncate()
+                                        .min_w(px(0.))
+                                        .flex_1(),
+                                )
+                                .child(new_conv_btn);
+
+                            if !project.conversations.is_empty() {
+                                let rows: Vec<AnyElement> = project
+                                    .conversations
+                                    .into_iter()
+                                    .map(|row| conversation_row(row, now_ms, state))
+                                    .collect();
+                                mach_col = mach_col.child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .child(proj_header)
+                                        .child(hairline_divider())
+                                        .child(hairline_list_inset(rows, 20.0))
+                                        .child(hairline_divider()),
+                                );
+                            } else {
+                                mach_col = mach_col.child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .child(proj_header)
+                                        .child(hairline_divider()),
+                                );
+                            }
+                        }
+
+                        col = col.child(mach_col);
                     }
 
                     col.into_element()
@@ -1796,7 +1921,9 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         let open_actions: Vec<PendingAction> = s
             .pending_actions
             .iter()
-            .filter(|a| a.status.is_open() && (is_main || a.thread_id == thread_id))
+            .filter(|a| {
+                chat_state::is_visible_pending_action(s, a) && (is_main || a.thread_id == thread_id)
+            })
             .cloned()
             .collect();
 
@@ -4220,34 +4347,67 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     page
 }
 
-fn dispatch_action_resolve(ui: Ui, action_id: String, opt_id: String) {
+fn resolve_mobile_action(ui: Ui, action_id: String, opt_id: String) {
+    if action_id.is_empty() {
+        return;
+    }
+    let already_busy = ui
+        .chats
+        .resolving_actions
+        .with_untracked(|s| s.contains(&action_id));
+    if already_busy {
+        return;
+    }
     trigger_haptic(Haptic::Selection);
     if !crate::backend::is_connected() {
+        chat_state::set_action_card_status(ui, &action_id, "resolved");
         let aid = action_id.clone();
         ui.snapshot.update(|s| {
             if let Some(a) = s.pending_actions.iter_mut().find(|a| a.id == aid) {
                 a.status = PendingActionStatus::Resolved;
             }
         });
+        ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
         return;
     }
+
+    ui.chats.resolving_actions.update(|s| {
+        s.insert(action_id.clone());
+    });
+    chat_state::set_action_card_status(ui, &action_id, "resolved");
+
     let req_key = format!("mob-act:{action_id}:{opt_id}");
     let approved = matches!(
         opt_id.as_str(),
         "approve" | "allow" | "allow_once" | "allow_always" | "dispatch"
     );
-    dispatch(
-        ui,
-        "action.resolve",
-        json!({
-            "action_id": action_id,
-            "resolution_request_key": req_key,
-            "option_id": opt_id,
-            "decision": opt_id,
-            "choice": opt_id,
-            "approved": approved,
-        }),
-    );
+    let aid_cb = action_id.clone();
+    let params = json!({
+        "action_id": action_id,
+        "resolution_request_key": req_key,
+        "option_id": opt_id,
+        "decision": opt_id,
+        "choice": opt_id,
+        "approved": approved,
+    });
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async("action.resolve", params, None).await;
+        if let Some(mut s) = ui.chats.resolving_actions.try_get() {
+            s.remove(&aid_cb);
+            let _ = ui.chats.resolving_actions.try_set(s);
+        }
+        match res {
+            Ok(_) => {
+                if let Some(e) = ui.chats.epoch.try_get() {
+                    let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+                }
+            }
+            Err(err) => {
+                chat_state::set_action_card_status(ui, &aid_cb, "open");
+                let _ = ui.operation_error.try_set(err.to_string());
+            }
+        }
+    });
 }
 
 fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
@@ -4262,6 +4422,7 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
         .gap_1p5();
     for opt in options {
         let aid = act.id.clone();
+        let aid_busy = act.id.clone();
         let opt_id = opt.id.clone();
         let variant = match opt.style.as_deref() {
             Some("primary") => Variant::Primary,
@@ -4270,11 +4431,13 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
         };
         btn_row = btn_row.child(
             mobile_inline_button(opt.label, variant, move |_| {
-                dispatch_action_resolve(ui, aid.clone(), opt_id.clone());
+                resolve_mobile_action(ui, aid.clone(), opt_id.clone());
             })
             .min_h(px(44.))
             .active(|s| s.opacity(0.72))
-            .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
+            .disabled(move || {
+                host_offline || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))
+            }),
         );
     }
 
@@ -5954,6 +6117,7 @@ pub(crate) fn render_mobile_action_card(
         .gap_2();
     for opt in options {
         let aid = card.action_id.clone();
+        let aid_busy = card.action_id.clone();
         let opt_id = opt.id.clone();
         let variant = match opt.style.as_deref() {
             Some("primary") => Variant::Primary,
@@ -5962,11 +6126,13 @@ pub(crate) fn render_mobile_action_card(
         };
         btn_row = btn_row.child(
             mobile_inline_button(opt.label.clone(), variant, move |_| {
-                dispatch_action_resolve(ui, aid.clone(), opt_id.clone());
+                resolve_mobile_action(ui, aid.clone(), opt_id.clone());
             })
             .min_h(px(44.))
             .active(|s| s.opacity(0.72))
-            .disabled(move || host_offline || ui.is_method_pending("action.resolve")),
+            .disabled(move || {
+                host_offline || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))
+            }),
         );
     }
     block = block.child(btn_row);

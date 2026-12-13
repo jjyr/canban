@@ -7,7 +7,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
     let chats_actionable = computed(move || {
         ui.snapshot.with(|s| {
             let needs_you = crate::chats::needs_you_count(s);
-            let unread: usize = s.chat_threads.iter().map(|t| t.unread_count as usize).sum();
+            let unread = crate::chats::visible_chats_unread_count(s);
             needs_you.max(unread)
         })
     });

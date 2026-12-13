@@ -3,9 +3,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
-    GLOBAL_PROJECT_ID, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PendingActionStatus,
-    PermissionPreset, Profile, ResourceRef, Snapshot, ThreadOwner, bot_thread_id,
-    is_global_project_id,
+    GLOBAL_PROJECT_ID, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction,
+    PendingActionStatus, PermissionPreset, Profile, Project, ResourceRef, Snapshot, ThreadOwner,
+    bot_thread_id, is_global_project_id,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -399,13 +399,126 @@ impl Default for State {
     }
 }
 
-/// Count of open `PendingAction` records requiring human attention.
+/// Whether a chat thread is visible in the `Chats` surface (excludes archived threads,
+/// retired legacy custom-bot threads, and card threads).
+pub fn is_visible_chat_thread(thread: &ChatThreadSummary) -> bool {
+    !thread.archived && (is_main_thread_id(&thread.id) || thread.owner.is_conversation())
+}
+
+/// Total unread message count across threads actually visible in `Chats`.
+pub fn visible_chats_unread_count(snapshot: &Snapshot) -> usize {
+    snapshot
+        .chat_threads
+        .iter()
+        .filter(|t| is_visible_chat_thread(t))
+        .map(|t| t.unread_count as usize)
+        .sum()
+}
+
+/// Whether a `PendingAction` is open and belongs to a visible `Chats` thread (or main/global).
+pub fn is_visible_pending_action(snapshot: &Snapshot, action: &PendingAction) -> bool {
+    if action.status != PendingActionStatus::Open {
+        return false;
+    }
+    let tid = action.thread_id.trim();
+    if tid.is_empty() || is_main_thread_id(tid) {
+        return true;
+    }
+    if let Some(thread) = snapshot.chat_threads.iter().find(|t| t.id == tid) {
+        return is_visible_chat_thread(thread);
+    }
+    let bare = strip_host_prefix(tid);
+    !bare.starts_with("thread:bot:") && !bare.starts_with("thread:card:")
+}
+
+/// Count of open `PendingAction` records requiring human attention in visible `Chats` threads.
 pub fn needs_you_count(snapshot: &Snapshot) -> usize {
     snapshot
         .pending_actions
         .iter()
-        .filter(|a| a.status == PendingActionStatus::Open)
+        .filter(|a| is_visible_pending_action(snapshot, a))
         .count()
+}
+
+/// 2-level `Machine -> Projects` section shared by Desktop, Mobile, and DST.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineProjectGroup<P> {
+    pub host_id: String,
+    pub machine_name: String,
+    pub offline: bool,
+    pub projects: Vec<P>,
+}
+
+/// Groups `snapshot.projects` by machine/host ID, resolving display name and offline state from
+/// `hosts` (falling back to `snapshot.host_summaries`). Local/primary machine is ordered first,
+/// followed by remote machines sorted alphabetically by display name. Machines whose `build_project`
+/// returns `None` for every project are omitted.
+pub fn group_projects_by_machine<P, F>(
+    snapshot: &Snapshot,
+    hosts: &[HostSummary],
+    mut build_project: F,
+) -> Vec<MachineProjectGroup<P>>
+where
+    F: FnMut(&Project, &str) -> Option<P>,
+{
+    struct Bucket<P> {
+        is_local: bool,
+        section: MachineProjectGroup<P>,
+    }
+
+    let mut buckets: BTreeMap<String, Bucket<P>> = BTreeMap::new();
+    for project in &snapshot.projects {
+        let host_id = snapshot.host_of(&project.id);
+        let summary = hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .or_else(|| snapshot.host_summaries.get(host_id));
+        let is_local = host_id == "local" || summary.is_some_and(|h| h.is_local);
+        let machine_name = summary
+            .map(|h| h.name.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if is_local {
+                    "Local".to_owned()
+                } else {
+                    host_id.to_owned()
+                }
+            });
+        let offline = summary.is_some_and(|h| h.is_offline());
+
+        let Some(item) = build_project(project, &machine_name) else {
+            continue;
+        };
+        buckets
+            .entry(host_id.to_owned())
+            .or_insert_with(|| Bucket {
+                is_local,
+                section: MachineProjectGroup {
+                    host_id: host_id.to_owned(),
+                    machine_name,
+                    offline,
+                    projects: Vec::new(),
+                },
+            })
+            .section
+            .projects
+            .push(item);
+    }
+
+    let mut ordered: Vec<Bucket<P>> = buckets.into_values().collect();
+    ordered.sort_by(|a, b| {
+        (!a.is_local)
+            .cmp(&!b.is_local)
+            .then_with(|| {
+                a.section
+                    .machine_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.section.machine_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.section.host_id.cmp(&b.section.host_id))
+    });
+    ordered.into_iter().map(|b| b.section).collect()
 }
 
 pub fn is_main_thread_id(thread_id: &str) -> bool {
@@ -2309,6 +2422,30 @@ pub fn cancel_streaming(ui: Ui, thread_id: String) {
     );
 }
 
+/// Updates the `status` field of all cached `ChatContentPart::ActionCard` parts matching `action_id`.
+pub fn set_action_card_status(ui: Ui, action_id: &str, status: &str) {
+    let Some(mut threads) = ui.chats.threads.try_get() else {
+        return;
+    };
+    let mut changed = false;
+    for state in threads.values_mut() {
+        for msg in &mut state.messages {
+            for part in &mut msg.parts {
+                if let ChatContentPart::ActionCard(card) = part
+                    && card.action_id == action_id
+                    && card.status != status
+                {
+                    card.status = status.to_owned();
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        let _ = ui.chats.threads.try_set(threads);
+    }
+}
+
 pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_label: String) {
     if action_id.is_empty() {
         return;
@@ -2320,6 +2457,19 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
     if already_busy {
         return;
     }
+
+    if !crate::backend::is_connected() {
+        set_action_card_status(ui, &action_id, "resolved");
+        let aid = action_id.clone();
+        ui.snapshot.update(|s| {
+            if let Some(a) = s.pending_actions.iter_mut().find(|a| a.id == aid) {
+                a.status = PendingActionStatus::Resolved;
+            }
+        });
+        ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+        return;
+    }
+
     let now_ms = ui.now_ms();
     let key_pair = (action_id.clone(), option_id.clone());
     let resolution_request_key = ui
@@ -2337,7 +2487,12 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
     ui.chats.resolving_actions.update(|s| {
         s.insert(action_id.clone());
     });
+    set_action_card_status(ui, &action_id, "resolved");
 
+    let approved = matches!(
+        option_id.as_str(),
+        "approve" | "allow" | "allow_once" | "allow_always" | "dispatch"
+    );
     let aid_cb = action_id.clone();
     let params = json!({
         "action_id": action_id,
@@ -2345,18 +2500,26 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
         "option_id": option_id,
         "decision": option_id,
         "choice": decision_label,
+        "approved": approved,
     });
-    dispatch_complete(ui, "action.resolve", params, move |res| {
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async("action.resolve", params, None).await;
         if let Some(mut s) = ui.chats.resolving_actions.try_get() {
             s.remove(&aid_cb);
             let _ = ui.chats.resolving_actions.try_set(s);
         }
-        if res.is_ok() {
-            let _ = ui.chats.resolution_keys.try_with(|map| {
-                map.remove(&key_pair);
-            });
-            if let Some(e) = ui.chats.epoch.try_get() {
-                let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+        match res {
+            Ok(_) => {
+                let _ = ui.chats.resolution_keys.try_with(|map| {
+                    map.remove(&key_pair);
+                });
+                if let Some(e) = ui.chats.epoch.try_get() {
+                    let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+                }
+            }
+            Err(err) => {
+                set_action_card_status(ui, &aid_cb, "open");
+                let _ = ui.operation_error.try_set(err.to_string());
             }
         }
     });
