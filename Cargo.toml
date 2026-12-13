@@ -32,6 +32,7 @@ tempfile = "3"
 sha2 = "0.10"
 ring = "0.17"
 ureq = { version = "3", features = ["json"] }
+tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }

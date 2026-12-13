@@ -16,4 +16,6 @@ canban-bots.workspace = true
 canban-chat.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tungstenite.workspace = true
 ureq.workspace = true
+url.workspace = true
