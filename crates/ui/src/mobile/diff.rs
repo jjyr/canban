@@ -284,8 +284,9 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                             let wrap = wrap_lines.get();
 
                             let wrap_btn = press_target()
-                                .h(px(30.))
-                                .px_2p5()
+                                .min_h(px(44.))
+                                .min_w(px(44.))
+                                .px_3()
                                 .rounded_full()
                                 .bg(if wrap { SELECTED } else { SURFACE })
                                 .items_center()
@@ -357,7 +358,8 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                             .as_ref()
                                             .is_some_and(|a| a.filename == fname);
                                         press_target()
-                                            .h(px(34.))
+                                            .min_h(px(44.))
+                                            .min_w(px(44.))
                                             .px_3()
                                             .rounded(px(9.))
                                             .bg(if is_sel { ACCENT_FILL } else { SURFACE })

@@ -967,20 +967,15 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(raw_tid) = raw_tid_opt {
-                let tid = if raw_tid.contains("::") {
-                    raw_tid.to_owned()
-                } else if let Some(ref host) = target_host {
-                    canban_types::qualify_host_id(host, raw_tid)
-                } else if let Some((host, _)) = canban_types::split_qualified_host_id(&pid_for_host)
-                {
-                    canban_types::qualify_host_id(host, raw_tid)
-                } else {
-                    raw_tid.to_owned()
-                };
+                let tid = raw_tid.to_owned();
+                let resolved_host = target_host.clone().or_else(|| {
+                    canban_types::split_qualified_host_id(&pid_for_host)
+                        .map(|(host, _)| host.to_owned())
+                });
                 if let Some(th) = created_thread
                     && let Some(mut snap) = ui.snapshot.try_get()
                 {
-                    if let Some(ref host) = target_host {
+                    if let Some(ref host) = resolved_host {
                         snap.entity_hosts
                             .entry(tid.clone())
                             .or_insert_with(|| host.clone());
@@ -1594,8 +1589,9 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .children(can_retry.then(move || {
                                         let hid = offline_host_id.clone();
                                         press_target()
-                                            .px_2()
-                                            .min_h(px(28.))
+                                            .px_2p5()
+                                            .min_h(px(44.))
+                                            .min_w(px(44.))
                                             .rounded(px(6.))
                                             .items_center()
                                             .justify_center()

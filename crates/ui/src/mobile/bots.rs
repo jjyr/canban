@@ -1146,6 +1146,30 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
 // Sheet 2: Bot Settings (`MobileSheet::BotSettings(bot_id)`)
 // ---------------------------------------------------------------------------
 
+fn resolve_entity_host(ui: Ui, entity_id: Option<&str>) -> String {
+    let hosts = ui.hosts.get_untracked();
+    ui.snapshot.with_untracked(|s| {
+        if let Some(eid) = entity_id
+            && let Some(h) = s.entity_hosts.get(eid)
+            && !h.is_empty()
+        {
+            return h.clone();
+        }
+        if let Some(eid) = entity_id
+            && let Some((host, _)) = canban_types::split_qualified_host_id(eid)
+            && !host.is_empty()
+        {
+            return host.to_owned();
+        }
+        let op = chat_state::operating_host_id(&hosts, s);
+        if op.is_empty() {
+            "local".to_owned()
+        } else {
+            op
+        }
+    })
+}
+
 #[derive(Clone, PartialEq)]
 struct BotSettingsLiveModel {
     is_builtin: bool,
@@ -1283,12 +1307,13 @@ pub(crate) fn bot_settings_sheet_body(
             "role_instruction": instruction.get_untracked(),
             "permission_policy": serde_json::to_value(&policy).unwrap_or_default(),
         });
+        let target_host = resolve_entity_host(ui, Some(&bid_save));
         ui.spawn(async move {
             let res = crate::backend::call_routed_async("bot.update", params, None).await;
             let _ = saving.try_set(false);
             match res {
                 Ok(val) => {
-                    ui.record_committed_write("bot.update", &val, "");
+                    ui.record_committed_write("bot.update", &val, &target_host);
                     crate::presenter::refresh(ui);
                     state.close_sheet();
                 }
@@ -1322,13 +1347,14 @@ pub(crate) fn bot_settings_sheet_body(
                 let op_id = ui.begin_in_flight(target_id.clone(), InFlightMutationKind::BotDelete);
                 state.close_sheet();
                 state.pop();
+                let target_host = resolve_entity_host(ui, Some(&target_id));
                 let params = json!({ "bot_id": target_id });
                 ui.spawn(async move {
                     let res = crate::backend::call_routed_async("bot.delete", params, None).await;
                     let _ = deleting.try_set(false);
                     match res {
                         Ok(val) => {
-                            ui.record_committed_write("bot.delete", &val, "");
+                            ui.record_committed_write("bot.delete", &val, &target_host);
                             ui.finish_in_flight(op_id, true, None);
                             crate::presenter::refresh(ui);
                             ui.notify("Bot deleted");
@@ -1524,6 +1550,7 @@ pub(crate) fn bot_settings_sheet_body(
                                         bid.clone(),
                                         InFlightMutationKind::ChannelBindingDelete,
                                     );
+                                    let target_host = resolve_entity_host(ui, Some(&bid));
                                     ui.spawn(async move {
                                         let res = crate::backend::call_routed_async(
                                             "channel.binding.delete",
@@ -1540,7 +1567,7 @@ pub(crate) fn bot_settings_sheet_body(
                                                 ui.record_committed_write(
                                                     "channel.binding.delete",
                                                     &val,
-                                                    "",
+                                                    &target_host,
                                                 );
                                                 ui.finish_in_flight(op_id, true, None);
                                                 crate::presenter::refresh(ui);
@@ -1641,6 +1668,7 @@ pub(crate) fn bot_settings_sheet_body(
                                         id.clone(),
                                         InFlightMutationKind::PairingResolve { approved: true },
                                     );
+                                    let target_host = resolve_entity_host(ui, Some(&id));
                                     ui.spawn(async move {
                                         let res = crate::backend::call_routed_async(
                                             "channel.pairing.approve",
@@ -1657,7 +1685,7 @@ pub(crate) fn bot_settings_sheet_body(
                                                 ui.record_committed_write(
                                                     "channel.pairing.approve",
                                                     &val,
-                                                    "",
+                                                    &target_host,
                                                 );
                                                 ui.finish_in_flight(op_id, true, None);
                                                 crate::presenter::refresh(ui);
@@ -1694,6 +1722,7 @@ pub(crate) fn bot_settings_sheet_body(
                                         id.clone(),
                                         InFlightMutationKind::PairingResolve { approved: false },
                                     );
+                                    let target_host = resolve_entity_host(ui, Some(&id));
                                     ui.spawn(async move {
                                         let res = crate::backend::call_routed_async(
                                             "channel.pairing.reject",
@@ -1710,7 +1739,7 @@ pub(crate) fn bot_settings_sheet_body(
                                                 ui.record_committed_write(
                                                     "channel.pairing.reject",
                                                     &val,
-                                                    "",
+                                                    &target_host,
                                                 );
                                                 ui.finish_in_flight(op_id, true, None);
                                                 crate::presenter::refresh(ui);

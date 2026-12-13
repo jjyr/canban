@@ -436,7 +436,8 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
         .gap_2()
         .child(
             press_target()
-                .min_h(px(40.))
+                .min_h(px(44.))
+                .min_w(px(44.))
                 .px_2()
                 .flex_row()
                 .items_center()
@@ -461,8 +462,8 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                 .gap_1()
                 .child(
                     press_target()
-                        .w(px(34.))
-                        .h(px(34.))
+                        .w(px(44.))
+                        .h(px(44.))
                         .rounded(px(8.))
                         .items_center()
                         .justify_center()
@@ -476,8 +477,8 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                 )
                 .child(
                     press_target()
-                        .w(px(34.))
-                        .h(px(34.))
+                        .w(px(44.))
+                        .h(px(44.))
                         .rounded(px(8.))
                         .items_center()
                         .justify_center()
@@ -753,7 +754,8 @@ pub(crate) fn create_terminal_sheet_body(ui: Ui, state: MobileState) -> impl Int
                             let hid_bg = hid.clone();
                             let hid_fg = hid;
                             press_target()
-                                .h(px(36.))
+                                .min_h(px(44.))
+                                .min_w(px(44.))
                                 .px_3p5()
                                 .rounded_full()
                                 .bg(move || {
@@ -799,7 +801,8 @@ pub(crate) fn create_terminal_sheet_body(ui: Ui, state: MobileState) -> impl Int
                             let pid_bg = pid.clone();
                             let pid_fg = pid;
                             press_target()
-                                .h(px(36.))
+                                .min_h(px(44.))
+                                .min_w(px(44.))
                                 .px_3p5()
                                 .rounded_full()
                                 .bg(move || {

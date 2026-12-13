@@ -266,7 +266,7 @@ pub(crate) fn pairing_panel(ui: Ui, state: MobileState) -> impl IntoElement {
                         .child(
                             press_target()
                                 .w_full()
-                                .min_h(px(40.))
+                                .min_h(px(44.))
                                 .items_center()
                                 .justify_center()
                                 .active(|s| s.opacity(0.65))
@@ -409,7 +409,8 @@ pub(crate) fn pairing_panel(ui: Ui, state: MobileState) -> impl IntoElement {
                             ))
                             .child(
                                 press_target()
-                                    .min_h(px(36.))
+                                    .min_h(px(44.))
+                                    .min_w(px(44.))
                                     .px_2p5()
                                     .items_center()
                                     .justify_center()

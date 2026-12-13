@@ -407,9 +407,10 @@ fn mobile_card_row(
             let term_cid = card.id.clone();
             footer = footer.child(
                 press_target()
-                    .h(px(26.))
-                    .px_2()
-                    .rounded(px(6.))
+                    .min_h(px(44.))
+                    .min_w(px(44.))
+                    .px_2p5()
+                    .rounded(px(8.))
                     .bg(SURFACE)
                     .flex_row()
                     .items_center()
@@ -1034,7 +1035,8 @@ pub(crate) fn create_card_sheet_body(
                             let sid_bg = sid.clone();
                             let sid_fg = sid;
                             press_target()
-                                .h(px(36.))
+                                .min_h(px(44.))
+                                .min_w(px(44.))
                                 .px_3p5()
                                 .rounded_full()
                                 .bg(move || {
@@ -1074,7 +1076,8 @@ pub(crate) fn create_card_sheet_body(
                         .gap_2()
                         .child(
                             press_target()
-                                .h(px(36.))
+                                .min_h(px(44.))
+                                .min_w(px(44.))
                                 .px_3()
                                 .rounded_full()
                                 .bg(move || {
@@ -1110,7 +1113,8 @@ pub(crate) fn create_card_sheet_body(
                             let pid_fg = pid.clone();
                             let pid_press = pid.clone();
                             press_target()
-                                .h(px(36.))
+                                .min_h(px(44.))
+                                .min_w(px(44.))
                                 .px_3()
                                 .rounded_full()
                                 .bg(move || {

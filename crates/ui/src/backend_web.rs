@@ -121,6 +121,8 @@ struct WebState {
     seq_at_disconnect: Option<u64>,
     reconnect_ms: u64,
     reconnect_scheduled: bool,
+    reconnect_timer_gen: u64,
+    next_retry_at: Option<u64>,
     outbox: ChatOutboxQueue,
     outbox_loaded: bool,
     outbox_loading: bool,
@@ -169,6 +171,8 @@ impl Default for WebState {
             seq_at_disconnect: None,
             reconnect_ms: INITIAL_RECONNECT_MS,
             reconnect_scheduled: false,
+            reconnect_timer_gen: 0,
+            next_retry_at: None,
             outbox: ChatOutboxQueue::new(),
             outbox_loaded: false,
             outbox_loading: false,
@@ -304,11 +308,53 @@ pub fn is_connected() -> bool {
     STATE.with(|s| s.borrow().authenticated)
 }
 
+fn local_ws_connection_state(st: &WebState) -> (HostConnectionState, Option<u64>) {
+    if st.ws_connected {
+        (
+            HostConnectionState::Connected {
+                rtt_ms: 0,
+                api_version: 0,
+                version: String::new(),
+                platform: "web".into(),
+            },
+            None,
+        )
+    } else if let Some(retry_at) = st.next_retry_at {
+        (
+            HostConnectionState::Offline {
+                error: "Disconnected from gateway".into(),
+                cached_at: None,
+            },
+            Some(retry_at),
+        )
+    } else if st.ws_wanted && st.authenticated {
+        (HostConnectionState::Connecting, None)
+    } else {
+        (
+            HostConnectionState::Offline {
+                error: "Disconnected".into(),
+                cached_at: None,
+            },
+            None,
+        )
+    }
+}
+
 pub fn host_summaries() -> Vec<HostSummary> {
     STATE.with(|s| {
         let st = s.borrow();
+        let (ws_conn, ws_retry_at) = local_ws_connection_state(&st);
         if !st.cached_hosts.is_empty() {
-            return st.cached_hosts.clone();
+            let mut hosts = st.cached_hosts.clone();
+            if !st.ws_connected {
+                for host in &mut hosts {
+                    if host.is_local {
+                        host.connection = ws_conn.clone();
+                        host.next_retry_at = ws_retry_at;
+                    }
+                }
+            }
+            return hosts;
         }
         if !st.authenticated {
             return Vec::new();
@@ -322,12 +368,7 @@ pub fn host_summaries() -> Vec<HostSummary> {
             ssh_target: None,
             server_id: None,
             server_pubkey_fingerprint: None,
-            connection: HostConnectionState::Connected {
-                rtt_ms: 0,
-                api_version: 0,
-                version: String::new(),
-                platform: "web".into(),
-            },
+            connection: ws_conn,
             active_agents: 0,
             max_agents: 0,
             project_count: 0,
@@ -335,7 +376,7 @@ pub fn host_summaries() -> Vec<HostSummary> {
             last_synced_at: None,
             pending_mutations: 0,
             sync_conflicts: 0,
-            next_retry_at: None,
+            next_retry_at: ws_retry_at,
         }]
     })
 }
@@ -752,42 +793,72 @@ fn parse_chat_delta_event(inner: &Value, seq: Option<u64>) -> Option<WebChatDelt
     })
 }
 
-pub fn retry_ws_connect() {
+pub fn reconnect_now() {
     install_ws_bridge();
-    let should_connect = STATE.with(|s| {
+    let (should_connect, already_connected) = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if !st.authenticated || st.ws_connected {
-            return false;
+        if !st.authenticated {
+            return (false, false);
         }
         st.ws_wanted = true;
         st.ws_attempt_failed = false;
         st.reconnect_ms = INITIAL_RECONNECT_MS;
         st.reconnect_scheduled = false;
-        true
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
+        if st.ws_connected {
+            (false, true)
+        } else {
+            (true, false)
+        }
     });
     if should_connect {
         set_ws_state(WsConnectionState::Reconnecting);
+        broadcast_event(BackendEvent::local(AppEvent::Changed {
+            topic: "host",
+            card_id: None,
+        }));
         host_post("canban:ws:connect", json!({ "path": "/api/events" }));
+    } else if already_connected {
+        broadcast_event(BackendEvent::local(AppEvent::Changed {
+            topic: "resync",
+            card_id: None,
+        }));
     }
 }
 
+pub fn retry_ws_connect() {
+    reconnect_now();
+}
+
 fn schedule_reconnect() {
-    let delay_ms = STATE.with(|s| {
+    let scheduled = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if !st.ws_wanted || !st.authenticated || st.reconnect_scheduled {
             return None;
         }
         st.reconnect_scheduled = true;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        let timer_gen = st.reconnect_timer_gen;
         let current = st.reconnect_ms;
         st.reconnect_ms = (current.saturating_mul(2)).min(MAX_RECONNECT_MS);
-        Some(current)
+        st.next_retry_at = Some(now_ms().saturating_add(current));
+        Some((timer_gen, current))
     });
-    if let Some(ms) = delay_ms {
+    if let Some((timer_gen, ms)) = scheduled {
         set_ws_state(WsConnectionState::Reconnecting);
+        broadcast_event(BackendEvent::local(AppEvent::Changed {
+            topic: "host",
+            card_id: None,
+        }));
         set_timeout(Duration::from_millis(ms), move || {
             let should_connect = STATE.with(|s| {
                 let mut st = s.borrow_mut();
+                if st.reconnect_timer_gen != timer_gen {
+                    return false;
+                }
                 st.reconnect_scheduled = false;
+                st.next_retry_at = None;
                 if st.ws_wanted && st.authenticated && !st.ws_connected {
                     st.ws_attempt_failed = false;
                     true
@@ -797,6 +868,10 @@ fn schedule_reconnect() {
             });
             if should_connect {
                 set_ws_state(WsConnectionState::Reconnecting);
+                broadcast_event(BackendEvent::local(AppEvent::Changed {
+                    topic: "host",
+                    card_id: None,
+                }));
                 host_post("canban:ws:connect", json!({ "path": "/api/events" }));
             }
         });
@@ -913,6 +988,8 @@ pub fn install_ws_bridge() {
                     st.ws_attempt_failed = false;
                     st.reconnect_ms = INITIAL_RECONNECT_MS;
                     st.reconnect_scheduled = false;
+                    st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+                    st.next_retry_at = None;
                     st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
                     st.coalescer.on_connected(now);
                     let is_reconnect = st.ws_had_open || st.ws_had_disconnect;
@@ -927,6 +1004,10 @@ pub fn install_ws_bridge() {
                 });
                 set_ws_state(WsConnectionState::Connected);
                 set_ws_banner_visible(false);
+                broadcast_event(BackendEvent::local(AppEvent::Changed {
+                    topic: "host",
+                    card_id: None,
+                }));
                 send_presence(FOREGROUND.with(Cell::get));
                 outbox_on_reconnect(now);
                 if needs_resync {
@@ -983,6 +1064,10 @@ pub fn install_ws_bridge() {
                     });
                 set_ws_state(next_state);
                 set_ws_banner_visible(show_banner_now);
+                broadcast_event(BackendEvent::local(AppEvent::Changed {
+                    topic: "host",
+                    card_id: None,
+                }));
                 if let Some((timer_gen, delay_ms)) = banner_grace_timer {
                     set_timeout(Duration::from_millis(delay_ms), move || {
                         let should_show = STATE.with(|s| {
@@ -1032,6 +1117,8 @@ pub fn connect_events() {
         st.ws_attempt_failed = false;
         st.reconnect_ms = INITIAL_RECONNECT_MS;
         st.reconnect_scheduled = false;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
         st.ws_connected
     });
     if !already_connected {
@@ -1048,6 +1135,8 @@ pub fn disconnect_events() {
         st.ws_had_disconnect = false;
         st.ws_attempt_failed = false;
         st.reconnect_scheduled = false;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
         st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
         st.coalescer = ReconnectCoalescer::default();
         st.seq_at_disconnect = None;

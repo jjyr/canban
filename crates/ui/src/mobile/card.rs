@@ -1171,8 +1171,9 @@ fn conversation_view(
                                 .children(profiles.into_iter().map(|(pid, ic)| {
                                     let insert = pid.clone();
                                     press_target()
-                                        .h(px(30.))
-                                        .px_2p5()
+                                        .min_h(px(44.))
+                                        .min_w(px(44.))
+                                        .px_3()
                                         .rounded_full()
                                         .bg(SELECTED)
                                         .flex_row()
@@ -1393,8 +1394,9 @@ fn card_terminal_view(
                                         let eid_press = eid.clone();
                                         let is_sel = eid == active_id;
                                         press_target()
-                                            .h(px(30.))
-                                            .px_2p5()
+                                            .min_h(px(44.))
+                                            .min_w(px(44.))
+                                            .px_3()
                                             .rounded_full()
                                             .bg(if is_sel { ACCENT_FILL } else { SURFACE })
                                             .items_center()
@@ -1419,12 +1421,14 @@ fn card_terminal_view(
                     )
                     .child(
                         press_target()
-                            .h(px(30.))
-                            .px_2p5()
+                            .min_h(px(44.))
+                            .min_w(px(44.))
+                            .px_3()
                             .rounded_full()
                             .bg(SURFACE)
                             .flex_row()
                             .items_center()
+                            .justify_center()
                             .gap_1()
                             .active(|s| s.opacity(0.65))
                             .child(icon_tinted(Icon::Plus, ACCENT).w(px(13.)).h(px(13.)))

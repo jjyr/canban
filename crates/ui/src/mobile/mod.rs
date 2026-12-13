@@ -1051,7 +1051,8 @@ fn ws_reconnect_banner() -> impl IntoElement {
             )
             .child(
                 press_target()
-                    .min_h(px(26.))
+                    .min_h(px(44.))
+                    .min_w(px(44.))
                     .px_2p5()
                     .rounded(px(6.))
                     .items_center()
@@ -1244,7 +1245,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .child(copy_icon_button(
                                         "Copy error message",
                                         "Copy error",
-                                        34.,
+                                        44.,
                                         16.,
                                         CARD_HOVER,
                                         Placement::Bottom,
@@ -1258,7 +1259,8 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     ))
                                     .child(
                                         press_target()
-                                            .min_h(px(36.))
+                                            .min_h(px(44.))
+                                            .min_w(px(44.))
                                             .px_2p5()
                                             .rounded(px(8.))
                                             .items_center()

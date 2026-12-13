@@ -3,7 +3,7 @@
 //! `PageSheet` / `Switch` / `AlertDialog`, Undo toast, and haptic helpers.
 use super::{MobileSheet, MobileState, mobile_hosts};
 use crate::presenter::Ui;
-use canban_types::HostSummary;
+use canban_types::{HostConnectionState, HostSummary};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::{alert_dialog, dialog};
 use nsh_core::{
@@ -502,9 +502,11 @@ fn offline_sync_banner_inner(
     struct BannerModel {
         kind: u8, // 0 = hidden, 1 = offline, 2 = conflict, 3 = pending
         text: String,
+        suffix: String,
         cta: &'static str,
         open_sync: bool,
         host_id: Option<String>,
+        offline_live: Option<(HostConnectionState, Option<u64>)>,
     }
 
     let model = computed(move || {
@@ -513,11 +515,8 @@ fn offline_sync_banner_inner(
             Some(hid) => hosts.into_iter().filter(|h| &h.id == hid).collect(),
             None => hosts,
         };
-        let offline_names: Vec<String> = scoped
-            .iter()
-            .filter(|h| !h.is_connected())
-            .map(|h| h.name.clone())
-            .collect();
+        let offline_hosts: Vec<&HostSummary> =
+            scoped.iter().filter(|h| !h.is_connected()).collect();
         let pending_total: usize = scoped.iter().map(|h| h.pending_mutations).sum();
         let conflict_total: usize = scoped.iter().map(|h| h.sync_conflicts).sum();
 
@@ -528,39 +527,75 @@ fn offline_sync_banner_inner(
                     "{conflict_total} sync issue{} need attention",
                     if conflict_total == 1 { "" } else { "s" }
                 ),
+                suffix: String::new(),
                 cta: "Resolve",
                 open_sync: true,
                 host_id: None,
+                offline_live: None,
             }
-        } else if !offline_names.is_empty() {
-            let names = offline_names.join(", ");
+        } else if !offline_hosts.is_empty() {
+            let names = offline_hosts
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             let suffix = if pending_total > 0 {
                 format!(" · {pending_total} change(s) queued")
             } else {
                 " · showing cached data".to_owned()
             };
+            let offline_live = if offline_hosts.len() == 1 {
+                Some((
+                    offline_hosts[0].connection.clone(),
+                    offline_hosts[0].next_retry_at,
+                ))
+            } else {
+                offline_hosts
+                    .iter()
+                    .filter_map(|h| h.next_retry_at.map(|ts| (ts, h)))
+                    .min_by_key(|(ts, _)| *ts)
+                    .map(|(_, h)| (h.connection.clone(), h.next_retry_at))
+                    .or_else(|| {
+                        offline_hosts
+                            .iter()
+                            .find(|h| {
+                                matches!(
+                                    h.connection,
+                                    HostConnectionState::Connecting
+                                        | HostConnectionState::Reconnecting { .. }
+                                )
+                            })
+                            .map(|h| (h.connection.clone(), h.next_retry_at))
+                    })
+            };
             BannerModel {
                 kind: 1,
-                text: format!("Offline ({names}){suffix}"),
+                text: names,
+                suffix,
                 cta: "Retry",
                 open_sync: false,
-                host_id: (offline_names.len() == 1).then(|| scoped[0].id.clone()),
+                host_id: (offline_hosts.len() == 1).then(|| offline_hosts[0].id.clone()),
+                offline_live,
             }
         } else if pending_total > 0 {
             BannerModel {
                 kind: 3,
                 text: format!("Syncing {pending_total} pending change(s)…"),
+                suffix: String::new(),
                 cta: "Queue",
                 open_sync: true,
                 host_id: None,
+                offline_live: None,
             }
         } else {
             BannerModel {
                 kind: 0,
                 text: String::new(),
+                suffix: String::new(),
                 cta: "",
                 open_sync: false,
                 host_id: None,
+                offline_live: None,
             }
         }
     });
@@ -577,6 +612,42 @@ fn offline_sync_banner_inner(
         let (bg, fg) = tone_colors(tone);
         let open_sync = m.open_sync;
         let host_id = m.host_id;
+        let banner_label: AnyElement = if m.kind == 1 {
+            if let Some((conn, next_retry_at)) = m.offline_live {
+                let live_status = crate::hosts::live_offline_status_text(ui, conn, next_retry_at);
+                let names = m.text;
+                let suffix = m.suffix;
+                text(move || {
+                    let st = live_status();
+                    format!("{names} · {st}{suffix}")
+                })
+                .text_size(px(13.5))
+                .line_height(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .flex_1()
+                .min_w(px(0.))
+                .into_element()
+            } else {
+                text(format!("Offline ({}){}", m.text, m.suffix))
+                    .text_size(px(13.5))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .into_element()
+            }
+        } else {
+            text(m.text)
+                .text_size(px(13.5))
+                .line_height(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .flex_1()
+                .min_w(px(0.))
+                .into_element()
+        };
         let card = view()
             .w_full()
             .rounded(px(10.))
@@ -587,19 +658,12 @@ fn offline_sync_banner_inner(
             .items_center()
             .justify_between()
             .gap_2p5()
-            .child(
-                text(m.text)
-                    .text_size(px(13.5))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .flex_1()
-                    .min_w(px(0.)),
-            )
+            .child(banner_label)
             .child(
                 press_target()
-                    .h(px(30.))
-                    .px_2p5()
+                    .min_h(px(44.))
+                    .min_w(px(44.))
+                    .px_3()
                     .rounded(px(8.))
                     .bg(SURFACE)
                     .items_center()
@@ -995,8 +1059,11 @@ pub(crate) fn mobile_sheet(
         .child(
             view()
                 .w_full()
-                .max_h(px(680.))
-                .min_h(px(if medium_default { 380. } else { 480. }))
+                .flex_col()
+                .h(px(if medium_default { 460. } else { 680. }))
+                .max_h(Percentage(0.94))
+                .min_h(px(0.))
+                .flex_shrink(1.)
                 .rounded_t(px(18.))
                 .border_t_1()
                 .border_color(BORDER)
@@ -1011,7 +1078,8 @@ pub(crate) fn mobile_sheet(
                         .bg(MUTED)
                         .opacity(0.45)
                         .my_2()
-                        .self_center(),
+                        .self_center()
+                        .flex_shrink_0(),
                 )
                 .child(panel_body),
         );

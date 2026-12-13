@@ -32,6 +32,30 @@ fn status_label(status: ChannelAccountStatus) -> &'static str {
     }
 }
 
+fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
+    let hosts = ui.hosts.get_untracked();
+    ui.snapshot.with_untracked(|s| {
+        if let Some(eid) = entity_id
+            && let Some(h) = s.entity_hosts.get(eid)
+            && !h.is_empty()
+        {
+            return h.clone();
+        }
+        if let Some(eid) = entity_id
+            && let Some((host, _)) = canban_types::split_qualified_host_id(eid)
+            && !host.is_empty()
+        {
+            return host.to_owned();
+        }
+        let op = crate::chats::state::operating_host_id(&hosts, s);
+        if op.is_empty() {
+            "local".to_owned()
+        } else {
+            op
+        }
+    })
+}
+
 fn masked_token_row(token: Signal<String>, revealed: Signal<bool>) -> View {
     view()
         .w_full()
@@ -247,6 +271,7 @@ pub(crate) fn bind_channel_sheet_body(
             }
             submitting.set(true);
             submit_error.set(String::new());
+            let target_host = resolve_target_host(ui, Some(&account_id));
             ui.spawn(async move {
                 let res = crate::backend::call_routed_async(
                     "channel.binding.upsert",
@@ -262,7 +287,7 @@ pub(crate) fn bind_channel_sheet_body(
                 let _ = submitting.try_set(false);
                 match res {
                     Ok(val) => {
-                        ui.record_committed_write("channel.binding.upsert", &val, "");
+                        ui.record_committed_write("channel.binding.upsert", &val, &target_host);
                         crate::presenter::refresh(ui);
                         state.open_sheet(MobileSheet::BotSettings(target_bot_id));
                     }
@@ -287,6 +312,7 @@ pub(crate) fn bind_channel_sheet_body(
 
             submitting.set(true);
             submit_error.set(String::new());
+            let target_host = resolve_target_host(ui, Some(&target_bot_id));
             ui.spawn(async move {
                 let create_res = crate::backend::call_routed_async(
                     "channel.account.create",
@@ -306,11 +332,12 @@ pub(crate) fn bind_channel_sheet_body(
                 let _ = token_revealed.try_set(false);
                 match create_res {
                     Ok(val) => {
-                        ui.record_committed_write("channel.account.create", &val, "");
+                        ui.record_committed_write("channel.account.create", &val, &target_host);
                         let Some(account_id) = val["account"]["id"].as_str().map(str::to_owned)
                         else {
                             let _ = submitting.try_set(false);
                             let _ = submit_error.try_set("Account created without ID".to_owned());
+                            crate::presenter::refresh(ui);
                             ui.notify_error("Account created without ID");
                             return;
                         };
@@ -328,11 +355,16 @@ pub(crate) fn bind_channel_sheet_body(
                         let _ = submitting.try_set(false);
                         match bind_res {
                             Ok(bind_val) => {
-                                ui.record_committed_write("channel.binding.upsert", &bind_val, "");
+                                ui.record_committed_write(
+                                    "channel.binding.upsert",
+                                    &bind_val,
+                                    &target_host,
+                                );
                                 crate::presenter::refresh(ui);
                                 state.open_sheet(MobileSheet::BotSettings(target_bot_id));
                             }
                             Err(err) => {
+                                crate::presenter::refresh(ui);
                                 let msg = format!("{err:#}");
                                 let _ = submit_error.try_set(msg.clone());
                                 ui.notify_error(format!("Failed to bind channel: {msg}"));
@@ -525,7 +557,7 @@ pub(crate) fn bind_channel_sheet_body(
             &[
                 ("Pairing", DmPolicy::Pairing),
                 ("Allowlist", DmPolicy::Allowlist),
-                ("Owner", DmPolicy::Disabled),
+                ("Open", DmPolicy::Open),
             ],
             dm_policy,
         ))
@@ -688,6 +720,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .unwrap_or_else(|| "Telegram".to_owned());
         add_busy.set(true);
         add_error.set(String::new());
+        let target_host = resolve_target_host(ui, None);
         ui.spawn(async move {
             let res = crate::backend::call_routed_async(
                 "channel.account.create",
@@ -706,7 +739,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             let _ = add_busy.try_set(false);
             match res {
                 Ok(val) => {
-                    ui.record_committed_write("channel.account.create", &val, "");
+                    ui.record_committed_write("channel.account.create", &val, &target_host);
                     let _ = verified_handle.try_set(None);
                     let _ = verified_name.try_set(None);
                     let _ = add_open.try_set(false);
@@ -994,6 +1027,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                         Variant::Secondary,
                                                         move |_| {
                                                             let id = aid_test.clone();
+                                                            let target_host =
+                                                                resolve_target_host(ui, Some(&id));
                                                             action_error.set(String::new());
                                                             busy_ids.update(|s| {
                                                                 s.insert(id.clone());
@@ -1017,11 +1052,25 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                         ui.record_committed_write(
                                                                             "channel.account.test",
                                                                             &val,
-                                                                            "",
+                                                                            &target_host,
                                                                         );
                                                                         crate::presenter::refresh(
                                                                             ui,
-                                                                        )
+                                                                        );
+                                                                        if val["ok"]
+                                                                            .as_bool()
+                                                                            .unwrap_or(false)
+                                                                        {
+                                                                            ui.notify("Channel connection verified");
+                                                                        } else {
+                                                                            let msg = val["account"]
+                                                                                ["last_error"]
+                                                                                .as_str()
+                                                                                .unwrap_or("Channel test failed");
+                                                                            let _ = action_error
+                                                                                .try_set(msg.to_owned());
+                                                                            ui.notify_error(msg.to_owned());
+                                                                        }
                                                                     }
                                                                     Err(err) => {
                                                                         let msg = format!("{err:#}");
@@ -1065,6 +1114,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                         id_req.clone(),
                                                                         InFlightMutationKind::ChannelAccountDelete,
                                                                     );
+                                                                    let target_host = resolve_target_host(
+                                                                        ui,
+                                                                        Some(&id_req),
+                                                                    );
                                                                     ui.spawn(async move {
                                                                         let res = crate::backend::call_routed_async(
                                                                             "channel.account.delete",
@@ -1084,7 +1137,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                                 ui.record_committed_write(
                                                                                     "channel.account.delete",
                                                                                     &val,
-                                                                                    "",
+                                                                                    &target_host,
                                                                                 );
                                                                                 ui.finish_in_flight(
                                                                                     op_id, true, None,
@@ -1206,6 +1259,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                     approved: true,
                                                                 },
                                                             );
+                                                            let target_host =
+                                                                resolve_target_host(ui, Some(&id));
                                                             ui.spawn(async move {
                                                                 let res =
                                                                     crate::backend::call_routed_async(
@@ -1225,7 +1280,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                         ui.record_committed_write(
                                                                             "channel.pairing.approve",
                                                                             &val,
-                                                                            "",
+                                                                            &target_host,
                                                                         );
                                                                         ui.finish_in_flight(
                                                                             op_id, true, None,
@@ -1276,6 +1331,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                     approved: false,
                                                                 },
                                                             );
+                                                            let target_host =
+                                                                resolve_target_host(ui, Some(&id));
                                                             ui.spawn(async move {
                                                                 let res =
                                                                     crate::backend::call_routed_async(
@@ -1295,7 +1352,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                         ui.record_committed_write(
                                                                             "channel.pairing.reject",
                                                                             &val,
-                                                                            "",
+                                                                            &target_host,
                                                                         );
                                                                         ui.finish_in_flight(
                                                                             op_id, true, None,
