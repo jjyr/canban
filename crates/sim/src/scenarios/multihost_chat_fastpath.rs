@@ -402,11 +402,11 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("multihost_chat_fastpath.extreme_30s_rtt_single_rtt");
 
         // -----------------------------------------------------------------
-        // 5. Extreme WAN Handshake + Subscribe + Reconnect under 12s RTT
-        //    (one_way_ms = 6_000 => 12_000ms RTT, which deterministically failed
-        //    under the old 10s Noise handshake / 15s subscribe handshake timeouts).
+        // 5. Extreme WAN Handshake + Subscribe + Reconnect under 18s RTT
+        //    (one_way_ms = 9_000 => 18_000ms RTT, strictly > old 10s Noise handshake
+        //    and > old 15s subscribe handshake timeouts so reverting either fails).
         // -----------------------------------------------------------------
-        let wan_reconn_one_way_ms = 6_000u64;
+        let wan_reconn_one_way_ms = 9_000u64;
         let wan_reconn_rtt_ms = wan_reconn_one_way_ms * 2;
         world.set_link_latency(
             PRIMARY_CLIENT,
@@ -472,9 +472,9 @@ pub fn run(seed: u64) -> Result<u64> {
         world.client_reconnect(Some("devpc"))?;
         world.wait_until(60_000, |w| {
             let now = w.now_ms();
-            Ok(w.client_host_summaries()
-                .into_iter()
-                .any(|s| s.id == "devpc" && s.next_retry_at.is_some_and(|deadline| deadline > now)))
+            Ok(w.client_host_summaries().into_iter().any(|s| {
+                s.id == "devpc" && s.next_retry_at.is_some_and(|deadline| deadline > now + 400)
+            }))
         })?;
         let retry_summary = world
             .client_host_summaries()
@@ -489,21 +489,40 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected devpc next_retry_at ({retry_deadline}) > now_ms ({})",
             world.now_ms()
         );
-        // Repair the partition (host is still sitting in backoff until `retry_deadline`),
-        // then trigger `on_foreground()` and verify `next_retry_at` clears immediately to `None`.
+        // Subscribe to client events while devpc is parked in backoff (`deadline > now + 400`),
+        // then trigger `on_foreground()` and verify BOTH that `next_retry_at` clears immediately
+        // to `None` AND that `AppEvent::Changed { topic: "host" }` is emitted for `"devpc"`.
         world.repair(PRIMARY_CLIENT, "devpc");
-        let cleared_immediately = world.client_exec(30_000, |c| async move {
+        let foreground_check = world.client_exec(30_000, |c| async move {
+            let mut rx = c.subscribe();
             c.on_foreground();
             let cleared = c
                 .host_summaries()
                 .into_iter()
                 .find(|s| s.id == "devpc")
                 .is_some_and(|s| s.next_retry_at.is_none());
-            Ok(Value::Bool(cleared))
+            let mut emitted_host_event = false;
+            tokio::task::yield_now().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let canban_client::ClientEvent::Host { host_id, event } = ev
+                    && host_id == "devpc"
+                    && matches!(event, canban_types::AppEvent::Changed { topic: "host", .. })
+                {
+                    emitted_host_event = true;
+                }
+            }
+            Ok(json!({
+                "cleared": cleared,
+                "emitted_host_event": emitted_host_event,
+            }))
         })?;
         ensure!(
-            cleared_immediately == Value::Bool(true),
+            foreground_check["cleared"] == Value::Bool(true),
             "expected on_foreground() to immediately clear devpc next_retry_at to None"
+        );
+        ensure!(
+            foreground_check["emitted_host_event"] == Value::Bool(true),
+            "expected on_foreground() to emit AppEvent::Changed {{ topic: \"host\" }} for devpc"
         );
         let cleared_summary = world
             .client_host_summaries()
