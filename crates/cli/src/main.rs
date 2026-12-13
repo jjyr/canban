@@ -116,7 +116,7 @@ enum Cmd {
     },
     /// Run the built-in MCP JSON-RPC 2.0 stdio bridge forwarding to `mcp.sock`.
     Mcp,
-    /// Manage host topology and Primary Host designation for `* Chief`.
+    /// Manage host topology and Primary Host designation for Bot.
     Host {
         #[command(subcommand)]
         command: HostCmd,

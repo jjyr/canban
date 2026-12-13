@@ -271,8 +271,11 @@ impl RemoteHostSlot {
             last_synced_at: self.last_synced_at.or_else(|| self.cached_at()),
             pending_mutations: outbox.pending_count(),
             sync_conflicts: outbox.conflict_count(),
-            next_retry_at: (self.next_retry_at > 0 && self.client.is_none())
-                .then_some(self.next_retry_at),
+            next_retry_at: (self.next_retry_at > 0
+                && self.client.is_none()
+                && self.saved.enabled
+                && !is_halted_connection_state(&self.connection))
+            .then_some(self.next_retry_at),
         }
     }
 
@@ -287,6 +290,9 @@ impl RemoteHostSlot {
         }
         self.lease = ConnectionLease::none();
         self.terminal = None;
+        if is_halted_connection_state(&next_state) || !self.saved.enabled {
+            self.next_retry_at = 0;
+        }
         self.connection = next_state;
         self.conn_gen = self.conn_gen.wrapping_add(1);
     }
@@ -508,6 +514,14 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
             "id",
         ],
         m if m.starts_with("action.") => &["action_id", "thread_id", "bot_id", "scope_id", "id"],
+        m if m.starts_with("channel.") => &[
+            "account_id",
+            "binding_id",
+            "pairing_id",
+            "bot_id",
+            "default_bot_id",
+            "id",
+        ],
         _ => &[
             "card_id",
             "project_id",
@@ -1483,10 +1497,11 @@ impl MultiHostClient {
 
     /// Notifies supervisors when the host OS brings the client app back to the foreground.
     pub fn on_foreground(&self) {
-        let notifies: Vec<Arc<Notify>> = {
+        let (notifies, changed_ids): (Vec<Arc<Notify>>, Vec<String>) = {
             let mut guard = self.hosts.write().unwrap();
             let mut list = Vec::new();
-            for slot in guard.values_mut() {
+            let mut changed = Vec::new();
+            for (id, slot) in guard.iter_mut() {
                 if !slot.saved.enabled || slot.updating {
                     continue;
                 }
@@ -1505,14 +1520,29 @@ impl MultiHostClient {
                         continue;
                     }
                 }
+                let had_retry = slot.next_retry_at != 0;
                 slot.next_retry_at = 0;
+                let state_changed = slot.client.is_none()
+                    && !matches!(slot.connection, HostConnectionState::Connecting);
                 if slot.client.is_none() {
                     slot.connection = HostConnectionState::Connecting;
                 }
+                if had_retry || state_changed {
+                    changed.push(id.clone());
+                }
                 list.push(Arc::clone(&slot.supervisor_notify));
             }
-            list
+            (list, changed)
         };
+        for id in changed_ids {
+            self.emit_host(
+                &id,
+                AppEvent::Changed {
+                    topic: "host",
+                    card_id: None,
+                },
+            );
+        }
         for notify in notifies {
             notify.notify_one();
         }

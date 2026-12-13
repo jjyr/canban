@@ -267,7 +267,7 @@ where
     let line_opt = tokio::select! {
         biased;
         _ = stop_rx.changed() => return Ok(()),
-        res = tokio::time::timeout(Duration::from_secs(20), read_bounded_line(&mut reader, PRE_AUTH_MAX_FRAME_BYTES)) => {
+        res = tokio::time::timeout(Duration::from_secs(45), read_bounded_line(&mut reader, PRE_AUTH_MAX_FRAME_BYTES)) => {
             match res {
                 Ok(Ok(opt)) => opt,
                 Ok(Err(e)) => return Err(e.into()),

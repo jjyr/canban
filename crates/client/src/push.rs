@@ -167,7 +167,7 @@ pub async fn open_async_subscribe(
         "params": params,
     });
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(35),
         write_json_line_async(&mut writer, &req),
     )
     .await
@@ -179,7 +179,7 @@ pub async fn open_async_subscribe(
     })??;
 
     let line_opt = tokio::time::timeout(
-        Duration::from_secs(15),
+        Duration::from_secs(45),
         read_bounded_line(&mut reader, MAX_FRAME_BYTES),
     )
     .await

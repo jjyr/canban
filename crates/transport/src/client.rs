@@ -226,7 +226,7 @@ async fn tcp_rpc_once_async(
     let normalized = canban_types::normalize_daemon_addr(&addr);
     let expected_pk = validate_server_pubkey_policy(&normalized, server_pubkey.as_deref())?;
     let tcp = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(35),
         tokio::net::TcpStream::connect(&normalized),
     )
     .await
@@ -467,7 +467,7 @@ where
         "params": params,
     });
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(35),
         write_json_line_async(&mut writer, &req),
     )
     .await
@@ -479,7 +479,7 @@ where
     })??;
 
     let line_opt = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(35),
         read_bounded_line(&mut reader, HANDSHAKE_MAX_BYTES),
     )
     .await
@@ -672,7 +672,7 @@ impl ClientTransport {
         let normalized = canban_types::normalize_daemon_addr(&addr);
         let _ = validate_server_pubkey_policy(&normalized, server_pubkey.as_deref())?;
         let tcp = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(35),
             tokio::net::TcpStream::connect(normalized.as_str()),
         )
         .await

@@ -42,8 +42,8 @@ pub const NOISE_AEAD_TAG_LEN: usize = 16;
 pub const MAX_NOISE_CHUNK_PLAINTEXT: usize = 32 * 1024;
 /// Maximum handshake message size accepted during Noise_XX negotiation.
 const MAX_HANDSHAKE_MSG_LEN: usize = 4096;
-/// Handshake read/write timeout.
-pub const NOISE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Handshake read/write timeout (45s accommodates 1.5 RTT Noise_XX over 30s WAN links).
+pub const NOISE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn noise_params() -> NoiseParams {
     NOISE_PATTERN
