@@ -211,15 +211,56 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                     .child(view().flex_1().h_full().window_drag(true))
                     .into_element(),
                 "settings" => subpage_chrome(ui, None, "Settings").into_element(),
-                "archive" => subpage_chrome(ui, Some(("← Board", "board")), move || {
-                    ui.current_project()
-                        .map(|pr| {
-                            let name = ui.snapshot.with(|s| s.project_display_name(&pr.id));
-                            format!("{name} / Archive")
-                        })
-                        .unwrap_or_else(|| "Archive".into())
-                })
-                .into_element(),
+                "archive" => {
+                    let on_cards = computed(move || {
+                        crate::archive::active_tab(ui) == crate::archive::ArchiveTab::Cards
+                    });
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .pl_2()
+                        .window_drag(true)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.))
+                                .window_drag(false)
+                                .child(compact_action(
+                                    move || {
+                                        if on_cards.get() {
+                                            "← Board"
+                                        } else {
+                                            "← Chats"
+                                        }
+                                    },
+                                    Variant::Quiet,
+                                    move |_| {
+                                        if crate::archive::active_tab(ui)
+                                            == crate::archive::ArchiveTab::Cards
+                                        {
+                                            ui.navigate("board");
+                                        } else {
+                                            ui.navigate("chats");
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    label("Archive")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.5))
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                ),
+                        )
+                        .child(view().flex_1().h_full().window_drag(true))
+                        .into_element()
+                }
                 "drafts" => subpage_chrome(ui, Some(("← Board", "board")), "Drafts").into_element(),
                 "new-project" => {
                     subpage_chrome(ui, Some(("← Board", "board")), "New Project").into_element()

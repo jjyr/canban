@@ -5,7 +5,7 @@
 //! - Top: Unified `[🔍 Search…  ⌘K]` bar (opens Quick Open)
 //! - Body: `BOTS [+]` (default `Bot` + user Bots + platform badges + nested `#group` threads),
 //!   `GENERAL [▦] [+]`, and `Machine -> Projects [▦] [⑂] [+]` + nested conversations
-//! - Footer (36pt): `Schedules (N)` + `Insights` + `Updates` + `Settings`
+//! - Footer (36pt): `Schedules (N)` + `Archive` + `Insights` + `Updates` + `Settings`
 
 use crate::chats::state::{self, MachineProjectGroup};
 use crate::presenter::*;
@@ -505,6 +505,12 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                 .gap_0p5()
                 .flex_shrink_0()
                 .child(footer_icon_btn(
+                    Icon::Archive,
+                    "Archive",
+                    move || ui.focused_pane().page.get() == "archive",
+                    move || crate::archive::open_conversations(ui.focused_pane()),
+                ))
+                .child(footer_icon_btn(
                     Icon::Insights,
                     "Insights",
                     move || ui.focused_pane().page.get() == "insights",
@@ -541,7 +547,6 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     | "new-project"
                     | "new-card"
                     | "drafts"
-                    | "archive"
                     | "workflows"
                     | "project-location"
             );
@@ -626,12 +631,25 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
             for conv in m.general_conversations {
                 let selected = on_chats && m.selected_thread == conv.thread_id;
                 let tid = conv.thread_id.clone();
+                let tid_rename = conv.thread_id.clone();
+                let title_rename = conv.title.clone();
                 let tid_archive = conv.thread_id.clone();
                 col = col.child(conversation_item(
                     ui,
                     conv,
                     selected,
                     move || state::open_thread(ui.focused_pane(), tid.clone()),
+                    move || {
+                        let pane = ui.focused_pane();
+                        if pane.page.get_untracked() != "chats" {
+                            pane.navigate("chats");
+                        }
+                        state::open_rename_conversation(
+                            pane,
+                            tid_rename.clone(),
+                            title_rename.clone(),
+                        );
+                    },
                     move || {
                         state::update_conversation(
                             ui.focused_pane(),
@@ -712,12 +730,25 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     for conv in project.conversations {
                         let selected = on_chats && m.selected_thread == conv.thread_id;
                         let tid = conv.thread_id.clone();
+                        let tid_rename = conv.thread_id.clone();
+                        let title_rename = conv.title.clone();
                         let tid_archive = conv.thread_id.clone();
                         col = col.child(view().pl_3().child(conversation_item(
                             ui,
                             conv,
                             selected,
                             move || state::open_thread(ui.focused_pane(), tid.clone()),
+                            move || {
+                                let pane = ui.focused_pane();
+                                if pane.page.get_untracked() != "chats" {
+                                    pane.navigate("chats");
+                                }
+                                state::open_rename_conversation(
+                                    pane,
+                                    tid_rename.clone(),
+                                    title_rename.clone(),
+                                );
+                            },
                             move || {
                                 state::update_conversation(
                                     ui.focused_pane(),
@@ -1123,7 +1154,8 @@ fn conversation_item(
     conv: ConversationRow,
     selected: bool,
     on_click: impl Fn() + 'static,
-    on_archive: impl Fn() + Clone + 'static,
+    on_rename: impl Fn() + 'static,
+    on_archive: impl Fn() + 'static,
 ) -> impl IntoElement {
     let ConversationRow {
         thread_id,
@@ -1203,15 +1235,37 @@ fn conversation_item(
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .child(main_row)
-        .child(when(
-            move || !pending.get() && hovered.get(),
-            move || {
-                mini_icon_btn(
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .flex_shrink_0()
+                .opacity(move || {
+                    if !pending.get() && hovered.get() {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .pointer_events(move || {
+                    if !pending.get() && hovered.get() {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .child(mini_icon_btn(
+                    Icon::Edit,
+                    "Rename conversation",
+                    false,
+                    on_rename,
+                ))
+                .child(mini_icon_btn(
                     Icon::Archive,
                     "Archive conversation",
                     false,
-                    on_archive.clone(),
-                )
-            },
-        ))
+                    on_archive,
+                )),
+        )
 }

@@ -1,7 +1,92 @@
 //! Local archive metadata projection. Search never opens compressed resources,
 //! reads Terminals or changes the selected Project.
-use canban_types::{Card, Snapshot};
+use canban_types::{Card, GLOBAL_PROJECT_ID, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationEntry {
+    pub thread_id: String,
+    pub title: String,
+    pub scope_label: String,
+    pub last_message_at: u64,
+    pub created_at: u64,
+    pub last_preview: Option<String>,
+}
+
+pub fn conversation_entries(snapshot: &Snapshot, query: &str) -> Vec<ConversationEntry> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut entries: Vec<ConversationEntry> = snapshot
+        .chat_threads
+        .iter()
+        .filter(|t| t.archived && t.owner.is_conversation())
+        .map(|t| {
+            let title = if t.title.trim().is_empty() {
+                "New conversation".to_owned()
+            } else {
+                t.title.clone()
+            };
+            let scope_label = match crate::chats::state::conversation_project_id(t) {
+                None => "General".to_owned(),
+                Some(pid) if pid == GLOBAL_PROJECT_ID => "General".to_owned(),
+                Some(pid) => {
+                    if snapshot.projects.iter().any(|p| p.id == pid) {
+                        snapshot.project_display_name(&pid)
+                    } else if let Some(found) = snapshot
+                        .projects
+                        .iter()
+                        .find(|p| crate::chats::state::strip_host_prefix(&p.id) == pid)
+                    {
+                        snapshot.project_display_name(&found.id)
+                    } else {
+                        snapshot.project_display_name(&pid)
+                    }
+                }
+            };
+            let last_preview = t
+                .last_preview
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            ConversationEntry {
+                thread_id: t.id.clone(),
+                title,
+                scope_label,
+                last_message_at: t.last_message_at,
+                created_at: t.created_at,
+                last_preview,
+            }
+        })
+        .filter(|e| {
+            if terms.is_empty() {
+                return true;
+            }
+            let title_lc = e.title.to_lowercase();
+            let scope_lc = e.scope_label.to_lowercase();
+            let preview_lc = e
+                .last_preview
+                .as_deref()
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            terms.iter().all(|term| {
+                title_lc.contains(term) || scope_lc.contains(term) || preview_lc.contains(term)
+            })
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        b.last_message_at
+            .cmp(&a.last_message_at)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+    entries
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {

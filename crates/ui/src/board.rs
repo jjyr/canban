@@ -145,7 +145,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                             MenuItem::new("Drafts…")
                                                 .on_select(move || ui.navigate("drafts")),
                                             MenuItem::new("Archived Cards")
-                                                .on_select(move || ui.navigate("archive")),
+                                                .on_select(move || crate::archive::open_cards(ui)),
                                             MenuItem::new("Work location…")
                                                 .on_select(move || ui.navigate("project-location")),
                                             MenuItem::new("GitHub repository…").on_select(

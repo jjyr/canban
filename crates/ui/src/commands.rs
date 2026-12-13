@@ -446,6 +446,14 @@ pub const CATALOG: &[Command] = &[
         keywords: "unsent",
     },
     Command {
+        id: "open-archive",
+        title: "Archive",
+        key: "",
+        display: "Archive",
+        context: "Navigation",
+        keywords: "archived conversations chats cards restore",
+    },
+    Command {
         id: "go-archive",
         title: "Open Archived Cards",
         key: "",
@@ -1074,7 +1082,8 @@ pub fn execute(ui: Ui, id: &str) {
         "go-agent-setup" => ui.navigate("agent-setup"),
         "go-settings-agents" => ui.open_settings_section("agents"),
         "go-drafts" => ui.navigate("drafts"),
-        "go-archive" => ui.navigate("archive"),
+        "open-archive" => crate::archive::open_conversations(ui),
+        "go-archive" => crate::archive::open_cards(ui),
         "go-settings" => ui.navigate("settings"),
         "go-hosts" => ui.open_settings_section("hosts"),
         "go-diagnostics" => {
