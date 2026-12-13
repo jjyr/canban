@@ -1,8 +1,10 @@
 //! Read-your-writes while a background (possibly cached remote) snapshot catches up.
 //! Only server-confirmed replies enter this overlay; failed submissions never do.
 use canban_types::{
-    Card, CardRead, ConfigurationSession, EnvEntryMeta, Event, ManagedWorktree, Project,
-    ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry,
+    Bot, BotSchedule, Card, CardRead, CardResolution, ChannelAccountSummary, ChannelBinding,
+    ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event, ManagedWorktree, PairingRequest,
+    PairingStatus, PendingAction, PendingActionStatus, Project, ReviewDraft, ScheduleState,
+    Snapshot, TerminalContext, TerminalEntry,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +34,7 @@ pub fn immediate(method: &str) -> bool {
             | "card.move"
             | "card.archive"
             | "card.restore"
+            | "card.remove"
             | "card.resolve"
             | "card.reopen"
             | "card.hold_auto_merge"
@@ -41,6 +44,7 @@ pub fn immediate(method: &str) -> bool {
             | "notifications.read"
             | "notifications.read_all"
             | "schedule.toggle"
+            | "schedule.delete"
             | "github.issue.add"
             | "github.item.add"
             | "terminal.create"
@@ -63,11 +67,22 @@ pub fn immediate(method: &str) -> bool {
             | "bot.schedule.update"
             | "bot.schedule.delete"
             | "acp.runtimes.set_default"
+            | "chat.thread.create"
+            | "chat.thread.update"
+            | "chat.thread.delete"
             | "chat.send"
             | "chat.steer"
             | "chat.cancel"
             | "chat.mark_read"
             | "action.resolve"
+            | "channel.account.create"
+            | "channel.account.update"
+            | "channel.account.delete"
+            | "channel.account.test"
+            | "channel.binding.upsert"
+            | "channel.binding.delete"
+            | "channel.pairing.approve"
+            | "channel.pairing.reject"
             | "host.set_primary"
     )
 }
@@ -76,10 +91,12 @@ pub fn immediate(method: &str) -> bool {
 pub struct CommittedWrites {
     cards: BTreeMap<String, Card>,
     card_revisions: BTreeMap<String, u64>,
+    removed_cards: BTreeSet<String>,
     comments: BTreeMap<String, Event>,
     deleted_comments: BTreeSet<String>,
     card_reads: BTreeMap<String, CardRead>,
     schedule_states: BTreeMap<String, ScheduleState>,
+    deleted_schedules: BTreeSet<(String, String, String)>,
     terminals: BTreeMap<String, (TerminalEntry, String)>,
     terminal_hints: BTreeMap<String, TerminalContext>,
     last_terminal_contexts: BTreeMap<String, TerminalContext>,
@@ -90,6 +107,20 @@ pub struct CommittedWrites {
     projects: BTreeMap<String, Project>,
     env_updates: BTreeMap<String, (BTreeMap<String, EnvEntryMeta>, u64)>,
     env_gen: u64,
+    chat_threads: BTreeMap<String, (ChatThreadSummary, String)>,
+    deleted_chat_threads: BTreeSet<String>,
+    chat_read_cursors: BTreeMap<String, u64>,
+    bots: BTreeMap<String, (Bot, String)>,
+    deleted_bots: BTreeSet<String>,
+    bot_schedules: BTreeMap<String, (BotSchedule, String)>,
+    deleted_bot_schedules: BTreeSet<String>,
+    pending_actions: BTreeMap<String, PendingAction>,
+    channel_accounts: BTreeMap<String, (ChannelAccountSummary, String)>,
+    deleted_channel_accounts: BTreeSet<String>,
+    channel_bindings: BTreeMap<String, (ChannelBinding, String)>,
+    deleted_channel_bindings: BTreeSet<String>,
+    channel_pairings: BTreeMap<String, PairingRequest>,
+    default_acp_agent: Option<String>,
 }
 
 fn event_revision(event: &Event) -> u64 {
@@ -191,6 +222,30 @@ impl CommittedWrites {
         self.last_terminal_contexts.len()
     }
 
+    pub fn pending_chat_thread_count(&self) -> usize {
+        self.chat_threads.len() + self.deleted_chat_threads.len() + self.chat_read_cursors.len()
+    }
+
+    pub fn pending_bot_count(&self) -> usize {
+        self.bots.len() + self.deleted_bots.len()
+    }
+
+    pub fn pending_bot_schedule_count(&self) -> usize {
+        self.bot_schedules.len() + self.deleted_bot_schedules.len()
+    }
+
+    pub fn pending_action_count(&self) -> usize {
+        self.pending_actions.len()
+    }
+
+    pub fn pending_channel_count(&self) -> usize {
+        self.channel_accounts.len()
+            + self.deleted_channel_accounts.len()
+            + self.channel_bindings.len()
+            + self.deleted_channel_bindings.len()
+            + self.channel_pairings.len()
+    }
+
     fn record_observed_terminal_contexts(&mut self, snapshot: &Snapshot) {
         for ctx in &snapshot.terminal_contexts {
             if ctx.cwd.is_none() {
@@ -251,6 +306,9 @@ impl CommittedWrites {
     }
 
     fn record_card(&mut self, card: Card) {
+        if card.removed_at.is_none() {
+            self.removed_cards.remove(&card.id);
+        }
         self.card_revisions
             .entry(card.id.clone())
             .and_modify(|cur| *cur = (*cur).max(card.revision))
@@ -261,6 +319,69 @@ impl CommittedWrites {
             .is_none_or(|prev| prev.revision <= card.revision);
         if replace {
             self.cards.insert(card.id.clone(), card);
+        }
+    }
+
+    fn record_chat_thread(&mut self, thread: ChatThreadSummary, host: &str) {
+        self.deleted_chat_threads.remove(&thread.id);
+        self.chat_threads
+            .insert(thread.id.clone(), (thread, host.to_owned()));
+    }
+
+    fn record_bot(&mut self, bot: Bot, host: &str) {
+        self.deleted_bots.remove(&bot.id);
+        let replace = self
+            .bots
+            .get(&bot.id)
+            .is_none_or(|(prev, _)| prev.updated_at <= bot.updated_at);
+        if replace {
+            self.bots.insert(bot.id.clone(), (bot, host.to_owned()));
+        }
+    }
+
+    fn record_bot_schedule(&mut self, schedule: BotSchedule, host: &str) {
+        self.deleted_bot_schedules.remove(&schedule.id);
+        let replace = self
+            .bot_schedules
+            .get(&schedule.id)
+            .is_none_or(|(prev, _)| prev.updated_at <= schedule.updated_at);
+        if replace {
+            self.bot_schedules
+                .insert(schedule.id.clone(), (schedule, host.to_owned()));
+        }
+    }
+
+    fn record_channel_account(&mut self, account: ChannelAccountSummary, host: &str) {
+        self.deleted_channel_accounts.remove(&account.id);
+        let replace = self
+            .channel_accounts
+            .get(&account.id)
+            .is_none_or(|(prev, _)| prev.updated_at <= account.updated_at);
+        if replace {
+            self.channel_accounts
+                .insert(account.id.clone(), (account, host.to_owned()));
+        }
+    }
+
+    fn record_channel_binding(&mut self, binding: ChannelBinding, host: &str) {
+        self.deleted_channel_bindings.remove(&binding.id);
+        let replace = self
+            .channel_bindings
+            .get(&binding.id)
+            .is_none_or(|(prev, _)| prev.updated_at <= binding.updated_at);
+        if replace {
+            self.channel_bindings
+                .insert(binding.id.clone(), (binding, host.to_owned()));
+        }
+    }
+
+    fn record_channel_pairing(&mut self, pairing: PairingRequest) {
+        let replace = self.channel_pairings.get(&pairing.id).is_none_or(|prev| {
+            prev.status == PairingStatus::Pending
+                || pairing.resolved_at.unwrap_or(0) >= prev.resolved_at.unwrap_or(0)
+        });
+        if replace {
+            self.channel_pairings.insert(pairing.id.clone(), pairing);
         }
     }
 
@@ -301,6 +422,7 @@ impl CommittedWrites {
                 self.card_revisions.remove(id);
                 self.comments.retain(|_, event| event.card_id != id);
                 self.card_reads.remove(id);
+                self.removed_cards.insert(id.to_owned());
             }
             return;
         }
@@ -453,6 +575,150 @@ impl CommittedWrites {
                     self.schedule_states.insert(state.id.clone(), state);
                 }
             }
+            "schedule.delete" => {
+                if reply["deleted"] == true
+                    && let (Some(project_id), Some(filename), Some(rule_id)) = (
+                        reply["project_id"].as_str(),
+                        reply["filename"].as_str(),
+                        reply["rule_id"].as_str(),
+                    )
+                {
+                    self.schedule_states.retain(|_, st| {
+                        !(st.project_id == project_id
+                            && st.filename == filename
+                            && st.rule_id == rule_id)
+                    });
+                    self.deleted_schedules.insert((
+                        project_id.to_owned(),
+                        filename.to_owned(),
+                        rule_id.to_owned(),
+                    ));
+                }
+            }
+            "chat.thread.create" | "chat.thread.update" => {
+                if let Ok(thread) =
+                    serde_json::from_value::<ChatThreadSummary>(reply["thread"].clone())
+                {
+                    self.record_chat_thread(thread, host);
+                }
+            }
+            "chat.thread.delete" => {
+                if reply["deleted"] == true
+                    && let Some(tid) = reply["thread_id"].as_str()
+                {
+                    self.chat_threads.remove(tid);
+                    self.chat_read_cursors.remove(tid);
+                    self.deleted_chat_threads.insert(tid.to_owned());
+                }
+            }
+            "chat.mark_read" => {
+                if let (Some(tid), Some(seq)) = (
+                    reply["read_cursor"]["thread_id"].as_str(),
+                    reply["read_cursor"]["last_read_sequence"].as_u64(),
+                ) {
+                    self.chat_read_cursors
+                        .entry(tid.to_owned())
+                        .and_modify(|cur| *cur = (*cur).max(seq))
+                        .or_insert(seq);
+                }
+            }
+            "action.resolve" => {
+                if let Ok(action) = serde_json::from_value::<PendingAction>(reply["action"].clone())
+                {
+                    self.pending_actions.insert(action.id.clone(), action);
+                }
+            }
+            "bot.create" => {
+                if let Ok(bot) = serde_json::from_value::<Bot>(reply["bot"].clone()) {
+                    self.record_bot(bot, host);
+                }
+                if let Ok(thread) =
+                    serde_json::from_value::<ChatThreadSummary>(reply["thread"].clone())
+                {
+                    self.record_chat_thread(thread, host);
+                }
+            }
+            "bot.update" => {
+                if let Ok(bot) = serde_json::from_value::<Bot>(reply["bot"].clone()) {
+                    self.record_bot(bot, host);
+                }
+            }
+            "bot.delete" => {
+                if reply["deleted"] == true
+                    && let Some(bot_id) = reply["bot_id"].as_str()
+                {
+                    self.bots.remove(bot_id);
+                    self.deleted_bots.insert(bot_id.to_owned());
+                }
+            }
+            "bot.schedule.create" | "bot.schedule.update" => {
+                if let Ok(schedule) =
+                    serde_json::from_value::<BotSchedule>(reply["schedule"].clone())
+                {
+                    self.record_bot_schedule(schedule, host);
+                }
+            }
+            "bot.schedule.delete" => {
+                if reply["deleted"] == true
+                    && let Some(id) = reply["id"].as_str()
+                {
+                    self.bot_schedules.remove(id);
+                    self.deleted_bot_schedules.insert(id.to_owned());
+                }
+            }
+            "acp.runtimes.set_default" => {
+                if let Some(agent) = reply["default_acp_agent"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.default_acp_agent = Some(agent.to_owned());
+                }
+            }
+            "channel.account.create" | "channel.account.update" | "channel.account.test" => {
+                if let Ok(account) =
+                    serde_json::from_value::<ChannelAccountSummary>(reply["account"].clone())
+                {
+                    self.record_channel_account(account, host);
+                }
+            }
+            "channel.account.delete" => {
+                if reply["deleted"] == true
+                    && let Some(id) = reply["account_id"].as_str()
+                {
+                    self.channel_accounts.remove(id);
+                    self.deleted_channel_accounts.insert(id.to_owned());
+                }
+            }
+            "channel.binding.upsert" => {
+                if let Ok(binding) =
+                    serde_json::from_value::<ChannelBinding>(reply["binding"].clone())
+                {
+                    self.record_channel_binding(binding, host);
+                }
+            }
+            "channel.binding.delete" => {
+                if reply["deleted"] == true
+                    && let Some(id) = reply["binding_id"].as_str()
+                {
+                    self.channel_bindings.remove(id);
+                    self.deleted_channel_bindings.insert(id.to_owned());
+                }
+            }
+            "channel.pairing.approve" | "channel.pairing.reject" => {
+                if let Ok(pairing) =
+                    serde_json::from_value::<PairingRequest>(reply["pairing"].clone())
+                {
+                    self.record_channel_pairing(pairing);
+                }
+                if let Ok(account) =
+                    serde_json::from_value::<ChannelAccountSummary>(reply["account"].clone())
+                {
+                    self.record_channel_account(account, host);
+                }
+            }
+            "bot.memory.update" | "chat.send" | "chat.steer" | "chat.cancel"
+            | "host.set_primary" => {}
             "env.save" => {
                 if let Ok(meta) =
                     serde_json::from_value::<BTreeMap<String, EnvEntryMeta>>(reply["env"].clone())
@@ -543,6 +809,13 @@ impl CommittedWrites {
             let host = snapshot.project_host(&card.project_id).to_owned();
             snapshot.entity_hosts.insert(card.id.clone(), host);
         }
+        if !self.removed_cards.is_empty() {
+            for card in &mut snapshot.cards {
+                if self.removed_cards.contains(&card.id) && card.removed_at.is_none() {
+                    card.removed_at = Some(card.created_at.max(1));
+                }
+            }
+        }
         for (card_id, &rev) in &self.card_revisions {
             if let Some(saved) = snapshot.cards.iter_mut().find(|c| &c.id == card_id)
                 && saved.revision < rev
@@ -621,6 +894,15 @@ impl CommittedWrites {
                 *existing = project.clone();
             }
         }
+        if !self.deleted_schedules.is_empty() {
+            snapshot.schedule_states.retain(|s| {
+                !self.deleted_schedules.contains(&(
+                    s.project_id.clone(),
+                    s.filename.clone(),
+                    s.rule_id.clone(),
+                ))
+            });
+        }
         for (key, (meta, _)) in &self.env_updates {
             if key == "global" {
                 snapshot.global_env = meta.clone();
@@ -629,6 +911,148 @@ impl CommittedWrites {
             } else {
                 snapshot.scoped_env.insert(key.clone(), meta.clone());
             }
+        }
+        if !self.deleted_chat_threads.is_empty() {
+            snapshot
+                .chat_threads
+                .retain(|t| !self.deleted_chat_threads.contains(&t.id));
+        }
+        for (thread, host) in self.chat_threads.values() {
+            if let Some(existing) = snapshot.chat_threads.iter_mut().find(|t| t.id == thread.id) {
+                existing.title = thread.title.clone();
+                existing.archived = thread.archived;
+                existing.acp_agent = thread.acp_agent.clone();
+                existing.acp_model = thread.acp_model.clone();
+                existing.pinned = thread.pinned;
+                if thread.last_sequence > existing.last_sequence {
+                    existing.last_sequence = thread.last_sequence;
+                }
+                if thread.last_message_at > existing.last_message_at {
+                    existing.last_message_at = thread.last_message_at;
+                }
+            } else {
+                snapshot.chat_threads.push(thread.clone());
+            }
+            if !host.is_empty() {
+                snapshot
+                    .entity_hosts
+                    .insert(thread.id.clone(), host.clone());
+            }
+        }
+        for (tid, &seq) in &self.chat_read_cursors {
+            if let Some(existing) = snapshot.chat_threads.iter_mut().find(|t| &t.id == tid)
+                && existing.last_read_sequence < seq
+            {
+                existing.last_read_sequence = seq;
+                existing.unread_count = existing.last_sequence.saturating_sub(seq);
+            }
+        }
+        if !self.deleted_bots.is_empty() {
+            snapshot.bots.retain(|b| !self.deleted_bots.contains(&b.id));
+        }
+        for (bot, host) in self.bots.values() {
+            if let Some(existing) = snapshot.bots.iter_mut().find(|b| b.id == bot.id) {
+                if existing.updated_at <= bot.updated_at {
+                    *existing = bot.clone();
+                }
+            } else {
+                snapshot.bots.push(bot.clone());
+            }
+            if !host.is_empty() {
+                snapshot.entity_hosts.insert(bot.id.clone(), host.clone());
+            }
+        }
+        if !self.deleted_bot_schedules.is_empty() {
+            snapshot
+                .bot_schedules
+                .retain(|s| !self.deleted_bot_schedules.contains(&s.id));
+        }
+        for (sched, host) in self.bot_schedules.values() {
+            if let Some(existing) = snapshot.bot_schedules.iter_mut().find(|s| s.id == sched.id) {
+                if existing.updated_at <= sched.updated_at {
+                    *existing = sched.clone();
+                }
+            } else {
+                snapshot.bot_schedules.push(sched.clone());
+            }
+            if !host.is_empty() {
+                snapshot.entity_hosts.insert(sched.id.clone(), host.clone());
+            }
+        }
+        for action in self.pending_actions.values() {
+            if let Some(existing) = snapshot
+                .pending_actions
+                .iter_mut()
+                .find(|a| a.id == action.id)
+                && (existing.status == PendingActionStatus::Open
+                    || action.resolved_at.unwrap_or(0) >= existing.resolved_at.unwrap_or(0))
+            {
+                *existing = action.clone();
+            }
+        }
+        if !self.deleted_channel_accounts.is_empty() {
+            snapshot
+                .channel_accounts
+                .retain(|a| !self.deleted_channel_accounts.contains(&a.id));
+            snapshot
+                .channel_bindings
+                .retain(|b| !self.deleted_channel_accounts.contains(&b.account_id));
+            snapshot
+                .channel_pairings
+                .retain(|p| !self.deleted_channel_accounts.contains(&p.account_id));
+        }
+        for (acc, host) in self.channel_accounts.values() {
+            if let Some(existing) = snapshot
+                .channel_accounts
+                .iter_mut()
+                .find(|a| a.id == acc.id)
+            {
+                if existing.updated_at <= acc.updated_at {
+                    *existing = acc.clone();
+                }
+            } else {
+                snapshot.channel_accounts.push(acc.clone());
+            }
+            if !host.is_empty() {
+                snapshot.entity_hosts.insert(acc.id.clone(), host.clone());
+            }
+        }
+        if !self.deleted_channel_bindings.is_empty() {
+            snapshot
+                .channel_bindings
+                .retain(|b| !self.deleted_channel_bindings.contains(&b.id));
+        }
+        for (binding, host) in self.channel_bindings.values() {
+            if let Some(existing) = snapshot
+                .channel_bindings
+                .iter_mut()
+                .find(|b| b.id == binding.id)
+            {
+                if existing.updated_at <= binding.updated_at {
+                    *existing = binding.clone();
+                }
+            } else {
+                snapshot.channel_bindings.push(binding.clone());
+            }
+            if !host.is_empty() {
+                snapshot
+                    .entity_hosts
+                    .insert(binding.id.clone(), host.clone());
+            }
+        }
+        for pairing in self.channel_pairings.values() {
+            if let Some(existing) = snapshot
+                .channel_pairings
+                .iter_mut()
+                .find(|p| p.id == pairing.id)
+                && (existing.status == PairingStatus::Pending
+                    || pairing.resolved_at.unwrap_or(0) >= existing.resolved_at.unwrap_or(0))
+            {
+                *existing = pairing.clone();
+            }
+        }
+        if let Some(agent) = &self.default_acp_agent {
+            snapshot.default_acp_agent = Some(agent.clone());
         }
     }
 
@@ -703,6 +1127,12 @@ impl CommittedWrites {
                 .iter()
                 .any(|c| &c.id == id && c.revision >= card.revision)
         });
+        self.removed_cards.retain(|id| {
+            snapshot
+                .cards
+                .iter()
+                .any(|c| &c.id == id && c.removed_at.is_none())
+        });
         self.card_revisions.retain(|id, rev| {
             snapshot
                 .cards
@@ -721,6 +1151,12 @@ impl CommittedWrites {
                 .schedule_states
                 .iter()
                 .any(|s| &s.id == id && s.updated_at >= st.updated_at)
+        });
+        self.deleted_schedules.retain(|(pid, fname, rid)| {
+            snapshot
+                .schedule_states
+                .iter()
+                .any(|s| s.project_id == *pid && s.filename == *fname && s.rule_id == *rid)
         });
         self.review_drafts
             .retain(|card_id, (draft_opt, ts)| match draft_opt {
@@ -754,6 +1190,72 @@ impl CommittedWrites {
                 snapshot.scoped_env.get(key) != Some(meta)
             }
         });
+        self.chat_threads.retain(|id, (saved, _)| {
+            !snapshot.chat_threads.iter().any(|t| {
+                &t.id == id
+                    && t.title == saved.title
+                    && t.archived == saved.archived
+                    && t.acp_agent == saved.acp_agent
+                    && t.acp_model == saved.acp_model
+            })
+        });
+        self.deleted_chat_threads
+            .retain(|id| snapshot.chat_threads.iter().any(|t| &t.id == id));
+        self.chat_read_cursors.retain(|id, seq| {
+            snapshot
+                .chat_threads
+                .iter()
+                .any(|t| &t.id == id && t.last_read_sequence < *seq)
+        });
+        self.bots.retain(|id, (saved, _)| {
+            !snapshot
+                .bots
+                .iter()
+                .any(|b| &b.id == id && b.updated_at >= saved.updated_at)
+        });
+        self.deleted_bots
+            .retain(|id| snapshot.bots.iter().any(|b| &b.id == id));
+        self.bot_schedules.retain(|id, (saved, _)| {
+            !snapshot
+                .bot_schedules
+                .iter()
+                .any(|s| &s.id == id && s.updated_at >= saved.updated_at)
+        });
+        self.deleted_bot_schedules
+            .retain(|id| snapshot.bot_schedules.iter().any(|s| &s.id == id));
+        self.pending_actions.retain(|id, _| {
+            snapshot
+                .pending_actions
+                .iter()
+                .any(|a| &a.id == id && a.status == PendingActionStatus::Open)
+        });
+        self.channel_accounts.retain(|id, (saved, _)| {
+            !snapshot
+                .channel_accounts
+                .iter()
+                .any(|a| &a.id == id && a.updated_at >= saved.updated_at)
+        });
+        self.deleted_channel_accounts
+            .retain(|id| snapshot.channel_accounts.iter().any(|a| &a.id == id));
+        self.channel_bindings.retain(|id, (saved, _)| {
+            !snapshot
+                .channel_bindings
+                .iter()
+                .any(|b| &b.id == id && b.updated_at >= saved.updated_at)
+        });
+        self.deleted_channel_bindings
+            .retain(|id| snapshot.channel_bindings.iter().any(|b| &b.id == id));
+        self.channel_pairings.retain(|id, _| {
+            snapshot
+                .channel_pairings
+                .iter()
+                .any(|p| &p.id == id && p.status == PairingStatus::Pending)
+        });
+        if let Some(agent) = &self.default_acp_agent
+            && snapshot.default_acp_agent.as_deref() == Some(agent.as_str())
+        {
+            self.default_acp_agent = None;
+        }
         self.overlay(snapshot);
         self.apply_last_terminal_contexts(snapshot);
     }
@@ -814,4 +1316,251 @@ fn hint_applies(snapshot: &Snapshot, hint: &TerminalContext) -> bool {
                     && r.terminal.as_deref() == Some(hint.terminal.as_str())
             })
     })
+}
+
+/// Optimistic in-flight mutation patch applied at t=0ms on top of [`CommittedWrites`]
+/// until the corresponding RPC completes (`Ok` -> handoff to `CommittedWrites`,
+/// `Err` -> clean rollback to authoritative `Snapshot` + failure notification).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InFlightMutationKind {
+    CardArchive { archived_at: u64 },
+    CardRestore,
+    CardRemove { removed_at: u64 },
+    CardMove { stage: String },
+    CardResolve { resolved_at: u64 },
+    CardReopen,
+    CardHoldAutoMerge { hold: bool },
+    CardAssign { assignee: Option<String> },
+    ThreadArchive { archived: bool },
+    ThreadRename { title: String },
+    ThreadDelete,
+    ThreadMarkRead,
+    ActionResolve,
+    BotToggle { enabled: bool },
+    BotDelete,
+    BotScheduleToggle { enabled: bool },
+    BotScheduleDelete,
+    ChannelBindingDelete,
+    ChannelAccountDelete,
+    PairingResolve { approved: bool },
+    ScheduleToggle { enabled: bool },
+    ScheduleDelete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InFlightMutation {
+    pub op_id: u64,
+    pub entity_id: String,
+    pub kind: InFlightMutationKind,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct InFlightMutations {
+    next_op_id: u64,
+    entries: Vec<InFlightMutation>,
+}
+
+impl InFlightMutations {
+    pub fn begin(&mut self, entity_id: impl Into<String>, kind: InFlightMutationKind) -> u64 {
+        self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+        let op_id = self.next_op_id;
+        self.entries.push(InFlightMutation {
+            op_id,
+            entity_id: entity_id.into(),
+            kind,
+        });
+        op_id
+    }
+
+    pub fn finish(&mut self, op_id: u64) -> Option<InFlightMutation> {
+        let pos = self.entries.iter().position(|e| e.op_id == op_id)?;
+        Some(self.entries.remove(pos))
+    }
+
+    pub fn is_entity_pending(&self, entity_id: &str) -> bool {
+        self.entries.iter().any(|e| e.entity_id == entity_id)
+    }
+
+    pub fn pending_entity_ids(&self) -> BTreeSet<String> {
+        self.entries.iter().map(|e| e.entity_id.clone()).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[InFlightMutation] {
+        &self.entries
+    }
+
+    pub fn overlay(&self, snapshot: &mut Snapshot) {
+        for entry in &self.entries {
+            match &entry.kind {
+                InFlightMutationKind::CardArchive { archived_at } => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.archived_at = Some(*archived_at);
+                    }
+                }
+                InFlightMutationKind::CardRestore => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.archived_at = None;
+                        card.removed_at = None;
+                    }
+                }
+                InFlightMutationKind::CardRemove { removed_at } => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.removed_at = Some(*removed_at);
+                    }
+                }
+                InFlightMutationKind::CardMove { stage } => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.stage = stage.clone();
+                        card.attention = None;
+                        card.human_gate = None;
+                    }
+                }
+                InFlightMutationKind::CardResolve { resolved_at } => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.resolution = Some(CardResolution {
+                            resolved_at: *resolved_at,
+                            kind: "manual".into(),
+                            reason: None,
+                            actor: "user".into(),
+                        });
+                        card.attention = None;
+                        card.human_gate = None;
+                    }
+                }
+                InFlightMutationKind::CardReopen => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.resolution = None;
+                    }
+                }
+                InFlightMutationKind::CardHoldAutoMerge { hold } => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.hold_auto_merge = *hold;
+                    }
+                }
+                InFlightMutationKind::CardAssign { assignee } => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.assignee = assignee.clone();
+                    }
+                }
+                InFlightMutationKind::ThreadArchive { archived } => {
+                    if let Some(thread) = snapshot
+                        .chat_threads
+                        .iter_mut()
+                        .find(|t| t.id == entry.entity_id)
+                    {
+                        thread.archived = *archived;
+                    }
+                }
+                InFlightMutationKind::ThreadRename { title } => {
+                    if let Some(thread) = snapshot
+                        .chat_threads
+                        .iter_mut()
+                        .find(|t| t.id == entry.entity_id)
+                    {
+                        thread.title = title.clone();
+                    }
+                }
+                InFlightMutationKind::ThreadDelete => {
+                    snapshot.chat_threads.retain(|t| t.id != entry.entity_id);
+                }
+                InFlightMutationKind::ThreadMarkRead => {
+                    if let Some(thread) = snapshot
+                        .chat_threads
+                        .iter_mut()
+                        .find(|t| t.id == entry.entity_id)
+                    {
+                        thread.last_read_sequence =
+                            thread.last_read_sequence.max(thread.last_sequence);
+                        thread.unread_count = 0;
+                    }
+                }
+                InFlightMutationKind::ActionResolve => {
+                    if let Some(action) = snapshot
+                        .pending_actions
+                        .iter_mut()
+                        .find(|a| a.id == entry.entity_id)
+                    {
+                        action.status = PendingActionStatus::Resolved;
+                    }
+                }
+                InFlightMutationKind::BotToggle { enabled } => {
+                    if let Some(bot) = snapshot.bots.iter_mut().find(|b| b.id == entry.entity_id) {
+                        bot.enabled = *enabled;
+                    }
+                }
+                InFlightMutationKind::BotDelete => {
+                    snapshot.bots.retain(|b| b.id != entry.entity_id);
+                }
+                InFlightMutationKind::BotScheduleToggle { enabled } => {
+                    if let Some(sched) = snapshot
+                        .bot_schedules
+                        .iter_mut()
+                        .find(|s| s.id == entry.entity_id)
+                    {
+                        sched.enabled = *enabled;
+                    }
+                }
+                InFlightMutationKind::BotScheduleDelete => {
+                    snapshot.bot_schedules.retain(|s| s.id != entry.entity_id);
+                }
+                InFlightMutationKind::ChannelBindingDelete => {
+                    snapshot
+                        .channel_bindings
+                        .retain(|b| b.id != entry.entity_id);
+                }
+                InFlightMutationKind::ChannelAccountDelete => {
+                    snapshot
+                        .channel_accounts
+                        .retain(|a| a.id != entry.entity_id);
+                    snapshot
+                        .channel_bindings
+                        .retain(|b| b.account_id != entry.entity_id);
+                    snapshot
+                        .channel_pairings
+                        .retain(|p| p.account_id != entry.entity_id);
+                }
+                InFlightMutationKind::PairingResolve { approved } => {
+                    if let Some(pairing) = snapshot
+                        .channel_pairings
+                        .iter_mut()
+                        .find(|p| p.id == entry.entity_id)
+                    {
+                        pairing.status = if *approved {
+                            PairingStatus::Approved
+                        } else {
+                            PairingStatus::Rejected
+                        };
+                    }
+                }
+                InFlightMutationKind::ScheduleToggle { enabled } => {
+                    if let Some(sched) = snapshot
+                        .schedule_states
+                        .iter_mut()
+                        .find(|s| s.id == entry.entity_id)
+                    {
+                        sched.enabled = *enabled;
+                    }
+                }
+                InFlightMutationKind::ScheduleDelete => {
+                    snapshot.schedule_states.retain(|s| s.id != entry.entity_id);
+                }
+            }
+        }
+    }
 }

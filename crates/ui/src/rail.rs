@@ -626,11 +626,13 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                 let selected = on_chats && m.selected_thread == conv.thread_id;
                 let tid = conv.thread_id.clone();
                 let tid_archive = conv.thread_id.clone();
+                let pending = ui.is_entity_pending(&conv.thread_id);
                 col = col.child(conversation_item(
                     conv.title,
                     selected,
                     conv.unread_count,
                     conv.streaming,
+                    pending,
                     move || state::open_thread(ui.focused_pane(), tid.clone()),
                     move || {
                         state::update_conversation(
@@ -706,11 +708,13 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         let selected = on_chats && m.selected_thread == conv.thread_id;
                         let tid = conv.thread_id.clone();
                         let tid_archive = conv.thread_id.clone();
+                        let pending = ui.is_entity_pending(&conv.thread_id);
                         col = col.child(view().pl_3().child(conversation_item(
                             conv.title,
                             selected,
                             conv.unread_count,
                             conv.streaming,
+                            pending,
                             move || state::open_thread(ui.focused_pane(), tid.clone()),
                             move || {
                                 state::update_conversation(
@@ -1059,6 +1063,7 @@ fn conversation_item(
     selected: bool,
     unread_count: usize,
     streaming: bool,
+    pending: bool,
     on_click: impl Fn() + 'static,
     on_archive: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
@@ -1076,6 +1081,7 @@ fn conversation_item(
         .justify_between()
         .gap_1p5()
         .focus(|s| s.border_1().border_color(ACCENT))
+        .disabled(pending)
         .on_press(on_click)
         .child(
             view()
@@ -1104,12 +1110,14 @@ fn conversation_item(
         );
     if streaming {
         main_row = main_row.child(live_dot(ACCENT));
+    } else if pending {
+        main_row = main_row.child(live_dot(MUTED));
     }
     if unread_count > 0 {
         main_row = main_row.child(status(unread_count.to_string(), Tone::Info));
     }
 
-    view()
+    let mut row = view()
         .w_full()
         .min_h(px(26.))
         .pr_1()
@@ -1129,7 +1137,7 @@ fn conversation_item(
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .child(main_row)
         .child(when(
-            move || hovered.get(),
+            move || !pending && hovered.get(),
             move || {
                 mini_icon_btn(
                     Icon::Archive,
@@ -1138,5 +1146,9 @@ fn conversation_item(
                     on_archive.clone(),
                 )
             },
-        ))
+        ));
+    if pending {
+        row = row.opacity(0.65);
+    }
+    row
 }

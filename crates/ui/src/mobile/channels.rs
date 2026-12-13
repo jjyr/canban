@@ -10,6 +10,7 @@ use super::{
         section_header, tab_scroll_bottom_pad, trigger_haptic,
     },
 };
+use crate::InFlightMutationKind;
 use crate::presenter::Ui;
 use canban_types::{
     ChannelAccountStatus, ChannelAccountSummary, ChannelPolicyConfig, DmPolicy, DmScope,
@@ -260,12 +261,15 @@ pub(crate) fn bind_channel_sheet_body(
                 .await;
                 let _ = submitting.try_set(false);
                 match res {
-                    Ok(_) => {
+                    Ok(val) => {
+                        ui.record_committed_write("channel.binding.upsert", &val, "");
                         crate::presenter::refresh(ui);
                         state.open_sheet(MobileSheet::BotSettings(target_bot_id));
                     }
                     Err(err) => {
-                        let _ = submit_error.try_set(err.to_string());
+                        let msg = format!("{err:#}");
+                        let _ = submit_error.try_set(msg.clone());
+                        ui.notify_error(format!("Failed to bind channel: {msg}"));
                     }
                 }
             });
@@ -302,10 +306,12 @@ pub(crate) fn bind_channel_sheet_body(
                 let _ = token_revealed.try_set(false);
                 match create_res {
                     Ok(val) => {
+                        ui.record_committed_write("channel.account.create", &val, "");
                         let Some(account_id) = val["account"]["id"].as_str().map(str::to_owned)
                         else {
                             let _ = submitting.try_set(false);
                             let _ = submit_error.try_set("Account created without ID".to_owned());
+                            ui.notify_error("Account created without ID");
                             return;
                         };
                         let bind_res = crate::backend::call_routed_async(
@@ -321,18 +327,23 @@ pub(crate) fn bind_channel_sheet_body(
                         .await;
                         let _ = submitting.try_set(false);
                         match bind_res {
-                            Ok(_) => {
+                            Ok(bind_val) => {
+                                ui.record_committed_write("channel.binding.upsert", &bind_val, "");
                                 crate::presenter::refresh(ui);
                                 state.open_sheet(MobileSheet::BotSettings(target_bot_id));
                             }
                             Err(err) => {
-                                let _ = submit_error.try_set(err.to_string());
+                                let msg = format!("{err:#}");
+                                let _ = submit_error.try_set(msg.clone());
+                                ui.notify_error(format!("Failed to bind channel: {msg}"));
                             }
                         }
                     }
                     Err(err) => {
+                        let msg = format!("{err:#}");
                         let _ = submitting.try_set(false);
-                        let _ = submit_error.try_set(err.to_string());
+                        let _ = submit_error.try_set(msg.clone());
+                        ui.notify_error(format!("Failed to create channel account: {msg}"));
                     }
                 }
             });
@@ -694,14 +705,17 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             let _ = token_revealed.try_set(false);
             let _ = add_busy.try_set(false);
             match res {
-                Ok(_) => {
+                Ok(val) => {
+                    ui.record_committed_write("channel.account.create", &val, "");
                     let _ = verified_handle.try_set(None);
                     let _ = verified_name.try_set(None);
                     let _ = add_open.try_set(false);
                     crate::presenter::refresh(ui);
                 }
                 Err(err) => {
-                    let _ = add_error.try_set(err.to_string());
+                    let msg = format!("{err:#}");
+                    let _ = add_error.try_set(msg.clone());
+                    ui.notify_error(format!("Failed to add channel account: {msg}"));
                 }
             }
         });
@@ -999,16 +1013,23 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                     let _ = busy_ids.try_set(s);
                                                                 }
                                                                 match res {
-                                                                    Ok(_) => {
+                                                                    Ok(val) => {
+                                                                        ui.record_committed_write(
+                                                                            "channel.account.test",
+                                                                            &val,
+                                                                            "",
+                                                                        );
                                                                         crate::presenter::refresh(
                                                                             ui,
                                                                         )
                                                                     }
                                                                     Err(err) => {
+                                                                        let msg = format!("{err:#}");
                                                                         let _ = action_error
-                                                                            .try_set(
-                                                                                err.to_string(),
-                                                                            );
+                                                                            .try_set(msg.clone());
+                                                                        ui.notify_error(format!(
+                                                                            "Failed to test channel: {msg}"
+                                                                        ));
                                                                     }
                                                                 }
                                                             });
@@ -1033,10 +1054,17 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                 "Delete",
                                                                 move || {
                                                                     let id_req = id.clone();
+                                                                    if ui.is_entity_pending_untracked(&id_req) {
+                                                                        return;
+                                                                    }
                                                                     action_error.set(String::new());
                                                                     busy_ids.update(|s| {
                                                                         s.insert(id_req.clone());
                                                                     });
+                                                                    let op_id = ui.begin_in_flight(
+                                                                        id_req.clone(),
+                                                                        InFlightMutationKind::ChannelAccountDelete,
+                                                                    );
                                                                     ui.spawn(async move {
                                                                         let res = crate::backend::call_routed_async(
                                                                             "channel.account.delete",
@@ -1052,16 +1080,30 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                                 busy_ids.try_set(s);
                                                                         }
                                                                         match res {
-                                                                            Ok(_) => {
+                                                                            Ok(val) => {
+                                                                                ui.record_committed_write(
+                                                                                    "channel.account.delete",
+                                                                                    &val,
+                                                                                    "",
+                                                                                );
+                                                                                ui.finish_in_flight(
+                                                                                    op_id, true, None,
+                                                                                );
                                                                                 crate::presenter::refresh(
                                                                                     ui,
                                                                                 )
                                                                             }
                                                                             Err(err) => {
+                                                                                let msg = format!("{err:#}");
                                                                                 let _ = action_error
-                                                                                    .try_set(
-                                                                                        err.to_string(),
-                                                                                    );
+                                                                                    .try_set(msg.clone());
+                                                                                ui.finish_in_flight(
+                                                                                    op_id,
+                                                                                    false,
+                                                                                    Some(format!(
+                                                                                        "Failed to delete channel account: {msg}"
+                                                                                    )),
+                                                                                );
                                                                             }
                                                                         }
                                                                     });
@@ -1151,10 +1193,19 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                         Variant::Primary,
                                                         move |_| {
                                                             let id = pid_app.clone();
+                                                            if ui.is_entity_pending_untracked(&id) {
+                                                                return;
+                                                            }
                                                             action_error.set(String::new());
                                                             busy_ids.update(|s| {
                                                                 s.insert(id.clone());
                                                             });
+                                                            let op_id = ui.begin_in_flight(
+                                                                id.clone(),
+                                                                InFlightMutationKind::PairingResolve {
+                                                                    approved: true,
+                                                                },
+                                                            );
                                                             ui.spawn(async move {
                                                                 let res =
                                                                     crate::backend::call_routed_async(
@@ -1170,16 +1221,30 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                     let _ = busy_ids.try_set(s);
                                                                 }
                                                                 match res {
-                                                                    Ok(_) => {
+                                                                    Ok(val) => {
+                                                                        ui.record_committed_write(
+                                                                            "channel.pairing.approve",
+                                                                            &val,
+                                                                            "",
+                                                                        );
+                                                                        ui.finish_in_flight(
+                                                                            op_id, true, None,
+                                                                        );
                                                                         crate::presenter::refresh(
                                                                             ui,
                                                                         )
                                                                     }
                                                                     Err(err) => {
+                                                                        let msg = format!("{err:#}");
                                                                         let _ = action_error
-                                                                            .try_set(
-                                                                                err.to_string(),
-                                                                            );
+                                                                            .try_set(msg.clone());
+                                                                        ui.finish_in_flight(
+                                                                            op_id,
+                                                                            false,
+                                                                            Some(format!(
+                                                                                "Failed to approve pairing: {msg}"
+                                                                            )),
+                                                                        );
                                                                     }
                                                                 }
                                                             });
@@ -1198,10 +1263,19 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                         Variant::Danger,
                                                         move |_| {
                                                             let id = pid_rej.clone();
+                                                            if ui.is_entity_pending_untracked(&id) {
+                                                                return;
+                                                            }
                                                             action_error.set(String::new());
                                                             busy_ids.update(|s| {
                                                                 s.insert(id.clone());
                                                             });
+                                                            let op_id = ui.begin_in_flight(
+                                                                id.clone(),
+                                                                InFlightMutationKind::PairingResolve {
+                                                                    approved: false,
+                                                                },
+                                                            );
                                                             ui.spawn(async move {
                                                                 let res =
                                                                     crate::backend::call_routed_async(
@@ -1217,16 +1291,30 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                     let _ = busy_ids.try_set(s);
                                                                 }
                                                                 match res {
-                                                                    Ok(_) => {
+                                                                    Ok(val) => {
+                                                                        ui.record_committed_write(
+                                                                            "channel.pairing.reject",
+                                                                            &val,
+                                                                            "",
+                                                                        );
+                                                                        ui.finish_in_flight(
+                                                                            op_id, true, None,
+                                                                        );
                                                                         crate::presenter::refresh(
                                                                             ui,
                                                                         )
                                                                     }
                                                                     Err(err) => {
+                                                                        let msg = format!("{err:#}");
                                                                         let _ = action_error
-                                                                            .try_set(
-                                                                                err.to_string(),
-                                                                            );
+                                                                            .try_set(msg.clone());
+                                                                        ui.finish_in_flight(
+                                                                            op_id,
+                                                                            false,
+                                                                            Some(format!(
+                                                                                "Failed to reject pairing: {msg}"
+                                                                            )),
+                                                                        );
                                                                     }
                                                                 }
                                                             });

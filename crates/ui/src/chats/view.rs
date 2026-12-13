@@ -1823,7 +1823,8 @@ fn render_message(
     }
 
     if is_user {
-        let bubble = view()
+        let is_optimistic = msg.id.starts_with("optimistic:");
+        let mut bubble = view()
             .max_w(Percentage(0.78))
             .min_w(px(0.))
             .bg(SELECTED)
@@ -1831,6 +1832,9 @@ fn render_message(
             .px_3p5()
             .py_2p5()
             .child(body_parts);
+        if is_optimistic {
+            bubble = bubble.opacity(0.75);
+        }
 
         let mut hover_meta = view()
             .flex_row()
@@ -1838,13 +1842,22 @@ fn render_message(
             .justify_end()
             .gap_1p5()
             .opacity(move || {
-                if hovered.get() || always_show_retry {
+                if is_optimistic || hovered.get() || always_show_retry {
                     1.0_f32
                 } else {
                     0.0_f32
                 }
             });
-        if !timestamp.is_empty() {
+        if is_optimistic {
+            hover_meta = hover_meta.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(live_dot(MUTED))
+                    .child(muted("Sending…").text_size(px(11.))),
+            );
+        } else if !timestamp.is_empty() {
             hover_meta = hover_meta.child(muted(timestamp).text_size(px(11.)));
         }
         hover_meta = hover_meta.child(right_actions);

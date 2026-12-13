@@ -8,6 +8,7 @@ use super::{
         mobile_segmented_control, mobile_title, section_header, trigger_haptic,
     },
 };
+use crate::InFlightMutationKind;
 use crate::chats::state::{
     self as chat_state, AcpRuntimesState, ThreadMessagesState, bot_acp_pill_label,
     bot_effective_acp_agent, is_main_bot, is_main_bot_id, is_main_thread_id, strip_host_prefix,
@@ -954,6 +955,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
             let _ = saving.try_set(false);
             match res {
                 Ok(val) => {
+                    ui.record_committed_write("bot.create", &val, &target_host);
                     let created_bot = serde_json::from_value::<Bot>(val["bot"].clone()).ok();
                     let created_thread =
                         serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
@@ -1036,7 +1038,9 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                     }
                 }
                 Err(err) => {
-                    let _ = error.try_set(err.to_string());
+                    let msg = format!("{err:#}");
+                    let _ = error.try_set(msg.clone());
+                    ui.notify_error(format!("Failed to create Bot: {msg}"));
                 }
             }
         });
@@ -1283,12 +1287,15 @@ pub(crate) fn bot_settings_sheet_body(
             let res = crate::backend::call_routed_async("bot.update", params, None).await;
             let _ = saving.try_set(false);
             match res {
-                Ok(_) => {
+                Ok(val) => {
+                    ui.record_committed_write("bot.update", &val, "");
                     crate::presenter::refresh(ui);
                     state.close_sheet();
                 }
                 Err(err) => {
-                    let _ = error.try_set(err.to_string());
+                    let msg = format!("{err:#}");
+                    let _ = error.try_set(msg.clone());
+                    ui.notify_error(format!("Failed to update Bot: {msg}"));
                 }
             }
         });
@@ -1307,20 +1314,33 @@ pub(crate) fn bot_settings_sheet_body(
             "This removes the bot and its bindings.",
             "Delete",
             move || {
+                if ui.is_entity_pending_untracked(&target_id) {
+                    return;
+                }
                 deleting.set(true);
                 error.set(String::new());
+                let op_id = ui.begin_in_flight(target_id.clone(), InFlightMutationKind::BotDelete);
+                state.close_sheet();
+                state.pop();
                 let params = json!({ "bot_id": target_id });
                 ui.spawn(async move {
                     let res = crate::backend::call_routed_async("bot.delete", params, None).await;
                     let _ = deleting.try_set(false);
                     match res {
-                        Ok(_) => {
+                        Ok(val) => {
+                            ui.record_committed_write("bot.delete", &val, "");
+                            ui.finish_in_flight(op_id, true, None);
                             crate::presenter::refresh(ui);
-                            state.close_sheet();
-                            state.pop();
+                            ui.notify("Bot deleted");
                         }
                         Err(err) => {
-                            let _ = error.try_set(err.to_string());
+                            let msg = format!("{err:#}");
+                            let _ = error.try_set(msg.clone());
+                            ui.finish_in_flight(
+                                op_id,
+                                false,
+                                Some(format!("Failed to delete Bot: {msg}")),
+                            );
                         }
                     }
                 });
@@ -1494,9 +1514,16 @@ pub(crate) fn bot_settings_sheet_body(
                             .child(
                                 mobile_inline_button("Unbind", Variant::Danger, move |_| {
                                     let bid = binding_id.clone();
+                                    if ui.is_entity_pending_untracked(&bid) {
+                                        return;
+                                    }
                                     busy_ids.update(|s| {
                                         s.insert(bid.clone());
                                     });
+                                    let op_id = ui.begin_in_flight(
+                                        bid.clone(),
+                                        InFlightMutationKind::ChannelBindingDelete,
+                                    );
                                     ui.spawn(async move {
                                         let res = crate::backend::call_routed_async(
                                             "channel.binding.delete",
@@ -1509,9 +1536,25 @@ pub(crate) fn bot_settings_sheet_body(
                                             let _ = busy_ids.try_set(s);
                                         }
                                         match res {
-                                            Ok(_) => crate::presenter::refresh(ui),
+                                            Ok(val) => {
+                                                ui.record_committed_write(
+                                                    "channel.binding.delete",
+                                                    &val,
+                                                    "",
+                                                );
+                                                ui.finish_in_flight(op_id, true, None);
+                                                crate::presenter::refresh(ui);
+                                            }
                                             Err(err) => {
-                                                let _ = error.try_set(err.to_string());
+                                                let msg = format!("{err:#}");
+                                                let _ = error.try_set(msg.clone());
+                                                ui.finish_in_flight(
+                                                    op_id,
+                                                    false,
+                                                    Some(format!(
+                                                        "Failed to unbind channel: {msg}"
+                                                    )),
+                                                );
                                             }
                                         }
                                     });
@@ -1588,9 +1631,16 @@ pub(crate) fn bot_settings_sheet_body(
                             .child(
                                 mobile_inline_button("Approve", Variant::Primary, move |_| {
                                     let id = pid_app.clone();
+                                    if ui.is_entity_pending_untracked(&id) {
+                                        return;
+                                    }
                                     busy_ids.update(|s| {
                                         s.insert(id.clone());
                                     });
+                                    let op_id = ui.begin_in_flight(
+                                        id.clone(),
+                                        InFlightMutationKind::PairingResolve { approved: true },
+                                    );
                                     ui.spawn(async move {
                                         let res = crate::backend::call_routed_async(
                                             "channel.pairing.approve",
@@ -1603,9 +1653,25 @@ pub(crate) fn bot_settings_sheet_body(
                                             let _ = busy_ids.try_set(s);
                                         }
                                         match res {
-                                            Ok(_) => crate::presenter::refresh(ui),
+                                            Ok(val) => {
+                                                ui.record_committed_write(
+                                                    "channel.pairing.approve",
+                                                    &val,
+                                                    "",
+                                                );
+                                                ui.finish_in_flight(op_id, true, None);
+                                                crate::presenter::refresh(ui);
+                                            }
                                             Err(err) => {
-                                                let _ = error.try_set(err.to_string());
+                                                let msg = format!("{err:#}");
+                                                let _ = error.try_set(msg.clone());
+                                                ui.finish_in_flight(
+                                                    op_id,
+                                                    false,
+                                                    Some(format!(
+                                                        "Failed to approve pairing: {msg}"
+                                                    )),
+                                                );
                                             }
                                         }
                                     });
@@ -1618,9 +1684,16 @@ pub(crate) fn bot_settings_sheet_body(
                             .child(
                                 mobile_inline_button("Reject", Variant::Danger, move |_| {
                                     let id = pid_rej.clone();
+                                    if ui.is_entity_pending_untracked(&id) {
+                                        return;
+                                    }
                                     busy_ids.update(|s| {
                                         s.insert(id.clone());
                                     });
+                                    let op_id = ui.begin_in_flight(
+                                        id.clone(),
+                                        InFlightMutationKind::PairingResolve { approved: false },
+                                    );
                                     ui.spawn(async move {
                                         let res = crate::backend::call_routed_async(
                                             "channel.pairing.reject",
@@ -1633,9 +1706,25 @@ pub(crate) fn bot_settings_sheet_body(
                                             let _ = busy_ids.try_set(s);
                                         }
                                         match res {
-                                            Ok(_) => crate::presenter::refresh(ui),
+                                            Ok(val) => {
+                                                ui.record_committed_write(
+                                                    "channel.pairing.reject",
+                                                    &val,
+                                                    "",
+                                                );
+                                                ui.finish_in_flight(op_id, true, None);
+                                                crate::presenter::refresh(ui);
+                                            }
                                             Err(err) => {
-                                                let _ = error.try_set(err.to_string());
+                                                let msg = format!("{err:#}");
+                                                let _ = error.try_set(msg.clone());
+                                                ui.finish_in_flight(
+                                                    op_id,
+                                                    false,
+                                                    Some(format!(
+                                                        "Failed to reject pairing: {msg}"
+                                                    )),
+                                                );
                                             }
                                         }
                                     });

@@ -76,10 +76,23 @@ fn close_terminal_confirmed(
         "Terminate this terminal process.",
         "Close",
         move || {
-            dispatch(ui, "terminal.close", json!({ "terminal_id": tid }));
+            let Some(ctx) = crate::terminals::begin_optimistic_close(ui, &tid) else {
+                return;
+            };
             if let Some(cb) = &on_closed {
                 cb();
             }
+            dispatch_complete(
+                ui,
+                "terminal.close",
+                json!({ "terminal_id": tid }),
+                move |res| {
+                    if let Err(ref err) = res {
+                        ui.notify_error(format!("Failed to close terminal: {err}"));
+                    }
+                    crate::terminals::finish_optimistic_close(ui, &ctx, res);
+                },
+            );
         },
     );
 }

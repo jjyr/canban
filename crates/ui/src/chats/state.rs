@@ -1,3 +1,4 @@
+use crate::InFlightMutationKind;
 use crate::presenter::{Ui, dispatch_complete};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
@@ -1475,23 +1476,30 @@ pub fn update_conversation(
         return;
     }
 
+    if ui.is_entity_pending_untracked(&thread_id) {
+        return;
+    }
+
+    let in_flight_kind = if let Some(arch) = archived {
+        Some(InFlightMutationKind::ThreadArchive { archived: arch })
+    } else {
+        trimmed_title
+            .as_ref()
+            .map(|t| InFlightMutationKind::ThreadRename { title: t.clone() })
+    };
+    let was_selected = ui.chats.selected_thread.try_get().as_deref() == Some(thread_id.as_str());
+    let op_id = in_flight_kind
+        .map(|kind| ui.begin_in_flight(thread_id.clone(), kind))
+        .unwrap_or(0);
+    let _ = ui.chats.rename_conv_open.try_set(false);
+    if archived == Some(true) && was_selected {
+        open_main(ui);
+    }
+
     let tid_cb = thread_id.clone();
     dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
-        Ok(val) => {
-            if let Ok(updated) = serde_json::from_value::<ChatThread>(val["thread"].clone())
-                && let Some(mut snap) = ui.snapshot.try_get()
-            {
-                if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == tid_cb) {
-                    th.title = updated.title;
-                    th.archived = updated.archived;
-                    th.acp_agent = updated.acp_agent;
-                    th.acp_model = updated.acp_model;
-                }
-                let _ = ui.snapshot.try_set(snap);
-            } else {
-                apply_local();
-            }
-            let _ = ui.chats.rename_conv_open.try_set(false);
+        Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
             if archived == Some(true)
                 && ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())
             {
@@ -1503,7 +1511,14 @@ pub fn update_conversation(
             }
         }
         Err(err) => {
-            let _ = ui.operation_error.try_set(err);
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to update conversation: {err}")),
+            );
+            if archived == Some(true) && was_selected {
+                open_thread(ui, tid_cb);
+            }
         }
     });
 }
@@ -1536,18 +1551,40 @@ pub fn delete_conversation(ui: Ui, thread_id: String) {
         return;
     }
 
+    if ui.is_entity_pending_untracked(&thread_id) {
+        return;
+    }
+
+    let was_selected = ui.chats.selected_thread.try_get().as_deref() == Some(thread_id.as_str());
+    let op_id = ui.begin_in_flight(thread_id.clone(), InFlightMutationKind::ThreadDelete);
+    let _ = ui.chats.conv_menu_open.try_set(false);
+    if was_selected {
+        open_main(ui);
+    }
+
     let mut params = json!({ "thread_id": thread_id });
     if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
         params["host_id"] = json!(host_id);
     }
+    let tid_cb = thread_id.clone();
     dispatch_complete(ui, "chat.thread.delete", params, move |res| match res {
         Ok(_) => {
-            let _ = ui.chats.conv_menu_open.try_set(false);
-            remove_local();
+            if let Some(mut map) = ui.chats.threads.try_get() {
+                map.remove(&tid_cb);
+                let _ = ui.chats.threads.try_set(map);
+            }
+            ui.finish_in_flight(op_id, true, None);
             ui.notify("Conversation deleted");
         }
         Err(err) => {
-            let _ = ui.operation_error.try_set(err);
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to delete conversation: {err}")),
+            );
+            if was_selected {
+                open_thread(ui, tid_cb);
+            }
         }
     });
 }
@@ -1854,10 +1891,22 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                     entry.loading = false;
                     entry.initialized = true;
                     entry.error.clear();
+                    let pending_optimistic: Vec<ChatMessage> = entry
+                        .messages
+                        .iter()
+                        .filter(|m| m.id.starts_with("optimistic:"))
+                        .cloned()
+                        .collect();
                     if after_seq.is_none() {
                         entry.messages = incoming;
                     } else {
                         for msg in incoming {
+                            if let Some(key) = msg.client_request_key.as_deref() {
+                                entry.messages.retain(|m| {
+                                    !(m.id.starts_with("optimistic:")
+                                        && m.client_request_key.as_deref() == Some(key))
+                                });
+                            }
                             if let Some(existing) =
                                 entry.messages.iter_mut().find(|m| m.id == msg.id)
                             {
@@ -1868,9 +1917,21 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                         }
                         entry.messages.sort_by_key(|m| m.sequence);
                     }
+                    for opt in pending_optimistic {
+                        let matched = opt.client_request_key.as_deref().is_some_and(|key| {
+                            entry.messages.iter().any(|m| {
+                                !m.id.starts_with("optimistic:")
+                                    && m.client_request_key.as_deref() == Some(key)
+                            })
+                        });
+                        if !matched && !entry.messages.iter().any(|m| m.id == opt.id) {
+                            entry.messages.push(opt);
+                        }
+                    }
                     entry.highwater_sequence = entry
                         .messages
                         .iter()
+                        .filter(|m| !m.id.starts_with("optimistic:"))
                         .map(|m| m.sequence)
                         .max()
                         .unwrap_or(entry.highwater_sequence);
@@ -1901,14 +1962,17 @@ fn mark_thread_read(ui: Ui, thread_id: String, sequence: u64) {
             .map(|t| t.unread_count)
             .unwrap_or(0)
     });
-    if unread == 0 {
+    if unread == 0 || ui.is_entity_pending_untracked(&thread_id) {
         return;
     }
+    let op_id = ui.begin_in_flight(thread_id.clone(), InFlightMutationKind::ThreadMarkRead);
     dispatch_complete(
         ui,
         "chat.mark_read",
         json!({ "thread_id": thread_id, "sequence": sequence }),
-        |_| {},
+        move |res| {
+            ui.finish_in_flight(op_id, res.is_ok(), None);
+        },
     );
 }
 
@@ -2283,34 +2347,121 @@ pub fn send_payload(
         s.remove(&thread_id);
     });
 
+    // 0ms optimistic pending user message bubble + immediate composer clear.
+    let opt_id = format!("optimistic:{req_key}");
+    let mut opt_parts = Vec::new();
+    if !text.trim().is_empty() {
+        opt_parts.push(ChatContentPart::Text {
+            text: text.trim().to_owned(),
+        });
+    }
+    for img in &images {
+        opt_parts.push(ChatContentPart::Image {
+            name: img.name.clone(),
+            mime_type: img.mime_type.clone(),
+            data_base64: img.data_base64.clone(),
+            width: None,
+            height: None,
+        });
+    }
+    let opt_msg = ChatMessage {
+        id: opt_id.clone(),
+        thread_id: thread_id.clone(),
+        sequence: u64::MAX,
+        client_request_key: Some(req_key.clone()),
+        sender_kind: ChatSenderKind::User,
+        sender_id: "user".into(),
+        profile_id: None,
+        external_sender: None,
+        parts: opt_parts,
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    ui.chats.threads.update(|map| {
+        let entry = map.entry(thread_id.clone()).or_default();
+        if !entry.messages.iter().any(|m| m.id == opt_msg.id) {
+            entry.messages.push(opt_msg);
+        }
+        entry.initialized = true;
+    });
+    let saved_text = text.clone();
+    let saved_images = images.clone();
+    if clear_composer {
+        clear_thread_composer(ui, &thread_id);
+    }
+
     let tid_cb = thread_id.clone();
-    dispatch_complete(ui, method, params, move |res| {
-        if let Ok(val) = res {
-            if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone())
-                && let Some(mut map) = ui.chats.threads.try_get()
-            {
+    let opt_id_cb = opt_id;
+    let req_key_cb = req_key;
+    dispatch_complete(ui, method, params, move |res| match res {
+        Ok(val) => {
+            if let Some(mut map) = ui.chats.threads.try_get() {
                 let entry = map.entry(tid_cb.clone()).or_default();
-                if let Some(existing) = entry.messages.iter_mut().find(|m| m.id == msg.id) {
-                    *existing = msg;
-                } else {
-                    entry.messages.push(msg);
+                entry.messages.retain(|m| {
+                    m.id != opt_id_cb
+                        && m.client_request_key.as_deref() != Some(req_key_cb.as_str())
+                });
+                if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone()) {
+                    if let Some(existing) = entry.messages.iter_mut().find(|m| m.id == msg.id) {
+                        *existing = msg;
+                    } else {
+                        entry.messages.push(msg);
+                    }
+                    entry.messages.sort_by_key(|m| m.sequence);
+                    entry.highwater_sequence = entry
+                        .messages
+                        .iter()
+                        .filter(|m| !m.id.starts_with("optimistic:"))
+                        .map(|m| m.sequence)
+                        .max()
+                        .unwrap_or(entry.highwater_sequence);
+                    entry.initialized = true;
                 }
-                entry.messages.sort_by_key(|m| m.sequence);
-                entry.highwater_sequence = entry
-                    .messages
-                    .iter()
-                    .map(|m| m.sequence)
-                    .max()
-                    .unwrap_or(entry.highwater_sequence);
-                entry.initialized = true;
                 let _ = ui.chats.threads.try_set(map);
-            }
-            if clear_composer {
-                clear_thread_composer(ui, &tid_cb);
             }
             if let Some(e) = ui.chats.epoch.try_get() {
                 let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
             }
+        }
+        Err(err) => {
+            if let Some(mut map) = ui.chats.threads.try_get()
+                && let Some(entry) = map.get_mut(&tid_cb)
+            {
+                entry.messages.retain(|m| m.id != opt_id_cb);
+                let _ = ui.chats.threads.try_set(map);
+            }
+            if clear_composer {
+                if ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())
+                    && ui
+                        .chats
+                        .draft
+                        .try_get()
+                        .is_some_and(|d| d.trim().is_empty())
+                {
+                    let _ = ui.chats.draft.try_set(saved_text.clone());
+                }
+                if let Some(mut m) = ui.chats.drafts_by_thread.try_get() {
+                    m.entry(tid_cb.clone())
+                        .and_modify(|d| {
+                            if d.trim().is_empty() {
+                                *d = saved_text.clone();
+                            }
+                        })
+                        .or_insert(saved_text);
+                    let _ = ui.chats.drafts_by_thread.try_set(m);
+                }
+                if !saved_images.is_empty()
+                    && let Some(mut m) = ui.chats.images_by_thread.try_get()
+                {
+                    let imgs = m.entry(tid_cb.clone()).or_default();
+                    if imgs.is_empty() {
+                        *imgs = saved_images;
+                    }
+                    let _ = ui.chats.images_by_thread.try_set(m);
+                }
+            }
+            ui.notify_error(format!("Failed to send message: {err}"));
         }
     });
 }
@@ -2536,6 +2687,7 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
         s.insert(action_id.clone());
     });
     set_action_card_status(ui, &action_id, "resolved");
+    let op_id = ui.begin_in_flight(action_id.clone(), InFlightMutationKind::ActionResolve);
 
     let approved = matches!(
         option_id.as_str(),
@@ -2557,7 +2709,9 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
             let _ = ui.chats.resolving_actions.try_set(s);
         }
         match res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("action.resolve", &val, "");
+                ui.finish_in_flight(op_id, true, None);
                 let _ = ui.chats.resolution_keys.try_with(|map| {
                     map.remove(&key_pair);
                 });
@@ -2567,7 +2721,11 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
             }
             Err(err) => {
                 set_action_card_status(ui, &aid_cb, "open");
-                let _ = ui.operation_error.try_set(err.to_string());
+                ui.finish_in_flight(
+                    op_id,
+                    false,
+                    Some(format!("Failed to resolve action: {err:#}")),
+                );
             }
         }
     });
@@ -3015,9 +3173,13 @@ pub fn save_bot_settings(ui: Ui) {
 }
 
 pub fn enable_bot(ui: Ui, bot_id: String) {
-    if bot_id.is_empty() {
+    if bot_id.is_empty() || ui.is_entity_pending_untracked(&bot_id) {
         return;
     }
+    let op_id = ui.begin_in_flight(
+        bot_id.clone(),
+        InFlightMutationKind::BotToggle { enabled: true },
+    );
     let bid = bot_id.clone();
     dispatch_complete(
         ui,
@@ -3025,6 +3187,7 @@ pub fn enable_bot(ui: Ui, bot_id: String) {
         json!({ "bot_id": bot_id, "enabled": true }),
         move |res| match res {
             Ok(_) => {
+                ui.finish_in_flight(op_id, true, None);
                 if let Some(mut s) = ui.chats.bot_settings.try_get()
                     && s.bot_id == bid
                 {
@@ -3034,7 +3197,7 @@ pub fn enable_bot(ui: Ui, bot_id: String) {
                 ui.notify("Bot enabled");
             }
             Err(err) => {
-                let _ = ui.operation_error.try_set(err);
+                ui.finish_in_flight(op_id, false, Some(format!("Failed to enable Bot: {err}")));
             }
         },
     );
@@ -3042,12 +3205,23 @@ pub fn enable_bot(ui: Ui, bot_id: String) {
 
 pub fn toggle_bot_enabled(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
-    if draft.bot_id.is_empty() || draft.is_main || draft.saving {
+    if draft.bot_id.is_empty()
+        || draft.is_main
+        || draft.saving
+        || ui.is_entity_pending_untracked(&draft.bot_id)
+    {
         return;
     }
     let next_enabled = !draft.enabled;
+    let op_id = ui.begin_in_flight(
+        draft.bot_id.clone(),
+        InFlightMutationKind::BotToggle {
+            enabled: next_enabled,
+        },
+    );
     ui.chats.bot_settings.update(|s| {
         s.saving = true;
+        s.enabled = next_enabled;
         s.error.clear();
     });
     dispatch_complete(
@@ -3056,6 +3230,7 @@ pub fn toggle_bot_enabled(ui: Ui) {
         json!({ "bot_id": draft.bot_id, "enabled": next_enabled }),
         move |res| match res {
             Ok(_) => {
+                ui.finish_in_flight(op_id, true, None);
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
                     s.enabled = next_enabled;
@@ -3068,8 +3243,10 @@ pub fn toggle_bot_enabled(ui: Ui) {
                 });
             }
             Err(err) => {
+                ui.finish_in_flight(op_id, false, Some(format!("Failed to update Bot: {err}")));
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
+                    s.enabled = !next_enabled;
                     s.error = err;
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
@@ -3080,24 +3257,31 @@ pub fn toggle_bot_enabled(ui: Ui) {
 
 pub fn delete_bot(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
-    if draft.bot_id.is_empty() || draft.is_main || draft.saving {
+    if draft.bot_id.is_empty()
+        || draft.is_main
+        || draft.saving
+        || ui.is_entity_pending_untracked(&draft.bot_id)
+    {
         return;
     }
+    let op_id = ui.begin_in_flight(draft.bot_id.clone(), InFlightMutationKind::BotDelete);
     ui.chats.bot_settings.update(|s| {
         s.saving = true;
         s.error.clear();
     });
+    let _ = ui.chats.drawer_open.try_set(false);
+    open_main(ui);
     dispatch_complete(
         ui,
         "bot.delete",
         json!({ "bot_id": draft.bot_id }),
         move |res| match res {
             Ok(_) => {
-                let _ = ui.chats.drawer_open.try_set(false);
+                ui.finish_in_flight(op_id, true, None);
                 ui.notify("Bot deleted");
-                open_main(ui);
             }
             Err(err) => {
+                ui.finish_in_flight(op_id, false, Some(format!("Failed to delete Bot: {err}")));
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
                     s.confirm_delete = false;
@@ -3162,34 +3346,47 @@ pub fn create_bot_schedule(ui: Ui) {
 }
 
 pub fn toggle_bot_schedule(ui: Ui, schedule_id: String, enabled: bool) {
-    if schedule_id.is_empty() {
+    if schedule_id.is_empty() || ui.is_entity_pending_untracked(&schedule_id) {
         return;
     }
+    let op_id = ui.begin_in_flight(
+        schedule_id.clone(),
+        InFlightMutationKind::BotScheduleToggle { enabled },
+    );
     dispatch_complete(
         ui,
         "bot.schedule.update",
         json!({ "id": schedule_id, "enabled": enabled }),
-        move |res| {
-            if let Err(err) = res {
-                let _ = ui.operation_error.try_set(err);
-            }
+        move |res| match res {
+            Ok(_) => ui.finish_in_flight(op_id, true, None),
+            Err(err) => ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to update schedule: {err}")),
+            ),
         },
     );
 }
 
 pub fn delete_bot_schedule(ui: Ui, schedule_id: String) {
-    if schedule_id.is_empty() {
+    if schedule_id.is_empty() || ui.is_entity_pending_untracked(&schedule_id) {
         return;
     }
+    let op_id = ui.begin_in_flight(schedule_id.clone(), InFlightMutationKind::BotScheduleDelete);
     dispatch_complete(
         ui,
         "bot.schedule.delete",
         json!({ "id": schedule_id }),
         move |res| match res {
-            Ok(_) => ui.notify("Schedule deleted"),
-            Err(err) => {
-                let _ = ui.operation_error.try_set(err);
+            Ok(_) => {
+                ui.finish_in_flight(op_id, true, None);
+                ui.notify("Schedule deleted");
             }
+            Err(err) => ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to delete schedule: {err}")),
+            ),
         },
     );
 }

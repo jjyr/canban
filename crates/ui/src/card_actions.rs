@@ -57,10 +57,57 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
         Action::Remove => "card.remove",
         Action::Restore => "card.restore",
     };
-    dispatch(ui, method, json!({"card_id":id,"revision":card.revision}));
+    if ui.is_entity_pending_untracked(&id) || ui.is_method_pending(method) {
+        return;
+    }
+    let now_ms = ui.now_ms();
+    let kind = match action {
+        Action::Archive => InFlightMutationKind::CardArchive {
+            archived_at: now_ms,
+        },
+        Action::Remove => InFlightMutationKind::CardRemove { removed_at: now_ms },
+        Action::Restore => InFlightMutationKind::CardRestore,
+    };
+    let prev_card = ui.card.get_untracked();
+    let prev_page = ui.page.get_untracked();
+    let prev_standalone = ui.card_standalone.get_untracked();
+    let closed_view = prev_card == id && matches!(action, Action::Archive | Action::Remove);
+    let op_id = ui.begin_in_flight(id.clone(), kind);
+    if closed_view {
+        match action {
+            Action::Archive => after_archive(ui),
+            Action::Remove => {
+                ui.card.set(String::new());
+                ui.page.set("board".into());
+            }
+            Action::Restore => {}
+        }
+    }
+    let verb = match action {
+        Action::Archive => "archive",
+        Action::Remove => "remove",
+        Action::Restore => "restore",
+    };
+    dispatch_complete(
+        ui,
+        method,
+        json!({"card_id":id,"revision":card.revision}),
+        move |res| match res {
+            Ok(_) => ui.finish_in_flight(op_id, true, None),
+            Err(err) => {
+                ui.finish_in_flight(op_id, false, Some(format!("Failed to {verb} Card: {err}")));
+                if closed_view && ui.card.get_untracked().is_empty() {
+                    ui.card_standalone.set(prev_standalone);
+                    ui.card.set(prev_card);
+                    ui.page.set(prev_page);
+                }
+            }
+        },
+    );
 }
 pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
     let inactive = card.archived_at.is_some() || card.removed_at.is_some();
+    let entity_busy = ui.is_entity_pending_untracked(&card.id) || ui.pending.get_untracked();
     let saved = card.clone();
     let mut items = vec![
         MenuItem::new(if inactive {
@@ -68,7 +115,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
         } else {
             "Archive Card"
         })
-        .disabled(ui.pending.get_untracked())
+        .disabled(entity_busy)
         .on_select(move || {
             apply(
                 ui,

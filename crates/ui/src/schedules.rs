@@ -1000,9 +1000,13 @@ pub fn toggle_schedule(ui: Ui, item: &ScheduleItem, enabled: bool) {
         return;
     }
 
-    if ui.is_method_pending("schedule.toggle") {
+    if ui.is_method_pending("schedule.toggle") || ui.is_entity_pending_untracked(&sid) {
         return;
     }
+    let op_id = ui.begin_in_flight(
+        sid.clone(),
+        InFlightMutationKind::ScheduleToggle { enabled },
+    );
     ui.schedules
         .pending_toggle
         .set(Some((sid.clone(), enabled)));
@@ -1018,6 +1022,7 @@ pub fn toggle_schedule(ui: Ui, item: &ScheduleItem, enabled: bool) {
             ui.schedules.pending_toggle.set(None);
             match res {
                 Ok(_) => {
+                    ui.finish_in_flight(op_id, true, None);
                     if ui.project.get_untracked() == project {
                         crate::workflows::load(ui, false);
                     }
@@ -1028,8 +1033,12 @@ pub fn toggle_schedule(ui: Ui, item: &ScheduleItem, enabled: bool) {
                     });
                 }
                 Err(e) => {
-                    ui.schedules.error.set(e);
-                    ui.operation_error.set(String::new());
+                    ui.schedules.error.set(e.clone());
+                    ui.finish_in_flight(
+                        op_id,
+                        false,
+                        Some(format!("Failed to update schedule: {e}")),
+                    );
                 }
             }
         },
@@ -1074,6 +1083,14 @@ pub fn delete_schedule(ui: Ui, item: &ScheduleItem) {
         return;
     }
 
+    if ui.is_entity_pending_untracked(&sid) {
+        return;
+    }
+    let op_id = ui.begin_in_flight(sid.clone(), InFlightMutationKind::ScheduleDelete);
+    let prev_selected = ui.schedules.selected.get_untracked();
+    if prev_selected == sid {
+        ui.schedules.selected.set(String::new());
+    }
     dispatch_complete(
         ui,
         "schedule.delete",
@@ -1086,13 +1103,21 @@ pub fn delete_schedule(ui: Ui, item: &ScheduleItem) {
         }),
         move |res| match res {
             Ok(_) => {
+                ui.finish_in_flight(op_id, true, None);
                 ui.schedules.selected.set(String::new());
                 crate::workflows::load(ui, true);
                 ui.notify("Scheduled task deleted");
             }
             Err(e) => {
-                ui.schedules.error.set(e);
-                ui.operation_error.set(String::new());
+                ui.schedules.error.set(e.clone());
+                if ui.schedules.selected.get_untracked().is_empty() && !prev_selected.is_empty() {
+                    ui.schedules.selected.set(prev_selected);
+                }
+                ui.finish_in_flight(
+                    op_id,
+                    false,
+                    Some(format!("Failed to delete schedule: {e}")),
+                );
             }
         },
     );
@@ -1288,8 +1313,8 @@ pub fn trigger_schedule(ui: Ui, item: &ScheduleItem) {
                 }
             }
             Err(e) => {
-                ui.schedules.error.set(e);
-                ui.operation_error.set(String::new());
+                ui.schedules.error.set(e.clone());
+                ui.notify_error(format!("Failed to trigger schedule: {e}"));
             }
         },
     );
@@ -1330,10 +1355,45 @@ pub fn toggle_schedule_by_id(ui: Ui, schedule_id: &str) {
             })
     }) && crate::backend::is_connected()
     {
-        dispatch(
+        if ui.is_method_pending("schedule.toggle") || ui.is_entity_pending_untracked(schedule_id) {
+            return;
+        }
+        let next_enabled = !enabled;
+        let sid = schedule_id.to_owned();
+        let op_id = ui.begin_in_flight(
+            sid.clone(),
+            InFlightMutationKind::ScheduleToggle {
+                enabled: next_enabled,
+            },
+        );
+        ui.schedules
+            .pending_toggle
+            .set(Some((sid.clone(), next_enabled)));
+        dispatch_complete(
             ui,
             "schedule.toggle",
-            json!({ "schedule_id": schedule_id, "host_id": host_id, "enabled": !enabled }),
+            json!({ "schedule_id": sid, "host_id": host_id, "enabled": next_enabled }),
+            move |res| {
+                ui.schedules.pending_toggle.set(None);
+                match res {
+                    Ok(_) => {
+                        ui.finish_in_flight(op_id, true, None);
+                        ui.notify(if next_enabled {
+                            "Schedule enabled"
+                        } else {
+                            "Schedule paused"
+                        });
+                    }
+                    Err(e) => {
+                        ui.schedules.error.set(e.clone());
+                        ui.finish_in_flight(
+                            op_id,
+                            false,
+                            Some(format!("Failed to update schedule: {e}")),
+                        );
+                    }
+                }
+            },
         );
     }
 }

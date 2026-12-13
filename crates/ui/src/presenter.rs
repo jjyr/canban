@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-pub use submission::CommittedWrites;
+pub use submission::{CommittedWrites, InFlightMutation, InFlightMutationKind, InFlightMutations};
 
 #[cfg(target_arch = "wasm32")]
 #[allow(dead_code)]
@@ -273,6 +273,10 @@ pub struct Ui {
     pub env_sync_epoch: Signal<u64>,
     pub card_timelines: Signal<BTreeMap<String, CardTimelineState>>,
     pub(crate) committed_writes: Stored<submission::CommittedWrites>,
+    pub(crate) in_flight_mutations: Stored<submission::InFlightMutations>,
+    pub(crate) base_snapshot: Stored<Option<Snapshot>>,
+    pub in_flight_entities: Signal<BTreeSet<String>>,
+    pub in_flight_count: Signal<usize>,
     pub output: Signal<String>,
     pub output_observed_at: Signal<Option<u64>>,
     pub output_request: Signal<u64>,
@@ -372,21 +376,152 @@ pub fn workspace_dismiss_action(page: &str, blocked: bool) -> Option<WorkspaceDi
 
 impl Ui {
     /// Apply a server snapshot without losing writes acknowledged since it was
-    /// read (including remote hosts whose cached state has not caught up yet).
+    /// read (including remote hosts whose cached state has not caught up yet),
+    /// while preserving any active t=0ms in-flight optimistic projections.
     pub fn accept_snapshot(self, mut snapshot: Snapshot) {
         if self
             .committed_writes
             .try_with(|writes| writes.reconcile(&mut snapshot))
             .is_some()
         {
-            self.snapshot.try_set(snapshot);
+            let projected = self.commit_base_and_overlay(snapshot);
+            self.snapshot.try_set(projected);
+        }
+    }
+
+    pub(crate) fn commit_base_and_overlay(self, mut snapshot: Snapshot) -> Snapshot {
+        let has_in_flight = self
+            .in_flight_mutations
+            .try_with(|m| !m.is_empty())
+            .unwrap_or(false);
+        if has_in_flight {
+            let _ = self
+                .base_snapshot
+                .try_with(|slot| *slot = Some(snapshot.clone()));
+            let _ = self
+                .in_flight_mutations
+                .try_with(|m| m.overlay(&mut snapshot));
+        } else {
+            let _ = self.base_snapshot.try_with(|slot| *slot = None);
+        }
+        snapshot
+    }
+
+    fn sync_in_flight_signals(self) {
+        if let Some((entities, count)) = self
+            .in_flight_mutations
+            .try_with(|m| (m.pending_entity_ids(), m.len()))
+        {
+            let _ = self.in_flight_entities.try_set(entities);
+            let _ = self.in_flight_count.try_set(count);
+        }
+    }
+
+    fn reproject_snapshot(self) {
+        let Some(base) = self.base_snapshot.try_with(|b| b.clone()).flatten() else {
+            return;
+        };
+        let mut projected = base;
+        let _ = self
+            .committed_writes
+            .try_with(|writes| writes.overlay(&mut projected));
+        let _ = self
+            .in_flight_mutations
+            .try_with(|m| m.overlay(&mut projected));
+        let _ = self.snapshot.try_set(projected);
+    }
+
+    pub fn is_entity_pending(self, entity_id: &str) -> bool {
+        self.in_flight_entities.with(|s| s.contains(entity_id))
+    }
+
+    pub fn is_entity_pending_untracked(self, entity_id: &str) -> bool {
+        self.in_flight_entities
+            .with_untracked(|s| s.contains(entity_id))
+    }
+
+    pub fn in_flight_mutation_count(self) -> usize {
+        self.in_flight_count.get()
+    }
+
+    pub fn begin_in_flight(
+        self,
+        entity_id: impl Into<String>,
+        kind: submission::InFlightMutationKind,
+    ) -> u64 {
+        let was_empty = self
+            .in_flight_mutations
+            .try_with(|m| m.is_empty())
+            .unwrap_or(true);
+        if was_empty {
+            let current = self.snapshot.get_untracked();
+            let _ = self.base_snapshot.try_with(|slot| *slot = Some(current));
+        }
+        let op_id = self
+            .in_flight_mutations
+            .try_with(|m| m.begin(entity_id, kind))
+            .unwrap_or(0);
+        self.sync_in_flight_signals();
+        self.reproject_snapshot();
+        op_id
+    }
+
+    pub fn finish_in_flight(self, op_id: u64, ok: bool, failure_notice: Option<String>) {
+        if op_id == 0 {
+            if !ok && let Some(msg) = failure_notice {
+                self.notify_error(msg);
+            }
+            return;
+        }
+        let now_empty = self
+            .in_flight_mutations
+            .try_with(|m| {
+                m.finish(op_id);
+                m.is_empty()
+            })
+            .unwrap_or(true);
+        self.sync_in_flight_signals();
+        self.reproject_snapshot();
+        if now_empty {
+            let _ = self.base_snapshot.try_with(|slot| *slot = None);
+        }
+        if !ok && let Some(msg) = failure_notice {
+            self.notify_error(msg);
+        }
+    }
+
+    pub fn record_committed_write(self, method: &'static str, reply: &Value, host: &str) {
+        let _ = self
+            .committed_writes
+            .try_with(|writes| writes.record(method, reply, host));
+        let has_base = self
+            .base_snapshot
+            .try_with(|b| b.is_some())
+            .unwrap_or(false);
+        if has_base {
+            let _ = self.committed_writes.try_with(|writes| {
+                let _ = self.base_snapshot.try_with(|slot| {
+                    if let Some(base) = slot.as_mut() {
+                        writes.overlay(base);
+                    }
+                });
+            });
+            self.reproject_snapshot();
+        } else {
+            let _ = self.committed_writes.try_with(|writes| {
+                self.snapshot.update(|snapshot| writes.overlay(snapshot));
+            });
         }
     }
 
     pub(crate) fn accept_runtime_state(self, runtime: RuntimeState) -> bool {
-        let current = self.snapshot.get_untracked();
+        let current = self
+            .base_snapshot
+            .try_with(|b| b.clone())
+            .flatten()
+            .unwrap_or_else(|| self.snapshot.get_untracked());
         let now_ms = self.now_ms();
-        let Some(next) = self
+        let Some(next_base) = self
             .committed_writes
             .try_with(|writes| {
                 apply_runtime_state_to_snapshot_at(&current, runtime, writes, now_ms)
@@ -395,6 +530,7 @@ impl Ui {
         else {
             return false;
         };
+        let next = self.commit_base_and_overlay(next_base);
         let summaries = snapshot_summaries(&next);
         let different = self.snapshot.with_untracked(|old| old != &next);
         let hosts_changed =
@@ -923,6 +1059,10 @@ impl Ui {
             env_sync_epoch: signal(0),
             card_timelines: signal(BTreeMap::new()),
             committed_writes: stored(Default::default()),
+            in_flight_mutations: stored(Default::default()),
+            base_snapshot: stored(None),
+            in_flight_entities: signal(BTreeSet::new()),
+            in_flight_count: signal(0),
             output: signal(String::new()),
             output_observed_at: signal(None),
             output_request: signal(0),
@@ -1797,6 +1937,29 @@ impl Ui {
             });
         });
     }
+
+    /// Surface an explicit user-visible failure notification: sets both the persistent
+    /// error banner (`operation_error`) and an immediate toast so rolled-back optimistic
+    /// actions never silently look like they succeeded.
+    pub fn notify_error(self, message: impl Into<String>) {
+        let message = message.into();
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let _ = self.operation_error.try_set(trimmed.to_owned());
+        let _ = self.status.try_set(trimmed.to_owned());
+        let next = self.toast_epoch.get_untracked() + 1;
+        let _ = self.toast_epoch.try_set(next);
+        let _ = self.toast.try_set(trimmed.to_owned());
+        self.owner.run(|| {
+            set_timeout(std::time::Duration::from_millis(4500), move || {
+                if self.toast_epoch.try_get() == Some(next) {
+                    self.toast.try_set(String::new());
+                }
+            });
+        });
+    }
 }
 /// Pure projection for `Ui::accept_runtime_state`: applies a lightweight runtime slice,
 /// reconciles runtime reminders and terminal receipts, and returns `None` if the runtime
@@ -1963,6 +2126,7 @@ pub fn refresh(ui: Ui) {
                 let _span = canban_profiler::Span::new("ui.apply");
                 ui.committed_writes
                     .with(|writes| writes.reconcile(&mut snapshot));
+                let snapshot = ui.commit_base_and_overlay(snapshot);
                 if ui.notification_resync.replace(false) {
                     ui.notification_delivery
                         .with(|t| t.baseline(&canban_notifications::sound_items(&snapshot)));
@@ -2276,6 +2440,7 @@ pub fn dispatch_complete(
                         crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
                         ui.committed_writes
                             .with(|writes| writes.reconcile(&mut snapshot));
+                        let snapshot = ui.commit_base_and_overlay(snapshot);
                         let summaries = snapshot_summaries(&snapshot);
                         if !summaries.is_empty() {
                             ui.apply_hosts(summaries);
@@ -2283,9 +2448,24 @@ pub fn dispatch_complete(
                         ui.apply_config(&config);
                         ui.snapshot.set(snapshot);
                     } else if immediate {
-                        ui.committed_writes.with(|writes| {
-                            ui.snapshot.update(|snapshot| writes.overlay(snapshot));
-                        });
+                        let has_base = ui
+                            .base_snapshot
+                            .try_with(|b| b.is_some())
+                            .unwrap_or(false);
+                        if has_base {
+                            ui.committed_writes.with(|writes| {
+                                let _ = ui.base_snapshot.try_with(|slot| {
+                                    if let Some(base) = slot.as_mut() {
+                                        writes.overlay(base);
+                                    }
+                                });
+                            });
+                            ui.reproject_snapshot();
+                        } else {
+                            ui.committed_writes.with(|writes| {
+                                ui.snapshot.update(|snapshot| writes.overlay(snapshot));
+                            });
+                        }
                     }
                     ui.runtime_clock.set(ui.now_ms());
                 });
@@ -2537,11 +2717,10 @@ pub fn move_card(ui: Ui, card_id: &str, target: &str) {
         .snapshot
         .with_untracked(|s| s.cards.iter().find(|c| c.id == card_id).cloned());
     if let Some(c) = card {
-        let prev = c.clone();
         let target_stage = target.to_owned();
         if !crate::backend::is_connected() {
             ui.snapshot.update(|s| {
-                if let Some(cur) = s.cards.iter_mut().find(|x| x.id == prev.id) {
+                if let Some(cur) = s.cards.iter_mut().find(|x| x.id == c.id) {
                     cur.stage = target_stage;
                     cur.attention = None;
                     cur.human_gate = None;
@@ -2550,29 +2729,23 @@ pub fn move_card(ui: Ui, card_id: &str, target: &str) {
             });
             return;
         }
-        if ui.is_method_pending("card.move") {
+        if ui.is_method_pending("card.move") || ui.is_entity_pending_untracked(&c.id) {
             return;
         }
-        ui.snapshot.update(|s| {
-            if let Some(cur) = s.cards.iter_mut().find(|x| x.id == prev.id) {
-                cur.stage = target_stage;
-                cur.attention = None;
-                cur.human_gate = None;
-            }
-        });
+        let op_id = ui.begin_in_flight(
+            c.id.clone(),
+            submission::InFlightMutationKind::CardMove {
+                stage: target_stage,
+            },
+        );
         dispatch_complete(
             ui,
             "card.move",
             json!({"card_id":c.id,"revision":c.revision,"stage":target}),
-            move |res| {
-                if res.is_err() {
-                    ui.snapshot.update(|s| {
-                        if let Some(cur) = s.cards.iter_mut().find(|x| x.id == prev.id)
-                            && cur.revision == prev.revision
-                        {
-                            *cur = prev;
-                        }
-                    });
+            move |res| match res {
+                Ok(_) => ui.finish_in_flight(op_id, true, None),
+                Err(err) => {
+                    ui.finish_in_flight(op_id, false, Some(format!("Failed to move Card: {err}")))
                 }
             },
         );
@@ -2595,31 +2768,25 @@ pub fn hold_auto_merge(ui: Ui, card_id: &str, fallback_revision: u64, hold: bool
         });
         return;
     }
-    if ui.is_method_pending("card.hold_auto_merge") {
+    if ui.is_method_pending("card.hold_auto_merge") || ui.is_entity_pending_untracked(card_id) {
         return;
     }
-    ui.snapshot.update(|s| {
-        if let Some(cur) = s.cards.iter_mut().find(|x| x.id == card_id) {
-            cur.hold_auto_merge = hold;
-        }
-    });
     let cid = card_id.to_owned();
+    let op_id = ui.begin_in_flight(
+        cid.clone(),
+        submission::InFlightMutationKind::CardHoldAutoMerge { hold },
+    );
     dispatch_complete(
         ui,
         "card.hold_auto_merge",
         json!({"card_id":cid,"revision":revision,"hold":hold}),
-        move |res| {
-            if res.is_err()
-                && let Some(prev_card) = prev
-            {
-                ui.snapshot.update(|s| {
-                    if let Some(cur) = s.cards.iter_mut().find(|x| x.id == prev_card.id)
-                        && cur.revision == prev_card.revision
-                    {
-                        *cur = prev_card;
-                    }
-                });
-            }
+        move |res| match res {
+            Ok(_) => ui.finish_in_flight(op_id, true, None),
+            Err(err) => ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to update auto-merge hold: {err}")),
+            ),
         },
     );
 }
@@ -2644,27 +2811,25 @@ pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
         });
         return;
     }
+    if ui.is_method_pending("card.update") || ui.is_entity_pending_untracked(&prev_card.id) {
+        return;
+    }
     let cid = prev_card.id.clone();
     let rev = prev_card.revision;
-    let rollback = prev_card.clone();
-    ui.snapshot.update(|s| {
-        if let Some(cur) = s.cards.iter_mut().find(|x| x.id == cid) {
-            cur.assignee = next_assignee.clone();
-        }
-    });
+    let op_id = ui.begin_in_flight(
+        cid.clone(),
+        submission::InFlightMutationKind::CardAssign {
+            assignee: next_assignee.clone(),
+        },
+    );
     dispatch_complete(
         ui,
         "card.update",
         json!({"card_id": cid, "revision": rev, "assignee": next_assignee}),
-        move |res| {
-            if res.is_err() {
-                ui.snapshot.update(|s| {
-                    if let Some(cur) = s.cards.iter_mut().find(|x| x.id == rollback.id)
-                        && cur.revision == rollback.revision
-                    {
-                        *cur = rollback;
-                    }
-                });
+        move |res| match res {
+            Ok(_) => ui.finish_in_flight(op_id, true, None),
+            Err(err) => {
+                ui.finish_in_flight(op_id, false, Some(format!("Failed to assign Card: {err}")))
             }
         },
     );

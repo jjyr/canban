@@ -1,6 +1,7 @@
 //! Reactive state and non-blocking async RPC dispatchers for Bots, Channel Accounts,
 //! Channel Bindings, and DM Pairings (WASM-safe; uses `canban_types` DTOs only).
 
+use crate::InFlightMutationKind;
 use crate::presenter::Ui;
 use canban_types::{
     ChannelBinding, ChannelPolicyConfig, DmPolicy, DmScope, GroupPolicy, GroupSenderPolicy,
@@ -243,6 +244,7 @@ pub fn create_bot(
         let res = crate::backend::call_routed_async("bot.create", params, None).await;
         match res {
             Ok(val) => {
+                ui.record_committed_write("bot.create", &val, "");
                 let bot_id = val["bot"]["id"].as_str().unwrap_or_default().to_owned();
                 let thread_id = val["thread"]["id"]
                     .as_str()
@@ -279,11 +281,13 @@ pub fn create_bot(
                 ui.notify("Bot created");
             }
             Err(err) => {
+                let msg = format!("{err:#}");
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
-                    s.error = format!("{err:#}");
+                    s.error = msg.clone();
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
+                ui.notify_error(format!("Failed to create Bot: {msg}"));
             }
         }
     });
@@ -300,20 +304,24 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
             .find(|b| b.id == bot_id || super::state::strip_host_prefix(&b.id) == bare)
             .is_some_and(|b| b.builtin || super::state::is_main_bot(b))
     });
-    if is_protected {
+    if is_protected || ui.is_entity_pending_untracked(&bot_id) {
         return;
     }
+    let op_id = ui.begin_in_flight(bot_id.clone(), InFlightMutationKind::BotDelete);
     ui.chats.bot_settings.update(|s| {
         s.saving = true;
         s.error.clear();
     });
+    let _ = ui.chats.drawer_open.try_set(false);
+    super::state::open_thread(ui, MAIN_THREAD_ID.to_owned());
     ui.spawn(async move {
         let res =
             crate::backend::call_routed_async("bot.delete", json!({ "bot_id": bot_id }), None)
                 .await;
         match res {
-            Ok(_) => {
-                let _ = ui.chats.drawer_open.try_set(false);
+            Ok(val) => {
+                ui.record_committed_write("bot.delete", &val, "");
+                ui.finish_in_flight(op_id, true, None);
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
                     s.confirm_delete = false;
@@ -321,15 +329,16 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
                 crate::presenter::refresh(ui);
-                super::state::open_thread(ui, MAIN_THREAD_ID.to_owned());
                 ui.notify("Bot deleted");
             }
             Err(err) => {
+                let msg = format!("{err:#}");
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
-                    s.error = format!("{err:#}");
+                    s.error = msg.clone();
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
+                ui.finish_in_flight(op_id, false, Some(format!("Failed to delete Bot: {msg}")));
             }
         }
     });
@@ -427,13 +436,18 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
         )
         .await;
         let account_id = match create_res {
-            Ok(val) => val["account"]["id"].as_str().unwrap_or_default().to_owned(),
+            Ok(val) => {
+                ui.record_committed_write("channel.account.create", &val, "");
+                val["account"]["id"].as_str().unwrap_or_default().to_owned()
+            }
             Err(err) => {
+                let msg = format!("{err:#}");
                 if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
                     d.busy = false;
-                    d.error = format!("{err:#}");
+                    d.error = msg.clone();
                     let _ = ui.chats.channel.bind_draft.try_set(d);
                 }
+                ui.notify_error(format!("Failed to create channel account: {msg}"));
                 return;
             }
         };
@@ -457,7 +471,8 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
         )
         .await;
         match bind_res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("channel.binding.upsert", &val, "");
                 let _ = ui
                     .chats
                     .channel
@@ -467,11 +482,13 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
                 ui.notify("Telegram channel bound");
             }
             Err(err) => {
+                let msg = format!("{err:#}");
                 if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
                     d.busy = false;
-                    d.error = format!("{err:#}");
+                    d.error = msg.clone();
                     let _ = ui.chats.channel.bind_draft.try_set(d);
                 }
+                ui.notify_error(format!("Failed to bind channel: {msg}"));
                 crate::presenter::refresh(ui);
             }
         }
@@ -509,7 +526,8 @@ pub fn bind_existing_channel(ui: Ui, bot_id: String) {
         )
         .await;
         match res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("channel.binding.upsert", &val, "");
                 let _ = ui
                     .chats
                     .channel
@@ -519,18 +537,20 @@ pub fn bind_existing_channel(ui: Ui, bot_id: String) {
                 ui.notify("Channel bound");
             }
             Err(err) => {
+                let msg = format!("{err:#}");
                 if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
                     d.busy = false;
-                    d.error = format!("{err:#}");
+                    d.error = msg.clone();
                     let _ = ui.chats.channel.bind_draft.try_set(d);
                 }
+                ui.notify_error(format!("Failed to bind channel: {msg}"));
             }
         }
     });
 }
 
 pub fn unbind_channel(ui: Ui, binding_id: String) {
-    if binding_id.is_empty() {
+    if binding_id.is_empty() || ui.is_entity_pending_untracked(&binding_id) {
         return;
     }
     let key = format!("unbind:{binding_id}");
@@ -538,6 +558,10 @@ pub fn unbind_channel(ui: Ui, binding_id: String) {
         return;
     }
     mark_busy(ui, &key, true);
+    let op_id = ui.begin_in_flight(
+        binding_id.clone(),
+        InFlightMutationKind::ChannelBindingDelete,
+    );
     ui.spawn(async move {
         let res = crate::backend::call_routed_async(
             "channel.binding.delete",
@@ -547,12 +571,18 @@ pub fn unbind_channel(ui: Ui, binding_id: String) {
         .await;
         mark_busy(ui, &key, false);
         match res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("channel.binding.delete", &val, "");
+                ui.finish_in_flight(op_id, true, None);
                 crate::presenter::refresh(ui);
                 ui.notify("Channel unbound");
             }
             Err(err) => {
-                let _ = ui.operation_error.try_set(format!("{err:#}"));
+                ui.finish_in_flight(
+                    op_id,
+                    false,
+                    Some(format!("Failed to unbind channel: {err:#}")),
+                );
             }
         }
     });
@@ -603,7 +633,8 @@ pub fn create_channel_account_from_settings(ui: Ui) {
         .await;
         let _ = ui.chats.channel.settings_busy.try_set(false);
         match res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("channel.account.create", &val, "");
                 let _ = ui.chats.channel.settings_add_open.try_set(false);
                 let _ = ui.chats.channel.settings_token.try_set(String::new());
                 let _ = ui.chats.channel.settings_name.try_set(String::new());
@@ -616,7 +647,9 @@ pub fn create_channel_account_from_settings(ui: Ui) {
                 ui.notify("Telegram account added");
             }
             Err(err) => {
-                let _ = ui.chats.channel.settings_error.try_set(format!("{err:#}"));
+                let msg = format!("{err:#}");
+                let _ = ui.chats.channel.settings_error.try_set(msg.clone());
+                ui.notify_error(format!("Failed to add channel account: {msg}"));
             }
         }
     });
@@ -641,6 +674,7 @@ pub fn test_channel_account(ui: Ui, account_id: String) {
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
+                ui.record_committed_write("channel.account.test", &val, "");
                 crate::presenter::refresh(ui);
                 if val["ok"].as_bool().unwrap_or(false) {
                     ui.notify("Channel connection verified");
@@ -648,18 +682,18 @@ pub fn test_channel_account(ui: Ui, account_id: String) {
                     let msg = val["account"]["last_error"]
                         .as_str()
                         .unwrap_or("Channel test failed");
-                    let _ = ui.operation_error.try_set(msg.to_owned());
+                    ui.notify_error(msg.to_owned());
                 }
             }
             Err(err) => {
-                let _ = ui.operation_error.try_set(format!("{err:#}"));
+                ui.notify_error(format!("Failed to test channel: {err:#}"));
             }
         }
     });
 }
 
 pub fn delete_channel_account(ui: Ui, account_id: String) {
-    if account_id.is_empty() {
+    if account_id.is_empty() || ui.is_entity_pending_untracked(&account_id) {
         return;
     }
     let key = format!("del:{account_id}");
@@ -667,6 +701,10 @@ pub fn delete_channel_account(ui: Ui, account_id: String) {
         return;
     }
     mark_busy(ui, &key, true);
+    let op_id = ui.begin_in_flight(
+        account_id.clone(),
+        InFlightMutationKind::ChannelAccountDelete,
+    );
     ui.spawn(async move {
         let res = crate::backend::call_routed_async(
             "channel.account.delete",
@@ -676,19 +714,25 @@ pub fn delete_channel_account(ui: Ui, account_id: String) {
         .await;
         mark_busy(ui, &key, false);
         match res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("channel.account.delete", &val, "");
+                ui.finish_in_flight(op_id, true, None);
                 crate::presenter::refresh(ui);
                 ui.notify("Channel account deleted");
             }
             Err(err) => {
-                let _ = ui.operation_error.try_set(format!("{err:#}"));
+                ui.finish_in_flight(
+                    op_id,
+                    false,
+                    Some(format!("Failed to delete channel account: {err:#}")),
+                );
             }
         }
     });
 }
 
 pub fn approve_pairing(ui: Ui, pairing_id: String) {
-    if pairing_id.is_empty() {
+    if pairing_id.is_empty() || ui.is_entity_pending_untracked(&pairing_id) {
         return;
     }
     let key = format!("pair:{pairing_id}");
@@ -696,6 +740,10 @@ pub fn approve_pairing(ui: Ui, pairing_id: String) {
         return;
     }
     mark_busy(ui, &key, true);
+    let op_id = ui.begin_in_flight(
+        pairing_id.clone(),
+        InFlightMutationKind::PairingResolve { approved: true },
+    );
     ui.spawn(async move {
         let res = crate::backend::call_routed_async(
             "channel.pairing.approve",
@@ -705,19 +753,25 @@ pub fn approve_pairing(ui: Ui, pairing_id: String) {
         .await;
         mark_busy(ui, &key, false);
         match res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("channel.pairing.approve", &val, "");
+                ui.finish_in_flight(op_id, true, None);
                 crate::presenter::refresh(ui);
                 ui.notify("Pairing approved");
             }
             Err(err) => {
-                let _ = ui.operation_error.try_set(format!("{err:#}"));
+                ui.finish_in_flight(
+                    op_id,
+                    false,
+                    Some(format!("Failed to approve pairing: {err:#}")),
+                );
             }
         }
     });
 }
 
 pub fn reject_pairing(ui: Ui, pairing_id: String) {
-    if pairing_id.is_empty() {
+    if pairing_id.is_empty() || ui.is_entity_pending_untracked(&pairing_id) {
         return;
     }
     let key = format!("pair:{pairing_id}");
@@ -725,6 +779,10 @@ pub fn reject_pairing(ui: Ui, pairing_id: String) {
         return;
     }
     mark_busy(ui, &key, true);
+    let op_id = ui.begin_in_flight(
+        pairing_id.clone(),
+        InFlightMutationKind::PairingResolve { approved: false },
+    );
     ui.spawn(async move {
         let res = crate::backend::call_routed_async(
             "channel.pairing.reject",
@@ -734,12 +792,18 @@ pub fn reject_pairing(ui: Ui, pairing_id: String) {
         .await;
         mark_busy(ui, &key, false);
         match res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("channel.pairing.reject", &val, "");
+                ui.finish_in_flight(op_id, true, None);
                 crate::presenter::refresh(ui);
                 ui.notify("Pairing rejected");
             }
             Err(err) => {
-                let _ = ui.operation_error.try_set(format!("{err:#}"));
+                ui.finish_in_flight(
+                    op_id,
+                    false,
+                    Some(format!("Failed to reject pairing: {err:#}")),
+                );
             }
         }
     });

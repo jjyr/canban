@@ -1945,25 +1945,30 @@ fn archive_conversation(ui: Ui, state: MobileState, thread_id: String, open: Sig
         state.pop();
         return;
     }
+    if ui.is_entity_pending_untracked(&thread_id) {
+        return;
+    }
+    let op_id = ui.begin_in_flight(
+        thread_id.clone(),
+        InFlightMutationKind::ThreadArchive { archived: true },
+    );
+    let _ = open.try_set(false);
+    state.pop();
     let mut params = json!({ "thread_id": thread_id, "archived": true });
     if let Some(host) = remote_host_for_entity(ui, &thread_id) {
         params["host_id"] = json!(host);
     }
-    let tid_done = thread_id;
     dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
         Ok(_) => {
-            if let Some(mut snap) = ui.snapshot.try_get() {
-                if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == tid_done) {
-                    t.archived = true;
-                }
-                let _ = ui.snapshot.try_set(snap);
-            }
-            let _ = open.try_set(false);
+            ui.finish_in_flight(op_id, true, None);
             ui.notify("Conversation archived");
-            state.pop();
         }
         Err(err) => {
-            let _ = ui.operation_error.try_set(err);
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to archive conversation: {err}")),
+            );
         }
     });
 }
@@ -2023,7 +2028,16 @@ fn thread_settings_sheet_body(
             return;
         }
 
+        if ui.is_entity_pending_untracked(&tid_save) {
+            return;
+        }
         saving.set(true);
+        let op_id = ui.begin_in_flight(
+            tid_save.clone(),
+            InFlightMutationKind::ThreadRename {
+                title: new_title.clone(),
+            },
+        );
         let mut params = json!({
             "thread_id": tid_save,
             "title": new_title,
@@ -2039,9 +2053,17 @@ fn thread_settings_sheet_body(
         dispatch_complete(ui, "chat.thread.update", params, move |res| {
             let _ = saving.try_set(false);
             match res {
-                Ok(_) => close_done(),
+                Ok(_) => {
+                    ui.finish_in_flight(op_id, true, None);
+                    close_done();
+                }
                 Err(err) => {
-                    let _ = err_sig.try_set(err);
+                    let _ = err_sig.try_set(err.clone());
+                    ui.finish_in_flight(
+                        op_id,
+                        false,
+                        Some(format!("Failed to update conversation: {err}")),
+                    );
                 }
             }
         });
@@ -2097,16 +2119,17 @@ fn thread_settings_sheet_body(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(mobile_inline_button(
-                    "Archive",
-                    Variant::Secondary,
-                    move |_| {
+                .child({
+                    let tid_arch_dis = tid_archive.clone();
+                    mobile_inline_button("Archive", Variant::Secondary, move |_| {
                         archive_conversation(ui, state, tid_archive.clone(), open);
-                    },
-                ))
+                    })
+                    .disabled(move || saving.get() || ui.is_entity_pending(&tid_arch_dis))
+                })
                 .child(dynamic(move || {
                     if confirm_delete.get() {
                         let tid_d = tid_del.clone();
+                        let tid_d_dis = tid_del.clone();
                         let close_d = close_del.clone();
                         view()
                             .flex_row()
@@ -2115,56 +2138,73 @@ fn thread_settings_sheet_body(
                             .child(mobile_inline_button("Cancel", Variant::Quiet, move |_| {
                                 confirm_delete.set(false)
                             }))
-                            .child(mobile_inline_button(
-                                "Confirm Delete",
-                                Variant::Danger,
-                                move |_| {
-                                    if !crate::backend::is_connected() {
-                                        let tid_local = tid_d.clone();
-                                        ui.snapshot.update(|s| {
-                                            s.chat_threads.retain(|t| t.id != tid_local);
-                                        });
+                            .child(
+                                mobile_inline_button(
+                                    "Confirm Delete",
+                                    Variant::Danger,
+                                    move |_| {
+                                        if !crate::backend::is_connected() {
+                                            let tid_local = tid_d.clone();
+                                            ui.snapshot.update(|s| {
+                                                s.chat_threads.retain(|t| t.id != tid_local);
+                                            });
+                                            close_d();
+                                            ui.notify("Conversation deleted");
+                                            state.pop();
+                                            return;
+                                        }
+                                        if ui.is_entity_pending_untracked(&tid_d) {
+                                            return;
+                                        }
+                                        let op_id = ui.begin_in_flight(
+                                            tid_d.clone(),
+                                            InFlightMutationKind::ThreadDelete,
+                                        );
                                         close_d();
-                                        ui.notify("Conversation deleted");
                                         state.pop();
-                                        return;
-                                    }
-                                    let mut params = json!({ "thread_id": tid_d });
-                                    if let Some(host) = remote_host_for_entity(ui, &tid_d) {
-                                        params["host_id"] = json!(host);
-                                    }
-                                    let tid_done = tid_d.clone();
-                                    let close_ok = close_d.clone();
-                                    dispatch_complete(
-                                        ui,
-                                        "chat.thread.delete",
-                                        params,
-                                        move |res| match res {
-                                            Ok(_) => {
-                                                if let Some(mut snap) = ui.snapshot.try_get() {
-                                                    snap.chat_threads.retain(|t| t.id != tid_done);
-                                                    let _ = ui.snapshot.try_set(snap);
+                                        let mut params = json!({ "thread_id": tid_d });
+                                        if let Some(host) = remote_host_for_entity(ui, &tid_d) {
+                                            params["host_id"] = json!(host);
+                                        }
+                                        let tid_done = tid_d.clone();
+                                        dispatch_complete(
+                                            ui,
+                                            "chat.thread.delete",
+                                            params,
+                                            move |res| match res {
+                                                Ok(_) => {
+                                                    if let Some(mut map) =
+                                                        ui.chats.threads.try_get()
+                                                    {
+                                                        map.remove(&tid_done);
+                                                        let _ = ui.chats.threads.try_set(map);
+                                                    }
+                                                    ui.finish_in_flight(op_id, true, None);
+                                                    ui.notify("Conversation deleted");
                                                 }
-                                                if let Some(mut map) = ui.chats.threads.try_get() {
-                                                    map.remove(&tid_done);
-                                                    let _ = ui.chats.threads.try_set(map);
+                                                Err(err) => {
+                                                    let _ = err_sig.try_set(err.clone());
+                                                    ui.finish_in_flight(
+                                                        op_id,
+                                                        false,
+                                                        Some(format!(
+                                                            "Failed to delete conversation: {err}"
+                                                        )),
+                                                    );
                                                 }
-                                                close_ok();
-                                                ui.notify("Conversation deleted");
-                                                state.pop();
-                                            }
-                                            Err(err) => {
-                                                let _ = err_sig.try_set(err);
-                                            }
-                                        },
-                                    );
-                                },
-                            ))
+                                            },
+                                        );
+                                    },
+                                )
+                                .disabled(move || saving.get() || ui.is_entity_pending(&tid_d_dis)),
+                            )
                             .into_element()
                     } else {
+                        let tid_del_btn_dis = tid_del.clone();
                         mobile_inline_button("Delete", Variant::Danger, move |_| {
                             confirm_delete.set(true);
                         })
+                        .disabled(move || saving.get() || ui.is_entity_pending(&tid_del_btn_dis))
                         .into_element()
                     }
                 })),
@@ -2494,13 +2534,21 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     });
             if last_seq > 0 && !already_marked {
                 last_marked_read.set(Some((tid.clone(), last_seq)));
+                let op_id = ui.begin_in_flight(tid.clone(), InFlightMutationKind::ThreadMarkRead);
                 ui.spawn(async move {
-                    let _ = crate::backend::call_routed_async(
+                    let res = crate::backend::call_routed_async(
                         "chat.mark_read",
                         json!({ "thread_id": tid, "sequence": last_seq }),
                         None,
                     )
                     .await;
+                    match res {
+                        Ok(val) => {
+                            ui.record_committed_write("chat.mark_read", &val, "");
+                            ui.finish_in_flight(op_id, true, None);
+                        }
+                        Err(_) => ui.finish_in_flight(op_id, false, None),
+                    }
                 });
             }
             return;
@@ -2624,13 +2672,22 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     );
                     if last_seq > 0 && !already_marked {
                         let _ = last_marked_read.try_set(Some((tid.clone(), last_seq)));
+                        let op_id =
+                            ui.begin_in_flight(tid.clone(), InFlightMutationKind::ThreadMarkRead);
                         let tid_read = tid.clone();
-                        let _ = crate::backend::call_routed_async(
+                        let res = crate::backend::call_routed_async(
                             "chat.mark_read",
                             json!({ "thread_id": tid_read, "sequence": last_seq }),
                             None,
                         )
                         .await;
+                        match res {
+                            Ok(val) => {
+                                ui.record_committed_write("chat.mark_read", &val, "");
+                                ui.finish_in_flight(op_id, true, None);
+                            }
+                            Err(_) => ui.finish_in_flight(op_id, false, None),
+                        }
                     }
                 }
                 Err(err) => {
@@ -2820,6 +2877,44 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 s.remove(&tid_base);
                 let _ = ui.chats.cancelled_threads.try_set(s);
             }
+            let now_ms = ui.now_ms();
+            let opt_id = format!("optimistic:{client_request_key}");
+            let mut opt_parts = Vec::new();
+            if !text_val.trim().is_empty() {
+                opt_parts.push(ChatContentPart::Text {
+                    text: text_val.trim().to_owned(),
+                });
+            }
+            for img in &images {
+                opt_parts.push(ChatContentPart::Image {
+                    name: img.name.clone(),
+                    mime_type: img.mime_type.clone(),
+                    data_base64: img.data_base64.clone(),
+                    width: None,
+                    height: None,
+                });
+            }
+            let opt_msg = ChatMessage {
+                id: opt_id.clone(),
+                thread_id: tid_base.clone(),
+                sequence: u64::MAX,
+                client_request_key: Some(client_request_key.clone()),
+                sender_kind: ChatSenderKind::User,
+                sender_id: "user".to_owned(),
+                profile_id: None,
+                external_sender: None,
+                parts: opt_parts,
+                status: ChatMessageStatus::Completed,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            messages.update(|list| list.push(opt_msg));
+            let saved_text = text_val.clone();
+            let saved_images = images.clone();
+            if clear_composer {
+                let _ = draft.try_set(String::new());
+                let _ = attached_images.try_set(Vec::new());
+            }
             let mut params = json!({
                 "thread_id": tid_base,
                 "text": text_val,
@@ -2828,11 +2923,40 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             if !images.is_empty() {
                 params["images"] = Value::Array(images_json(&images));
             }
+            let opt_id_cb = opt_id;
             dispatch_complete(ui, method, params, move |res| {
                 let _ = sending.try_set(false);
-                if res.is_ok() && clear_composer {
-                    let _ = draft.try_set(String::new());
-                    let _ = attached_images.try_set(Vec::new());
+                match res {
+                    Ok(val) => {
+                        if let Some(mut list) = messages.try_get() {
+                            list.retain(|m| m.id != opt_id_cb);
+                            if let Ok(msg) =
+                                serde_json::from_value::<ChatMessage>(val["message"].clone())
+                                && !list.iter().any(|m| m.id == msg.id)
+                            {
+                                list.push(msg);
+                                list.sort_by_key(|m| m.sequence);
+                            }
+                            let _ = messages.try_set(list);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(mut list) = messages.try_get() {
+                            list.retain(|m| m.id != opt_id_cb);
+                            let _ = messages.try_set(list);
+                        }
+                        if clear_composer {
+                            if draft.try_get().is_some_and(|d| d.trim().is_empty()) {
+                                let _ = draft.try_set(saved_text);
+                            }
+                            if !saved_images.is_empty()
+                                && attached_images.try_get().is_some_and(|v| v.is_empty())
+                            {
+                                let _ = attached_images.try_set(saved_images);
+                            }
+                        }
+                        ui.notify_error(format!("Failed to send message: {err}"));
+                    }
                 }
             });
         }
@@ -4239,6 +4363,7 @@ fn resolve_mobile_action(ui: Ui, action_id: String, opt_id: String) {
         s.insert(action_id.clone());
     });
     chat_state::set_action_card_status(ui, &action_id, "resolved");
+    let op_id = ui.begin_in_flight(action_id.clone(), InFlightMutationKind::ActionResolve);
 
     let req_key = format!("mob-act:{action_id}:{opt_id}");
     let approved = matches!(
@@ -4261,14 +4386,20 @@ fn resolve_mobile_action(ui: Ui, action_id: String, opt_id: String) {
             let _ = ui.chats.resolving_actions.try_set(s);
         }
         match res {
-            Ok(_) => {
+            Ok(val) => {
+                ui.record_committed_write("action.resolve", &val, "");
+                ui.finish_in_flight(op_id, true, None);
                 if let Some(e) = ui.chats.epoch.try_get() {
                     let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
                 }
             }
             Err(err) => {
                 chat_state::set_action_card_status(ui, &aid_cb, "open");
-                let _ = ui.operation_error.try_set(err.to_string());
+                ui.finish_in_flight(
+                    op_id,
+                    false,
+                    Some(format!("Failed to resolve action: {err:#}")),
+                );
             }
         }
     });
