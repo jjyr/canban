@@ -11,10 +11,12 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use canban_types::{
-    Bot, BotScope, Card, CardEventSummary, CardResolution, ChannelBinding, ChannelBindingKind,
-    ChatThreadSummary, HostSummary, ManagedWorktree, PendingAction, PendingActionStatus,
-    PermissionPolicy, Project, ScheduleOverlap, ScheduleState, Snapshot, SourceTrust, Stage,
-    TerminalContext, TerminalEntry, TerminalGitSync, TerminalGitWorktree, ThreadOwner, Workflow,
+    Bot, BotSchedule, BotScope, Card, CardEventSummary, CardResolution, ChannelAccountStatus,
+    ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
+    ChannelPolicyConfig, ChatThreadSummary, HostSummary, ManagedWorktree, PairingRequest,
+    PairingStatus, PendingAction, PendingActionStatus, PermissionPolicy, Project, ScheduleOverlap,
+    ScheduleState, Snapshot, SourceTrust, Stage, TerminalContext, TerminalEntry, TerminalGitSync,
+    TerminalGitWorktree, ThreadOwner, Workflow,
 };
 use canban_ui::{
     chats::{DrawerTab, state as chats_state},
@@ -1456,8 +1458,12 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         });
         c
     };
+    let mut restore_card = mk_card("card-opt-restore", "Restore target", false);
+    restore_card.archived_at = Some(now_ms.saturating_sub(500));
     snap.cards.extend([
         mk_card("card-opt-archive", "Archive target", false),
+        restore_card,
+        mk_card("card-opt-remove", "Remove target", false),
         mk_card("card-opt-move", "Move target", false),
         mk_card("card-opt-resolve", "Resolve target", false),
         mk_card("card-opt-reopen", "Reopen target", true),
@@ -1541,6 +1547,46 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         mk_bot("bot-opt-delete", "delete-bot", "Delete Bot"),
     ];
 
+    let mk_bot_sched = |id: &str, name: &str| BotSchedule {
+        id: id.into(),
+        bot_id: "bot-opt-toggle".into(),
+        scope_id: Some("proj-1".into()),
+        name: name.into(),
+        cron: "0 9 * * *".into(),
+        timezone: None,
+        prompt: "Daily summary".into(),
+        enabled: true,
+        next_run_at: Some(now_ms + 60_000),
+        last_run_at: None,
+        last_status: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    snap.bot_schedules = vec![
+        mk_bot_sched("bsched-opt-toggle", "Toggle Bot Schedule"),
+        mk_bot_sched("bsched-opt-delete", "Delete Bot Schedule"),
+    ];
+
+    let mk_channel_acc = |id: &str, name: &str| ChannelAccountSummary {
+        id: id.into(),
+        platform: ChannelPlatform::Telegram,
+        name: name.into(),
+        bot_username: Some("sim_bot".into()),
+        bot_user_id: Some("1001".into()),
+        token_hint: Some("****1234".into()),
+        default_bot_id: "bot-opt-toggle".into(),
+        policy: ChannelPolicyConfig::default(),
+        status: ChannelAccountStatus::Connected,
+        last_error: None,
+        enabled: true,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    snap.channel_accounts = vec![
+        mk_channel_acc("acc-opt-1", "Keep Account"),
+        mk_channel_acc("acc-opt-delete", "Delete Account"),
+    ];
+
     snap.channel_bindings = vec![ChannelBinding {
         id: "bind-opt-1".into(),
         account_id: "acc-opt-1".into(),
@@ -1553,6 +1599,21 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         enabled: true,
         created_at: now_ms,
         updated_at: now_ms,
+    }];
+
+    snap.channel_pairings = vec![PairingRequest {
+        id: "pair-opt-resolve".into(),
+        account_id: "acc-opt-1".into(),
+        platform: ChannelPlatform::Telegram,
+        peer_user_id: "peer-1".into(),
+        peer_chat_id: "chat-1".into(),
+        peer_username: Some("alice".into()),
+        peer_display_name: Some("Alice".into()),
+        code: "123456".into(),
+        status: PairingStatus::Pending,
+        expires_at: now_ms + 300_000,
+        created_at: now_ms,
+        resolved_at: None,
     }];
 
     let mk_sched = |id: &str, rule_id: &str| ScheduleState {
@@ -1593,6 +1654,7 @@ fn optimistic_ux_and_desktop_invariants(
     // 0. Verify `submission::immediate` covers every optimistic write method.
     for method in [
         "card.archive",
+        "card.restore",
         "card.move",
         "card.resolve",
         "card.reopen",
@@ -1606,8 +1668,13 @@ fn optimistic_ux_and_desktop_invariants(
         "action.resolve",
         "bot.update",
         "bot.delete",
+        "bot.schedule.update",
+        "bot.schedule.delete",
+        "channel.account.delete",
         "channel.binding.upsert",
         "channel.binding.delete",
+        "channel.pairing.approve",
+        "channel.pairing.reject",
         "schedule.toggle",
         "schedule.delete",
     ] {
@@ -1625,13 +1692,20 @@ fn optimistic_ux_and_desktop_invariants(
     s.act(move |ui| ui.accept_snapshot(init_snap))?;
 
     // -------------------------------------------------------------------------
-    // 1. TTFF = 0ms across all 16 optimistic mutations + mid-RTT zero-flicker
+    // 1. TTFF = 0ms across all 22 optimistic mutations + mid-RTT zero-flicker
     // -------------------------------------------------------------------------
     let ops_to_begin: Vec<(&'static str, InFlightMutationKind)> = vec![
         (
             "card-opt-archive",
             InFlightMutationKind::CardArchive {
                 archived_at: now_ms + 10,
+            },
+        ),
+        ("card-opt-restore", InFlightMutationKind::CardRestore),
+        (
+            "card-opt-remove",
+            InFlightMutationKind::CardRemove {
+                removed_at: now_ms + 13,
             },
         ),
         (
@@ -1675,7 +1749,17 @@ fn optimistic_ux_and_desktop_invariants(
             InFlightMutationKind::BotToggle { enabled: false },
         ),
         ("bot-opt-delete", InFlightMutationKind::BotDelete),
+        (
+            "bsched-opt-toggle",
+            InFlightMutationKind::BotScheduleToggle { enabled: false },
+        ),
+        ("bsched-opt-delete", InFlightMutationKind::BotScheduleDelete),
         ("bind-opt-1", InFlightMutationKind::ChannelBindingDelete),
+        ("acc-opt-delete", InFlightMutationKind::ChannelAccountDelete),
+        (
+            "pair-opt-resolve",
+            InFlightMutationKind::PairingResolve { approved: true },
+        ),
         (
             "sched-opt-toggle",
             InFlightMutationKind::ScheduleToggle { enabled: false },
@@ -1694,13 +1778,27 @@ fn optimistic_ux_and_desktop_invariants(
         }
     })?;
 
-    let assert_all_16_projected = |snap: &Snapshot, phase: &str| -> Result<()> {
+    let assert_all_22_projected = |snap: &Snapshot, phase: &str| -> Result<()> {
         ensure!(
             snap.cards
                 .iter()
                 .find(|c| c.id == "card-opt-archive")
                 .is_some_and(|c| c.archived_at.is_some()),
             "[{phase}] card.archive not optimistically projected"
+        );
+        ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == "card-opt-restore")
+                .is_some_and(|c| c.archived_at.is_none() && c.removed_at.is_none()),
+            "[{phase}] card.restore not optimistically projected"
+        );
+        ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == "card-opt-remove")
+                .is_some_and(|c| c.removed_at.is_some()),
+            "[{phase}] card.remove not optimistically projected"
         );
         ensure!(
             snap.cards
@@ -1784,8 +1882,36 @@ fn optimistic_ux_and_desktop_invariants(
             "[{phase}] bot.delete not optimistically projected"
         );
         ensure!(
+            snap.bot_schedules
+                .iter()
+                .find(|s| s.id == "bsched-opt-toggle")
+                .is_some_and(|s| !s.enabled),
+            "[{phase}] bot.schedule.update(toggle) not optimistically projected"
+        );
+        ensure!(
+            !snap
+                .bot_schedules
+                .iter()
+                .any(|s| s.id == "bsched-opt-delete"),
+            "[{phase}] bot.schedule.delete not optimistically projected"
+        );
+        ensure!(
             !snap.channel_bindings.iter().any(|b| b.id == "bind-opt-1"),
             "[{phase}] channel.binding.delete not optimistically projected"
+        );
+        ensure!(
+            !snap
+                .channel_accounts
+                .iter()
+                .any(|a| a.id == "acc-opt-delete"),
+            "[{phase}] channel.account.delete not optimistically projected"
+        );
+        ensure!(
+            snap.channel_pairings
+                .iter()
+                .find(|p| p.id == "pair-opt-resolve")
+                .is_some_and(|p| p.status == PairingStatus::Approved),
+            "[{phase}] channel.pairing.approve not optimistically projected"
         );
         ensure!(
             snap.schedule_states
@@ -1809,6 +1935,8 @@ fn optimistic_ux_and_desktop_invariants(
         let count = ui.in_flight_mutation_count();
         let all_pending = [
             "card-opt-archive",
+            "card-opt-restore",
+            "card-opt-remove",
             "card-opt-move",
             "card-opt-resolve",
             "card-opt-reopen",
@@ -1821,7 +1949,11 @@ fn optimistic_ux_and_desktop_invariants(
             "act-opt-1",
             "bot-opt-toggle",
             "bot-opt-delete",
+            "bsched-opt-toggle",
+            "bsched-opt-delete",
             "bind-opt-1",
+            "acc-opt-delete",
+            "pair-opt-resolve",
             "sched-opt-toggle",
             "sched-opt-delete",
         ]
@@ -1830,17 +1962,17 @@ fn optimistic_ux_and_desktop_invariants(
         (count, all_pending, ui.snapshot.get_untracked())
     })?;
     ensure!(
-        count_t0 == 16 && all_pending_t0,
-        "TTFF=0ms failed: expected 16 pending in-flight mutations, got count={count_t0}, all_pending={all_pending_t0}"
+        count_t0 == 22 && all_pending_t0,
+        "TTFF=0ms failed: expected 22 pending in-flight mutations, got count={count_t0}, all_pending={all_pending_t0}"
     );
-    assert_all_16_projected(&snap_t0, "ttff-0ms")?;
+    assert_all_22_projected(&snap_t0, "ttff-0ms")?;
     world.hit("ui_perf_async.optimistic_ttff_0ms_all_mutations");
 
-    // Mid-RTT stale poll injection: inject OLD unmutated server snapshot while all 16 are in-flight.
+    // Mid-RTT stale poll injection: inject OLD unmutated server snapshot while all 22 are in-flight.
     let stale_mid = base_snap.clone();
     s.act(move |ui| ui.accept_snapshot(stale_mid))?;
     let snap_after_mid_stale = s.read(|ui| ui.snapshot.get_untracked())?;
-    assert_all_16_projected(&snap_after_mid_stale, "mid-rtt-stale-poll")?;
+    assert_all_22_projected(&snap_after_mid_stale, "mid-rtt-stale-poll")?;
 
     // -------------------------------------------------------------------------
     // 2. Receipt handoff (InFlightMutations -> CommittedWrites) + post-receipt zero-flicker
@@ -1858,6 +1990,23 @@ fn optimistic_ux_and_desktop_invariants(
         archived_card.archived_at = Some(now_ms + 10);
         archived_card.revision += 1;
         ui.record_committed_write("card.archive", &json!(archived_card), "local");
+
+        let mut restored_card = base_for_receipts
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-restore")
+            .unwrap()
+            .clone();
+        restored_card.archived_at = None;
+        restored_card.removed_at = None;
+        restored_card.revision += 1;
+        ui.record_committed_write("card.restore", &json!(restored_card), "local");
+
+        ui.record_committed_write(
+            "card.remove",
+            &json!({ "removed": true, "card_id": "card-opt-remove" }),
+            "local",
+        );
 
         let mut moved_card = base_for_receipts
             .cards
@@ -1977,9 +2126,49 @@ fn optimistic_ux_and_desktop_invariants(
             "local",
         );
 
+        let mut toggled_bot_sched = base_for_receipts
+            .bot_schedules
+            .iter()
+            .find(|s| s.id == "bsched-opt-toggle")
+            .unwrap()
+            .clone();
+        toggled_bot_sched.enabled = false;
+        toggled_bot_sched.updated_at = now_ms + 12;
+        ui.record_committed_write(
+            "bot.schedule.update",
+            &json!({ "schedule": toggled_bot_sched }),
+            "local",
+        );
+
+        ui.record_committed_write(
+            "bot.schedule.delete",
+            &json!({ "deleted": true, "id": "bsched-opt-delete" }),
+            "local",
+        );
+
         ui.record_committed_write(
             "channel.binding.delete",
             &json!({ "deleted": true, "binding_id": "bind-opt-1" }),
+            "local",
+        );
+
+        ui.record_committed_write(
+            "channel.account.delete",
+            &json!({ "deleted": true, "account_id": "acc-opt-delete" }),
+            "local",
+        );
+
+        let mut approved_pairing = base_for_receipts
+            .channel_pairings
+            .iter()
+            .find(|p| p.id == "pair-opt-resolve")
+            .unwrap()
+            .clone();
+        approved_pairing.status = PairingStatus::Approved;
+        approved_pairing.resolved_at = Some(now_ms + 12);
+        ui.record_committed_write(
+            "channel.pairing.approve",
+            &json!({ "pairing": approved_pairing }),
             "local",
         );
 
@@ -2018,7 +2207,7 @@ fn optimistic_ux_and_desktop_invariants(
         in_flight_after_ok == 0,
         "expected 0 in-flight mutations after receipts, got {in_flight_after_ok}"
     );
-    assert_all_16_projected(&snap_after_post_stale, "post-receipt-stale-poll")?;
+    assert_all_22_projected(&snap_after_post_stale, "post-receipt-stale-poll")?;
     world.hit("ui_perf_async.optimistic_zero_flicker_monotonicity");
 
     // -------------------------------------------------------------------------

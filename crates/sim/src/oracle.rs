@@ -1141,6 +1141,13 @@ impl InvariantOracle {
                     HostConnectionState::AuthFailed { .. }
                         | HostConnectionState::KeyMismatch { .. }
                 ) {
+                    ensure!(
+                        summary.next_retry_at.is_none(),
+                        "[{client_name}][{}] AUTH_FAILED LIVENESS VIOLATION: halted {:?} slot exposed next_retry_at={:?} (must be None)",
+                        summary.id,
+                        summary.connection,
+                        summary.next_retry_at
+                    );
                     let cur_dials = world.client_dial_count(&client_name, &summary.id);
                     let cur_reconn = summary.reconnect_count;
                     if let Some(&(base_dials, base_reconn)) = self.auth_failed_baselines.get(&key) {
@@ -1192,6 +1199,12 @@ impl InvariantOracle {
             ),
             "[{client_id}][{host_id}] expected HostConnectionState::AuthFailed or KeyMismatch, got {:?}",
             summary.connection
+        );
+        ensure!(
+            summary.next_retry_at.is_none(),
+            "[{client_id}][{host_id}] halted {:?} slot exposed next_retry_at={:?} (must be None)",
+            summary.connection,
+            summary.next_retry_at
         );
         let cur_dials = world.client_dial_count(client_id, host_id);
         ensure!(

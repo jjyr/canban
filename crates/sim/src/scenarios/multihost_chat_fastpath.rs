@@ -15,7 +15,8 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
+use canban_types::HostConnectionState;
+use serde_json::{Value, json};
 
 use crate::{
     oracle::InvariantOracle,
@@ -399,6 +400,255 @@ pub fn run(seed: u64) -> Result<u64> {
             "30s-RTT chat.thread.update(archive) took {extreme_arch_elapsed}ms (expected 1 RTT ~{extreme_rtt_ms}ms)"
         );
         world.hit("multihost_chat_fastpath.extreme_30s_rtt_single_rtt");
+
+        // -----------------------------------------------------------------
+        // 5. Extreme WAN Handshake + Subscribe + Reconnect under 12s RTT
+        //    (one_way_ms = 6_000 => 12_000ms RTT, which deterministically failed
+        //    under the old 10s Noise handshake / 15s subscribe handshake timeouts).
+        // -----------------------------------------------------------------
+        let wan_reconn_one_way_ms = 6_000u64;
+        let wan_reconn_rtt_ms = wan_reconn_one_way_ms * 2;
+        world.set_link_latency(
+            PRIMARY_CLIENT,
+            "devpc",
+            Duration::from_millis(wan_reconn_one_way_ms),
+        );
+        world.bounce_server("devpc")?;
+        world.client_reconnect(Some("devpc"))?;
+        world.wait_until(180_000, |w| {
+            Ok(w.client_host_summaries().into_iter().any(|s| {
+                s.id == "devpc" && matches!(s.connection, HostConnectionState::Connected { .. })
+            }))
+        })?;
+        // Verify follow-up RPC succeeds cleanly under 12s RTT without a disconnect loop.
+        let t_wan_post = world.now_ms();
+        let wan_thread = world.client_call(
+            "chat.thread.create",
+            json!({
+                "host_id": "devpc",
+                "scope_id": devpc_proj,
+                "title": "Post-WAN-Bounce Thread",
+            }),
+            Some(&local_proj),
+        )?;
+        let wan_post_elapsed = world.now_ms().saturating_sub(t_wan_post);
+        ensure!(
+            wan_post_elapsed >= wan_reconn_rtt_ms.saturating_sub(100)
+                && wan_post_elapsed < wan_reconn_rtt_ms + wan_reconn_one_way_ms,
+            "post-WAN-bounce chat.thread.create took {wan_post_elapsed}ms (expected 1 RTT ~{wan_reconn_rtt_ms}ms)"
+        );
+        let wan_tid = wan_thread["thread"]["id"]
+            .as_str()
+            .context("post-WAN-bounce chat.thread.create missing thread.id")?
+            .to_owned();
+        let _ = world.client_call(
+            "chat.thread.delete",
+            json!({ "thread_id": wan_tid }),
+            Some(&local_proj),
+        )?;
+        let devpc_after_wan = world
+            .client_host_summaries()
+            .into_iter()
+            .find(|s| s.id == "devpc")
+            .context("missing devpc summary after WAN reconnect")?;
+        ensure!(
+            matches!(
+                devpc_after_wan.connection,
+                HostConnectionState::Connected { .. }
+            ),
+            "devpc entered disconnect loop after 12s-RTT reconnect: {:?}",
+            devpc_after_wan.connection
+        );
+        world.hit("multihost_chat_fastpath.wan_handshake_subscribe_under_high_rtt");
+
+        // -----------------------------------------------------------------
+        // 6. `HostSummary.next_retry_at` lifecycle:
+        //    partition devpc -> reconnect fails -> next_retry_at is Some(> now_ms)
+        //    -> on_foreground() clears next_retry_at to None -> repair & reconnect.
+        // -----------------------------------------------------------------
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        world.partition(PRIMARY_CLIENT, "devpc");
+        world.bounce_server("devpc")?;
+        world.client_reconnect(Some("devpc"))?;
+        world.wait_until(60_000, |w| {
+            let now = w.now_ms();
+            Ok(w.client_host_summaries()
+                .into_iter()
+                .any(|s| s.id == "devpc" && s.next_retry_at.is_some_and(|deadline| deadline > now)))
+        })?;
+        let retry_summary = world
+            .client_host_summaries()
+            .into_iter()
+            .find(|s| s.id == "devpc")
+            .context("missing devpc summary while partitioned")?;
+        let retry_deadline = retry_summary
+            .next_retry_at
+            .context("expected devpc next_retry_at to be Some while in retry backoff")?;
+        ensure!(
+            retry_deadline > world.now_ms(),
+            "expected devpc next_retry_at ({retry_deadline}) > now_ms ({})",
+            world.now_ms()
+        );
+        // Repair the partition (host is still sitting in backoff until `retry_deadline`),
+        // then trigger `on_foreground()` and verify `next_retry_at` clears immediately to `None`.
+        world.repair(PRIMARY_CLIENT, "devpc");
+        let cleared_immediately = world.client_exec(30_000, |c| async move {
+            c.on_foreground();
+            let cleared = c
+                .host_summaries()
+                .into_iter()
+                .find(|s| s.id == "devpc")
+                .is_some_and(|s| s.next_retry_at.is_none());
+            Ok(Value::Bool(cleared))
+        })?;
+        ensure!(
+            cleared_immediately == Value::Bool(true),
+            "expected on_foreground() to immediately clear devpc next_retry_at to None"
+        );
+        let cleared_summary = world
+            .client_host_summaries()
+            .into_iter()
+            .find(|s| s.id == "devpc")
+            .context("missing devpc summary after on_foreground")?;
+        ensure!(
+            cleared_summary.next_retry_at.is_none(),
+            "expected devpc next_retry_at to remain None after on_foreground + repair, got {:?}",
+            cleared_summary.next_retry_at
+        );
+        world.heal_and_quiesce(15_000)?;
+        world.hit("multihost_chat_fastpath.next_retry_at_lifecycle");
+
+        // -----------------------------------------------------------------
+        // 7. Multi-host `channel.*` RPC routing (`channel.account.list`,
+        //    `channel.account.create`, `channel.binding.upsert`, `channel.binding.delete`)
+        //    targeting `devpc` while `active_project_id` points at `local`.
+        // -----------------------------------------------------------------
+        let ch_list = world.client_call(
+            "channel.account.list",
+            json!({ "host_id": "devpc" }),
+            Some(&local_proj),
+        )?;
+        ensure!(
+            ch_list["accounts"].is_array(),
+            "channel.account.list on devpc missing accounts array: {ch_list}"
+        );
+        let ch_acc_res = world.client_call(
+            "channel.account.create",
+            json!({
+                "host_id": "devpc",
+                "platform": "telegram",
+                "name": "DevPC Route Telegram",
+                "token": format!("7555555:AAH-devpc-route-token-{seed}"),
+                "default_bot_id": "main",
+                "policy": {
+                    "dm_policy": "pairing",
+                    "dm_scope": "unified_main",
+                    "group_policy": "open",
+                    "group_sender_policy": "everyone_untrusted",
+                    "group_trigger": "mention_only",
+                    "owner_user_ids": ["route-owner"],
+                    "allowlisted_user_ids": [],
+                    "ambient_buffer_limit": 20,
+                    "max_bot_hops": 2,
+                },
+            }),
+            Some(&local_proj),
+        )?;
+        let remote_acc_id = ch_acc_res["account"]["id"]
+            .as_str()
+            .context("channel.account.create on devpc missing account.id")?
+            .to_owned();
+        let devpc_snap_after_acc = world
+            .server("devpc")
+            .context("missing devpc server")?
+            .snapshot()?;
+        ensure!(
+            devpc_snap_after_acc
+                .channel_accounts
+                .iter()
+                .any(|a| a.id == remote_acc_id),
+            "channel.account.create did not persist account '{remote_acc_id}' on devpc"
+        );
+        let local_snap_after_acc = world
+            .server("local-server")
+            .context("missing local-server")?
+            .snapshot()?;
+        ensure!(
+            !local_snap_after_acc
+                .channel_accounts
+                .iter()
+                .any(|a| a.id == remote_acc_id),
+            "channel.account.create misrouted account '{remote_acc_id}' to local-server"
+        );
+
+        let ch_bind_res = world.client_call(
+            "channel.binding.upsert",
+            json!({
+                "account_id": remote_acc_id,
+                "bot_id": "main",
+                "kind": "direct",
+                "chat_id": format!("route-dm-{seed}"),
+            }),
+            Some(&local_proj),
+        )?;
+        let remote_bind_id = ch_bind_res["binding"]["id"]
+            .as_str()
+            .context("channel.binding.upsert on devpc missing binding.id")?
+            .to_owned();
+        let devpc_snap_after_bind = world
+            .server("devpc")
+            .context("missing devpc server")?
+            .snapshot()?;
+        ensure!(
+            devpc_snap_after_bind
+                .channel_bindings
+                .iter()
+                .any(|b| b.id == remote_bind_id),
+            "channel.binding.upsert did not persist binding '{remote_bind_id}' on devpc"
+        );
+
+        // Wait for merged snapshot to learn `remote_bind_id -> devpc`, then call
+        // `channel.binding.delete` with ONLY `binding_id` (NO `host_id`) and
+        // `active_project_id = local_proj` — asserts `entity_id_candidates` routes
+        // by `binding_id` to `devpc` instead of `"local"`.
+        world.heal_and_quiesce(10_000)?;
+        let ch_del_res = world
+            .client_call(
+                "channel.binding.delete",
+                json!({ "binding_id": remote_bind_id }),
+                Some(&local_proj),
+            )
+            .with_context(|| {
+                format!(
+                    "channel.binding.delete by binding_id='{remote_bind_id}' with active_project_id='{local_proj}' failed to route to devpc"
+                )
+            })?;
+        ensure!(
+            ch_del_res["deleted"].as_bool() == Some(true),
+            "channel.binding.delete on devpc unexpected response: {ch_del_res}"
+        );
+        let devpc_snap_after_del = world
+            .server("devpc")
+            .context("missing devpc server")?
+            .snapshot()?;
+        ensure!(
+            !devpc_snap_after_del
+                .channel_bindings
+                .iter()
+                .any(|b| b.id == remote_bind_id),
+            "channel.binding.delete did not remove binding '{remote_bind_id}' from devpc"
+        );
+        // Clean up the remote channel account by `account_id` (also without `host_id`).
+        let ch_acc_del = world.client_call(
+            "channel.account.delete",
+            json!({ "account_id": remote_acc_id }),
+            Some(&local_proj),
+        )?;
+        ensure!(
+            ch_acc_del["deleted"].as_bool() == Some(true),
+            "channel.account.delete on devpc unexpected response: {ch_acc_del}"
+        );
+        world.hit("multihost_chat_fastpath.remote_channel_rpc_routing");
 
         // Restore low latency and quiesce to verify full client-server convergence & invariants.
         world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
