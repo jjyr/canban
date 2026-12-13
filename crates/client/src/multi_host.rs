@@ -499,9 +499,9 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
         m if m.starts_with("bot.") => &["bot_id", "schedule_id", "scope_id", "project_id", "id"],
         m if m.starts_with("chat.") => &[
             "thread_id",
-            "bot_id",
             "scope_id",
             "project_id",
+            "bot_id",
             "card_id",
             "id",
         ],
@@ -1318,8 +1318,13 @@ impl MultiHostClient {
     }
 
     fn replace_host_entity_owners(&self, host_id: &str, snap_entities: &BTreeMap<String, String>) {
+        let acknowledged = self.acknowledged_owners.lock().unwrap();
         let mut eh = self.entity_hosts.write().unwrap();
-        eh.retain(|k, v| v != host_id || snap_entities.contains_key(k));
+        eh.retain(|k, v| {
+            v != host_id
+                || snap_entities.contains_key(k)
+                || acknowledged.get(k).map(String::as_str) == Some(host_id)
+        });
         for (k, v) in snap_entities {
             match eh.get(k) {
                 Some(existing) if existing != v => {
@@ -2586,6 +2591,41 @@ impl MultiHostClient {
             }
         }
 
+        if method.starts_with("chat.")
+            && let Some(tid) = params["thread_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if let Some((h, _)) = canban_types::split_qualified_host_id(tid) {
+                return h.to_owned();
+            }
+            if let Some(h) = self.entity_hosts.read().unwrap().get(tid) {
+                return h.clone();
+            }
+            if let Some(h) = self.acknowledged_owners.lock().unwrap().get(tid) {
+                return h.clone();
+            }
+            if self.local_host.is_some() && tid == canban_types::MAIN_THREAD_ID {
+                return "local".into();
+            }
+            let raw_tid = canban_types::unqualified_entity_id(tid);
+            let guard = self.hosts.read().unwrap();
+            for slot in guard.values() {
+                let outbox = slot.outbox.lock().unwrap();
+                let in_outbox = outbox.ops.iter().any(|m| {
+                    m.card_id == tid || canban_types::unqualified_entity_id(&m.card_id) == raw_tid
+                });
+                let in_threads =
+                    slot.cached.snapshot.chat_threads.iter().any(|t| {
+                        t.id == tid || canban_types::unqualified_entity_id(&t.id) == raw_tid
+                    });
+                if in_outbox || in_threads {
+                    return slot.saved.id.clone();
+                }
+            }
+        }
+
         let candidates = entity_id_candidates(method, params);
         for candidate in &candidates {
             if let Some((h, _)) = canban_types::split_qualified_host_id(candidate) {
@@ -2599,17 +2639,15 @@ impl MultiHostClient {
                     return h.clone();
                 }
             }
-            if let Some(pid) = active_project_id.filter(|s| !s.is_empty()) {
-                if let Some((h, _)) = canban_types::split_qualified_host_id(pid) {
-                    return h.to_owned();
-                }
-                if let Some(h) = map.get(pid) {
-                    return h.clone();
-                }
-            }
         }
         let guard = self.hosts.read().unwrap();
         for candidate in candidates {
+            if self.local_host.is_some()
+                && (candidate == canban_types::MAIN_THREAD_ID
+                    || candidate == canban_types::MAIN_BOT_ID)
+            {
+                continue;
+            }
             for slot in guard.values() {
                 let outbox = slot.outbox.lock().unwrap();
                 let in_outbox = outbox.ops.iter().any(|m| m.card_id == candidate);
@@ -2619,6 +2657,12 @@ impl MultiHostClient {
             }
         }
         if let Some(pid) = active_project_id.filter(|s| !s.is_empty()) {
+            if let Some((h, _)) = canban_types::split_qualified_host_id(pid) {
+                return h.to_owned();
+            }
+            if let Some(h) = self.entity_hosts.read().unwrap().get(pid) {
+                return h.clone();
+            }
             for slot in guard.values() {
                 if slot.cached.snapshot.projects.iter().any(|p| p.id == pid)
                     || snapshot_contains_entity(&slot.cached.snapshot, pid)
@@ -2709,7 +2753,22 @@ impl MultiHostClient {
         if host_id == "local"
             && let Some(local) = &self.local_host
         {
-            return local.call(method, params);
+            let res = local.call(method, params)?;
+            if method == "chat.thread.create"
+                && let Some(id) = res["thread"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+            {
+                self.acknowledged_owners
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), "local".to_owned());
+                self.entity_hosts
+                    .write()
+                    .unwrap()
+                    .insert(id.to_owned(), "local".to_owned());
+            }
+            return Ok(res);
         }
         canban_types::strip_qualified_host_ids(&mut params, &host_id);
         if let Some(auth_err) = self.slot_auth_failed_error(&host_id) {
@@ -3116,6 +3175,8 @@ impl MultiHostClient {
                 | "usage.status"
                 | "usage.refresh"
                 | "viewer.presence"
+                | "chat.messages.list"
+                | "chat.threads.list"
         );
         if is_read_only {
             self.qualify_remote_response(host_id, res);
@@ -3180,7 +3241,37 @@ impl MultiHostClient {
                 | "github.issue.add"
                 | "github.item.add"
                 | "terminal.create"
+                | "chat.thread.create"
+                | "chat.thread.update"
+                | "chat.thread.delete"
+                | "chat.mark_read"
         ) {
+            if method == "chat.thread.create"
+                && let Some(id) = res["thread"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            {
+                let existing_other = {
+                    let eh = self.entity_hosts.read().unwrap();
+                    eh.get(&id).is_some_and(|owner| owner != host_id)
+                };
+                let tracked_id = if existing_other {
+                    let q = canban_types::qualify_host_id(host_id, &id);
+                    res["thread"]["id"] = json!(q);
+                    q
+                } else {
+                    id
+                };
+                self.acknowledged_owners
+                    .lock()
+                    .unwrap()
+                    .insert(tracked_id.clone(), host_id.to_owned());
+                self.entity_hosts
+                    .write()
+                    .unwrap()
+                    .insert(tracked_id, host_id.to_owned());
+            }
             self.qualify_remote_response(host_id, res);
             if matches!(
                 method,
