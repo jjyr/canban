@@ -2382,7 +2382,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     };
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
     #[cfg(target_arch = "wasm32")]
-    let visible_limit = signal(4_usize);
+    let visible_limit = signal(2_usize);
     #[cfg(not(target_arch = "wasm32"))]
     let visible_limit = signal(10_usize);
     let hydrated = signal(initially_hydrated);
@@ -2391,17 +2391,25 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             let _ = hydrated.try_set(true);
         });
         #[cfg(target_arch = "wasm32")]
-        let expand_timer = set_timeout(Duration::from_millis(48), move || {
-            if let Some(n) = visible_limit.try_get()
-                && n < 10
-            {
-                let _ = visible_limit.try_set(10);
-            }
+        let expand_timers = [
+            (56_u64, 4_usize),
+            (96_u64, 6_usize),
+            (136_u64, 8_usize),
+            (176_u64, 10_usize),
+        ]
+        .map(|(delay_ms, target)| {
+            set_timeout(Duration::from_millis(delay_ms), move || {
+                if let Some(n) = visible_limit.try_get()
+                    && n < target
+                {
+                    let _ = visible_limit.try_set(target);
+                }
+            })
         });
         cleanup(move || {
             drop(hydrate_timer);
             #[cfg(target_arch = "wasm32")]
-            drop(expand_timer);
+            drop(expand_timers);
         });
     }
     let scroll_ref = element_ref();
@@ -3481,18 +3489,21 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                             },
                             |msg: &ChatMessage| msg.id.clone(),
                             move |msg_sig, idx_sig| {
-                                dynamic(move || {
-                                    let msg = msg_sig.get();
-                                    let is_first = idx_sig.get() == 0;
-                                    let env = msg_env.get();
-                                    let msg_ctx = MobileMessageCtx {
-                                        ui,
-                                        state,
-                                        now_ms: ui.now_ms(),
-                                        expanded_tools,
-                                    };
-                                    render_mobile_message(msg_ctx, &msg, is_first, &env)
-                                })
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .style_when(move || idx_sig.get() > 0, |s| s.pt_3())
+                                    .child(dynamic(move || {
+                                        let msg = msg_sig.get();
+                                        let env = msg_env.get();
+                                        let msg_ctx = MobileMessageCtx {
+                                            ui,
+                                            state,
+                                            now_ms: ui.now_ms(),
+                                            expanded_tools,
+                                        };
+                                        render_mobile_message(msg_ctx, &msg, true, &env)
+                                    }))
                             },
                         ))
                         .child(each(

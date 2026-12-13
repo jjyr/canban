@@ -723,9 +723,45 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     let saved_scroll_y = stored(0.0_f32);
                     let was_visible = stored(false);
                     let stage_mounted = signal(active_stage_idx.get_untracked() == stage_idx);
+                    #[cfg(target_arch = "wasm32")]
+                    let visible_limit = signal(4_usize);
+                    #[cfg(target_arch = "wasm32")]
+                    let hydration_started = stored(false);
+                    #[cfg(target_arch = "wasm32")]
+                    let hydration_timers = stored(Vec::new());
+                    #[cfg(target_arch = "wasm32")]
+                    cleanup(move || {
+                        hydration_timers.replace(Vec::new());
+                    });
                     effect(move || {
                         if !stage_mounted.get_untracked() && active_stage_idx.get() == stage_idx {
                             stage_mounted.set(true);
+                        }
+                    });
+                    #[cfg(target_arch = "wasm32")]
+                    effect(move || {
+                        let active_board_stage = state.tab.get() == super::MobileTab::Board
+                            && active_stage_idx.get() == stage_idx;
+                        if active_board_stage && !hydration_started.get() {
+                            hydration_started.replace(true);
+                            let scheduled = [
+                                (32_u64, 8_usize),
+                                (64_u64, 12_usize),
+                                (96_u64, 16_usize),
+                                (128_u64, usize::MAX),
+                            ]
+                            .into_iter()
+                            .map(|(delay_ms, target)| {
+                                set_timeout(std::time::Duration::from_millis(delay_ms), move || {
+                                    if let Some(n) = visible_limit.try_get()
+                                        && n < target
+                                    {
+                                        let _ = visible_limit.try_set(target);
+                                    }
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                            hydration_timers.replace(scheduled);
                         }
                     });
                     effect(move || {
@@ -792,7 +828,21 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .child(each(
                                         move || {
                                             if stage_mounted.get() {
-                                                stage_models.get()
+                                                #[cfg(target_arch = "wasm32")]
+                                                {
+                                                    let limit = visible_limit.get();
+                                                    stage_models.with(|list| {
+                                                        if list.len() > limit {
+                                                            list[..limit].to_vec()
+                                                        } else {
+                                                            list.clone()
+                                                        }
+                                                    })
+                                                }
+                                                #[cfg(not(target_arch = "wasm32"))]
+                                                {
+                                                    stage_models.get()
+                                                }
                                             } else {
                                                 Vec::new()
                                             }
