@@ -33,6 +33,7 @@ use crate::{
         AcpSessionSetModeParams, AcpSessionSetModelParams, AcpSessionUpdateParams,
         PermissionResponder, encode_codex_approval_result, encode_jsonrpc_error_response,
         encode_jsonrpc_notification, encode_jsonrpc_request, encode_jsonrpc_response,
+        normalize_reasoning_effort,
     },
     transport::{BoxFuture, StructuredSession},
 };
@@ -59,6 +60,8 @@ struct CodexSkillEntry {
 struct CodexSessionState {
     selected_model: Option<String>,
     selected_mode: Option<String>,
+    reasoning_effort: Option<String>,
+    legacy_mode_effort: Option<String>,
     skills: Vec<CodexSkillEntry>,
 }
 
@@ -414,19 +417,25 @@ where
         let mut turn_req = Map::new();
         turn_req.insert("threadId".to_owned(), Value::String(thread_id.clone()));
         turn_req.insert("input".to_owned(), Value::Array(input));
-        let (selected_model, selected_mode) = {
+        let (selected_model, selected_mode, effective_effort) = {
             let guard = self.state.lock().await;
-            (guard.selected_model.clone(), guard.selected_mode.clone())
+            (
+                guard.selected_model.clone(),
+                guard.selected_mode.clone(),
+                guard
+                    .reasoning_effort
+                    .clone()
+                    .or_else(|| guard.legacy_mode_effort.clone()),
+            )
         };
         if let Some(model) = selected_model {
             turn_req.insert("model".to_owned(), Value::String(model));
         }
         if let Some(mode) = selected_mode {
-            if matches!(mode.as_str(), "low" | "medium" | "high" | "xhigh") {
-                turn_req.insert("effort".to_owned(), Value::String(mode));
-            } else {
-                turn_req.insert("approvalPolicy".to_owned(), Value::String(mode));
-            }
+            turn_req.insert("approvalPolicy".to_owned(), Value::String(mode));
+        }
+        if let Some(effort) = effective_effort {
+            turn_req.insert("effort".to_owned(), Value::String(effort));
         }
         let start_res = self.request("turn/start", Value::Object(turn_req)).await;
 
@@ -510,7 +519,30 @@ where
     pub async fn session_set_mode(&self, params: AcpSessionSetModeParams) -> Result<()> {
         let trimmed = params.mode_id.trim();
         let mut guard = self.state.lock().await;
-        guard.selected_mode = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        if trimmed.is_empty() {
+            guard.selected_mode = None;
+            guard.legacy_mode_effort = None;
+        } else if let Some(effort) = normalize_reasoning_effort(trimmed) {
+            // Backward compatibility: legacy callers passing effort levels into `session_set_mode`
+            // fall back to `effort` when `reasoning_effort` is unset, without polluting `selected_mode`.
+            guard.legacy_mode_effort = Some(effort.to_owned());
+        } else {
+            guard.selected_mode = Some(trimmed.to_owned());
+            guard.legacy_mode_effort = None;
+        }
+        Ok(())
+    }
+
+    pub async fn set_reasoning_effort(&self, effort: Option<String>) -> Result<()> {
+        let normalized = effort
+            .as_deref()
+            .and_then(normalize_reasoning_effort)
+            .map(str::to_owned);
+        let mut guard = self.state.lock().await;
+        guard.reasoning_effort = normalized;
+        if effort.is_none() {
+            guard.legacy_mode_effort = None;
+        }
         Ok(())
     }
 
@@ -581,6 +613,10 @@ where
 
     fn session_set_mode(&self, params: AcpSessionSetModeParams) -> BoxFuture<'_, Result<()>> {
         Box::pin(CodexAppServerSession::session_set_mode(self, params))
+    }
+
+    fn set_reasoning_effort(&self, effort: Option<String>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(CodexAppServerSession::set_reasoning_effort(self, effort))
     }
 
     fn respond_permission(

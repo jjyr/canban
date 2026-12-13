@@ -172,6 +172,8 @@ pub struct AcpLaunchConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 impl AcpLaunchConfig {
@@ -187,6 +189,7 @@ impl AcpLaunchConfig {
             system_prompt_append: None,
             model: None,
             mode: None,
+            reasoning_effort: None,
         }
     }
 
@@ -397,6 +400,13 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_set_mode(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_set_mode(params)),
+        }
+    }
+
+    fn set_reasoning_effort(&self, effort: Option<String>) -> BoxFuture<'_, Result<()>> {
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.set_reasoning_effort(effort)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.set_reasoning_effort(effort)),
         }
     }
 

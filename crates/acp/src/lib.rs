@@ -18,14 +18,15 @@ pub use launch::{
 };
 pub use protocol::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpAvailableCommand, AcpClientCapabilities,
-    AcpContentBlock, AcpEvent, AcpImplementationInfo, AcpInitializeParams, AcpInitializeResult,
-    AcpJsonRpcError, AcpJsonRpcId, AcpMcpServerConfig, AcpMcpServerEnv, AcpModeOption,
-    AcpModelOption, AcpPermissionOption, AcpPermissionOutcome, AcpPermissionRequest,
+    AcpContentBlock, AcpEvent, AcpExecutionMode, AcpImplementationInfo, AcpInitializeParams,
+    AcpInitializeResult, AcpJsonRpcError, AcpJsonRpcId, AcpMcpServerConfig, AcpMcpServerEnv,
+    AcpModeOption, AcpModelOption, AcpPermissionOption, AcpPermissionOutcome, AcpPermissionRequest,
     AcpPermissionRequestParams, AcpPermissionResponse, AcpPromptBlock, AcpSessionCancelParams,
     AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams, AcpSessionNewResult,
     AcpSessionPromptParams, AcpSessionPromptResult, AcpSessionSetModeParams,
     AcpSessionSetModelParams, AcpSessionUpdateParams, AcpStopReason, JSONRPC_VERSION,
-    PermissionResponder, parse_available_commands_update,
+    PermissionResponder, normalize_reasoning_effort, parse_available_commands_update,
+    resolve_backend_mode_id,
 };
 pub use stdio::AcpStdioClient;
 pub use transport::{AgentTransport, BoxFuture, StructuredSession};

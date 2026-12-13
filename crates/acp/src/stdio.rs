@@ -217,6 +217,10 @@ where
         Ok(())
     }
 
+    pub async fn set_reasoning_effort(&self, _effort: Option<String>) -> Result<()> {
+        Ok(())
+    }
+
     /// Replies to an incoming `session/request_permission` server-to-client request by ID.
     pub async fn respond_permission(
         &self,
@@ -287,6 +291,10 @@ where
 
     fn session_set_mode(&self, params: AcpSessionSetModeParams) -> BoxFuture<'_, Result<()>> {
         Box::pin(AcpStdioClient::session_set_mode(self, params))
+    }
+
+    fn set_reasoning_effort(&self, effort: Option<String>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(AcpStdioClient::set_reasoning_effort(self, effort))
     }
 
     fn respond_permission(

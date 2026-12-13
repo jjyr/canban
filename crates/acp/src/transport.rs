@@ -44,6 +44,13 @@ pub trait StructuredSession: Send + Sync {
 
     fn session_set_mode(&self, params: AcpSessionSetModeParams) -> BoxFuture<'_, Result<()>>;
 
+    /// Sets or clears the per-turn reasoning effort (`low | medium | high | xhigh`) for backends
+    /// that support it (such as Codex `app-server`). Backends without native reasoning-effort
+    /// control treat this as a no-op.
+    fn set_reasoning_effort(&self, _effort: Option<String>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn respond_permission(
         &self,
         request_id: AcpJsonRpcId,

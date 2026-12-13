@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::launch::AcpBackendKind;
+
 pub const JSONRPC_VERSION: &str = "2.0";
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
 
@@ -296,6 +298,129 @@ pub struct AcpModeOption {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// Abstract cross-backend execution mode for ACP agent sessions.
+///
+/// Decoupled from reasoning effort (`low | medium | high | xhigh`), this controls how
+/// aggressively an ACP backend executes tools and requests user approval.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpExecutionMode {
+    Strict,
+    Balanced,
+    #[default]
+    Auto,
+}
+
+impl AcpExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Balanced => "balanced",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" | "ask" | "plan" | "review" | "read-only" | "readonly" | "on-request" => {
+                Self::Strict
+            }
+            "balanced" | "default" | "edit" | "on-failure" => Self::Balanced,
+            "auto" | "yolo" | "bypass" | "full-auto" | "never" => Self::Auto,
+            _ => Self::default(),
+        }
+    }
+}
+
+impl std::fmt::Display for AcpExecutionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalizes a reasoning effort string to one of Codex/ACP's canonical levels:
+/// `"low"`, `"medium"`, `"high"`, or `"xhigh"`.
+pub fn normalize_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+fn normalize_mode_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c == '_' || c == ' ' { '-' } else { c })
+        .collect()
+}
+
+/// Maps an abstract [`AcpExecutionMode`] to a concrete backend mode identifier.
+///
+/// - For [`AcpBackendKind::Codex`], returns Codex's exact `approvalPolicy` values:
+///   `"on-request"` (`Strict`), `"on-failure"` (`Balanced`), `"never"` (`Auto`).
+/// - For [`AcpBackendKind::Agy`] and [`AcpBackendKind::Pi`], matches against `available_modes`
+///   using case-insensitive id/name heuristics, returning `None` if no matching mode is advertised.
+pub fn resolve_backend_mode_id(
+    backend: AcpBackendKind,
+    mode: AcpExecutionMode,
+    available_modes: &[AcpModeOption],
+) -> Option<String> {
+    match backend {
+        AcpBackendKind::Codex => {
+            let policy = match mode {
+                AcpExecutionMode::Strict => "on-request",
+                AcpExecutionMode::Balanced => "on-failure",
+                AcpExecutionMode::Auto => "never",
+            };
+            Some(policy.to_owned())
+        }
+        AcpBackendKind::Agy | AcpBackendKind::Pi => {
+            let keywords: &[&str] = match mode {
+                AcpExecutionMode::Auto => &["auto", "yolo", "bypass", "full-auto", "code"],
+                AcpExecutionMode::Strict => &["ask", "plan", "review", "strict", "read-only"],
+                AcpExecutionMode::Balanced => &["default", "balanced", "code", "edit"],
+            };
+
+            let candidates: Vec<(&str, String, String)> = available_modes
+                .iter()
+                .filter_map(|opt| {
+                    let trimmed_id = opt.id.trim();
+                    if trimmed_id.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        trimmed_id,
+                        normalize_mode_token(trimmed_id),
+                        normalize_mode_token(&opt.name),
+                    ))
+                })
+                .collect();
+
+            for &kw in keywords {
+                if let Some((id, _, _)) = candidates
+                    .iter()
+                    .find(|(_, norm_id, norm_name)| norm_id == kw || norm_name == kw)
+                {
+                    return Some((*id).to_owned());
+                }
+                if let Some((id, _, _)) = candidates
+                    .iter()
+                    .find(|(_, norm_id, norm_name)| norm_id.contains(kw) || norm_name.contains(kw))
+                {
+                    return Some((*id).to_owned());
+                }
+            }
+            None
+        }
+    }
 }
 
 /// Normalized ACP agent capabilities extracted from `initialize` and `session/new`.
