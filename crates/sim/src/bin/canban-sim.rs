@@ -1105,6 +1105,7 @@ const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_chat_fastpath.high_latency_single_rtt_delete",
     "multihost_chat_fastpath.mismatched_active_project_immediate_followup",
     "multihost_chat_fastpath.local_routing_under_remote_active_project",
+    "multihost_chat_fastpath.extreme_30s_rtt_single_rtt",
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {

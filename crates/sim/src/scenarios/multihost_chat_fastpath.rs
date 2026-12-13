@@ -68,9 +68,9 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.heal_and_quiesce(15_000)?;
 
-        // Inject high deterministic SimNet latency on ui-client <-> devpc:
-        // one-way 350..=575ms => RTT 700..=1150ms (squarely in 500ms–1500ms RTT).
-        let one_way_ms = 350 + (seed % 4) * 75;
+        // Inject extreme WAN SimNet latency on ui-client <-> devpc:
+        // one-way 1_500..=15_000ms => RTT 3_000..=30_000ms (pure virtual SimClock time).
+        let one_way_ms = 1_500 + (seed % 10) * 1_500;
         let rtt_ms = one_way_ms * 2;
         // Strict 1-RTT upper bound (< 2 RTTs): if `refresh_host_now_async()` ran synchronously
         // before returning, elapsed time would be >= 2 * rtt_ms and this oracle MUST fail.
@@ -353,6 +353,52 @@ pub fn run(seed: u64) -> Result<u64> {
             "5 local follow-up chat RPCs took {local_ops_elapsed}ms (must stay local, < {one_way_ms}ms)"
         );
         world.hit("multihost_chat_fastpath.local_routing_under_remote_active_project");
+
+        // -----------------------------------------------------------------
+        // 4. Extreme 30,000ms RTT spike probe (15,000ms one-way) — verifies
+        //    1-RTT fast-path and routing still hold at 30s WAN latency without
+        //    blocking on full snapshot sync or slowing down wall-clock DST.
+        // -----------------------------------------------------------------
+        let extreme_one_way_ms = 15_000u64;
+        let extreme_rtt_ms = extreme_one_way_ms * 2;
+        world.set_link_latency(
+            PRIMARY_CLIENT,
+            "devpc",
+            Duration::from_millis(extreme_one_way_ms),
+        );
+        let t_extreme = world.now_ms();
+        let extreme_created = world.client_call(
+            "chat.thread.create",
+            json!({
+                "host_id": "devpc",
+                "scope_id": devpc_proj,
+                "title": "Extreme 30s RTT Thread",
+            }),
+            Some(&local_proj),
+        )?;
+        let extreme_create_elapsed = world.now_ms().saturating_sub(t_extreme);
+        ensure!(
+            extreme_create_elapsed >= extreme_rtt_ms.saturating_sub(100)
+                && extreme_create_elapsed < extreme_rtt_ms + extreme_one_way_ms,
+            "30s-RTT chat.thread.create took {extreme_create_elapsed}ms (expected 1 RTT ~{extreme_rtt_ms}ms)"
+        );
+        let extreme_tid = extreme_created["thread"]["id"]
+            .as_str()
+            .context("extreme 30s RTT chat.thread.create missing thread.id")?
+            .to_owned();
+        let t_extreme_arch = world.now_ms();
+        let _ = world.client_call(
+            "chat.thread.update",
+            json!({ "thread_id": extreme_tid, "archived": true }),
+            Some(&local_proj),
+        )?;
+        let extreme_arch_elapsed = world.now_ms().saturating_sub(t_extreme_arch);
+        ensure!(
+            extreme_arch_elapsed >= extreme_rtt_ms.saturating_sub(100)
+                && extreme_arch_elapsed < extreme_rtt_ms + extreme_one_way_ms,
+            "30s-RTT chat.thread.update(archive) took {extreme_arch_elapsed}ms (expected 1 RTT ~{extreme_rtt_ms}ms)"
+        );
+        world.hit("multihost_chat_fastpath.extreme_30s_rtt_single_rtt");
 
         // Restore low latency and quiesce to verify full client-server convergence & invariants.
         world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
