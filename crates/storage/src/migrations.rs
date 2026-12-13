@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 31;
+pub const CURRENT: u32 = 32;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -128,6 +128,11 @@ const STEPS: &[Migration] = &[
         version: 31,
         up: chat_thread_acp_overrides_up,
         down: chat_thread_acp_overrides_down,
+    },
+    Migration {
+        version: 32,
+        up: bot_channels_up,
+        down: bot_channels_down,
     },
 ];
 
@@ -1107,6 +1112,128 @@ fn chat_thread_acp_overrides_down(tx: &Transaction<'_>) -> Result<()> {
     }
     if has_column(tx, "chat_threads", "acp_agent")? {
         tx.execute("ALTER TABLE chat_threads DROP COLUMN acp_agent", [])?;
+    }
+    Ok(())
+}
+
+fn bot_channels_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "bots", "builtin")? {
+        tx.execute(
+            "ALTER TABLE bots ADD COLUMN builtin INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    tx.execute("UPDATE bots SET builtin = 1 WHERE id = 'main'", [])?;
+
+    if !has_column(tx, "chat_threads", "external_channel_json")? {
+        tx.execute(
+            "ALTER TABLE chat_threads ADD COLUMN external_channel_json TEXT",
+            [],
+        )?;
+    }
+    if !has_column(tx, "chat_messages", "external_sender_json")? {
+        tx.execute(
+            "ALTER TABLE chat_messages ADD COLUMN external_sender_json TEXT",
+            [],
+        )?;
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS channel_accounts (
+            id TEXT PRIMARY KEY,
+            platform TEXT NOT NULL,
+            name TEXT NOT NULL,
+            bot_username TEXT,
+            bot_user_id TEXT,
+            token_hint TEXT,
+            default_bot_id TEXT NOT NULL,
+            policy_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'disconnected',
+            last_error TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS channel_bindings (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES channel_accounts(id) ON DELETE CASCADE,
+            bot_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            chat_id TEXT,
+            topic_id TEXT,
+            chat_title TEXT,
+            policy_override_json TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_bindings_target
+            ON channel_bindings(account_id, kind, COALESCE(chat_id, ''), COALESCE(topic_id, ''));
+
+        CREATE TABLE IF NOT EXISTS channel_offsets (
+            account_id TEXT PRIMARY KEY REFERENCES channel_accounts(id) ON DELETE CASCADE,
+            last_update_id INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS channel_pairings (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES channel_accounts(id) ON DELETE CASCADE,
+            platform TEXT NOT NULL,
+            peer_user_id TEXT NOT NULL,
+            peer_chat_id TEXT NOT NULL,
+            peer_username TEXT,
+            peer_display_name TEXT,
+            code TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            resolved_at INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_pairings_active_code
+            ON channel_pairings(account_id, code) WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS idx_channel_pairings_peer
+            ON channel_pairings(account_id, peer_user_id, status);
+
+        CREATE TABLE IF NOT EXISTS channel_ambient_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL REFERENCES channel_accounts(id) ON DELETE CASCADE,
+            chat_id TEXT NOT NULL,
+            topic_id TEXT,
+            update_id INTEGER NOT NULL,
+            sender_label TEXT NOT NULL,
+            text TEXT NOT NULL,
+            received_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_channel_ambient_lookup
+            ON channel_ambient_messages(account_id, chat_id, COALESCE(topic_id, ''), id);",
+    )?;
+    Ok(())
+}
+
+fn bot_channels_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS channel_ambient_messages;
+         DROP TABLE IF EXISTS channel_pairings;
+         DROP TABLE IF EXISTS channel_offsets;
+         DROP TABLE IF EXISTS channel_bindings;
+         DROP TABLE IF EXISTS channel_accounts;",
+    )?;
+    if has_column(tx, "chat_messages", "external_sender_json")? {
+        tx.execute(
+            "ALTER TABLE chat_messages DROP COLUMN external_sender_json",
+            [],
+        )?;
+    }
+    if has_column(tx, "chat_threads", "external_channel_json")? {
+        tx.execute(
+            "ALTER TABLE chat_threads DROP COLUMN external_channel_json",
+            [],
+        )?;
+    }
+    if has_column(tx, "bots", "builtin")? {
+        tx.execute("ALTER TABLE bots DROP COLUMN builtin", [])?;
     }
     Ok(())
 }

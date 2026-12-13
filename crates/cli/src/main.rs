@@ -126,6 +126,11 @@ enum Cmd {
         #[command(subcommand)]
         command: DeviceCmd,
     },
+    /// Manage external Bot channel DM pairing requests (Telegram, etc.).
+    Pairing {
+        #[command(subcommand)]
+        command: PairingCmd,
+    },
     /// Install or inspect the user background daemon (`systemd --user` on Linux, `launchd` on macOS).
     Service {
         #[command(subcommand)]
@@ -372,6 +377,34 @@ enum DeviceCmd {
     },
     /// Immediately revoke a paired device by ID and disconnect active sessions.
     Revoke { device_id: String },
+}
+#[derive(Subcommand)]
+enum PairingCmd {
+    /// List external channel DM pairing requests.
+    List {
+        /// Filter by channel account ID.
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Approve a pending external channel DM pairing code.
+    Approve {
+        /// 6-character pairing code (hyphens ignored).
+        code: String,
+        /// Optional channel account ID when multiple accounts are configured.
+        #[arg(long)]
+        account: Option<String>,
+        /// Grant full Owner trust (adds peer to owner_user_ids instead of allowlisted_user_ids).
+        #[arg(long)]
+        as_owner: bool,
+    },
+    /// Reject a pending external channel DM pairing code.
+    Reject {
+        /// 6-character pairing code (hyphens ignored).
+        code: String,
+        /// Optional channel account ID when multiple accounts are configured.
+        #[arg(long)]
+        account: Option<String>,
+    },
 }
 #[derive(Subcommand)]
 enum ScheduleCmd {
@@ -1780,6 +1813,36 @@ fn run() -> Result<()> {
                 ("device.revoke".into(), json!({ "device_id": device_id }))
             }
         },
+        Cmd::Pairing { command } => match command {
+            PairingCmd::List { account } => {
+                let mut params = json!({});
+                if let Some(acc) = account {
+                    params["account_id"] = json!(acc);
+                }
+                ("channel.pairing.list".into(), params)
+            }
+            PairingCmd::Approve {
+                code,
+                account,
+                as_owner,
+            } => {
+                let mut params = json!({
+                    "code": code,
+                    "as_owner": as_owner,
+                });
+                if let Some(acc) = account {
+                    params["account_id"] = json!(acc);
+                }
+                ("channel.pairing.approve".into(), params)
+            }
+            PairingCmd::Reject { code, account } => {
+                let mut params = json!({ "code": code });
+                if let Some(acc) = account {
+                    params["account_id"] = json!(acc);
+                }
+                ("channel.pairing.reject".into(), params)
+            }
+        },
         Cmd::Mcp
         | Cmd::Serve { .. }
         | Cmd::Pair { .. }
@@ -1815,6 +1878,9 @@ fn run() -> Result<()> {
             | "schedule.read_artifact"
             | "project.export"
             | "project.archived.list"
+            | "channel.pairing.list"
+            | "channel.account.list"
+            | "channel.binding.list"
     ) && p.get("request_key").is_none()
     {
         p["request_key"] = json!(canban_types::id());

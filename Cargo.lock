@@ -602,6 +602,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "canban-acp",
+ "canban-bot-connector",
  "canban-bots",
  "canban-client",
  "canban-context",

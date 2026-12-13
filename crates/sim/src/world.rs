@@ -1211,6 +1211,7 @@ impl SimWorld {
                         failpoints: Some(failpoints),
                         noise_rng: Some(noise_rng),
                         acp_transport: Some(acp),
+                        channel_transport_factory: None,
                     };
                     let server = AppServer::open_with_env(home, PathBuf::from("/bin/echo"), env)
                         .map_err(|e| format!("open_with_env({host_label}): {e:#}"))?;

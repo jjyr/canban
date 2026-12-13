@@ -3,8 +3,9 @@ use anyhow::{Context, Result, ensure};
 use canban_bots::{
     AcpSessionRecord, AcpSessionState, Bot, BotMemory, BotSchedule, BotScope, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatReadCursor, ChatSenderKind, ChatThread, ChatThreadSummary,
-    ChiefExportBundle, DEFAULT_ACP_AGENT, MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID,
-    PendingAction, PendingActionStatus, PermissionPolicy, ResourceRef, SourceTrust, ThreadOwner,
+    ChiefExportBundle, DEFAULT_ACP_AGENT, ExternalChannelMeta, ExternalSenderMeta, MAIN_BOT_ID,
+    MAIN_BOT_SLUG, MAIN_THREAD_ID, PendingAction, PendingActionStatus, PermissionPolicy,
+    ResourceRef, SourceTrust, ThreadOwner,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -36,8 +37,9 @@ fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
     let policy_raw: String = row.get(11)?;
     let external_raw: String = row.get(12)?;
     let enabled_i: i64 = row.get(13)?;
-    let created_at: i64 = row.get(14)?;
-    let updated_at: i64 = row.get(15)?;
+    let builtin_i: i64 = row.get(14)?;
+    let created_at: i64 = row.get(15)?;
+    let updated_at: i64 = row.get(16)?;
 
     let enabled_toolsets: Vec<String> = serde_json::from_str(&toolsets_raw).unwrap_or_default();
     let permission_policy: PermissionPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
@@ -45,7 +47,7 @@ fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
         serde_json::from_str(&external_raw).unwrap_or_default();
 
     let id: String = row.get(0)?;
-    let builtin = id == MAIN_BOT_ID;
+    let builtin = builtin_i != 0 || id == MAIN_BOT_ID;
     Ok(Bot {
         id,
         slug: row.get(1)?,
@@ -109,7 +111,11 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
     let last_message_at: i64 = row.get(9)?;
     let last_sequence: i64 = row.get(10)?;
     let archived_i: i64 = row.get(11)?;
-    let created_at: i64 = row.get(12)?;
+    let external_channel_raw: Option<String> = row.get(12)?;
+    let created_at: i64 = row.get(13)?;
+    let external_channel: Option<ExternalChannelMeta> = external_channel_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
     Ok(ChatThread {
         id: row.get(0)?,
         owner: ThreadOwner::from_parts(&owner_kind, &owner_id, scope_id.clone()),
@@ -122,7 +128,7 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
         last_message_at: last_message_at.max(0) as u64,
         last_sequence: last_sequence.max(0) as u64,
         archived: archived_i != 0,
-        external_channel: None,
+        external_channel,
         created_at: created_at.max(0) as u64,
     })
 }
@@ -132,9 +138,13 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
     let sender_kind: String = row.get(4)?;
     let parts_raw: String = row.get(7)?;
     let status: String = row.get(8)?;
-    let created_at: i64 = row.get(9)?;
-    let updated_at: i64 = row.get(10)?;
+    let external_sender_raw: Option<String> = row.get(9)?;
+    let created_at: i64 = row.get(10)?;
+    let updated_at: i64 = row.get(11)?;
     let parts: Vec<ChatContentPart> = serde_json::from_str(&parts_raw).unwrap_or_default();
+    let external_sender: Option<ExternalSenderMeta> = external_sender_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
     Ok(ChatMessage {
         id: row.get(0)?,
         thread_id: row.get(1)?,
@@ -143,7 +153,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
         sender_kind: ChatSenderKind::from_str_lossy(&sender_kind),
         sender_id: row.get(5)?,
         profile_id: row.get(6)?,
-        external_sender: None,
+        external_sender,
         parts,
         status: ChatMessageStatus::from_str_lossy(&status),
         created_at: created_at.max(0) as u64,
@@ -235,16 +245,16 @@ fn acp_session_from_row(row: &Row<'_>) -> rusqlite::Result<AcpSessionRecord> {
 
 const BOT_COLS: &str = "id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode, \
     role_instruction, enabled_toolsets_json, permission_policy_json, \
-    external_bindings_json, enabled, created_at, updated_at";
+    external_bindings_json, enabled, builtin, created_at, updated_at";
 
 const BOT_SCHEDULE_COLS: &str = "id, bot_id, scope_id, name, cron, timezone, prompt, enabled, \
     next_run_at, last_run_at, last_status, created_at, updated_at";
 
 const THREAD_COLS: &str = "id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, \
-    pinned, last_message_at, last_sequence, archived, created_at";
+    pinned, last_message_at, last_sequence, archived, external_channel_json, created_at";
 
 const MESSAGE_COLS: &str = "id, thread_id, sequence, client_request_key, sender_kind, \
-    sender_id, profile_id, parts_json, status, created_at, updated_at";
+    sender_id, profile_id, parts_json, status, external_sender_json, created_at, updated_at";
 
 const PENDING_ACTION_COLS: &str = "id, host_id, kind, status, thread_id, message_id, \
     bot_id, scope_id, resource_kind, resource_id, acp_session_id, source_trust, title, \
@@ -333,8 +343,8 @@ impl Db<'_> {
             "INSERT INTO bots(\
                 id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode,\
                 role_instruction, enabled_toolsets_json, permission_policy_json,\
-                external_bindings_json, enabled, created_at, updated_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+                external_bindings_json, enabled, builtin, created_at, updated_at\
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
              ON CONFLICT(id) DO UPDATE SET \
                 slug=excluded.slug,\
                 name=excluded.name,\
@@ -349,6 +359,7 @@ impl Db<'_> {
                 permission_policy_json=excluded.permission_policy_json,\
                 external_bindings_json=excluded.external_bindings_json,\
                 enabled=excluded.enabled,\
+                builtin=excluded.builtin,\
                 updated_at=excluded.updated_at",
             params![
                 bot.id,
@@ -365,6 +376,7 @@ impl Db<'_> {
                 policy_json,
                 external_json,
                 i64::from(bot.enabled),
+                i64::from(bot.builtin || bot.id == MAIN_BOT_ID),
                 bot.created_at as i64,
                 bot.updated_at as i64,
             ],
@@ -374,6 +386,9 @@ impl Db<'_> {
 
     pub fn delete_bot(&self, id: &str) -> Result<bool> {
         ensure!(id != MAIN_BOT_ID, "Cannot delete built-in Main bot");
+        if let Some(bot) = self.get_bot(id)? {
+            ensure!(!bot.builtin, "Cannot delete built-in bot");
+        }
         self.conn.execute(
             "DELETE FROM chat_threads WHERE owner_kind = 'bot' AND owner_id = ?1",
             [id],
@@ -540,7 +555,7 @@ impl Db<'_> {
         let mut q = self.conn.prepare(
             "SELECT t.id, t.owner_kind, t.owner_id, t.scope_id, t.bot_id, t.title, \
                     t.acp_agent, t.acp_model, t.pinned, \
-                    t.last_message_at, t.last_sequence, t.archived, t.created_at, \
+                    t.last_message_at, t.last_sequence, t.archived, t.external_channel_json, t.created_at, \
                     COALESCE(r.last_read_sequence, 0) AS last_read_sequence, \
                     (SELECT m.parts_json FROM chat_messages m \
                      WHERE m.thread_id = t.id ORDER BY m.sequence DESC LIMIT 1) AS last_parts, \
@@ -556,10 +571,10 @@ impl Db<'_> {
         )?;
         let rows = q.query_map([capped], |row| {
             let thread = thread_from_row(row)?;
-            let last_read_seq: i64 = row.get(13)?;
+            let last_read_seq: i64 = row.get(14)?;
             let last_read_sequence = last_read_seq.max(0) as u64;
-            let last_parts_raw: Option<String> = row.get(14)?;
-            let active_state_raw: Option<String> = row.get(15)?;
+            let last_parts_raw: Option<String> = row.get(15)?;
+            let active_state_raw: Option<String> = row.get(16)?;
 
             let last_preview = last_parts_raw.and_then(|raw| {
                 let parts: Vec<ChatContentPart> = serde_json::from_str(&raw).ok()?;
@@ -632,11 +647,16 @@ impl Db<'_> {
     }
 
     pub fn save_chat_thread(&self, thread: &ChatThread) -> Result<()> {
+        let external_channel_json = thread
+            .external_channel
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         self.conn.execute(
             "INSERT INTO chat_threads(\
                 id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, pinned,\
-                last_message_at, last_sequence, archived, created_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+                last_message_at, last_sequence, archived, external_channel_json, created_at\
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
              ON CONFLICT(id) DO UPDATE SET \
                 owner_kind=excluded.owner_kind,\
                 owner_id=excluded.owner_id,\
@@ -648,7 +668,8 @@ impl Db<'_> {
                 pinned=excluded.pinned,\
                 last_message_at=MAX(chat_threads.last_message_at, excluded.last_message_at),\
                 last_sequence=MAX(chat_threads.last_sequence, excluded.last_sequence),\
-                archived=excluded.archived",
+                archived=excluded.archived,\
+                external_channel_json=COALESCE(excluded.external_channel_json, chat_threads.external_channel_json)",
             params![
                 thread.id,
                 thread.owner.owner_kind(),
@@ -665,6 +686,7 @@ impl Db<'_> {
                 thread.last_message_at as i64,
                 thread.last_sequence as i64,
                 i64::from(thread.archived),
+                external_channel_json,
                 thread.created_at as i64,
             ],
         )?;
@@ -737,12 +759,17 @@ impl Db<'_> {
         let mut inserted = msg.clone();
         inserted.sequence = next_seq;
         let parts_json = serde_json::to_string(&inserted.parts)?;
+        let external_sender_json = inserted
+            .external_sender
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         self.conn.execute(
             "INSERT INTO chat_messages(\
                 id, thread_id, sequence, client_request_key, sender_kind, sender_id,\
-                profile_id, parts_json, status, created_at, updated_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                profile_id, parts_json, status, external_sender_json, created_at, updated_at\
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 inserted.id,
                 inserted.thread_id,
@@ -753,6 +780,7 @@ impl Db<'_> {
                 inserted.profile_id,
                 parts_json,
                 inserted.status.as_str(),
+                external_sender_json,
                 inserted.created_at as i64,
                 inserted.updated_at as i64,
             ],

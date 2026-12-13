@@ -3,9 +3,9 @@
 use super::*;
 use canban_bots::{
     Bot, BotMemory, BotSchedule, BotScope, ChatThread, ChiefExportBundle, DEFAULT_ACP_AGENT,
-    MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID, PermissionPolicy, PermissionPreset, ThreadOwner,
-    allocate_project_bot_slug, bot_thread_id, is_reserved_bot_slug, is_valid_bot_slug,
-    sanitize_bot_slug,
+    DEFAULT_MAIN_TOOLSETS, MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID, PermissionPolicy,
+    PermissionPreset, ThreadOwner, allocate_project_bot_slug, bot_thread_id, is_reserved_bot_slug,
+    is_valid_bot_slug, sanitize_bot_slug,
 };
 
 /// Canonicalizes legacy `"chief"` bot ID / slug references to `"main"`.
@@ -223,8 +223,162 @@ impl AppServer {
         }))
     }
 
-    pub(super) fn bot_create_rpc(&self, _p: Value) -> Result<Value> {
-        bail!("Custom bots are retired; create a conversation under General or a Project instead.")
+    pub(super) fn bot_create_rpc(&self, p: Value) -> Result<Value> {
+        let name = p
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("Bot name is required")?
+            .to_owned();
+        let scope = p
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(BotScope::from_str_lossy)
+            .unwrap_or(BotScope::Specialist);
+        ensure!(
+            scope != BotScope::Project,
+            "Project bots are retired; create a global or specialist bot instead."
+        );
+        let scope_id = p
+            .get("scope_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cfg = self.config();
+        let default_agent = self.default_acp_agent();
+        let acp_agent = p
+            .get("acp_agent")
+            .and_then(Value::as_str)
+            .and_then(|s| normalize_acp_agent_from_input(s, &cfg))
+            .or_else(|| {
+                p.get("profile_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| normalize_acp_agent_from_input(s, &cfg))
+            })
+            .unwrap_or(default_agent);
+        let model = p
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mode = p
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let role_instruction = p
+            .get("role_instruction")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let enabled_toolsets: Vec<String> = match p.get("enabled_toolsets") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
+            _ => DEFAULT_MAIN_TOOLSETS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        };
+        let permission_policy =
+            if let Some(raw_mode) = p.get("permission_mode").and_then(Value::as_str) {
+                let preset = PermissionPreset::parse(raw_mode).with_context(|| {
+                    format!("Invalid permission_mode '{raw_mode}'; expected 'strict' or 'auto'")
+                })?;
+                PermissionPolicy::from_preset(preset)
+            } else if let Some(policy) = p.get("permission_policy").filter(|v| !v.is_null()) {
+                serde_json::from_value(policy.clone())?
+            } else {
+                PermissionPolicy::strict()
+            };
+        let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let explicit_slug = p
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let now_ms = self.now_ms();
+        let bot_id = format!("bot-{}", self.next_id());
+
+        let result = self.mutate("bot.create", &p, |db| {
+            let mut used = db.list_bot_slugs()?;
+            let slug = if let Some(raw_slug) = explicit_slug.as_deref() {
+                ensure!(is_valid_bot_slug(raw_slug), "Invalid bot slug '{raw_slug}'");
+                ensure!(
+                    !is_reserved_bot_slug(raw_slug),
+                    "Slug '{raw_slug}' is reserved"
+                );
+                ensure!(
+                    !used.contains(raw_slug),
+                    "Bot slug '{raw_slug}' is already in use"
+                );
+                raw_slug.to_owned()
+            } else {
+                let candidate = sanitize_bot_slug(&name);
+                if !candidate.is_empty()
+                    && !is_reserved_bot_slug(&candidate)
+                    && !used.contains(&candidate)
+                {
+                    candidate
+                } else {
+                    allocate_project_bot_slug(&name, &bot_id, &mut used)
+                }
+            };
+
+            let bot = Bot {
+                id: bot_id.clone(),
+                slug,
+                name: name.clone(),
+                scope,
+                scope_id: scope_id.clone(),
+                profile_id: acp_agent.clone(),
+                acp_agent: acp_agent.clone(),
+                model: model.clone(),
+                mode: mode.clone(),
+                role_instruction: role_instruction.clone(),
+                enabled_toolsets: enabled_toolsets.clone(),
+                permission_policy: permission_policy.clone(),
+                external_bindings: std::collections::BTreeMap::new(),
+                enabled,
+                builtin: false,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            db.save_bot(&bot)?;
+            db.save_bot_memory(&BotMemory {
+                bot_id: bot.id.clone(),
+                content: String::new(),
+                revision: 1,
+                updated_at: now_ms,
+            })?;
+            let thread = ChatThread {
+                id: bot_thread_id(&bot.id),
+                owner: ThreadOwner::Bot {
+                    bot_id: bot.id.clone(),
+                },
+                scope_id: bot.scope_id.clone(),
+                bot_id: Some(bot.id.clone()),
+                title: bot.name.clone(),
+                acp_agent: None,
+                acp_model: None,
+                pinned: false,
+                last_message_at: now_ms,
+                last_sequence: 0,
+                archived: false,
+                external_channel: None,
+                created_at: now_ms,
+            };
+            db.save_chat_thread(&thread)?;
+            Ok(json!({
+                "bot": bot,
+                "thread": thread,
+            }))
+        })?;
+        self.emit("chat", None);
+        self.emit("schedules", None);
+        Ok(result)
     }
 
     pub(super) fn bot_update_rpc(&self, p: Value) -> Result<Value> {
@@ -335,7 +489,7 @@ impl AppServer {
                 bot.permission_policy = serde_json::from_value(policy.clone())?;
             }
             if let Some(enabled) = p.get("enabled").and_then(Value::as_bool) {
-                if bot.is_main() {
+                if bot.builtin || bot.is_main() {
                     ensure!(enabled, "Cannot disable built-in Main bot");
                 }
                 bot.enabled = enabled;
@@ -415,6 +569,19 @@ impl AppServer {
         ensure!(bot_id != MAIN_BOT_ID, "Cannot delete built-in Main bot");
         self.cancel_bot_turns(&bot_id);
         let result = self.mutate("bot.delete", &p, |db| {
+            if let Some(bot) = db.get_bot(&bot_id)? {
+                ensure!(!bot.builtin, "Cannot delete built-in bot");
+            }
+            for binding in db.list_channel_bindings(None, Some(&bot_id))? {
+                db.delete_channel_binding(&binding.id)?;
+            }
+            for mut acc in db.list_channel_accounts()? {
+                if acc.default_bot_id == bot_id {
+                    acc.default_bot_id = MAIN_BOT_ID.to_owned();
+                    acc.updated_at = self.now_ms();
+                    db.save_channel_account(&acc)?;
+                }
+            }
             let deleted = db.delete_bot(&bot_id)?;
             Ok(json!({
                 "deleted": deleted,

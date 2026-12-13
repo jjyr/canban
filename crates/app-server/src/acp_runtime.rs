@@ -1732,7 +1732,15 @@ impl AppServer {
     /// Returns the created streaming assistant `ChatMessage` ID immediately after persisting
     /// the initial `streaming` row so callers can correlate deltas.
     pub fn spawn_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<Option<String>> {
-        self.spawn_acp_turn_with_delegation(req, None, Vec::new())
+        self.spawn_acp_turn_with_outbound_target(req, None)
+    }
+
+    pub(crate) fn spawn_acp_turn_with_outbound_target(
+        self: &Arc<Self>,
+        req: AcpTurnRequest,
+        outbound_target: Option<crate::channels::OutboundReplyTarget>,
+    ) -> Result<Option<String>> {
+        self.spawn_acp_turn_inner(req, None, Vec::new(), outbound_target)
     }
 
     /// Spawns an ACP prompt turn asynchronously, optionally registering a [`DelegationWriteback`]
@@ -1743,6 +1751,16 @@ impl AppServer {
         req: AcpTurnRequest,
         delegation: Option<DelegationWriteback>,
         delegation_chain: Vec<String>,
+    ) -> Result<Option<String>> {
+        self.spawn_acp_turn_inner(req, delegation, delegation_chain, None)
+    }
+
+    fn spawn_acp_turn_inner(
+        self: &Arc<Self>,
+        req: AcpTurnRequest,
+        delegation: Option<DelegationWriteback>,
+        delegation_chain: Vec<String>,
+        outbound_target: Option<crate::channels::OutboundReplyTarget>,
     ) -> Result<Option<String>> {
         let handle = self.runtime_handle.lock().unwrap().clone();
         let Some(handle) = handle else {
@@ -1803,6 +1821,13 @@ impl AppServer {
                     thread_id: thread.id.clone(),
                 },
             );
+        }
+        if let Some(target) = outbound_target {
+            self.channel_runtime
+                .lock()
+                .unwrap()
+                .pending_reply_targets
+                .insert(assistant_msg_id.clone(), target);
         }
         let server = Arc::clone(self);
         let msg_id_for_task = assistant_msg_id.clone();
@@ -3252,6 +3277,15 @@ impl AppServer {
         if let Some(ref msg) = final_msg {
             self.emit_chat_delta(thread_id, msg);
             if msg_status == ChatMessageStatus::Completed {
+                self.deliver_channel_outbound_reply(thread_id, msg);
+            } else {
+                self.channel_runtime
+                    .lock()
+                    .unwrap()
+                    .pending_reply_targets
+                    .remove(&msg.id);
+            }
+            if msg_status == ChatMessageStatus::Completed {
                 let preview = msg
                     .preview_text(160)
                     .filter(|s| !s.trim().is_empty())
@@ -3298,6 +3332,11 @@ impl AppServer {
     }
 
     fn mark_acp_turn_failed(&self, msg_id: &str, acp_session_id: &str, err_text: &str) {
+        self.channel_runtime
+            .lock()
+            .unwrap()
+            .pending_reply_targets
+            .remove(msg_id);
         let now_ms = self.now_ms();
         let mut thread_id_opt = None;
         let final_msg = {

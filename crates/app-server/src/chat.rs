@@ -551,6 +551,15 @@ impl AppServer {
             self.emit_chat_delta(&thread_id, &saved_msg);
             self.emit("chat", None);
 
+            // If the Owner replies directly from Canban UI into an external channel thread
+            // without triggering a Bot turn, forward the reply directly to the channel.
+            if !trigger_turn
+                && sender_kind == ChatSenderKind::User
+                && crate::channels::parse_channel_thread_id(&thread_id).is_some()
+            {
+                self.deliver_channel_outbound_reply(&thread_id, &saved_msg);
+            }
+
             // Trigger an ACP turn when the server has an active Tokio runtime and caller requested it.
             if trigger_turn
                 && let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
@@ -1002,6 +1011,18 @@ impl AppServer {
                 } else {
                     Ok(json!({ "executed": false, "denied": true }))
                 }
+            }
+            "channel_pairing" => {
+                let pairing_id = action
+                    .payload
+                    .get("pairing_id")
+                    .and_then(Value::as_str)
+                    .context("channel_pairing action missing pairing_id")?;
+                let as_owner = resolution
+                    .get("as_owner")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.resolve_channel_pairing_from_action(pairing_id, is_approved, as_owner)
             }
             "bot_route" => {
                 if is_approved {

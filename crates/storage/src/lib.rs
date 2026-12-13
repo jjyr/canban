@@ -1,4 +1,5 @@
 pub mod bots;
+pub mod channels;
 pub mod env;
 pub mod migrations;
 pub mod vault;
@@ -7,6 +8,7 @@ pub mod web_sessions;
 use anyhow::{Context, Result};
 pub use bots::ResolvePendingActionOutcome;
 use canban_types::*;
+pub use channels::ChannelAmbientMessage;
 use rusqlite::{Connection, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
@@ -1042,6 +1044,9 @@ impl Db<'_> {
             chat_threads: self.list_chat_thread_summaries(200)?,
             pending_actions: self.list_pending_actions(Some(PendingActionStatus::Open), 200)?,
             acp_sessions: self.list_acp_sessions(200)?,
+            channel_accounts: self.list_channel_accounts()?,
+            channel_bindings: self.list_channel_bindings(None, None)?,
+            channel_pairings: self.list_snapshot_channel_pairings(50)?,
             ..Default::default()
         })
     }

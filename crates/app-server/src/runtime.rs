@@ -279,6 +279,7 @@ impl AppServer {
         self.start_runtime();
         self.start_github_workers();
         self.start_update_checks();
+        self.start_channel_poller(runtime.handle());
         let weak = Arc::downgrade(self);
         let github_notify = self.github_sync_notify.clone();
         let github_stop = self.stop_receiver();

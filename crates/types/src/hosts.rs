@@ -802,6 +802,15 @@ impl Snapshot {
         for s in &self.acp_sessions {
             self.entity_hosts.insert(s.id.clone(), h.clone());
         }
+        for ca in &self.channel_accounts {
+            self.entity_hosts.insert(ca.id.clone(), h.clone());
+        }
+        for cb in &self.channel_bindings {
+            self.entity_hosts.insert(cb.id.clone(), h.clone());
+        }
+        for cp in &self.channel_pairings {
+            self.entity_hosts.insert(cp.id.clone(), h.clone());
+        }
     }
 
     pub fn merge_remote_snapshot(&mut self, mut remote: Snapshot, summary: HostSummary) {
@@ -875,6 +884,12 @@ impl Snapshot {
             self.pending_actions.iter().map(|p| p.id.clone()).collect();
         let existing_acp_sessions: HashSet<String> =
             self.acp_sessions.iter().map(|s| s.id.clone()).collect();
+        let existing_channel_accounts: HashSet<String> =
+            self.channel_accounts.iter().map(|a| a.id.clone()).collect();
+        let existing_channel_bindings: HashSet<String> =
+            self.channel_bindings.iter().map(|b| b.id.clone()).collect();
+        let existing_channel_pairings: HashSet<String> =
+            self.channel_pairings.iter().map(|p| p.id.clone()).collect();
 
         let mut project_map: HashMap<String, String> = HashMap::new();
         let mut card_map: HashMap<String, String> = HashMap::new();
@@ -1421,6 +1436,43 @@ impl Snapshot {
                 .or_insert_with(|| host_id.clone());
             self.bot_schedules.push(bs);
         }
+
+        let mut channel_account_map: HashMap<String, String> = HashMap::new();
+        for mut ca in remote.channel_accounts {
+            remap_string(&mut ca.default_bot_id, &bot_map);
+            let orig_id = ca.id.clone();
+            if existing_channel_accounts.contains(&ca.id) {
+                ca.id = qualify_host_id(&host_id, &ca.id);
+                channel_account_map.insert(orig_id, ca.id.clone());
+            }
+            self.entity_hosts
+                .entry(ca.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.channel_accounts.push(ca);
+        }
+
+        for mut cb in remote.channel_bindings {
+            remap_string(&mut cb.account_id, &channel_account_map);
+            remap_string(&mut cb.bot_id, &bot_map);
+            if existing_channel_bindings.contains(&cb.id) {
+                cb.id = qualify_host_id(&host_id, &cb.id);
+            }
+            self.entity_hosts
+                .entry(cb.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.channel_bindings.push(cb);
+        }
+
+        for mut cp in remote.channel_pairings {
+            remap_string(&mut cp.account_id, &channel_account_map);
+            if existing_channel_pairings.contains(&cp.id) {
+                cp.id = qualify_host_id(&host_id, &cp.id);
+            }
+            self.entity_hosts
+                .entry(cp.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.channel_pairings.push(cp);
+        }
     }
 
     pub fn host_of<'a>(&'a self, entity_id: &str) -> &'a str {
@@ -1615,6 +1667,9 @@ impl Snapshot {
             .chain(self.chat_threads.iter().map(|t| t.id.as_str()))
             .chain(self.pending_actions.iter().map(|p| p.id.as_str()))
             .chain(self.acp_sessions.iter().map(|s| s.id.as_str()))
+            .chain(self.channel_accounts.iter().map(|a| a.id.as_str()))
+            .chain(self.channel_bindings.iter().map(|b| b.id.as_str()))
+            .chain(self.channel_pairings.iter().map(|p| p.id.as_str()))
             .collect();
 
         for old_id in prev_terminal_ids {

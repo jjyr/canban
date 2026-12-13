@@ -557,6 +557,9 @@ fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
         || snap.chat_threads.iter().any(|t| t.id == id)
         || snap.pending_actions.iter().any(|a| a.id == id)
         || snap.acp_sessions.iter().any(|s| s.id == id)
+        || snap.channel_accounts.iter().any(|a| a.id == id)
+        || snap.channel_bindings.iter().any(|b| b.id == id)
+        || snap.channel_pairings.iter().any(|p| p.id == id)
 }
 
 fn extract_card_id_for_mutation(params: &Value, id_gen: &dyn IdGen) -> String {

@@ -29,6 +29,7 @@ pub mod instance;
 mod updates;
 mod web;
 pub mod web_push;
+pub use channels::{ChannelTransportFactory, ProductionChannelTransportFactory};
 pub use state::PushEvent;
 pub use web::WebGatewayController;
 pub use web_push::{
@@ -70,6 +71,7 @@ pub struct ServerRuntimeEnv {
     pub failpoints: Option<Arc<canban_types::Failpoints>>,
     pub noise_rng: Option<Arc<dyn canban_transport::NoiseRngFactory>>,
     pub acp_transport: Option<Arc<dyn canban_acp::AgentTransport>>,
+    pub channel_transport_factory: Option<Arc<dyn channels::ChannelTransportFactory>>,
 }
 
 impl Default for ServerRuntimeEnv {
@@ -91,6 +93,7 @@ impl Default for ServerRuntimeEnv {
             failpoints: None,
             noise_rng: None,
             acp_transport: None,
+            channel_transport_factory: None,
         }
     }
 }
@@ -216,6 +219,9 @@ pub struct AppServer {
     contexts: Mutex<directory::ContextQueue>,
     context_notify: Arc<tokio::sync::Notify>,
     acp_runtime: acp_runtime::AcpRuntime,
+    channel_transport_factory: Arc<dyn channels::ChannelTransportFactory>,
+    channel_poll_notify: Arc<tokio::sync::Notify>,
+    channel_runtime: Mutex<channels::ChannelRuntimeState>,
     mcp_registry: Arc<mcp::McpSessionRegistry>,
     mcp_dispatcher: Arc<canban_mcp::McpDispatcher>,
     probed_agy_models: Mutex<Vec<canban_profiles::ModelOption>>,
@@ -759,6 +765,7 @@ impl AppServer {
             failpoints,
             noise_rng,
             acp_transport,
+            channel_transport_factory,
         } = env;
         let development = if exec_runner.is_system() {
             instance::bundled()?
@@ -985,6 +992,9 @@ impl AppServer {
         let acp_transport: Arc<dyn canban_acp::AgentTransport> = acp_transport
             .unwrap_or_else(|| Arc::new(canban_acp::AcpProcessTransport::new(exec_runner.clone())));
         let acp_runtime = acp_runtime::AcpRuntime::new(acp_transport);
+        let channel_transport_factory: Arc<dyn channels::ChannelTransportFactory> =
+            channel_transport_factory
+                .unwrap_or_else(|| Arc::new(channels::ProductionChannelTransportFactory));
         let mcp_registry = Arc::new(mcp::McpSessionRegistry::new(clock.clone(), id_gen.clone()));
         let mcp_dispatcher = Arc::new(mcp::build_mcp_dispatcher());
 
@@ -1098,6 +1108,9 @@ impl AppServer {
             contexts: Mutex::new(Default::default()),
             context_notify: Arc::new(tokio::sync::Notify::new()),
             acp_runtime,
+            channel_transport_factory,
+            channel_poll_notify: Arc::new(tokio::sync::Notify::new()),
+            channel_runtime: Mutex::new(channels::ChannelRuntimeState::default()),
             mcp_registry,
             mcp_dispatcher,
             probed_agy_models: Mutex::new(Vec::new()),
@@ -1980,6 +1993,7 @@ impl AppServer {
 
 pub mod acp_runtime;
 mod bots;
+mod channels;
 mod chat;
 mod client;
 mod commands;

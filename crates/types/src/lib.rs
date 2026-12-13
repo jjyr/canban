@@ -1534,6 +1534,15 @@ pub struct Snapshot {
     /// Active and recent ACP session records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acp_sessions: Vec<AcpSessionRecord>,
+    /// Configured external channel accounts (bounded, never contains raw tokens).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_accounts: Vec<ChannelAccountSummary>,
+    /// External channel routing bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_bindings: Vec<ChannelBinding>,
+    /// Pending and recent external channel pairing requests (bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_pairings: Vec<PairingRequest>,
     /// Resolved default ACP agent runtime (`"agy"` | `"codex"` | `"pi"`) for newly created Bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_acp_agent: Option<String>,
