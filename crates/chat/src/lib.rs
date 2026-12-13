@@ -143,6 +143,8 @@ pub struct ChatThread {
     pub acp_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -170,6 +172,8 @@ pub struct ChatThreadSummary {
     pub acp_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]

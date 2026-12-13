@@ -23,6 +23,7 @@ pub struct ChannelAmbientMessage {
 }
 
 const CHANNEL_ACCOUNT_COLS: &str = "id, platform, name, bot_username, bot_user_id, token_hint, \
+    app_id, app_token_hint, app_secret_hint, \
     default_bot_id, policy_json, status, last_error, enabled, created_at, updated_at";
 
 const CHANNEL_BINDING_COLS: &str = "id, account_id, bot_id, kind, chat_id, topic_id, chat_title, \
@@ -33,11 +34,11 @@ const CHANNEL_PAIRING_COLS: &str = "id, account_id, platform, peer_user_id, peer
 
 fn channel_account_from_row(row: &Row<'_>) -> rusqlite::Result<ChannelAccountSummary> {
     let platform_raw: String = row.get(1)?;
-    let policy_raw: String = row.get(7)?;
-    let status_raw: String = row.get(8)?;
-    let enabled_i: i64 = row.get(10)?;
-    let created_at: i64 = row.get(11)?;
-    let updated_at: i64 = row.get(12)?;
+    let policy_raw: String = row.get(10)?;
+    let status_raw: String = row.get(11)?;
+    let enabled_i: i64 = row.get(13)?;
+    let created_at: i64 = row.get(14)?;
+    let updated_at: i64 = row.get(15)?;
     let policy: ChannelPolicyConfig = serde_json::from_str(&policy_raw).unwrap_or_default();
     Ok(ChannelAccountSummary {
         id: row.get(0)?,
@@ -46,10 +47,13 @@ fn channel_account_from_row(row: &Row<'_>) -> rusqlite::Result<ChannelAccountSum
         bot_username: row.get(3)?,
         bot_user_id: row.get(4)?,
         token_hint: row.get(5)?,
-        default_bot_id: row.get(6)?,
+        app_id: row.get(6)?,
+        app_token_hint: row.get(7)?,
+        app_secret_hint: row.get(8)?,
+        default_bot_id: row.get(9)?,
         policy,
         status: ChannelAccountStatus::from_str_lossy(&status_raw),
-        last_error: row.get(9)?,
+        last_error: row.get(12)?,
         enabled: enabled_i != 0,
         created_at: created_at.max(0) as u64,
         updated_at: updated_at.max(0) as u64,
@@ -143,15 +147,19 @@ impl Db<'_> {
         let policy_json = serde_json::to_string(&account.policy)?;
         self.conn.execute(
             "INSERT INTO channel_accounts(\
-                id, platform, name, bot_username, bot_user_id, token_hint, default_bot_id,\
+                id, platform, name, bot_username, bot_user_id, token_hint, \
+                app_id, app_token_hint, app_secret_hint, default_bot_id,\
                 policy_json, status, last_error, enabled, created_at, updated_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
              ON CONFLICT(id) DO UPDATE SET \
                 platform=excluded.platform,\
                 name=excluded.name,\
                 bot_username=excluded.bot_username,\
                 bot_user_id=excluded.bot_user_id,\
                 token_hint=excluded.token_hint,\
+                app_id=excluded.app_id,\
+                app_token_hint=excluded.app_token_hint,\
+                app_secret_hint=excluded.app_secret_hint,\
                 default_bot_id=excluded.default_bot_id,\
                 policy_json=excluded.policy_json,\
                 status=excluded.status,\
@@ -165,6 +173,9 @@ impl Db<'_> {
                 account.bot_username,
                 account.bot_user_id,
                 account.token_hint,
+                account.app_id,
+                account.app_token_hint,
+                account.app_secret_hint,
                 account.default_bot_id,
                 policy_json,
                 account.status.as_str(),

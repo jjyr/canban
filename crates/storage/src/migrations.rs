@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 32;
+pub const CURRENT: u32 = 33;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -133,6 +133,11 @@ const STEPS: &[Migration] = &[
         version: 32,
         up: bot_channels_up,
         down: bot_channels_down,
+    },
+    Migration {
+        version: 33,
+        up: bots_effort_and_channels_v2_up,
+        down: bots_effort_and_channels_v2_down,
     },
 ];
 
@@ -1234,6 +1239,59 @@ fn bot_channels_down(tx: &Transaction<'_>) -> Result<()> {
     }
     if has_column(tx, "bots", "builtin")? {
         tx.execute("ALTER TABLE bots DROP COLUMN builtin", [])?;
+    }
+    Ok(())
+}
+
+fn bots_effort_and_channels_v2_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "bots", "reasoning_effort")? {
+        tx.execute("ALTER TABLE bots ADD COLUMN reasoning_effort TEXT", [])?;
+    }
+    if !has_column(tx, "chat_threads", "reasoning_effort")? {
+        tx.execute(
+            "ALTER TABLE chat_threads ADD COLUMN reasoning_effort TEXT",
+            [],
+        )?;
+    }
+    if !has_column(tx, "channel_accounts", "app_id")? {
+        tx.execute("ALTER TABLE channel_accounts ADD COLUMN app_id TEXT", [])?;
+    }
+    if !has_column(tx, "channel_accounts", "app_token_hint")? {
+        tx.execute(
+            "ALTER TABLE channel_accounts ADD COLUMN app_token_hint TEXT",
+            [],
+        )?;
+    }
+    if !has_column(tx, "channel_accounts", "app_secret_hint")? {
+        tx.execute(
+            "ALTER TABLE channel_accounts ADD COLUMN app_secret_hint TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn bots_effort_and_channels_v2_down(tx: &Transaction<'_>) -> Result<()> {
+    if has_column(tx, "channel_accounts", "app_secret_hint")? {
+        tx.execute(
+            "ALTER TABLE channel_accounts DROP COLUMN app_secret_hint",
+            [],
+        )?;
+    }
+    if has_column(tx, "channel_accounts", "app_token_hint")? {
+        tx.execute(
+            "ALTER TABLE channel_accounts DROP COLUMN app_token_hint",
+            [],
+        )?;
+    }
+    if has_column(tx, "channel_accounts", "app_id")? {
+        tx.execute("ALTER TABLE channel_accounts DROP COLUMN app_id", [])?;
+    }
+    if has_column(tx, "chat_threads", "reasoning_effort")? {
+        tx.execute("ALTER TABLE chat_threads DROP COLUMN reasoning_effort", [])?;
+    }
+    if has_column(tx, "bots", "reasoning_effort")? {
+        tx.execute("ALTER TABLE bots DROP COLUMN reasoning_effort", [])?;
     }
     Ok(())
 }

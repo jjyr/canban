@@ -1,7 +1,7 @@
-//! Lightweight, WASM-safe DTOs for external messaging channels (Telegram, etc.).
+//! Lightweight, WASM-safe DTOs for external messaging channels (Telegram, Discord, Slack, Feishu).
 //!
 //! Raw credentials/tokens are NEVER represented in these types; `ChannelAccountSummary`
-//! exposes only a redacted `token_hint`.
+//! exposes only redacted hints (`token_hint`, `app_token_hint`, `app_secret_hint`) and non-secret IDs.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,19 +34,46 @@ fn default_stream_edit_interval_ms() -> u64 {
 pub enum ChannelPlatform {
     #[default]
     Telegram,
+    Discord,
+    Slack,
+    Feishu,
 }
 
 impl ChannelPlatform {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Telegram => "telegram",
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+            Self::Feishu => "feishu",
         }
     }
 
     pub fn from_str_lossy(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "telegram" | "tg" => Self::Telegram,
+            "discord" | "dc" => Self::Discord,
+            "slack" | "sl" => Self::Slack,
+            "feishu" | "lark" | "fs" => Self::Feishu,
             _ => Self::Telegram,
+        }
+    }
+
+    pub fn short_code(self) -> &'static str {
+        match self {
+            Self::Telegram => "TG",
+            Self::Discord => "DC",
+            Self::Slack => "SL",
+            Self::Feishu => "FS",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Telegram => "Telegram",
+            Self::Discord => "Discord",
+            Self::Slack => "Slack",
+            Self::Feishu => "Feishu",
         }
     }
 }
@@ -278,6 +305,12 @@ pub struct ChannelAccountSummary {
     pub bot_user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_token_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_secret_hint: Option<String>,
     pub default_bot_id: String,
     #[serde(default)]
     pub policy: ChannelPolicyConfig,

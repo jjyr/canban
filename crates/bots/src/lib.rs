@@ -171,8 +171,8 @@ pub enum PermissionMode {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionPreset {
-    #[default]
     Strict,
+    #[default]
     Auto,
 }
 
@@ -193,7 +193,7 @@ impl PermissionPreset {
     }
 
     pub fn from_str_lossy(raw: &str) -> Self {
-        Self::parse(raw).unwrap_or(Self::Strict)
+        Self::parse(raw).unwrap_or_default()
     }
 }
 
@@ -204,17 +204,17 @@ pub struct PermissionPolicy {
     pub read: PermissionMode,
     #[serde(default = "default_auto_approve")]
     pub memory: PermissionMode,
-    #[serde(default)]
+    #[serde(default = "default_auto_approve")]
     pub dispatch: PermissionMode,
-    #[serde(default)]
+    #[serde(default = "default_auto_approve")]
     pub decision: PermissionMode,
-    #[serde(default)]
+    #[serde(default = "default_auto_approve")]
     pub config: PermissionMode,
 }
 
 impl Default for PermissionPolicy {
     fn default() -> Self {
-        Self::strict()
+        Self::auto()
     }
 }
 
@@ -339,6 +339,9 @@ pub struct Bot {
     /// Optional ACP session mode selected for this Bot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Optional reasoning effort selected for this Bot (`low` / `medium` / `high` / `xhigh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub role_instruction: String,
     #[serde(default)]
@@ -381,9 +384,10 @@ impl Bot {
             acp_agent: agent,
             model: None,
             mode: None,
+            reasoning_effort: None,
             role_instruction: "You are Bot, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, manage work across projects, surface decisions cleanly, and respect approval gates.".to_owned(),
             enabled_toolsets: DEFAULT_MAIN_TOOLSETS.iter().map(|s| (*s).to_owned()).collect(),
-            permission_policy: PermissionPolicy::strict(),
+            permission_policy: PermissionPolicy::auto(),
             external_bindings: BTreeMap::new(),
             enabled: true,
             builtin: true,

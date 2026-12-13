@@ -33,13 +33,13 @@ fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
     } else {
         acp_agent_raw
     };
-    let toolsets_raw: String = row.get(10)?;
-    let policy_raw: String = row.get(11)?;
-    let external_raw: String = row.get(12)?;
-    let enabled_i: i64 = row.get(13)?;
-    let builtin_i: i64 = row.get(14)?;
-    let created_at: i64 = row.get(15)?;
-    let updated_at: i64 = row.get(16)?;
+    let toolsets_raw: String = row.get(11)?;
+    let policy_raw: String = row.get(12)?;
+    let external_raw: String = row.get(13)?;
+    let enabled_i: i64 = row.get(14)?;
+    let builtin_i: i64 = row.get(15)?;
+    let created_at: i64 = row.get(16)?;
+    let updated_at: i64 = row.get(17)?;
 
     let enabled_toolsets: Vec<String> = serde_json::from_str(&toolsets_raw).unwrap_or_default();
     let permission_policy: PermissionPolicy = serde_json::from_str(&policy_raw).unwrap_or_default();
@@ -58,7 +58,8 @@ fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
         acp_agent,
         model: row.get(7)?,
         mode: row.get(8)?,
-        role_instruction: row.get(9)?,
+        reasoning_effort: row.get(9)?,
+        role_instruction: row.get(10)?,
         enabled_toolsets,
         permission_policy,
         external_bindings,
@@ -107,12 +108,12 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
     let owner_kind: String = row.get(1)?;
     let owner_id: String = row.get(2)?;
     let scope_id: Option<String> = row.get(3)?;
-    let pinned_i: i64 = row.get(8)?;
-    let last_message_at: i64 = row.get(9)?;
-    let last_sequence: i64 = row.get(10)?;
-    let archived_i: i64 = row.get(11)?;
-    let external_channel_raw: Option<String> = row.get(12)?;
-    let created_at: i64 = row.get(13)?;
+    let pinned_i: i64 = row.get(9)?;
+    let last_message_at: i64 = row.get(10)?;
+    let last_sequence: i64 = row.get(11)?;
+    let archived_i: i64 = row.get(12)?;
+    let external_channel_raw: Option<String> = row.get(13)?;
+    let created_at: i64 = row.get(14)?;
     let external_channel: Option<ExternalChannelMeta> = external_channel_raw
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
@@ -124,6 +125,7 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
         title: row.get(5)?,
         acp_agent: row.get(6)?,
         acp_model: row.get(7)?,
+        reasoning_effort: row.get(8)?,
         pinned: pinned_i != 0,
         last_message_at: last_message_at.max(0) as u64,
         last_sequence: last_sequence.max(0) as u64,
@@ -244,14 +246,14 @@ fn acp_session_from_row(row: &Row<'_>) -> rusqlite::Result<AcpSessionRecord> {
 }
 
 const BOT_COLS: &str = "id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode, \
-    role_instruction, enabled_toolsets_json, permission_policy_json, \
+    reasoning_effort, role_instruction, enabled_toolsets_json, permission_policy_json, \
     external_bindings_json, enabled, builtin, created_at, updated_at";
 
 const BOT_SCHEDULE_COLS: &str = "id, bot_id, scope_id, name, cron, timezone, prompt, enabled, \
     next_run_at, last_run_at, last_status, created_at, updated_at";
 
 const THREAD_COLS: &str = "id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, \
-    pinned, last_message_at, last_sequence, archived, external_channel_json, created_at";
+    reasoning_effort, pinned, last_message_at, last_sequence, archived, external_channel_json, created_at";
 
 const MESSAGE_COLS: &str = "id, thread_id, sequence, client_request_key, sender_kind, \
     sender_id, profile_id, parts_json, status, external_sender_json, created_at, updated_at";
@@ -342,9 +344,9 @@ impl Db<'_> {
         self.conn.execute(
             "INSERT INTO bots(\
                 id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode,\
-                role_instruction, enabled_toolsets_json, permission_policy_json,\
+                reasoning_effort, role_instruction, enabled_toolsets_json, permission_policy_json,\
                 external_bindings_json, enabled, builtin, created_at, updated_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
              ON CONFLICT(id) DO UPDATE SET \
                 slug=excluded.slug,\
                 name=excluded.name,\
@@ -354,6 +356,7 @@ impl Db<'_> {
                 acp_agent=excluded.acp_agent,\
                 model=excluded.model,\
                 mode=excluded.mode,\
+                reasoning_effort=excluded.reasoning_effort,\
                 role_instruction=excluded.role_instruction,\
                 enabled_toolsets_json=excluded.enabled_toolsets_json,\
                 permission_policy_json=excluded.permission_policy_json,\
@@ -371,6 +374,7 @@ impl Db<'_> {
                 acp_agent,
                 bot.model,
                 bot.mode,
+                bot.reasoning_effort,
                 bot.role_instruction,
                 toolsets_json,
                 policy_json,
@@ -554,7 +558,7 @@ impl Db<'_> {
         let capped = limit.clamp(1, 2000) as i64;
         let mut q = self.conn.prepare(
             "SELECT t.id, t.owner_kind, t.owner_id, t.scope_id, t.bot_id, t.title, \
-                    t.acp_agent, t.acp_model, t.pinned, \
+                    t.acp_agent, t.acp_model, t.reasoning_effort, t.pinned, \
                     t.last_message_at, t.last_sequence, t.archived, t.external_channel_json, t.created_at, \
                     COALESCE(r.last_read_sequence, 0) AS last_read_sequence, \
                     (SELECT m.parts_json FROM chat_messages m \
@@ -571,10 +575,10 @@ impl Db<'_> {
         )?;
         let rows = q.query_map([capped], |row| {
             let thread = thread_from_row(row)?;
-            let last_read_seq: i64 = row.get(14)?;
+            let last_read_seq: i64 = row.get(15)?;
             let last_read_sequence = last_read_seq.max(0) as u64;
-            let last_parts_raw: Option<String> = row.get(15)?;
-            let active_state_raw: Option<String> = row.get(16)?;
+            let last_parts_raw: Option<String> = row.get(16)?;
+            let active_state_raw: Option<String> = row.get(17)?;
 
             let last_preview = last_parts_raw.and_then(|raw| {
                 let parts: Vec<ChatContentPart> = serde_json::from_str(&raw).ok()?;
@@ -606,6 +610,7 @@ impl Db<'_> {
                 title: thread.title,
                 acp_agent: thread.acp_agent,
                 acp_model: thread.acp_model,
+                reasoning_effort: thread.reasoning_effort,
                 pinned: thread.pinned,
                 last_message_at: thread.last_message_at,
                 last_sequence: thread.last_sequence,
@@ -654,9 +659,9 @@ impl Db<'_> {
             .transpose()?;
         self.conn.execute(
             "INSERT INTO chat_threads(\
-                id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, pinned,\
+                id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, reasoning_effort, pinned,\
                 last_message_at, last_sequence, archived, external_channel_json, created_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
              ON CONFLICT(id) DO UPDATE SET \
                 owner_kind=excluded.owner_kind,\
                 owner_id=excluded.owner_id,\
@@ -665,6 +670,7 @@ impl Db<'_> {
                 title=excluded.title,\
                 acp_agent=excluded.acp_agent,\
                 acp_model=excluded.acp_model,\
+                reasoning_effort=excluded.reasoning_effort,\
                 pinned=excluded.pinned,\
                 last_message_at=MAX(chat_threads.last_message_at, excluded.last_message_at),\
                 last_sequence=MAX(chat_threads.last_sequence, excluded.last_sequence),\
@@ -682,6 +688,7 @@ impl Db<'_> {
                 thread.title,
                 thread.acp_agent,
                 thread.acp_model,
+                thread.reasoning_effort,
                 i64::from(thread.pinned),
                 thread.last_message_at as i64,
                 thread.last_sequence as i64,
@@ -1283,6 +1290,7 @@ impl Db<'_> {
             title: bot.name.clone(),
             acp_agent: None,
             acp_model: None,
+            reasoning_effort: None,
             pinned: true,
             last_message_at: bundle.exported_at,
             last_sequence: bundle.messages.last().map_or(0, |m| m.sequence),
