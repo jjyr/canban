@@ -221,6 +221,7 @@ impl AppServer {
                 last_message_at: now_ms,
                 last_sequence: 0,
                 archived: false,
+                external_channel: None,
                 created_at: now_ms,
             };
             db.save_chat_thread(&thread)?;
@@ -476,6 +477,7 @@ impl AppServer {
                                 last_message_at: now_ms,
                                 last_sequence: 0,
                                 archived: false,
+                                external_channel: None,
                                 created_at: now_ms,
                             };
                             db.save_chat_thread(&created)?;
@@ -505,6 +507,7 @@ impl AppServer {
                     sender_kind,
                     sender_id: sender_id.clone(),
                     profile_id: profile_override.clone(),
+                    external_sender: None,
                     parts,
                     status: ChatMessageStatus::Completed,
                     created_at: now_ms,
@@ -764,6 +767,7 @@ impl AppServer {
                 sender_kind: ChatSenderKind::System,
                 sender_id: "system".to_owned(),
                 profile_id: None,
+                external_sender: None,
                 parts: vec![ChatContentPart::RichEmbed(embed)],
                 status: ChatMessageStatus::Completed,
                 created_at: now_ms,

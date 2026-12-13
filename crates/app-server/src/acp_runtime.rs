@@ -2189,6 +2189,7 @@ impl AppServer {
                 sender_kind,
                 sender_id,
                 profile_id: Some(profile.id.clone()),
+                external_sender: None,
                 parts: Vec::new(),
                 status: ChatMessageStatus::Streaming,
                 created_at: now_ms,

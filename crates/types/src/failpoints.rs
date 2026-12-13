@@ -31,6 +31,20 @@ pub const FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE: &str = "git.after_push_before
 /// JSON file before returning an `io::Error`.
 pub const FP_OUTBOX_MID_WRITE_TRUNCATE: &str = "outbox.mid_write_truncate";
 
+/// Crash window #6: right after polling updates from an external channel transport and
+/// before committing the inbound message + offset transaction to SQLite.
+pub const FP_CHANNEL_AFTER_POLL_BEFORE_OFFSET_COMMIT: &str =
+    "channel.after_poll_before_offset_commit";
+
+/// Crash window #7: right after sending an outbound reply through an external channel
+/// transport and before recording delivery acknowledgement in SQLite.
+pub const FP_CHANNEL_AFTER_SEND_BEFORE_ACK: &str = "channel.after_send_before_ack";
+
+/// Crash window #8: right after committing the inbound message + channel offset in SQLite
+/// and before dispatching the bot turn.
+pub const FP_CHANNEL_OFFSET_AFTER_MSG_BEFORE_DISPATCH: &str =
+    "channel.offset_after_msg_before_dispatch";
+
 /// Complete static catalog of production dual-write crash-window failpoint names.
 pub const ALL_FAILPOINTS: &[&str] = &[
     FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
@@ -38,6 +52,9 @@ pub const ALL_FAILPOINTS: &[&str] = &[
     FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB,
     FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE,
     FP_OUTBOX_MID_WRITE_TRUNCATE,
+    FP_CHANNEL_AFTER_POLL_BEFORE_OFFSET_COMMIT,
+    FP_CHANNEL_AFTER_SEND_BEFORE_ACK,
+    FP_CHANNEL_OFFSET_AFTER_MSG_BEFORE_DISPATCH,
 ];
 
 /// Action executed when an armed failpoint is reached.

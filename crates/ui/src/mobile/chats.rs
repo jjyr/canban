@@ -982,6 +982,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
             last_preview: None,
             active_acp_state: None,
             archived: false,
+            external_channel: None,
             created_at: now_ms,
         };
         ui.snapshot.update(|s| {
@@ -3066,6 +3067,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     sender_kind: ChatSenderKind::User,
                     sender_id: "user".to_owned(),
                     profile_id: None,
+                    external_sender: None,
                     parts,
                     status: ChatMessageStatus::Completed,
                     created_at: now_ms,
@@ -4875,6 +4877,15 @@ fn render_mobile_message(
             }
         }
         ChatSenderKind::System => ("System".to_owned(), MUTED),
+        ChatSenderKind::External => {
+            let label = msg
+                .external_sender
+                .as_ref()
+                .map(|meta| meta.display_name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| msg.sender_id.clone());
+            (label, TEXT)
+        }
     };
 
     let status_pill_opt: Option<(&'static str, Tone)> = match msg.status {

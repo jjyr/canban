@@ -44,8 +44,10 @@ fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
     let external_bindings: BTreeMap<String, Value> =
         serde_json::from_str(&external_raw).unwrap_or_default();
 
+    let id: String = row.get(0)?;
+    let builtin = id == MAIN_BOT_ID;
     Ok(Bot {
-        id: row.get(0)?,
+        id,
         slug: row.get(1)?,
         name: row.get(2)?,
         scope: BotScope::from_str_lossy(&scope_str),
@@ -59,6 +61,7 @@ fn bot_from_row(row: &Row<'_>) -> rusqlite::Result<Bot> {
         permission_policy,
         external_bindings,
         enabled: enabled_i != 0,
+        builtin,
         created_at: created_at.max(0) as u64,
         updated_at: updated_at.max(0) as u64,
     })
@@ -119,6 +122,7 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
         last_message_at: last_message_at.max(0) as u64,
         last_sequence: last_sequence.max(0) as u64,
         archived: archived_i != 0,
+        external_channel: None,
         created_at: created_at.max(0) as u64,
     })
 }
@@ -139,6 +143,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
         sender_kind: ChatSenderKind::from_str_lossy(&sender_kind),
         sender_id: row.get(5)?,
         profile_id: row.get(6)?,
+        external_sender: None,
         parts,
         status: ChatMessageStatus::from_str_lossy(&status),
         created_at: created_at.max(0) as u64,
@@ -566,6 +571,7 @@ impl Db<'_> {
                     sender_kind: ChatSenderKind::Bot,
                     sender_id: String::new(),
                     profile_id: None,
+                    external_sender: None,
                     parts,
                     status: ChatMessageStatus::Completed,
                     created_at: thread.last_message_at,
@@ -593,6 +599,7 @@ impl Db<'_> {
                 last_preview,
                 active_acp_state,
                 archived: thread.archived,
+                external_channel: thread.external_channel,
                 created_at: thread.created_at,
             })
         })?;
@@ -1252,6 +1259,7 @@ impl Db<'_> {
             last_message_at: bundle.exported_at,
             last_sequence: bundle.messages.last().map_or(0, |m| m.sequence),
             archived: false,
+            external_channel: None,
             created_at: bot.created_at,
         });
         thread.id = MAIN_THREAD_ID.to_owned();

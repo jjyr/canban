@@ -1212,6 +1212,7 @@ impl AppMcpExecutor<'_> {
                     },
                     sender_id,
                     profile_id: None,
+                    external_sender: None,
                     parts,
                     status: ChatMessageStatus::Completed,
                     created_at: now_ms,
@@ -1309,6 +1310,7 @@ impl AppMcpExecutor<'_> {
                                     .clone()
                                     .unwrap_or_else(|| "system".to_owned()),
                                 profile_id: None,
+                                external_sender: None,
                                 parts: vec![ChatContentPart::ActionCard(ActionCard {
                                     action_id: action_id.clone(),
                                     kind: "bot_ask".into(),
@@ -1700,6 +1702,7 @@ impl AppMcpExecutor<'_> {
                                     .clone()
                                     .unwrap_or_else(|| "system".to_owned()),
                                 profile_id: None,
+                                external_sender: None,
                                 parts: vec![ChatContentPart::ActionCard(ActionCard {
                                     action_id: action_id.clone(),
                                     kind: "card_proposal".into(),
@@ -2052,6 +2055,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
                         sender_kind: ChatSenderKind::System,
                         sender_id: "mcp".into(),
                         profile_id: None,
+                        external_sender: None,
                         parts: vec![ChatContentPart::ActionCard(ActionCard {
                             action_id: action_id.clone(),
                             kind: "mcp_approval".into(),
@@ -2278,6 +2282,7 @@ impl AppServer {
                             last_message_at: now_ms,
                             last_sequence: 0,
                             archived: false,
+                            external_channel: None,
                             created_at: now_ms,
                         };
                         db.save_chat_thread(&th)?;
@@ -2292,6 +2297,7 @@ impl AppServer {
                     sender_kind: ChatSenderKind::Bot,
                     sender_id: sender_id.to_owned(),
                     profile_id: None,
+                    external_sender: None,
                     parts: vec![ChatContentPart::Text {
                         text: text.to_owned(),
                     }],

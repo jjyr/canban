@@ -287,6 +287,7 @@ pub(super) fn resolve_card_or_bot_thread(
                 last_message_at: now_ms,
                 last_sequence: 0,
                 archived: false,
+                external_channel: None,
                 created_at: now_ms,
             };
             db.save_chat_thread(&created)?;
@@ -316,6 +317,7 @@ pub(super) fn resolve_card_or_bot_thread(
             last_message_at: now_ms,
             last_sequence: 0,
             archived: false,
+            external_channel: None,
             created_at: now_ms,
         };
         db.save_chat_thread(&created)?;
@@ -387,6 +389,7 @@ pub(super) fn post_bot_message_db(
         sender_kind: ChatSenderKind::Bot,
         sender_id: bot.id,
         profile_id: Some(bot.profile_id),
+        external_sender: None,
         parts,
         status: ChatMessageStatus::Completed,
         created_at: now_ms,
@@ -431,6 +434,7 @@ pub(super) fn create_bot_ask_action_db(
         sender_kind: ChatSenderKind::Bot,
         sender_id: bot.id.clone(),
         profile_id: Some(bot.profile_id.clone()),
+        external_sender: None,
         parts: vec![ChatContentPart::ActionCard(ActionCard {
             action_id: action_id.clone(),
             kind: "bot_ask".into(),
@@ -868,6 +872,7 @@ impl AppServer {
                                 last_message_at: now_ms,
                                 last_sequence: 0,
                                 archived: false,
+                                external_channel: None,
                                 created_at: now_ms,
                             };
                             db.save_chat_thread(&created)?;
@@ -891,6 +896,7 @@ impl AppServer {
                             sender_kind: canban_bots::ChatSenderKind::System,
                             sender_id: format!("workflow:{}", run.id),
                             profile_id: profile_id_opt.clone(),
+                            external_sender: None,
                             parts: vec![canban_bots::ChatContentPart::Text {
                                 text: prompt_text.clone(),
                             }],

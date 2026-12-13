@@ -1,24 +1,16 @@
-mod chat_cache;
-mod client_queue;
-mod compaction;
+pub use canban_chat::*;
+
+mod channel_dto;
 mod routing;
 mod slug;
 
-pub use chat_cache::*;
-pub use client_queue::*;
-pub use compaction::*;
+pub use channel_dto::*;
 pub use routing::*;
 pub use slug::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-
-/// Default thread identifier for the built-in global Main bot.
-pub const MAIN_THREAD_ID: &str = "thread:bot:main";
-
-/// Legacy alias for [`MAIN_THREAD_ID`].
-pub const CHIEF_THREAD_ID: &str = MAIN_THREAD_ID;
 
 /// Default ACP agent runtime identifier used when none is configured.
 pub const DEFAULT_ACP_AGENT: &str = "agy";
@@ -75,92 +67,6 @@ fn default_local_host() -> String {
 
 fn default_acp_agent() -> String {
     DEFAULT_ACP_AGENT.to_owned()
-}
-
-/// Deterministic thread ID helper for a bot-owned conversation.
-pub fn bot_thread_id(bot_id: &str) -> String {
-    format!("thread:bot:{bot_id}")
-}
-
-/// Deterministic thread ID helper for a generic resource-owned sub-conversation.
-pub fn resource_thread_id(kind: &str, id: &str) -> String {
-    format!("thread:{kind}:{id}")
-}
-
-/// Generic reference to an external domain resource without coupling `canban-bots` to Kanban types.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub struct ResourceRef {
-    pub kind: String,
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_id: Option<String>,
-}
-
-impl ResourceRef {
-    pub fn new(kind: impl Into<String>, id: impl Into<String>, scope_id: Option<String>) -> Self {
-        Self {
-            kind: kind.into(),
-            id: id.into(),
-            scope_id,
-        }
-    }
-}
-
-/// Ownership of a chat thread: either a Bot's primary channel or a generic resource sub-conversation.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ThreadOwner {
-    Bot { bot_id: String },
-    Resource(ResourceRef),
-}
-
-impl ThreadOwner {
-    pub fn conversation(id: impl Into<String>, project_id: impl Into<String>) -> Self {
-        Self::Resource(ResourceRef::new(
-            "conversation",
-            id,
-            Some(project_id.into()),
-        ))
-    }
-
-    pub fn is_conversation(&self) -> bool {
-        matches!(self, Self::Resource(r) if r.kind == "conversation")
-    }
-
-    pub fn owner_kind(&self) -> &str {
-        match self {
-            Self::Bot { .. } => "bot",
-            Self::Resource(r) => r.kind.as_str(),
-        }
-    }
-
-    pub fn owner_id(&self) -> &str {
-        match self {
-            Self::Bot { bot_id } => bot_id.as_str(),
-            Self::Resource(r) => r.id.as_str(),
-        }
-    }
-
-    pub fn scope_id(&self) -> Option<&str> {
-        match self {
-            Self::Bot { .. } => None,
-            Self::Resource(r) => r.scope_id.as_deref(),
-        }
-    }
-
-    pub fn from_parts(owner_kind: &str, owner_id: &str, scope_id: Option<String>) -> Self {
-        if owner_kind == "bot" {
-            Self::Bot {
-                bot_id: owner_id.to_owned(),
-            }
-        } else {
-            Self::Resource(ResourceRef {
-                kind: owner_kind.to_owned(),
-                id: owner_id.to_owned(),
-                scope_id,
-            })
-        }
-    }
 }
 
 /// Trust classification of the event or caller initiating a bot turn, tool call, or workflow run.
@@ -443,13 +349,15 @@ pub struct Bot {
     pub external_bindings: BTreeMap<String, Value>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
     pub created_at: u64,
     pub updated_at: u64,
 }
 
 impl Bot {
     pub fn is_main(&self) -> bool {
-        self.id == MAIN_BOT_ID
+        self.id == MAIN_BOT_ID || self.builtin
     }
 
     pub fn is_chief(&self) -> bool {
@@ -478,6 +386,7 @@ impl Bot {
             permission_policy: PermissionPolicy::strict(),
             external_bindings: BTreeMap::new(),
             enabled: true,
+            builtin: true,
             created_at: now_ms,
             updated_at: now_ms,
         }
@@ -500,543 +409,22 @@ pub struct BotMemory {
     pub updated_at: u64,
 }
 
-/// Persistent Chat thread record.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ChatThread {
-    pub id: String,
-    pub owner: ThreadOwner,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<String>,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp_model: Option<String>,
-    #[serde(default)]
-    pub pinned: bool,
-    #[serde(default)]
-    pub last_message_at: u64,
-    #[serde(default)]
-    pub last_sequence: u64,
-    #[serde(default)]
-    pub archived: bool,
-    pub created_at: u64,
-}
-
-/// Bounded projection of a `ChatThread` included in `Snapshot` (never embeds full messages).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ChatThreadSummary {
-    pub id: String,
-    pub owner: ThreadOwner,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<String>,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp_model: Option<String>,
-    #[serde(default)]
-    pub pinned: bool,
-    #[serde(default)]
-    pub last_message_at: u64,
-    #[serde(default)]
-    pub last_sequence: u64,
-    #[serde(default)]
-    pub last_read_sequence: u64,
-    #[serde(default)]
-    pub unread_count: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_preview: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_acp_state: Option<AcpSessionState>,
-    #[serde(default)]
-    pub archived: bool,
-    pub created_at: u64,
-}
-
-/// Sender classification for a `ChatMessage`.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatSenderKind {
-    #[default]
-    User,
-    Bot,
-    Agent,
-    System,
-}
-
-impl ChatSenderKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Bot => "bot",
-            Self::Agent => "agent",
-            Self::System => "system",
-        }
-    }
-
-    pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim() {
-            "bot" => Self::Bot,
-            "agent" => Self::Agent,
-            "system" => Self::System,
-            _ => Self::User,
+impl From<&BotMemory> for CompactionMemory {
+    fn from(mem: &BotMemory) -> Self {
+        Self {
+            content: mem.content.clone(),
+            revision: mem.revision,
         }
     }
 }
 
-/// Lifecycle state of a `ChatMessage`.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatMessageStatus {
-    Streaming,
-    #[default]
-    Completed,
-    Interrupted,
-    Failed,
-}
-
-impl ChatMessageStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Streaming => "streaming",
-            Self::Completed => "completed",
-            Self::Interrupted => "interrupted",
-            Self::Failed => "failed",
+impl From<BotMemory> for CompactionMemory {
+    fn from(mem: BotMemory) -> Self {
+        Self {
+            content: mem.content,
+            revision: mem.revision,
         }
     }
-
-    pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim() {
-            "streaming" => Self::Streaming,
-            "interrupted" => Self::Interrupted,
-            "failed" => Self::Failed,
-            _ => Self::Completed,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PlanStep {
-    pub label: String,
-    #[serde(default)]
-    pub status: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubagentStep {
-    pub id: String,
-    pub name: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DiffFileStat {
-    pub path: String,
-    #[serde(default)]
-    pub insertions: u32,
-    #[serde(default)]
-    pub deletions: u32,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EmbedField {
-    pub label: String,
-    pub value: String,
-}
-
-/// Generic structured embed rendered inside chat streams without coupling `canban-bots` to Kanban.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct RichEmbed {
-    pub kind: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subtitle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource_ref: Option<ResourceRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fields: Vec<EmbedField>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub payload: Value,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ActionCardOption {
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub style: Option<String>,
-}
-
-/// Generic interactive action card rendered inline inside a `ChatMessage`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct ActionCard {
-    pub action_id: String,
-    pub kind: String,
-    pub title: String,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<ActionCardOption>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource_ref: Option<ResourceRef>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub payload: Value,
-}
-
-/// Structured content part within a `ChatMessage`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ChatContentPart {
-    Text {
-        text: String,
-    },
-    Image {
-        name: String,
-        mime_type: String,
-        data_base64: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        width: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        height: Option<u32>,
-    },
-    Thinking {
-        text: String,
-    },
-    Plan {
-        #[serde(default)]
-        steps: Vec<PlanStep>,
-    },
-    ToolCall {
-        id: String,
-        name: String,
-        #[serde(default)]
-        arguments: Value,
-        #[serde(default)]
-        status: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        output: Option<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    Subagent {
-        id: String,
-        role: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
-        status: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        task: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        latest_activity: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        steps: Vec<SubagentStep>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        started_at: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finished_at: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_thread_id: Option<String>,
-    },
-    DiffSummary {
-        summary: String,
-        #[serde(default)]
-        files_changed: u32,
-        #[serde(default)]
-        insertions: u32,
-        #[serde(default)]
-        deletions: u32,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        files: Vec<DiffFileStat>,
-    },
-    RichEmbed(RichEmbed),
-    ActionCard(ActionCard),
-}
-
-/// Persistent message inside a `ChatThread`, strictly ordered by `sequence`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ChatMessage {
-    pub id: String,
-    pub thread_id: String,
-    pub sequence: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_request_key: Option<String>,
-    pub sender_kind: ChatSenderKind,
-    pub sender_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_id: Option<String>,
-    #[serde(default)]
-    pub parts: Vec<ChatContentPart>,
-    pub status: ChatMessageStatus,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-
-fn normalize_preview_text(raw: &str) -> String {
-    let mut parts = Vec::new();
-    for line in raw.lines() {
-        let mut s = line.trim();
-        if s.is_empty() || s.starts_with("```") || s.starts_with("~~~") {
-            continue;
-        }
-        loop {
-            let trimmed = s.trim_start();
-            if let Some(rest) = trimmed.strip_prefix('>') {
-                s = rest.trim_start();
-            } else if trimmed.starts_with('#') {
-                let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-                let after = &trimmed[hashes..];
-                if after.is_empty() || after.starts_with(char::is_whitespace) {
-                    s = after.trim_start();
-                } else {
-                    s = trimmed;
-                    break;
-                }
-            } else if let Some(rest) = trimmed
-                .strip_prefix("- ")
-                .or_else(|| trimmed.strip_prefix("* "))
-                .or_else(|| trimmed.strip_prefix("+ "))
-            {
-                s = rest.trim_start();
-            } else {
-                s = trimmed;
-                break;
-            }
-        }
-        if s.is_empty() {
-            continue;
-        }
-        let cleaned = s.replace("**", "").replace("__", "").replace('`', "");
-        for word in cleaned.split_whitespace() {
-            parts.push(word.to_owned());
-        }
-    }
-    parts.join(" ")
-}
-
-impl ChatMessage {
-    /// Extract a bounded single-line text preview from message parts for thread summaries and compaction.
-    pub fn preview_text(&self, max_chars: usize) -> Option<String> {
-        if max_chars == 0 {
-            return None;
-        }
-        let single_line = self
-            .parts
-            .iter()
-            .find_map(|part| match part {
-                ChatContentPart::Text { text } => {
-                    let normalized = normalize_preview_text(text);
-                    (!normalized.is_empty()).then_some(normalized)
-                }
-                _ => None,
-            })
-            .or_else(|| {
-                let raw: std::borrow::Cow<'_, str> =
-                    self.parts.iter().find_map(|part| match part {
-                        ChatContentPart::Image { name, .. } => {
-                            let trimmed = name.trim();
-                            let preview = if trimmed.is_empty() {
-                                "[Image]".to_owned()
-                            } else {
-                                format!("[Image: {trimmed}]")
-                            };
-                            Some(std::borrow::Cow::Owned(preview))
-                        }
-                        ChatContentPart::ActionCard(card) if !card.title.trim().is_empty() => {
-                            Some(std::borrow::Cow::Borrowed(card.title.trim()))
-                        }
-                        ChatContentPart::RichEmbed(embed) if !embed.title.trim().is_empty() => {
-                            Some(std::borrow::Cow::Borrowed(embed.title.trim()))
-                        }
-                        ChatContentPart::DiffSummary { summary, .. }
-                            if !summary.trim().is_empty() =>
-                        {
-                            Some(std::borrow::Cow::Borrowed(summary.trim()))
-                        }
-                        ChatContentPart::ToolCall { name, .. } if !name.trim().is_empty() => {
-                            Some(std::borrow::Cow::Borrowed(name.trim()))
-                        }
-                        ChatContentPart::Subagent {
-                            role,
-                            task,
-                            summary,
-                            ..
-                        } => {
-                            let role_trimmed = role.trim();
-                            let detail = summary
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    let t = task.trim();
-                                    (!t.is_empty()).then_some(t)
-                                });
-                            let preview = match (role_trimmed.is_empty(), detail) {
-                                (false, Some(d)) => format!("[Subagent: {role_trimmed}] {d}"),
-                                (false, None) => format!("[Subagent: {role_trimmed}]"),
-                                (true, Some(d)) => format!("[Subagent] {d}"),
-                                (true, None) => "[Subagent]".to_owned(),
-                            };
-                            Some(std::borrow::Cow::Owned(preview))
-                        }
-                        _ => None,
-                    })?;
-                let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-                (!normalized.is_empty()).then_some(normalized)
-            })?;
-        let count = single_line.chars().count();
-        if count <= max_chars {
-            Some(single_line)
-        } else {
-            let truncated: String = single_line
-                .chars()
-                .take(max_chars.saturating_sub(1))
-                .collect();
-            Some(format!("{}…", truncated.trim_end()))
-        }
-    }
-}
-
-/// Incremental or full patch delivered over `chat.delta` push events.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum ChatDeltaPatch {
-    AppendText {
-        message_id: String,
-        part_index: usize,
-        delta: String,
-    },
-    AppendThinking {
-        message_id: String,
-        part_index: usize,
-        delta: String,
-    },
-    UpsertPart {
-        message_id: String,
-        part_index: usize,
-        part: ChatContentPart,
-    },
-    FullMessage {
-        message: ChatMessage,
-    },
-}
-
-impl ChatDeltaPatch {
-    /// Returns the target `ChatMessage` identifier affected by this patch.
-    pub fn message_id(&self) -> &str {
-        match self {
-            Self::AppendText { message_id, .. }
-            | Self::AppendThinking { message_id, .. }
-            | Self::UpsertPart { message_id, .. } => message_id.as_str(),
-            Self::FullMessage { message } => message.id.as_str(),
-        }
-    }
-
-    /// Applies this patch deterministically in place to a thread's message list.
-    /// Returns `false` if the target message or part index does not match (signaling the client
-    /// to fall back to `chat.messages.list`).
-    pub fn apply_to(&self, messages: &mut Vec<ChatMessage>) -> bool {
-        match self {
-            Self::FullMessage { message } => {
-                if let Some(existing) = messages.iter_mut().find(|m| m.id == message.id) {
-                    *existing = message.clone();
-                } else {
-                    messages.push(message.clone());
-                }
-                true
-            }
-            Self::AppendText {
-                message_id,
-                part_index,
-                delta,
-            } => {
-                let Some(msg) = messages.iter_mut().find(|m| m.id == *message_id) else {
-                    return false;
-                };
-                if *part_index < msg.parts.len() {
-                    if let ChatContentPart::Text { text } = &mut msg.parts[*part_index] {
-                        text.push_str(delta);
-                        true
-                    } else {
-                        false
-                    }
-                } else if *part_index == msg.parts.len() {
-                    msg.parts.push(ChatContentPart::Text {
-                        text: delta.clone(),
-                    });
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::AppendThinking {
-                message_id,
-                part_index,
-                delta,
-            } => {
-                let Some(msg) = messages.iter_mut().find(|m| m.id == *message_id) else {
-                    return false;
-                };
-                if *part_index < msg.parts.len() {
-                    if let ChatContentPart::Thinking { text } = &mut msg.parts[*part_index] {
-                        text.push_str(delta);
-                        true
-                    } else {
-                        false
-                    }
-                } else if *part_index == msg.parts.len() {
-                    msg.parts.push(ChatContentPart::Thinking {
-                        text: delta.clone(),
-                    });
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::UpsertPart {
-                message_id,
-                part_index,
-                part,
-            } => {
-                let Some(msg) = messages.iter_mut().find(|m| m.id == *message_id) else {
-                    return false;
-                };
-                if *part_index < msg.parts.len() {
-                    msg.parts[*part_index] = part.clone();
-                    true
-                } else if *part_index == msg.parts.len() {
-                    msg.parts.push(part.clone());
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-}
-
-/// Per-thread read cursor tracking the highest read message sequence.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ChatReadCursor {
-    pub thread_id: String,
-    #[serde(default)]
-    pub last_read_sequence: u64,
-    #[serde(default)]
-    pub updated_at: u64,
 }
 
 /// Lifecycle status of a `PendingAction`.
@@ -1115,74 +503,6 @@ pub struct PendingAction {
     /// Client-side transient indicator set when the owning remote host is offline.
     #[serde(default, skip_serializing_if = "is_false")]
     pub host_offline: bool,
-}
-
-/// Lifecycle state of an ACP session record.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum AcpSessionState {
-    Starting,
-    Running,
-    WaitingPermission,
-    #[default]
-    Idle,
-    Interrupted,
-    Failed,
-    Closed,
-}
-
-impl AcpSessionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Starting => "starting",
-            Self::Running => "running",
-            Self::WaitingPermission => "waiting_permission",
-            Self::Idle => "idle",
-            Self::Interrupted => "interrupted",
-            Self::Failed => "failed",
-            Self::Closed => "closed",
-        }
-    }
-
-    pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim() {
-            "starting" => Self::Starting,
-            "running" => Self::Running,
-            "waiting_permission" => Self::WaitingPermission,
-            "interrupted" => Self::Interrupted,
-            "failed" => Self::Failed,
-            "closed" => Self::Closed,
-            _ => Self::Idle,
-        }
-    }
-
-    /// Returns `true` when the session occupies an active `max_agents` concurrency slot.
-    pub fn is_active(self) -> bool {
-        matches!(
-            self,
-            Self::Starting | Self::Running | Self::WaitingPermission
-        )
-    }
-}
-
-/// Persistent ACP session metadata attached to a `ChatThread`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AcpSessionRecord {
-    pub id: String,
-    pub thread_id: String,
-    pub profile_id: String,
-    pub backend_kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_session_id: Option<String>,
-    pub cwd: String,
-    pub state: AcpSessionState,
-    pub owner: ThreadOwner,
-    #[serde(default = "default_one_u64")]
-    pub generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
 }
 
 /// Slash command or skill advertised by an ACP agent runtime (`available_commands_update`

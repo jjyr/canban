@@ -2267,6 +2267,12 @@ fn render_message(
             .map(|p| format!("@{p}"))
             .unwrap_or_else(|| "Agent".to_owned()),
         ChatSenderKind::System => "System".to_owned(),
+        ChatSenderKind::External => msg
+            .external_sender
+            .as_ref()
+            .map(|meta| meta.display_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| msg.sender_id.clone()),
     };
 
     let timestamp = state::format_message_timestamp(msg.created_at, now_ms);

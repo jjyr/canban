@@ -6075,6 +6075,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
         permission_policy: PermissionPolicy::strict(),
         external_bindings: std::collections::BTreeMap::new(),
         enabled: true,
+        builtin: false,
         created_at: now_ms.saturating_sub(43_200_000),
         updated_at: now_ms.saturating_sub(43_200_000),
     };
@@ -6093,6 +6094,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
         permission_policy: PermissionPolicy::strict(),
         external_bindings: std::collections::BTreeMap::new(),
         enabled: true,
+        builtin: false,
         created_at: now_ms.saturating_sub(21_600_000),
         updated_at: now_ms.saturating_sub(3_600_000),
     };
@@ -6151,6 +6153,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             sender_kind: ChatSenderKind::Bot,
             sender_id: MAIN_BOT_ID.into(),
             profile_id: Some("agy".into()),
+            external_sender: None,
             parts: vec![
                 ChatContentPart::Text {
                     text: "Morning briefing: 2 cards ready for review, 1 scheduled nightly run completed on Home Linux.".into(),
@@ -6186,6 +6189,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             sender_kind: ChatSenderKind::User,
             sender_id: "user".into(),
             profile_id: None,
+            external_sender: None,
             parts: vec![ChatContentPart::Text {
                 text: "Check the PR review queue and dispatch @canban to prepare the release notes.".into(),
             }],
@@ -6201,6 +6205,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             sender_kind: ChatSenderKind::Bot,
             sender_id: MAIN_BOT_ID.into(),
             profile_id: Some("planner".into()),
+            external_sender: None,
             parts: vec![
                 ChatContentPart::Thinking {
                     text: "Checking open pull requests across connected hosts and verifying routing policy.".into(),
@@ -6399,6 +6404,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
         sender_kind: ChatSenderKind::Bot,
         sender_id: project_bot.id.clone(),
         profile_id: Some("planner".into()),
+        external_sender: None,
         parts: vec![ChatContentPart::Text {
             text: "Canban Core board has 3 active cards. Ready to triage or start a workflow."
                 .into(),
@@ -6416,6 +6422,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
         sender_kind: ChatSenderKind::Bot,
         sender_id: qa_bot.id.clone(),
         profile_id: Some("reviewer".into()),
+        external_sender: None,
         parts: vec![ChatContentPart::Text {
             text: "All 25 DST corpus seeds passed with deterministic digests.".into(),
         }],
@@ -6432,6 +6439,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
         sender_kind: ChatSenderKind::Bot,
         sender_id: MAIN_BOT_ID.into(),
         profile_id: Some("agy".into()),
+        external_sender: None,
         parts: vec![ChatContentPart::Text {
             text:
                 "Release checklist ready: verify DST corpus, sign macOS bundle, and publish notes."
@@ -6450,6 +6458,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
         sender_kind: ChatSenderKind::Bot,
         sender_id: MAIN_BOT_ID.into(),
         profile_id: Some("codex".into()),
+        external_sender: None,
         parts: vec![ChatContentPart::Text {
             text: "Scoped keyboard focus restoration across Chats and Board search inputs.".into(),
         }],
@@ -6477,6 +6486,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             acp_agent: None,
             acp_model: None,
             archived: false,
+            external_channel: None,
             created_at: now_ms.saturating_sub(86_400_000),
         },
         ChatThreadSummary {
@@ -6495,6 +6505,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             acp_agent: Some("agy".into()),
             acp_model: Some("gemini-2.5-pro".into()),
             archived: false,
+            external_channel: None,
             created_at: now_ms.saturating_sub(3_600_000),
         },
         ChatThreadSummary {
@@ -6513,6 +6524,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             acp_agent: Some("codex".into()),
             acp_model: Some("gpt-5.4".into()),
             archived: false,
+            external_channel: None,
             created_at: now_ms.saturating_sub(1_800_000),
         },
         ChatThreadSummary {
@@ -6533,6 +6545,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             acp_agent: None,
             acp_model: None,
             archived: false,
+            external_channel: None,
             created_at: now_ms.saturating_sub(43_200_000),
         },
         ChatThreadSummary {
@@ -6553,6 +6566,7 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
             acp_agent: None,
             acp_model: None,
             archived: false,
+            external_channel: None,
             created_at: now_ms.saturating_sub(21_600_000),
         },
     ];
@@ -6713,6 +6727,7 @@ pub fn option_c_chats_streaming(ui: canban_ui::presenter::Ui) {
             sender_kind: ChatSenderKind::User,
             sender_id: "user".into(),
             profile_id: None,
+            external_sender: None,
             parts: vec![
                 ChatContentPart::Text {
                     text: "Review the attached mobile chat spec and summarize remaining gaps."
@@ -6743,6 +6758,7 @@ pub fn option_c_chats_streaming(ui: canban_ui::presenter::Ui) {
             sender_kind: ChatSenderKind::Bot,
             sender_id: CHIEF_BOT_ID.into(),
             profile_id: Some("planner".into()),
+            external_sender: None,
             parts: vec![
                 ChatContentPart::Thinking {
                     text: "Comparing mobile chat composer states against Option C queue and steer controls."
@@ -6794,6 +6810,7 @@ pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
             acp_agent: None,
             acp_model: None,
             archived: false,
+            external_channel: None,
             created_at: now_ms,
         }],
         ..Snapshot::default()
@@ -6879,6 +6896,7 @@ pub fn seed_card_chat(ui: canban_ui::presenter::Ui, card_id: &str) {
             sender_kind: ChatSenderKind::Agent,
             sender_id: "planner".into(),
             profile_id: Some("planner".into()),
+            external_sender: None,
             parts: vec![ChatContentPart::Text {
                 text: "Scoped the search context preservation fix to `crates/ui/src/presenter.rs` and `crates/sim`.".into(),
             }],
@@ -6894,6 +6912,7 @@ pub fn seed_card_chat(ui: canban_ui::presenter::Ui, card_id: &str) {
             sender_kind: ChatSenderKind::Agent,
             sender_id: "developer".into(),
             profile_id: Some("developer".into()),
+            external_sender: None,
             parts: vec![
                 ChatContentPart::ToolCall {
                     id: "tc-card-1".into(),
@@ -6986,6 +7005,7 @@ pub fn seed_card_chat(ui: canban_ui::presenter::Ui, card_id: &str) {
                 acp_agent: None,
                 acp_model: None,
                 archived: false,
+                external_channel: None,
                 created_at: now_ms.saturating_sub(900_000),
             });
         }

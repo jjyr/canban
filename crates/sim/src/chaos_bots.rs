@@ -1517,6 +1517,7 @@ pub fn execute_bot_chaos_op(world: &mut SimWorld, op: &BotChaosOp) -> Result<()>
                 sender_kind: ChatSenderKind::Bot,
                 sender_id: MAIN_BOT_ID.to_owned(),
                 profile_id: None,
+                external_sender: None,
                 parts: Vec::new(),
                 status: ChatMessageStatus::Streaming,
                 created_at: now_ms,

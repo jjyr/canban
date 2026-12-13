@@ -813,6 +813,7 @@ impl AppServer {
                                     last_message_at: tick_ms,
                                     last_sequence: 0,
                                     archived: false,
+                                    external_channel: None,
                                     created_at: tick_ms,
                                 };
                                 db.save_chat_thread(&th)?;
@@ -827,6 +828,7 @@ impl AppServer {
                             sender_kind: canban_bots::ChatSenderKind::System,
                             sender_id: format!("schedule:{}", sched.id),
                             profile_id: None,
+                            external_sender: None,
                             parts: vec![canban_bots::ChatContentPart::Text {
                                 text: sched.prompt.clone(),
                             }],
@@ -933,6 +935,7 @@ impl AppServer {
                             last_message_at: now_ms,
                             last_sequence: 0,
                             archived: false,
+                            external_channel: None,
                             created_at: now_ms,
                         };
                         db.save_chat_thread(&th)?;
@@ -947,6 +950,7 @@ impl AppServer {
                     sender_kind: canban_bots::ChatSenderKind::System,
                     sender_id: format!("schedule:{}", sched.id),
                     profile_id: None,
+                    external_sender: None,
                     parts: vec![canban_bots::ChatContentPart::Text {
                         text: sched.prompt.clone(),
                     }],

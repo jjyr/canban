@@ -689,6 +689,7 @@ fn verify_mobile_chat_refresh_and_embeds(
         sender_kind: ChatSenderKind::Bot,
         sender_id: MAIN_BOT_ID.to_owned(),
         profile_id: None,
+        external_sender: None,
         parts: vec![
             ChatContentPart::ActionCard(ActionCard {
                 action_id: "mob-action-long-1".to_owned(),
@@ -742,6 +743,7 @@ fn verify_mobile_chat_refresh_and_embeds(
         sender_kind: ChatSenderKind::Bot,
         sender_id: MAIN_BOT_ID.to_owned(),
         profile_id: None,
+        external_sender: None,
         parts: vec![ChatContentPart::Text {
             text: BACKGROUND_NON_STREAMING_MSG.to_owned(),
         }],
@@ -832,6 +834,7 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         last_preview: None,
         active_acp_state: None,
         archived,
+        external_channel: None,
         created_at: now_ms,
     };
 

@@ -1,0 +1,19 @@
+[package]
+name = "canban-bot-connector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native-only external messaging channel connector (Telegram transport, routing, policy, and UTF-16 formatting) for Canban."
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+canban-bots.workspace = true
+canban-chat.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

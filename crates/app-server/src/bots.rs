@@ -154,6 +154,7 @@ pub(crate) fn ensure_main_bot_in_tx(
             last_message_at: now_ms,
             last_sequence: 0,
             archived: false,
+            external_channel: None,
             created_at: now_ms,
         };
         db.save_chat_thread(&thread)?;
@@ -377,6 +378,7 @@ impl AppServer {
                         sender_kind: ChatSenderKind::System,
                         sender_id: "system".to_owned(),
                         profile_id: None,
+                        external_sender: None,
                         parts: vec![ChatContentPart::Text {
                             text: format!("Switched to {rt_label} · New session"),
                         }],

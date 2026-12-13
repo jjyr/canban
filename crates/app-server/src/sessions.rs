@@ -442,6 +442,7 @@ impl AppServer {
                         last_message_at: now_ms,
                         last_sequence: 0,
                         archived: false,
+                        external_channel: None,
                         created_at: now_ms,
                     };
                     db.save_chat_thread(&created)?;
@@ -485,6 +486,7 @@ impl AppServer {
                     sender_kind: ChatSenderKind::User,
                     sender_id: "user".to_owned(),
                     profile_id: resolved_profile_id.clone(),
+                    external_sender: None,
                     parts: vec![ChatContentPart::Text {
                         text: prompt.clone(),
                     }],

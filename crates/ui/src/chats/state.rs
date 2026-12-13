@@ -1226,6 +1226,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             acp_agent: None,
             acp_model: None,
             archived: false,
+            external_channel: None,
             created_at: now_ms,
         };
         if let Some(mut snap) = ui.snapshot.try_get() {
@@ -1297,6 +1298,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                             acp_agent: th.acp_agent,
                             acp_model: th.acp_model,
                             archived: th.archived,
+                            external_channel: th.external_channel,
                             created_at: th.created_at,
                         });
                     }
@@ -2193,6 +2195,7 @@ pub fn send_payload(
             sender_kind: ChatSenderKind::User,
             sender_id: "user".into(),
             profile_id: None,
+            external_sender: None,
             parts,
             status: ChatMessageStatus::Completed,
             created_at: now_ms,
@@ -2739,6 +2742,7 @@ pub fn create_new_bot(ui: Ui) {
                             acp_agent: th.acp_agent,
                             acp_model: th.acp_model,
                             archived: th.archived,
+                            external_channel: th.external_channel,
                             created_at: th.created_at,
                         });
                     }

@@ -641,7 +641,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "canban-bot-connector"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "canban-bots",
+ "canban-chat",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "canban-bots"
+version = "0.1.0"
+dependencies = [
+ "canban-chat",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "canban-chat"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -936,6 +957,7 @@ name = "canban-types"
 version = "0.1.0"
 dependencies = [
  "canban-bots",
+ "canban-chat",
  "chrono",
  "serde",
  "serde_json",

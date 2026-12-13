@@ -1,16 +1,24 @@
-use crate::{BotMemory, ChatMessage, ChatSenderKind};
+use crate::{ChatMessage, ChatSenderKind};
 
 /// Default character budget for the recent conversation summary block during context compaction.
 pub const DEFAULT_MAX_SUMMARY_CHARS: usize = 4_000;
 /// Default number of recent messages considered during context compaction.
 pub const DEFAULT_MAX_RECENT_MESSAGES: usize = 20;
 
-/// Deterministically builds a compact prompt preamble (`role_instruction + BotMemory + bounded recent summary`)
+/// Decoupled memory snapshot supplied to [`ContextCompactionBuilder`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactionMemory {
+    pub content: String,
+    pub revision: u64,
+}
+
+/// Deterministically builds a compact prompt preamble (`role_instruction + CompactionMemory + ambient context + bounded recent summary`)
 /// used when starting a fresh ACP session or after `New Context`.
 #[derive(Clone, Debug, Default)]
 pub struct ContextCompactionBuilder {
     role_instruction: String,
-    memory: Option<BotMemory>,
+    memory: Option<CompactionMemory>,
+    ambient_messages: Vec<String>,
     recent_messages: Vec<ChatMessage>,
     max_summary_chars: usize,
     max_recent_messages: usize,
@@ -21,14 +29,20 @@ impl ContextCompactionBuilder {
         Self {
             role_instruction: role_instruction.into(),
             memory: None,
+            ambient_messages: Vec::new(),
             recent_messages: Vec::new(),
             max_summary_chars: DEFAULT_MAX_SUMMARY_CHARS,
             max_recent_messages: DEFAULT_MAX_RECENT_MESSAGES,
         }
     }
 
-    pub fn with_memory(mut self, memory: Option<BotMemory>) -> Self {
-        self.memory = memory;
+    pub fn with_memory<M: Into<CompactionMemory>>(mut self, memory: Option<M>) -> Self {
+        self.memory = memory.map(Into::into);
+        self
+    }
+
+    pub fn with_ambient_messages(mut self, messages: Vec<String>) -> Self {
+        self.ambient_messages = messages;
         self
     }
 
@@ -66,6 +80,19 @@ impl ContextCompactionBuilder {
             }
         }
 
+        let ambient_lines: Vec<&str> = self
+            .ambient_messages
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect();
+        if !ambient_lines.is_empty() {
+            sections.push(format!(
+                "# Ambient Room Context\n{}",
+                ambient_lines.join("\n")
+            ));
+        }
+
         let summary = self.build_recent_summary();
         if !summary.is_empty() {
             sections.push(format!("# Recent Conversation Summary\n{summary}"));
@@ -96,6 +123,12 @@ impl ContextCompactionBuilder {
                 ChatSenderKind::Bot => format!("Bot({})", msg.sender_id),
                 ChatSenderKind::Agent => format!("Agent({})", msg.sender_id),
                 ChatSenderKind::System => "System".to_owned(),
+                ChatSenderKind::External => msg
+                    .external_sender
+                    .as_ref()
+                    .map(|meta| meta.display_name.clone())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| format!("External({})", msg.sender_id)),
             };
             lines.push(format!(
                 "- [#{seq}] {speaker}: {preview}",

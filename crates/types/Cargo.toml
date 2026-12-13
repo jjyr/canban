@@ -12,6 +12,7 @@ categories.workspace = true
 
 [dependencies]
 canban-bots.workspace = true
+canban-chat.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true

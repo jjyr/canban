@@ -613,6 +613,15 @@ fn sender_display(msg: &ChatMessage) -> (String, ThemeColor) {
             }
         }
         ChatSenderKind::System => ("System".to_owned(), MUTED),
+        ChatSenderKind::External => {
+            let label = msg
+                .external_sender
+                .as_ref()
+                .map(|meta| meta.display_name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| msg.sender_id.clone());
+            (label, TEXT)
+        }
     }
 }
 
