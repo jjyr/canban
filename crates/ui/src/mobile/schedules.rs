@@ -3,9 +3,9 @@
 use super::{
     CardSegment, MobileState,
     chrome::{
-        empty_state, hairline_divider, hairline_list_inset, is_android, is_ios, mobile_button,
-        mobile_field, mobile_footnote, mobile_inline_button, mobile_sheet, mobile_switch,
-        mobile_title, offline_sync_banner, section_header, trigger_haptic,
+        empty_state, hairline_divider, hairline_list_inset, is_ios, mobile_button, mobile_field,
+        mobile_footnote, mobile_inline_button, mobile_sheet, mobile_switch, mobile_title,
+        offline_sync_banner, section_header, trigger_haptic,
     },
 };
 use crate::chats::state::{find_main_thread_id, strip_host_prefix};
@@ -384,43 +384,6 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                     }),
             ]
         });
-    } else if is_android() {
-        page = page.header_right(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_0p5()
-                .child(
-                    press_target()
-                        .w(px(44.))
-                        .h(px(44.))
-                        .rounded_full()
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.65))
-                        .accessibility_label(Some(SharedString::from("New Schedule")))
-                        .child(icon_tinted(Icon::Plus, ACCENT).w(px(21.)).h(px(21.)))
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            create_open.set(true);
-                        }),
-                )
-                .child(
-                    press_target()
-                        .w(px(44.))
-                        .h(px(44.))
-                        .rounded_full()
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.65))
-                        .accessibility_label(Some(SharedString::from("Refresh Schedules")))
-                        .child(icon_tinted(Icon::Refresh, ACCENT).w(px(21.)).h(px(21.)))
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            crate::presenter::refresh(ui);
-                        }),
-                ),
-        );
     } else {
         page = page.header(
             view()

@@ -11,9 +11,9 @@ use super::{
     CardSegment, MobileSheet, MobileState, MobileTab,
     chrome::{
         MOBILE_BODY, MOBILE_SECTION, disclosure_chevron, empty_state, hairline_divider,
-        hairline_list_inset, is_android, is_ios, is_mobile_os, mobile_button, mobile_field,
-        mobile_footnote, mobile_inline_button, mobile_sheet, mobile_title, offline_sync_banner,
-        section_header, tab_scroll_bottom_pad, trigger_haptic,
+        hairline_list_inset, is_ios, is_mobile_os, mobile_button, mobile_field, mobile_footnote,
+        mobile_inline_button, mobile_sheet, mobile_title, offline_sync_banner, section_header,
+        tab_scroll_bottom_pad, trigger_haptic,
     },
 };
 use crate::chats::{
@@ -4661,65 +4661,6 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     .menu(items),
             ]
         });
-    } else if is_android() {
-        page = page.header_right(dynamic(move || {
-            let m = model.get();
-            if let Some(ext) = m.external_channel {
-                let bound_bot_id = ext.bound_bot_id;
-                return press_target()
-                    .w(px(44.))
-                    .h(px(44.))
-                    .min_w(px(44.))
-                    .min_h(px(44.))
-                    .rounded_full()
-                    .items_center()
-                    .justify_center()
-                    .active(|s| s.opacity(0.65))
-                    .accessibility_label(Some(SharedString::from("Bot Settings")))
-                    .child(icon_tinted(Icon::Settings, ACCENT).w(px(20.)).h(px(20.)))
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
-                    })
-                    .into_element();
-            }
-            let is_conv = m.is_conversation;
-            let mut items = Vec::new();
-            if !is_conv {
-                items.push(MenuButtonItem::new("bot_settings", "Bot Settings"));
-            }
-            items.push(MenuButtonItem::new(
-                "switch_engine",
-                "Switch Engine / Model",
-            ));
-            if is_conv {
-                items.push(MenuButtonItem::new("rename", "Rename"));
-                items.push(MenuButtonItem::new("archive", "Archive"));
-                items.push(MenuButtonItem::new("delete", "Delete"));
-            }
-            items.push(MenuButtonItem::new("board", "Board"));
-            items.push(MenuButtonItem::new("diff", "Diff"));
-            items.push(MenuButtonItem::new("files", "Files"));
-            #[cfg(not(target_arch = "wasm32"))]
-            items.push(MenuButtonItem::new("shell", "Shell"));
-            menu_button()
-                .title("Actions")
-                .accessibility_label(Some(SharedString::from("Chat actions")))
-                .items(items)
-                .on_select(move |id: &SharedString| {
-                    let m = model.get_untracked();
-                    handle_workbench_action(ui, state, &m, id.as_ref(), bot_settings_open);
-                })
-                .child(
-                    view()
-                        .w(px(44.))
-                        .h(px(44.))
-                        .items_center()
-                        .justify_center()
-                        .child(icon_tinted(Icon::More, ACCENT).w(px(21.)).h(px(21.))),
-                )
-                .into_element()
-        }));
     } else {
         // Gallery / desktop phone preview / mobile WebUI header with Back button + title/subtitle + `⋯` or `[⚙]` button.
         page = page.header(

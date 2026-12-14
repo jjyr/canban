@@ -6,7 +6,7 @@ use super::terminals;
 use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, empty_state, hairline_divider, is_android, is_ios, is_mobile_os, mobile_body,
+        MOBILE_BODY, empty_state, hairline_divider, is_ios, is_mobile_os, mobile_body,
         mobile_button, mobile_field, mobile_footnote, mobile_inline_button,
         mobile_segmented_control, mobile_subhead, mobile_title, offline_sync_banner,
         section_header, surface_block, trigger_haptic,
@@ -1742,85 +1742,6 @@ pub(crate) fn pushed_page(
         }
     };
 
-    let android_menu = {
-        let cid_a = cid_actions.clone();
-        move || {
-            let Some(m) = model.get() else {
-                return view().into_element();
-            };
-            let mut items = vec![MenuButtonItem::new("edit", "Edit Card")];
-            if !m.stages.is_empty() {
-                let stage_items = m.stages.iter().map(|(sid, sname)| {
-                    MenuButtonItem::new(format!("stage:{sid}"), sname.clone())
-                        .checked(sid == &m.stage)
-                });
-                items.push(MenuButtonItem::submenu("Move to…", stage_items));
-            }
-            if m.active && !m.profiles.is_empty() {
-                let mut assign_items: Vec<MenuButtonItem> = m
-                    .profiles
-                    .iter()
-                    .map(|(pid, _)| {
-                        MenuButtonItem::new(format!("assign:{pid}"), format!("@{pid}"))
-                            .checked(m.assignee.as_deref() == Some(pid.as_str()))
-                    })
-                    .collect();
-                if m.assignee.is_some() {
-                    assign_items.push(MenuButtonItem::new("unassign", "Unassign"));
-                }
-                items.push(MenuButtonItem::submenu("Assign Agent", assign_items));
-            }
-            items.push(MenuButtonItem::new("rework", "Return for rework"));
-            if m.has_repo {
-                items.push(MenuButtonItem::new("deliver", "Deliver…"));
-            }
-            if m.branch.is_some() {
-                items.push(MenuButtonItem::new("copy-branch", "Copy branch"));
-            }
-
-            let cid_sel = cid_a.clone();
-            let rev = m.revision;
-            let has_run = m.approval_run.is_some();
-            let branch = m.branch.clone();
-            menu_button()
-                .title("Card actions")
-                .accessibility_label(Some(SharedString::from("Card actions")))
-                .items(items)
-                .on_select(move |choice: &SharedString| {
-                    trigger_haptic(Haptic::Selection);
-                    let raw = choice.as_ref();
-                    if let Some(sid) = raw.strip_prefix("stage:") {
-                        move_card(ui, &cid_sel, sid);
-                        state.board_stage.set(sid.to_owned());
-                    } else if let Some(pid) = raw.strip_prefix("assign:") {
-                        assign_card(ui, &cid_sel, Some(pid));
-                    } else {
-                        match raw {
-                            "edit" => state.open_sheet(MobileSheet::EditCard(cid_sel.clone())),
-                            "unassign" => assign_card(ui, &cid_sel, None),
-                            "rework" => state.open_sheet(MobileSheet::Rework(cid_sel.clone())),
-                            "deliver" => deliver_card(ui, &cid_sel, rev, has_run),
-                            "copy-branch" => {
-                                if let Some(br) = &branch {
-                                    copy_text(ui, br.clone());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                })
-                .child(
-                    view()
-                        .w(px(44.))
-                        .h(px(44.))
-                        .items_center()
-                        .justify_center()
-                        .child(icon_tinted(Icon::More, ACCENT).w(px(21.)).h(px(21.))),
-                )
-                .into_element()
-        }
-    };
-
     let move_cid_gallery = cid_actions.clone();
     let edit_cid_gallery = cid_actions.clone();
     let desktop_header = view()
@@ -1926,8 +1847,6 @@ pub(crate) fn pushed_page(
                     .menu(more_menu()),
             ]
         });
-    } else if is_android() {
-        page = page.header_right(dynamic(android_menu));
     } else {
         page = page.header(desktop_header);
     }

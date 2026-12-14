@@ -149,7 +149,7 @@ fn bar_color(hex: u32, alpha: f32) -> AdaptiveColor {
 }
 
 fn maybe_haptic() {
-    if matches!(try_os(), Some(Os::Ios | Os::Android)) {
+    if matches!(try_os(), Some(Os::Ios)) {
         haptic(Haptic::Selection);
     }
 }

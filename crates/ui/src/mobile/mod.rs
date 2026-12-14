@@ -21,7 +21,7 @@ use crate::presenter::Ui;
 use canban_types::HostTransport;
 use canban_types::{DiscoveredCanbanHost, HostSummary};
 use canban_ui_kit::{tokens::*, *};
-use nsh_base::{MenuButtonItem, menu_button, nav_page, nav_stack};
+use nsh_base::{nav_page, nav_stack};
 use nsh_core::{
     Haptic, HeaderTitleAlign,
     element::{desktop::MenuItem, header::HeaderItem},
@@ -644,103 +644,6 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()
 }
 
-fn android_root_actions(
-    ui: Ui,
-    state: MobileState,
-    nav_model: Memo<RootNavModel>,
-) -> impl IntoElement {
-    let header_btn = |ic: Icon, label_str: &'static str, on_press: Rc<dyn Fn()>| {
-        press_target()
-            .w(px(44.))
-            .h(px(44.))
-            .rounded_full()
-            .items_center()
-            .justify_center()
-            .active(|s| s.opacity(0.65))
-            .accessibility_label(Some(SharedString::from(label_str)))
-            .child(icon_tinted(ic, ACCENT).w(px(21.)).h(px(21.)))
-            .on_press(move |_: &()| {
-                chrome::trigger_haptic(Haptic::Selection);
-                on_press();
-            })
-    };
-
-    dynamic(move || -> AnyElement {
-        let m = nav_model.get();
-        match m.tab {
-            MobileTab::Chats => view().into_element(),
-            MobileTab::Board => {
-                let mut items: Vec<MenuButtonItem> = m
-                    .host_projects
-                    .iter()
-                    .map(|(_, host_name, projs)| {
-                        let children = projs.iter().map(|(pid, pname, count)| {
-                            MenuButtonItem::new(format!("proj:{pid}"), format!("{pname} ({count})"))
-                                .checked(pid == &m.active_project_id)
-                        });
-                        MenuButtonItem::section(host_name.clone(), children).single_selection(true)
-                    })
-                    .collect();
-                items.push(MenuButtonItem::section(
-                    "",
-                    [
-                        MenuButtonItem::new("all-projects", "All Projects & Search…")
-                            .icon("magnifyingglass"),
-                    ],
-                ));
-
-                let pid_create = m.active_project_id.clone();
-                let has_proj = !pid_create.is_empty();
-                let picker = menu_button()
-                    .title("Switch Project")
-                    .accessibility_label(Some(SharedString::from("Switch Project")))
-                    .items(items)
-                    .on_select(move |id: &SharedString| {
-                        let raw = id.as_ref();
-                        if let Some(pid) = raw.strip_prefix("proj:") {
-                            switch_project(ui, state, pid.to_owned());
-                        } else if raw == "all-projects" {
-                            state.open_sheet(MobileSheet::ProjectPicker);
-                        }
-                    })
-                    .child(
-                        view()
-                            .w(px(44.))
-                            .h(px(44.))
-                            .items_center()
-                            .justify_center()
-                            .child(icon_tinted(Icon::Projects, ACCENT).w(px(20.)).h(px(20.))),
-                    );
-
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_0p5()
-                    .child(picker)
-                    .child(
-                        header_btn(
-                            Icon::Plus,
-                            "New Card",
-                            Rc::new(move || {
-                                if has_proj {
-                                    state.open_sheet(MobileSheet::CreateCard(pid_create.clone()));
-                                }
-                            }),
-                        )
-                        .disabled(move || !has_proj),
-                    )
-                    .into_element()
-            }
-            MobileTab::Settings => header_btn(
-                Icon::Plus,
-                "Pair Machine",
-                Rc::new(move || state.open_pairing(None)),
-            )
-            .into_element(),
-        }
-    })
-}
-
 fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> impl IntoElement {
     dynamic(move || {
         let m = nav_model.get();
@@ -1157,26 +1060,17 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 tab_root_content(ui, state, state.tab.get())
             }));
 
-        let mut root_page = nav_page()
+        let root_page = nav_page()
             .key("mobile-tabs-root")
             .header_visible(true)
             .header_large_title(false)
             .header_shadow_visible(false)
-            .header_title_align(if chrome::is_android() {
-                HeaderTitleAlign::Left
-            } else {
-                HeaderTitleAlign::Center
-            })
+            .header_title_align(HeaderTitleAlign::Center)
             .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
             .title(move || root_title(&root_nav_model.get()))
             .header_back_title(move || root_back_title(root_nav_model.get().tab))
+            .header(gallery_root_header(state, root_nav_model))
             .child(root_body);
-
-        if chrome::is_android() {
-            root_page = root_page.header_right(android_root_actions(ui, state, root_nav_model));
-        } else {
-            root_page = root_page.header(gallery_root_header(state, root_nav_model));
-        }
 
         let stack = nav_stack().child(root_page).child(each(
             move || state.stack.get(),
@@ -1184,38 +1078,29 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             move |route_sig, _| render_pushed_route(ui, state, route_sig.get_untracked()),
         ));
 
-        if chrome::is_android() {
-            view()
-                .size_full()
-                .relative()
-                .bg(BACKGROUND)
-                .child(stack.size_full())
-                .child(tab_bar_el)
-        } else {
-            let shell = view().size_full().flex_col().min_h(px(0.)).bg(BACKGROUND);
-            #[cfg(target_arch = "wasm32")]
-            {
-                shell.child(ws_reconnect_banner()).child(
-                    view()
-                        .relative()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .child(stack.size_full())
-                        .child(
-                            view()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .right_0()
-                                .pointer_events(PointerEvents::BoxNone)
-                                .child(tab_bar_el),
-                        ),
-                )
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                shell.child(stack.flex_1().min_h(px(0.))).child(tab_bar_el)
-            }
+        let shell = view().size_full().flex_col().min_h(px(0.)).bg(BACKGROUND);
+        #[cfg(target_arch = "wasm32")]
+        {
+            shell.child(ws_reconnect_banner()).child(
+                view()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(stack.size_full())
+                    .child(
+                        view()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .pointer_events(PointerEvents::BoxNone)
+                            .child(tab_bar_el),
+                    ),
+            )
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            shell.child(stack.flex_1().min_h(px(0.))).child(tab_bar_el)
         }
     };
 

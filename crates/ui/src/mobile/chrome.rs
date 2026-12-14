@@ -34,24 +34,19 @@ pub(crate) fn is_ios() -> bool {
     cfg!(target_os = "ios")
 }
 
-/// Returns `true` when compiled for Android.
-pub(crate) fn is_android() -> bool {
-    cfg!(target_os = "android")
-}
-
-/// Returns `true` on native mobile OS targets (iOS or Android).
+/// Returns `true` on native mobile OS targets (iOS).
 pub(crate) fn is_mobile_os() -> bool {
-    is_ios() || is_android()
+    is_ios()
 }
 
-/// Triggers a native mobile haptic pulse when running on iOS or Android.
+/// Triggers a native mobile haptic pulse when running on iOS.
 pub(crate) fn trigger_haptic(kind: Haptic) {
     if is_mobile_os() {
         haptic(kind);
     }
 }
 
-/// Bottom scroll padding on root tabs (leaves room for the floating native `TabBar` on iOS/Android).
+/// Bottom scroll padding on root tabs (leaves room for the floating native `TabBar` on iOS).
 pub(crate) fn tab_scroll_bottom_pad() -> f32 {
     if is_mobile_os() { 112.0 } else { 28.0 }
 }

@@ -4,8 +4,8 @@
 use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
-        confirm_destructive, disclosure_chevron, empty_state, hairline_list_inset, is_android,
-        is_ios, is_mobile_os, mobile_button, mobile_footnote, mobile_inline_button, mobile_title,
+        confirm_destructive, disclosure_chevron, empty_state, hairline_list_inset, is_ios,
+        is_mobile_os, mobile_button, mobile_footnote, mobile_inline_button, mobile_title,
         offline_sync_banner, section_header, tab_scroll_bottom_pad, trigger_haptic,
     },
     mobile_hosts,
@@ -20,7 +20,7 @@ use crate::{
 use canban_terminal::{FocusRequest, LiveBinding, TerminalView};
 use canban_types::ManagedTerminalKind;
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
-use nsh_base::{MenuButtonItem, context_menu, menu_button, nav_page};
+use nsh_base::{MenuButtonItem, context_menu, nav_page};
 use nsh_core::{
     Haptic,
     element::{desktop::MenuItem, header::HeaderItem},
@@ -422,7 +422,6 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
     };
 
     let tid_ios = terminal_id.clone();
-    let tid_and = terminal_id.clone();
     let tid_gal = terminal_id.clone();
 
     let desktop_header = view()
@@ -572,55 +571,6 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                     .menu(menu_items),
             ]
         });
-    } else if is_android() {
-        page = page.header_right(dynamic(move || {
-            let entry = entry_memo.get();
-            let card_id = entry
-                .as_ref()
-                .and_then(|e| e.card.as_ref().map(|c| c.id.clone()));
-            let close_title = entry
-                .as_ref()
-                .map(Entry::title)
-                .unwrap_or_else(|| "Terminal".to_owned());
-            let mut items = Vec::new();
-            if card_id.is_some() {
-                items.push(MenuButtonItem::new("card", "Open Task"));
-            }
-            items.push(MenuButtonItem::new("interrupt", "Interrupt (^C)"));
-            items.push(MenuButtonItem::new("fullscreen", "Toggle Fullscreen"));
-            items.push(MenuButtonItem::new("close", "Close Terminal"));
-            let tid_sel = tid_and.clone();
-            menu_button()
-                .title("Terminal")
-                .items(items)
-                .on_select(move |choice: &SharedString| {
-                    trigger_haptic(Haptic::Selection);
-                    match choice.as_ref() {
-                        "card" => {
-                            if let Some(cid) = &card_id {
-                                state.push_card(cid.clone(), CardSegment::Conversation);
-                            }
-                        }
-                        "interrupt" => interrupt_terminal(ui, tid_sel.clone()),
-                        "fullscreen" => state.terminal_fullscreen.update(|f| *f = !*f),
-                        "close" => close_terminal_confirmed(
-                            ui,
-                            tid_sel.clone(),
-                            close_title.clone(),
-                            Some(std::rc::Rc::new(move || state.pop())),
-                        ),
-                        _ => {}
-                    }
-                })
-                .child(
-                    view()
-                        .w(px(44.))
-                        .h(px(44.))
-                        .items_center()
-                        .justify_center()
-                        .child(icon_tinted(Icon::More, ACCENT).w(px(21.)).h(px(21.))),
-                )
-        }));
     } else {
         page = page.header(desktop_header);
     }

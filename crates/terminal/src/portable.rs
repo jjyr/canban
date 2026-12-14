@@ -1258,10 +1258,7 @@ fn mount_terminal_surface(
             .flex_col()
             .min_h(px(0.0))
             .pb(move || {
-                if matches!(
-                    try_os(),
-                    Some(nsh_core::platform::Os::Ios | nsh_core::platform::Os::Android)
-                ) {
+                if matches!(try_os(), Some(nsh_core::platform::Os::Ios)) {
                     px(keyboard_height().0.max(safe_area().bottom.0))
                 } else {
                     px(0.0)

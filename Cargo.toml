@@ -47,7 +47,6 @@ nsh-base = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d6
 nsh-platform-macos = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false }
 nsh-platform-linux = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false, features = ["shader", "editor", "highlight", "term"] }
 nsh-platform-ios = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false, features = ["editor", "highlight", "term", "svg"] }
-nsh-platform-android = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false, features = ["editor", "highlight", "term", "svg"] }
 nsh-platform-web = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false }
 canban-profiler = { path = "crates/profiler" }
 canban-chat = { path = "crates/chat" }
@@ -90,16 +89,6 @@ debug = 0
 inherits = "release"
 debug = 2
 strip = "none"
-
-# Size-optimized Android release profile targeting < 30 MB arm64-v8a APKs (IzzyOnDroid/F-Droid)
-# while keeping uncompressed 16 KB-aligned libnsh.so packaging.
-[profile.android-release]
-inherits = "release"
-opt-level = "z"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = "symbols"
 
 # Size-optimized WebAssembly release profile for Mobile WebUI (`canban_web.wasm`).
 [profile.wasm-release]

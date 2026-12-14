@@ -5,9 +5,9 @@ use super::{
     bots::{account_status_color, channel_platform_icon},
     chrome::{
         MOBILE_BODY, MOBILE_SUBHEAD, confirm_destructive, empty_state, hairline_divider,
-        hairline_list_inset, is_android, is_ios, mobile_button, mobile_footnote,
-        mobile_inline_button, mobile_segmented_control, mobile_title, offline_sync_banner,
-        section_header, tab_scroll_bottom_pad, trigger_haptic,
+        hairline_list_inset, is_ios, mobile_button, mobile_footnote, mobile_inline_button,
+        mobile_segmented_control, mobile_title, offline_sync_banner, section_header,
+        tab_scroll_bottom_pad, trigger_haptic,
     },
 };
 use crate::InFlightMutationKind;
@@ -1979,24 +1979,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     }),
             ]
         });
-    } else if is_android() {
-        page = page.header_right(
-            press_target()
-                .w(px(44.))
-                .h(px(44.))
-                .min_w(px(44.))
-                .min_h(px(44.))
-                .rounded_full()
-                .items_center()
-                .justify_center()
-                .active(|s| s.opacity(0.65))
-                .accessibility_label(Some(SharedString::from("Add Channel")))
-                .child(icon_tinted(Icon::Plus, ACCENT).w(px(21.)).h(px(21.)))
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    add_open.set(true);
-                }),
-        );
     } else {
         page = page.header(
             view()

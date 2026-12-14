@@ -1,1 +1,0 @@
-Canban 轻量移动端：管理看板任务、Git Diff 与原生 Agent CLI 终端
