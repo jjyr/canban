@@ -1907,7 +1907,13 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
 fn remote_host_for_thread(ui: Ui, thread_id: &str) -> Option<String> {
     ui.snapshot.with_untracked(|snap| {
         let host = snap.host_of(thread_id);
-        (!host.is_empty() && host != "local").then(|| host.to_owned())
+        if !host.is_empty() && host != "local" {
+            return Some(host.to_owned());
+        }
+        card_for_thread(snap, thread_id)
+            .map(|c| snap.card_host(&c.id))
+            .filter(|h| !h.is_empty() && *h != "local")
+            .map(str::to_owned)
     })
 }
 
@@ -4815,6 +4821,7 @@ pub fn open_resource_ref(ui: Ui, resource: &ResourceRef) {
 }
 
 pub fn resolve_card_thread_id(snapshot: &Snapshot, card_id: &str) -> String {
+    let card_host = snapshot.card_host(card_id);
     let expected = match canban_types::split_qualified_host_id(card_id) {
         Some((host, raw)) => canban_types::qualify_host_id(host, &format!("thread:card:{raw}")),
         None => format!("thread:card:{card_id}"),
@@ -4823,13 +4830,15 @@ pub fn resolve_card_thread_id(snapshot: &Snapshot, card_id: &str) -> String {
         .chat_threads
         .iter()
         .find(|t| {
+            let thread_host = snapshot.host_of(&t.id);
+            if thread_host != card_host {
+                return false;
+            }
             t.id == expected
                 || (t.owner.owner_kind() == "card"
                     && (t.owner.owner_id() == card_id
-                        || canban_types::qualify_host_id(
-                            snapshot.host_of(&t.id),
-                            t.owner.owner_id(),
-                        ) == card_id))
+                        || canban_types::qualify_host_id(thread_host, t.owner.owner_id())
+                            == card_id))
         })
         .map(|t| t.id.clone())
         .unwrap_or(expected)
@@ -4840,14 +4849,42 @@ pub fn card_id_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<String
         && let ThreadOwner::Resource(r) = &t.owner
         && r.kind == "card"
     {
-        if snapshot.cards.iter().any(|c| c.id == r.id) {
-            return Some(r.id.clone());
-        }
+        let thread_host = snapshot.host_of(&t.id);
         if let Some((host, _)) = canban_types::split_qualified_host_id(thread_id) {
             let qualified = canban_types::qualify_host_id(host, &r.id);
-            if snapshot.cards.iter().any(|c| c.id == qualified) {
+            if snapshot
+                .cards
+                .iter()
+                .any(|c| c.id == qualified && snapshot.card_host(&c.id) == host)
+            {
                 return Some(qualified);
             }
+            if snapshot
+                .cards
+                .iter()
+                .any(|c| c.id == r.id && snapshot.card_host(&c.id) == host)
+            {
+                return Some(r.id.clone());
+            }
+            return Some(qualified);
+        }
+        if snapshot
+            .cards
+            .iter()
+            .any(|c| c.id == r.id && snapshot.card_host(&c.id) == thread_host)
+        {
+            return Some(r.id.clone());
+        }
+        if !thread_host.is_empty() && thread_host != "local" {
+            let qualified = canban_types::qualify_host_id(thread_host, &r.id);
+            if snapshot
+                .cards
+                .iter()
+                .any(|c| c.id == qualified && snapshot.card_host(&c.id) == thread_host)
+            {
+                return Some(qualified);
+            }
+            return Some(qualified);
         }
         return Some(r.id.clone());
     }
@@ -4858,9 +4895,21 @@ pub fn card_id_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<String
     }
     if let Some((host, _)) = canban_types::split_qualified_host_id(thread_id) {
         let qualified = canban_types::qualify_host_id(host, raw_id);
-        if snapshot.cards.iter().any(|c| c.id == qualified) {
+        if snapshot
+            .cards
+            .iter()
+            .any(|c| c.id == qualified && snapshot.card_host(&c.id) == host)
+        {
             return Some(qualified);
         }
+        if snapshot
+            .cards
+            .iter()
+            .any(|c| c.id == raw_id && snapshot.card_host(&c.id) == host)
+        {
+            return Some(raw_id.to_owned());
+        }
+        return Some(qualified);
     }
     Some(raw_id.to_owned())
 }
