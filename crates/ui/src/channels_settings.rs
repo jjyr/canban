@@ -525,6 +525,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                     view()
                                         .min_w(px(0.))
                                         .flex_1()
+                                        .overflow_hidden()
                                         .gap_0p5()
                                         .child(
                                             view()
@@ -532,6 +533,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                                 .items_center()
                                                 .gap_2()
                                                 .min_w(px(0.))
+                                                .overflow_hidden()
                                                 .child(status_dot(status_dot_color(acc.status)))
                                                 .child(
                                                     icon_tinted(
@@ -547,9 +549,10 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_size(px(13.))
                                                         .truncate()
-                                                        .min_w(px(0.)),
+                                                        .min_w(px(0.))
+                                                        .flex_1(),
                                                 )
-                                                .child(status(st_text, st_tone)),
+                                                .child(status(st_text, st_tone).flex_shrink_0()),
                                         )
                                         .child(
                                             muted(if let Some(ref e) = acc.last_error {
@@ -558,7 +561,8 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                                 policy_text
                                             })
                                             .text_size(px(11.5))
-                                            .truncate(),
+                                            .truncate()
+                                            .min_w(px(0.)),
                                         ),
                                 )
                                 .child(actions),

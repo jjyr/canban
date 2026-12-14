@@ -74,16 +74,20 @@ pub(super) fn column(ui: Ui, state: BoardDrag, stage: Stage, compact: bool) -> i
             .justify_between()
             .items_center()
             .gap_2()
+            .overflow_hidden()
             .child(
                 view()
                     .flex_row()
+                    .flex_1()
                     .items_center()
                     .gap_1p5()
                     .min_w(px(0.))
+                    .overflow_hidden()
                     .child(
                         label(stage.name)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .truncate(),
+                            .truncate()
+                            .min_w(px(0.)),
                     )
                     .child(
                         view()

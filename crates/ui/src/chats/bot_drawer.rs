@@ -874,7 +874,8 @@ fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .truncate()
-                                                .min_w(px(0.)),
+                                                .min_w(px(0.))
+                                                .flex_1(),
                                         ),
                                 )
                                 .child(
@@ -888,6 +889,7 @@ fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
                             compact_action("×", Variant::Quiet, move |_| {
                                 channel_state::unbind_channel(ui, bid.clone());
                             })
+                            .flex_shrink_0()
                             .accessibility_label(|| Some("Unbind channel".into()))
                             .disabled(move || channel_state::is_busy(ui, &busy_key)),
                         ),

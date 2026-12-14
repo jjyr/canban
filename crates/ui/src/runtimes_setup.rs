@@ -2293,19 +2293,22 @@ fn agent_tile(
                 .child(
                     icon_tinted(mark, if checked { ACCENT } else { MUTED })
                         .w(px(17.))
-                        .h(px(17.)),
+                        .h(px(17.))
+                        .flex_shrink_0(),
                 )
                 .child(
                     view()
                         .gap_0p5()
                         .min_w(px(0.))
                         .flex_1()
+                        .overflow_hidden()
                         .child(
                             label(display)
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if checked { TEXT } else { MUTED })
-                                .truncate(),
+                                .truncate()
+                                .min_w(px(0.)),
                         )
                         .child(
                             muted(if installed {
@@ -2316,7 +2319,8 @@ fn agent_tile(
                                 format!("@{id} · missing")
                             })
                             .text_size(px(11.))
-                            .truncate(),
+                            .truncate()
+                            .min_w(px(0.)),
                         ),
                 ),
         )
@@ -2324,9 +2328,10 @@ fn agent_tile(
             icon_tinted(Icon::Check, ACCENT)
                 .w(px(14.))
                 .h(px(14.))
+                .flex_shrink_0()
                 .into_element()
         } else {
-            view().w(px(14.)).h(px(14.)).into_element()
+            view().w(px(14.)).h(px(14.)).flex_shrink_0().into_element()
         })
         .into_element()
 }

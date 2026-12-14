@@ -880,6 +880,9 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                         .child(
                             canban_ui_kit::press_target()
                                 .element_ref(&project_anchor)
+                                .min_w(px(0.))
+                                .max_w(px(220.))
+                                .overflow_hidden()
                                 .h(px(28.))
                                 .px_2p5()
                                 .rounded(px(RADIUS))
@@ -892,7 +895,7 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
-                                .child(icon(Icon::Projects).w(px(12.)).h(px(12.)))
+                                .child(icon(Icon::Projects).w(px(12.)).h(px(12.)).flex_shrink_0())
                                 .child(
                                     label(move || {
                                         if st.repository.with(Option::is_some) {
@@ -912,9 +915,17 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                             .unwrap_or_else(|| "Open Git…".into())
                                     })
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM),
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .min_w(px(0.))
+                                    .flex_1(),
                                 )
-                                .child(icon(Icon::ChevronDown).w(px(11.)).h(px(11.)))
+                                .child(
+                                    icon(Icon::ChevronDown)
+                                        .w(px(11.))
+                                        .h(px(11.))
+                                        .flex_shrink_0(),
+                                )
                                 .on_press(move |_: &()| {
                                     let entries = ui.snapshot.with_untracked(|s| {
                                         let has_remote = s.has_remote_hosts();

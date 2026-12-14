@@ -127,6 +127,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
     view()
         .flex_1()
         .min_w(px(0.))
+        .overflow_hidden()
         .h_full()
         .flex_row()
         .items_center()
@@ -136,13 +137,16 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
+                .flex_1()
                 .items_center()
                 .gap_2()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .window_drag(false)
-                .child(compact_action("← Board", Variant::Quiet, move |_| {
-                    ui.navigate("board")
-                }))
+                .child(
+                    compact_action("← Board", Variant::Quiet, move |_| ui.navigate("board"))
+                        .flex_shrink_0(),
+                )
                 .child(
                     label(move || {
                         let proj = ui
@@ -154,7 +158,8 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(13.5))
                     .truncate()
-                    .min_w(px(0.)),
+                    .min_w(px(0.))
+                    .flex_1(),
                 ),
         )
         .child(view().flex_1().h_full().window_drag(true))

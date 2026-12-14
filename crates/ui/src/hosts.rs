@@ -2635,12 +2635,13 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
                                                 .child(
                                                     label(title_text)
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .truncate(),
+                                                        .truncate()
+                                                        .min_w(px(0.)),
                                                 )
                                                 .child(badge(item.host_name.clone()))
                                                 .child(badge(item.kind.clone())),
                                         )
-                                        .child(state_chip),
+                                        .child(view().flex_shrink_0().child(state_chip)),
                                 );
                                 if !item.message.is_empty() {
                                     row = row.child(

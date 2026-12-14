@@ -1267,18 +1267,25 @@ pub fn chrome_bar(ui: Ui) -> View {
             .flex_row()
             .items_center()
             .gap_1p5()
+            .overflow_hidden()
             .accessibility_label(move || {
                 Some(format!("Project scope: {}", scope_label.get()).into())
             })
-            .child(icon(Icon::Projects).w(px(13.)).h(px(13.)))
+            .child(icon(Icon::Projects).w(px(13.)).h(px(13.)).flex_shrink_0())
             .child(
                 label(move || scope_label.get())
                     .text_size(px(CAPTION_SIZE))
                     .font_weight(FontWeight::MEDIUM)
                     .max_w(px(180.))
+                    .min_w(px(0.))
                     .truncate(),
             )
-            .child(icon(Icon::ChevronDown).w(px(11.)).h(px(11.))),
+            .child(
+                icon(Icon::ChevronDown)
+                    .w(px(11.))
+                    .h(px(11.))
+                    .flex_shrink_0(),
+            ),
         move || {
             let cur = ui.insights.scope_project.get();
             let host_filter = ui.insights.scope_host.get();
@@ -1383,6 +1390,7 @@ pub fn chrome_bar(ui: Ui) -> View {
     view()
         .flex_1()
         .min_w(px(0.))
+        .overflow_hidden()
         .h_full()
         .flex_row()
         .items_center()
@@ -1395,6 +1403,7 @@ pub fn chrome_bar(ui: Ui) -> View {
                 .items_center()
                 .gap_2()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .window_drag(false)
                 .child(
                     view()

@@ -683,6 +683,7 @@ fn tag_pill(ui: Ui, project_id: &str, tag: &str, is_active: bool) -> impl IntoEl
                 .h(px(20.))
                 .px_1p5()
                 .max_w(px(140.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .rounded(px(5.))
@@ -697,7 +698,8 @@ fn tag_pill(ui: Ui, project_id: &str, tag: &str, is_active: bool) -> impl IntoEl
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if is_active { ACCENT } else { MUTED })
-                        .truncate(),
+                        .truncate()
+                        .min_w(px(0.)),
                 )
                 .on_press(move |_: &()| crate::tags::toggle_board_filter(ui, &pid, &tag_value)),
         )

@@ -1639,6 +1639,7 @@ fn workbench_context_and_git_header(
             press_target()
                 .flex_1()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .px_1()
                 .py_0p5()
                 .rounded(px(4.))
@@ -1675,7 +1676,8 @@ fn workbench_context_and_git_header(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(12.))
                         .truncate()
-                        .min_w(px(0.)),
+                        .min_w(px(0.))
+                        .flex_1(),
                 )
                 .child(
                     icon_tinted(Icon::ChevronDown, MUTED)
@@ -1777,6 +1779,7 @@ fn workbench_context_and_git_header(
                 .gap_1p5()
                 .flex_1()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .child(
                     icon_tinted(Icon::Branch, MUTED)
                         .w(px(11.5))
@@ -1789,6 +1792,7 @@ fn workbench_context_and_git_header(
                         .text_size(px(11.5))
                         .truncate()
                         .min_w(px(0.))
+                        .flex_1()
                         .tooltip(hint_tooltip(format!("{} · {}", st.branch, target.cwd))),
                 );
 

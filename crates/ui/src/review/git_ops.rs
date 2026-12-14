@@ -815,6 +815,7 @@ pub fn render_checkout_picker(ui: Ui) -> impl IntoElement {
     let trigger = canban_ui_kit::press_target()
         .min_w(px(0.))
         .max_w(px(260.))
+        .overflow_hidden()
         .h(px(28.))
         .px_2p5()
         .rounded(px(RADIUS))
@@ -826,7 +827,7 @@ pub fn render_checkout_picker(ui: Ui) -> impl IntoElement {
         .items_center()
         .gap_1p5()
         .accessibility_label("Select Git worktree")
-        .child(icon(Icon::Folder).w(px(12.)).h(px(12.)))
+        .child(icon(Icon::Folder).w(px(12.)).h(px(12.)).flex_shrink_0())
         .child(
             label(move || {
                 let cwd = st.checkout_cwd.get();
@@ -852,9 +853,15 @@ pub fn render_checkout_picker(ui: Ui) -> impl IntoElement {
             .font_family(MONO_FONT)
             .text_size(px(11.5))
             .truncate()
-            .min_w(px(0.)),
+            .min_w(px(0.))
+            .flex_1(),
         )
-        .child(icon(Icon::ChevronDown).w(px(11.)).h(px(11.)));
+        .child(
+            icon(Icon::ChevronDown)
+                .w(px(11.))
+                .h(px(11.))
+                .flex_shrink_0(),
+        );
     view().tooltip(hint_tooltip(move || {
         let cwd = st.refs_data.with(|v| v["cwd"].as_str().unwrap_or("").to_owned());
         ui.snapshot.with(|s| {

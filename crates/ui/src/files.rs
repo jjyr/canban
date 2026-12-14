@@ -494,6 +494,7 @@ pub(crate) fn picker_footer(ui: Ui) -> impl IntoElement {
                 canban_ui_kit::press_target()
                     .flex_row()
                     .min_w(px(0.))
+                    .overflow_hidden()
                     .items_center()
                     .gap_1()
                     .child(
@@ -501,9 +502,15 @@ pub(crate) fn picker_footer(ui: Ui) -> impl IntoElement {
                             let scope = ui.files.scope.get().unwrap_or_else(|| default_scope(ui));
                             scope_label(ui, &scope)
                         })
-                        .truncate(),
+                        .truncate()
+                        .min_w(px(0.)),
                     )
-                    .child(icon(Icon::ChevronDown).w(px(12.)).h(px(12.))),
+                    .child(
+                        icon(Icon::ChevronDown)
+                            .w(px(12.))
+                            .h(px(12.))
+                            .flex_shrink_0(),
+                    ),
                 move || {
                     options.with(|items| {
                         items
@@ -543,6 +550,8 @@ pub(crate) fn picker_footer(ui: Ui) -> impl IntoElement {
                     String::new()
                 }
             })
+            .flex_1()
+            .min_w(px(0.))
             .truncate(),
         )
 }

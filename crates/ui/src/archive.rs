@@ -221,20 +221,26 @@ fn conversation_row(ui: Ui, entry: model::ConversationEntry) -> impl IntoElement
     );
     let title = entry.title.clone();
 
-    let mut content = view().min_w(px(0.)).gap_0p5().child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .min_w(px(0.))
-            .child(
-                label(title.clone())
-                    .font_weight(FontWeight::MEDIUM)
-                    .truncate()
-                    .min_w(px(0.)),
-            )
-            .child(muted(meta).text_size(px(11.5)).flex_shrink_0()),
-    );
+    let mut content = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .gap_0p5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_w(px(0.))
+                .child(
+                    label(title.clone())
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .min_w(px(0.))
+                        .flex_1(),
+                )
+                .child(muted(meta).text_size(px(11.5)).flex_shrink_0()),
+        );
     if let Some(preview) = entry.last_preview {
         content = content.child(muted(preview).text_size(px(12.)).truncate().min_w(px(0.)));
     }

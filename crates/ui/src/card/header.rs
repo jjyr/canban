@@ -830,6 +830,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .child(when(
                     move || show_back.get(),
                     move || chrome_button(Icon::Back, "Back to Board", move |_| close(ui)),
@@ -838,6 +840,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     view()
                         .flex_1()
                         .min_w(px(0.))
+                        .overflow_hidden()
                         .tooltip(hint_tooltip(move || {
                             ui.current_card().map(|c| c.title).unwrap_or_default()
                         }))
@@ -846,6 +849,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(17.))
                                 .truncate()
+                                .min_w(px(0.))
                                 .select_text(),
                         ),
                 )

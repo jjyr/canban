@@ -582,15 +582,22 @@ pub fn create_modal(ui: Ui) -> impl IntoElement {
                                                 .items_center()
                                                 .justify_between()
                                                 .gap_2()
+                                                .overflow_hidden()
                                                 .child(
                                                     label(move || {
                                                         let sid = m.scope.get();
                                                         ui.snapshot.with(|s| super::scope_display_name(s, &sid))
                                                     })
                                                     .truncate()
-                                                    .min_w(px(0.)),
+                                                    .min_w(px(0.))
+                                                    .flex_1(),
                                                 )
-                                                .child(icon(Icon::ChevronDown).w(px(12.)).h(px(12.))),
+                                                .child(
+                                                    icon(Icon::ChevronDown)
+                                                        .w(px(12.))
+                                                        .h(px(12.))
+                                                        .flex_shrink_0(),
+                                                ),
                                             move || {
                                                 let cur = m.scope.get();
                                                 ui.snapshot.with(|s| {
