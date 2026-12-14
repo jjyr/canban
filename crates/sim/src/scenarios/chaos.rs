@@ -609,6 +609,7 @@ impl ChaosProfile {
                 weights[0] += 3; // CreateCard
                 weights[1] += 3; // UpdateCard
                 weights[2] += 3; // MoveCard (ranked + stage)
+                weights[3] += 2; // ArchiveCard
                 weights[4] += 2; // AddComment
                 weights[11] += 3; // StartWorkflow
                 weights[14] += 3; // ReportExecution
@@ -637,8 +638,8 @@ impl ChaosProfile {
             }
         }
 
-        // Ensure Bots/Chat/ACP/MCP/Worktree observation are exercised across every swarm profile.
-        weights[44] += 6;
+        // Ensure Bots/Chat/ACP/MCP/Channels/Worktree observation are exercised reliably across every swarm profile.
+        weights[44] += 8;
 
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {

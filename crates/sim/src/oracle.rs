@@ -612,31 +612,36 @@ impl InvariantOracle {
     /// receipts in `min_seen_rev`, avoiding false positives while non-blocking remote write
     /// refreshes (`wake_host`) are still in-flight over lossy/laggy links.
     pub fn check_read_your_writes(&mut self, world: &SimWorld) -> Result<()> {
-        self.check_read_your_writes_inner(world, true)
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_read_your_writes_inner(world, true, &cache)
     }
 
     /// Step-level RYW / monotonic-read check safe to run after every chaos op even while
     /// non-blocking remote mutation refreshes are still in-flight.
     pub fn check_read_your_writes_step(&mut self, world: &SimWorld) -> Result<()> {
-        self.check_read_your_writes_inner(world, false)
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_read_your_writes_inner(world, false, &cache)
     }
 
     fn check_read_your_writes_inner(
         &mut self,
         world: &SimWorld,
         enforce_receipt_catchup: bool,
+        cache: &StepSnapshotCache,
     ) -> Result<()> {
         world.hit("oracle.read_your_writes_checked");
 
         // Snapshot every live authoritative server once so client scans and server checks observe
         // a consistent ground truth (including whether a card's project is currently archived).
-        let mut live_servers: BTreeMap<String, (String, Snapshot)> = BTreeMap::new();
+        let mut live_servers: BTreeMap<String, (String, &Snapshot)> = BTreeMap::new();
         for (host_name, handle) in &world.servers {
-            let Some(server) = handle.server() else {
+            if handle.server().is_none() {
+                continue;
+            }
+            let Some(snap) = cache.server(host_name) else {
                 continue;
             };
             let norm_host = normalize_client_host_id(host_name);
-            let snap = server.snapshot()?;
             for card in &snap.cards {
                 if !card.project_id.is_empty() {
                     self.card_projects.insert(
@@ -650,7 +655,9 @@ impl InvariantOracle {
 
         // 1. Scan every live client's merged_snapshot for monotonic Card revisions and RYW visibility.
         for client_name in world.client_names() {
-            let merged = world.client_merged_snapshot_on(&client_name)?;
+            let merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
             let summaries = world.client_host_summaries_on(&client_name);
             let sync_items = world.client_sync_items_on(&client_name);
 
@@ -1318,30 +1325,39 @@ impl InvariantOracle {
 
     /// Runs invariants that MUST hold at every step (even mid-partition or mid-chaos).
     pub fn check_step_invariants(&mut self, world: &SimWorld) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_step_invariants_cached(world, &cache)
+    }
+
+    fn check_step_invariants_cached(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         self.check_github_polling_invariants(world)?;
-        self.check_server_monotonicity_and_notifications(world)?;
+        self.check_server_monotonicity_and_notifications(world, cache)?;
         self.check_no_plaintext_secrets_in_outbox(world)?;
-        self.check_client_merged_view_invariants(world)?;
-        self.check_herdr_runtime_parity(world)?;
-        self.check_workflow_invariants(world)?;
-        crate::oracle_bots::check_bots_invariants(world)?;
+        self.check_client_merged_view_invariants(world, cache)?;
+        self.check_herdr_runtime_parity_cached(world, cache)?;
+        self.check_workflow_invariants(world, cache)?;
+        crate::oracle_bots::check_bots_invariants_cached(world, cache)?;
         check_acp_payload_invariants(world)?;
         check_channel_protocol_invariants(world)?;
-        self.check_snapshot_boundedness(world)?;
-        self.check_committed_durability(world)?;
-        self.check_column_ranks_ordered(world)?;
+        self.check_snapshot_boundedness(world, cache)?;
+        self.check_committed_durability_cached(world, cache)?;
+        self.check_column_ranks_ordered_cached(world, cache)?;
         self.check_ui_host_connect_epochs(world)?;
-        self.check_ui_index_oracle(world)?;
-        self.check_ui_overview_oracle(world)?;
-        self.check_ui_quick_merge_oracle(world, false)?;
+        self.check_ui_index_oracle_cached(world, cache)?;
+        self.check_ui_overview_oracle_cached(world, cache)?;
+        self.check_ui_quick_merge_oracle_cached(world, false, cache)?;
         if !self.shadow_ui_writes.is_empty() || self.shadow_ui_receipt_count > 0 {
-            self.check_ui_committed_writes(world, false)?;
+            self.check_ui_committed_writes_cached(world, false, cache)?;
         }
         if !self.min_seen_rev.is_empty()
             || !self.min_snapshot_rev.is_empty()
             || !self.archive_epoch.is_empty()
         {
-            self.check_read_your_writes_step(world)?;
+            self.check_read_your_writes_inner(world, false, cache)?;
         }
         if !self.auth_failed_baselines.is_empty()
             || world.client_names().iter().any(|client_name| {
@@ -1362,9 +1378,10 @@ impl InvariantOracle {
     /// Runs convergence, durability, recovery, and SQLite integrity invariants that MUST hold
     /// once network faults are healed and drained.
     pub fn check_quiescent_invariants(&mut self, world: &SimWorld) -> Result<()> {
-        self.check_step_invariants(world)?;
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_step_invariants_cached(world, &cache)?;
         if !self.min_seen_rev.is_empty() {
-            self.check_read_your_writes(world)?;
+            self.check_read_your_writes_inner(world, true, &cache)?;
         }
         if !self.request_key_attempts.is_empty() {
             self.check_at_most_once(world)?;
@@ -1376,14 +1393,14 @@ impl InvariantOracle {
             );
         }
         self.check_outbox_drained(world)?;
-        self.check_client_server_convergence(world)?;
-        crate::oracle_bots::check_bots_client_server_parity(world)?;
+        self.check_client_server_convergence_cached(world, &cache, |_| false)?;
+        crate::oracle_bots::check_bots_client_server_parity_cached(world, &cache)?;
         self.interactive_latency.verify_all(world)?;
-        self.check_ui_quick_merge_oracle(world, true)?;
+        self.check_ui_quick_merge_oracle_cached(world, true, &cache)?;
         if !self.shadow_ui_writes.is_empty() || self.shadow_ui_receipt_count > 0 {
-            self.check_ui_committed_writes(world, true)?;
+            self.check_ui_committed_writes_cached(world, true, &cache)?;
         }
-        Self::check_no_zombie_replaced_schedules(world)?;
+        Self::check_no_zombie_replaced_schedules(world, &cache)?;
         Self::check_sqlite_integrity(world)?;
         Self::check_post_bounce_recovery_all(world)?;
         world.hit("oracle.quiescent_invariants_checked");
@@ -1393,12 +1410,17 @@ impl InvariantOracle {
     /// Ensures no cardless `ScheduledRun` remains zombied in `running`/`working`/`blocked`
     /// after its Herdr terminal was marked `connection == "replaced"` (Core identity changed),
     /// and that no replaced cardless scheduled terminal stays open in `state != "finished"`.
-    fn check_no_zombie_replaced_schedules(world: &SimWorld) -> Result<()> {
+    fn check_no_zombie_replaced_schedules(
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         for (host_name, handle) in &world.servers {
-            let Some(server) = handle.server() else {
+            if handle.server().is_none() {
+                continue;
+            }
+            let Some(snap) = cache.server(host_name) else {
                 continue;
             };
-            let snap = server.snapshot()?;
             for r in snap.scheduled_runs.iter().filter(|r| !r.creates_card) {
                 let Some(tid) = r.terminal_id.as_deref() else {
                     ensure!(
@@ -1456,12 +1478,18 @@ impl InvariantOracle {
     /// #1 & #6: Monotonic Card revisions, monotonic `CardRead` sequences, unique IDs,
     /// `reminders_from_events` consistency, zero reminders for archived/removed cards,
     /// unique `sound_event_ids`, and no resurrected read notices on every live server.
-    fn check_server_monotonicity_and_notifications(&mut self, world: &SimWorld) -> Result<()> {
+    fn check_server_monotonicity_and_notifications(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         for (host_name, handle) in &world.servers {
             let Some(server) = handle.server() else {
                 continue;
             };
-            let snap = server.snapshot()?;
+            let Some(snap) = cache.server(host_name) else {
+                continue;
+            };
 
             // Monotonic Card.revision + no duplicate Card IDs.
             let mut seen_cards = BTreeSet::new();
@@ -1528,7 +1556,7 @@ impl InvariantOracle {
             let mut events = server.events()?;
             events.retain(|e| seen_cards.contains(&e.card_id));
             let expected_reminders =
-                canban_notifications::reminders_from_events_at(&snap, &events, server.now_ms());
+                canban_notifications::reminders_from_events_at(snap, &events, server.now_ms());
             let mut seen_snap_rem = BTreeSet::new();
             let mut snap_rem_map: BTreeMap<String, (String, bool, bool)> = BTreeMap::new();
             for r in &snap.reminders {
@@ -1554,7 +1582,7 @@ impl InvariantOracle {
                 "[{host_name}] snapshot.reminders diverged from reminders_from_events: snap={snap_rem_map:?} expected={expected_map:?}"
             );
 
-            let reminders = canban_notifications::reminders(&snap);
+            let reminders = canban_notifications::reminders(snap);
             let mut seen_rem = BTreeSet::new();
             for r in &reminders {
                 ensure!(
@@ -1569,7 +1597,7 @@ impl InvariantOracle {
                     r.card_id
                 );
                 if r.unread && r.sequence > 0 {
-                    let read_seq = canban_notifications::read_sequence(&snap, &r.card_id);
+                    let read_seq = canban_notifications::read_sequence(snap, &r.card_id);
                     ensure!(
                         r.sequence > read_seq,
                         "[{host_name}] reminder {} (seq={}) remained unread despite card_read seq={read_seq}",
@@ -1709,7 +1737,11 @@ impl InvariantOracle {
 
     /// #4 & #6: Merged UI snapshot, `entity_hosts` integrity, reminders, and `sound_event_ids`
     /// invariants at the `canban-client` boundary across ALL live simulated clients.
-    fn check_client_merged_view_invariants(&self, world: &SimWorld) -> Result<()> {
+    fn check_client_merged_view_invariants(
+        &self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         let mut known_hosts: BTreeSet<&str> = BTreeSet::new();
         known_hosts.insert("local");
         for h in &world.config.remote_hosts {
@@ -1717,7 +1749,9 @@ impl InvariantOracle {
         }
 
         for client_name in world.client_names() {
-            let merged = world.client_merged_snapshot_on(&client_name)?;
+            let merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
 
             // Every project and card in merged snapshot must have unique IDs (multi-host qualification).
             let mut seen_projects = BTreeSet::new();
@@ -1803,7 +1837,7 @@ impl InvariantOracle {
             }
 
             // Reminders at the merged client boundary must have unique IDs and never reference archived/removed cards.
-            let reminders = canban_notifications::reminders(&merged);
+            let reminders = canban_notifications::reminders(merged);
             let mut seen_rem = BTreeSet::new();
             for r in &reminders {
                 ensure!(
@@ -1834,7 +1868,17 @@ impl InvariantOracle {
     /// identically for both local and remote hosts across the UNION of computed & reported host keys
     /// on ALL live clients, cross-checked against `scheduler.max_agents`, Herdr terminal binding
     /// exclusivity, and `protected_terminals` safety!
+    #[cfg_attr(not(test), allow(dead_code))]
     fn check_herdr_runtime_parity(&mut self, world: &SimWorld) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_herdr_runtime_parity_cached(world, &cache)
+    }
+
+    fn check_herdr_runtime_parity_cached(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         let local_now_ms = world
             .server("local-server")
             .map(|s| s.now_ms())
@@ -1842,7 +1886,9 @@ impl InvariantOracle {
         let client_now_ms = world.now_ms();
         for client_name in world.client_names() {
             let rt = world.client_merged_runtime_on(&client_name)?;
-            let merged = world.client_merged_snapshot_on(&client_name)?;
+            let merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
             let mut per_host: BTreeMap<String, Snapshot> = BTreeMap::new();
             for t in &rt.terminals {
                 let host = rt
@@ -1943,9 +1989,11 @@ impl InvariantOracle {
             let Some(server) = handle.server() else {
                 continue;
             };
-            let srv_snap = server.snapshot()?;
+            let Some(srv_snap) = cache.server(host_name) else {
+                continue;
+            };
             let srv_now = server.now_ms();
-            let srv_active = canban_scheduler::active_count_at(&srv_snap, srv_now);
+            let srv_active = canban_scheduler::active_count_at(srv_snap, srv_now);
             let max_agents = server.config().scheduler.max_agents;
             // Per `crates/scheduler/src/lib.rs:123`: `max_agents` is an automatic admission
             // budget, not a hard cap on retained/previously-idle or user-adopted interactive PTYs:
@@ -2106,7 +2154,7 @@ impl InvariantOracle {
     }
 
     /// Workflow state-machine invariants across all live servers.
-    fn check_workflow_invariants(&self, world: &SimWorld) -> Result<()> {
+    fn check_workflow_invariants(&self, world: &SimWorld, cache: &StepSnapshotCache) -> Result<()> {
         const VALID_WF_STATES: &[&str] = &[
             "running",
             "waiting_agent",
@@ -2126,10 +2174,12 @@ impl InvariantOracle {
         ];
 
         for (host_name, handle) in &world.servers {
-            let Some(server) = handle.server() else {
+            if handle.server().is_none() {
+                continue;
+            }
+            let Some(snap) = cache.server(host_name) else {
                 continue;
             };
-            let snap = server.snapshot()?;
             let cards_by_id: BTreeMap<&str, &Card> =
                 snap.cards.iter().map(|c| (c.id.as_str(), c)).collect();
             let terms_by_id: BTreeMap<&str, &TerminalEntry> =
@@ -2276,12 +2326,18 @@ impl InvariantOracle {
     }
 
     /// Snapshot boundedness invariants across all live servers.
-    fn check_snapshot_boundedness(&self, world: &SimWorld) -> Result<()> {
+    fn check_snapshot_boundedness(
+        &self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         for (host_name, handle) in &world.servers {
-            let Some(server) = handle.server() else {
+            if handle.server().is_none() {
+                continue;
+            }
+            let Some(snap) = cache.server(host_name) else {
                 continue;
             };
-            let snap = server.snapshot()?;
             let term_by_id: BTreeMap<&str, &canban_types::TerminalEntry> =
                 snap.terminals.iter().map(|t| (t.id.as_str(), t)).collect();
             let card_ids: BTreeSet<&str> = snap.cards.iter().map(|c| c.id.as_str()).collect();
@@ -2344,7 +2400,7 @@ impl InvariantOracle {
             let raw_bytes = serde_json::to_vec(&snap)
                 .with_context(|| format!("[{host_name}] failed to serialize server Snapshot"))?;
             if raw_bytes.len() > MAX_SIM_SNAPSHOT_JSON_BYTES {
-                let snap_val = serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null);
+                let snap_val = serde_json::to_value(snap).unwrap_or(serde_json::Value::Null);
                 let mut fields: Vec<(String, usize)> =
                     crate::wire_telemetry::measure_snapshot_fields(&snap_val)
                         .into_iter()
@@ -2370,6 +2426,15 @@ impl InvariantOracle {
     /// persistent merge batches, scheduled runs, and notes) remain durable on every live server
     /// (including after crashes and bounces).
     pub fn check_committed_durability(&self, world: &SimWorld) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_committed_durability_cached(world, &cache)
+    }
+
+    fn check_committed_durability_cached(
+        &self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         if self.committed_cards.is_empty()
             && self.committed_comments.is_empty()
             && self.committed_env.is_empty()
@@ -2385,7 +2450,9 @@ impl InvariantOracle {
             let Some(server) = handle.server() else {
                 continue;
             };
-            let snap = server.snapshot()?;
+            let Some(snap) = cache.server(host_name) else {
+                continue;
+            };
             for ((h, cid), exp) in &self.committed_cards {
                 if h != host_name {
                     continue;
@@ -2874,25 +2941,30 @@ impl InvariantOracle {
     /// WorkflowRuns, Terminals, CardReads, Reminders, GlobalEnv, and empty `pending_sync` —
     /// exempting ONLY the exact `(host_id, raw_card_id)` pairs with an active
     /// `SyncItemState::Conflict`, and FAILING if any live enabled host is still disconnected!
-    fn check_client_server_convergence(&self, world: &SimWorld) -> Result<()> {
-        self.check_client_server_convergence_with(world, |_| false)
-    }
-
     pub(crate) fn check_client_server_convergence_with(
         &self,
         world: &SimWorld,
         allow_failed: impl Fn(&canban_types::SyncItemView) -> bool,
     ) -> Result<()> {
-        let local_global_env = world
-            .server("local-server")
-            .and_then(|s| s.snapshot().ok())
-            .map(|s| s.global_env);
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_client_server_convergence_cached(world, &cache, allow_failed)
+    }
+
+    fn check_client_server_convergence_cached(
+        &self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+        allow_failed: impl Fn(&canban_types::SyncItemView) -> bool,
+    ) -> Result<()> {
+        let local_global_env = cache.server("local-server").map(|s| &s.global_env);
 
         for client_name in world.client_names() {
             let has_local = world
                 .client_named(&client_name)
                 .is_some_and(|c| c.capabilities().local_host);
-            let merged = world.client_merged_snapshot_on(&client_name)?;
+            let merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
             let summaries = world.client_host_summaries_on(&client_name);
             let sync_items = world.client_sync_items_on(&client_name);
 
@@ -2923,9 +2995,9 @@ impl InvariantOracle {
             let env_status = world.client_global_env_status_on(&client_name);
 
             for (host_name, handle) in &world.servers {
-                let Some(server) = handle.server() else {
+                if handle.server().is_none() {
                     continue;
-                };
+                }
                 let client_host_id = if host_name == "local-server" {
                     "local"
                 } else {
@@ -2954,14 +3026,16 @@ impl InvariantOracle {
                     );
                 }
 
-                let srv_snap = server.snapshot()?;
-                assert_host_converged(client_host_id, &srv_snap, &merged, &conflict_cards)
+                let Some(srv_snap) = cache.server(host_name) else {
+                    continue;
+                };
+                assert_host_converged(client_host_id, srv_snap, merged, &conflict_cards)
                     .with_context(|| format!("client '{client_name}' convergence check failed"))?;
 
                 if has_local
                     && client_host_id != "local"
                     && env_status.synced_hosts.iter().any(|h| h == client_host_id)
-                    && let Some(local_env) = &local_global_env
+                    && let Some(local_env) = local_global_env
                 {
                     ensure!(
                         &srv_snap.global_env == local_env,
@@ -2984,13 +3058,25 @@ impl InvariantOracle {
         world: &SimWorld,
         at_quiescence: bool,
     ) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_ui_committed_writes_cached(world, at_quiescence, &cache)
+    }
+
+    fn check_ui_committed_writes_cached(
+        &mut self,
+        world: &SimWorld,
+        at_quiescence: bool,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         world.hit("oracle.ui_committed_writes_checked");
 
-        let mut live_servers: BTreeMap<String, (String, Snapshot)> = BTreeMap::new();
+        let mut live_servers: BTreeMap<String, (String, &Snapshot)> = BTreeMap::new();
         for (host_name, handle) in &world.servers {
-            if let Some(server) = handle.server() {
+            if handle.server().is_some()
+                && let Some(snap) = cache.server(host_name)
+            {
                 let norm_host = normalize_client_host_id(host_name);
-                live_servers.insert(norm_host, (host_name.clone(), server.snapshot()?));
+                live_servers.insert(norm_host, (host_name.clone(), snap));
             }
         }
 
@@ -2998,7 +3084,9 @@ impl InvariantOracle {
             let Some(writes) = self.shadow_ui_writes.get_mut(&client_name) else {
                 continue;
             };
-            let raw_merged = world.client_merged_snapshot_on(&client_name)?;
+            let raw_merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
             let sync_items = world.client_sync_items_on(&client_name);
             let conflict_cards: BTreeSet<(String, String)> = sync_items
                 .iter()
@@ -3233,13 +3321,24 @@ impl InvariantOracle {
     /// Shadow UI `SnapshotIndex` / `build_card_status` (QueueIndex) / `LinkLookup` / `KnownTagsIndex`
     /// parity oracle over every live client's `merged_snapshot`.
     pub fn check_ui_index_oracle(&mut self, world: &SimWorld) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_ui_index_oracle_cached(world, &cache)
+    }
+
+    fn check_ui_index_oracle_cached(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         world.hit("oracle.ui_index_checked");
 
         for client_name in world.client_names() {
-            let merged = world.client_merged_snapshot_on(&client_name)?;
+            let merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
             let prev = self.shadow_ui_index.get(&client_name);
-            let prev_matched = prev.is_some_and(|p| p.matches_workspace(&merged));
-            let reused = canban_ui::index::SnapshotIndex::reuse_or_build(prev, &merged);
+            let prev_matched = prev.is_some_and(|p| p.matches_workspace(merged));
+            let reused = canban_ui::index::SnapshotIndex::reuse_or_build(prev, merged);
 
             if let Some(prev_rc) = prev
                 && prev_matched
@@ -3250,12 +3349,12 @@ impl InvariantOracle {
                 );
             }
             ensure!(
-                reused.matches_workspace(&merged),
+                reused.matches_workspace(merged),
                 "[{client_name}] SnapshotIndex::matches_workspace returned false for its own snapshot"
             );
 
             // Structural parity against a fresh `SnapshotIndex::build(&merged)`.
-            let fresh = canban_ui::index::SnapshotIndex::build(&merged);
+            let fresh = canban_ui::index::SnapshotIndex::build(merged);
             ensure!(
                 reused.projects == fresh.projects
                     && reused.project_order == merged.projects
@@ -3286,7 +3385,7 @@ impl InvariantOracle {
             );
 
             // QueueIndex (`build_card_status`) parity against direct `is_merging` / `card_status_specs`.
-            let status_map = canban_ui::index::build_card_status(&merged);
+            let status_map = canban_ui::index::build_card_status(merged);
             let active_count = merged.cards.iter().filter(|c| c.active()).count();
             ensure!(
                 status_map.len() == active_count,
@@ -3301,14 +3400,14 @@ impl InvariantOracle {
                     )
                 })?;
                 ensure!(
-                    digest.is_merging == canban_ui::components::activity::is_merging(&merged, card),
+                    digest.is_merging == canban_ui::components::activity::is_merging(merged, card),
                     "[{client_name}] QueueIndex is_merging mismatch for Card {}: indexed={} direct={}",
                     card.id,
                     digest.is_merging,
-                    canban_ui::components::activity::is_merging(&merged, card)
+                    canban_ui::components::activity::is_merging(merged, card)
                 );
                 let direct_normal =
-                    canban_ui::components::activity::card_status_specs(&merged, card, false);
+                    canban_ui::components::activity::card_status_specs(merged, card, false);
                 ensure!(
                     digest.specs_normal == direct_normal,
                     "[{client_name}] QueueIndex specs_normal mismatch for Card {}: indexed={:?} direct={:?}",
@@ -3317,7 +3416,7 @@ impl InvariantOracle {
                     direct_normal
                 );
                 let direct_ui_merging =
-                    canban_ui::components::activity::card_status_specs(&merged, card, true);
+                    canban_ui::components::activity::card_status_specs(merged, card, true);
                 ensure!(
                     digest.specs_ui_merging == direct_ui_merging,
                     "[{client_name}] QueueIndex specs_ui_merging mismatch for Card {}: indexed={:?} direct={:?}",
@@ -3473,6 +3572,15 @@ impl InvariantOracle {
     /// Shadow UI `overview` row/attention/unread/standalone-terminal classification oracle over
     /// every live client's `merged_snapshot`.
     pub fn check_ui_overview_oracle(&self, world: &SimWorld) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_ui_overview_oracle_cached(world, &cache)
+    }
+
+    fn check_ui_overview_oracle_cached(
+        &self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         use canban_ui::overview::{
             Icon, Tone, describe_row_at, describe_standalone_terminal, describe_unread_update,
             running_agents_count_from, standalone_terminal_is_running,
@@ -3490,11 +3598,13 @@ impl InvariantOracle {
         ];
 
         for client_name in world.client_names() {
-            let merged = world.client_merged_snapshot_on(&client_name)?;
+            let merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
             let card_ids: BTreeSet<&str> = merged.cards.iter().map(|c| c.id.as_str()).collect();
-            let rows = canban_notifications::overview_at(&merged, now_ms);
-            let reminders = canban_notifications::reminders(&merged);
-            let entries = canban_ui::terminals::entries(&merged);
+            let rows = canban_notifications::overview_at(merged, now_ms);
+            let reminders = canban_notifications::reminders(merged);
+            let entries = canban_ui::terminals::entries(merged);
 
             // 1. Overview rows & `describe_row_at` classification invariants.
             for row in &rows {
@@ -3514,7 +3624,7 @@ impl InvariantOracle {
                         row.reasons
                     );
                 }
-                let ev = describe_row_at(&merged, row, now_ms);
+                let ev = describe_row_at(merged, row, now_ms);
                 ensure!(
                     !ev.headline.trim().is_empty(),
                     "[{client_name}] overview::describe_row returned empty headline for row {}",
@@ -3651,8 +3761,8 @@ impl InvariantOracle {
             // 3. Standalone terminal routing (`needs_you` vs `is_running` mutual exclusion) & counts.
             let mut expected_standalone_running = 0usize;
             for entry in &entries {
-                let needs_you = standalone_terminal_needs_you(&merged, entry);
-                let is_running = standalone_terminal_is_running(&merged, entry);
+                let needs_you = standalone_terminal_needs_you(merged, entry);
+                let is_running = standalone_terminal_is_running(merged, entry);
                 ensure!(
                     !(needs_you && is_running),
                     "[{client_name}] standalone terminal {} classified as BOTH needs_you and running",
@@ -3697,7 +3807,7 @@ impl InvariantOracle {
                 .iter()
                 .filter(|r| r.group == "Working" && !r.actionable())
                 .count();
-            let actual_running = running_agents_count_from(&merged, &rows, &entries, None);
+            let actual_running = running_agents_count_from(merged, &rows, &entries, None);
             ensure!(
                 actual_running == expected_card_running + expected_standalone_running,
                 "[{client_name}] running_agents_count_from mismatch: actual={actual_running} expected={}",
@@ -3710,16 +3820,28 @@ impl InvariantOracle {
     /// Shadow UI `quick_merge` eligibility & commit-message parity oracle over every live client
     /// `merged_snapshot` and (at quiescence) authoritative live server state.
     pub fn check_ui_quick_merge_oracle(&self, world: &SimWorld, at_quiescence: bool) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_ui_quick_merge_oracle_cached(world, at_quiescence, &cache)
+    }
+
+    fn check_ui_quick_merge_oracle_cached(
+        &self,
+        world: &SimWorld,
+        at_quiescence: bool,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         world.hit("oracle.ui_quick_merge_checked");
 
         let mut server_eligibility: BTreeMap<(String, String), bool> = BTreeMap::new();
         if at_quiescence {
             for (host_name, handle) in &world.servers {
-                let Some(server) = handle.server() else {
+                if handle.server().is_none() {
+                    continue;
+                }
+                let Some(srv_snap) = cache.server(host_name) else {
                     continue;
                 };
                 let norm_host = normalize_client_host_id(host_name);
-                let srv_snap = server.snapshot()?;
                 let srv_projs: BTreeMap<&str, &canban_types::Project> = srv_snap
                     .projects
                     .iter()
@@ -3736,7 +3858,9 @@ impl InvariantOracle {
         }
 
         for client_name in world.client_names() {
-            let merged = world.client_merged_snapshot_on(&client_name)?;
+            let merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
             let sync_items = world.client_sync_items_on(&client_name);
             let conflict_cards: BTreeSet<(String, String)> = sync_items
                 .iter()
@@ -3854,6 +3978,15 @@ impl InvariantOracle {
     /// partitioning, resolved descending timestamps, and non-overflowing `board_order` ranks
     /// across every live server and every live client `merged_snapshot`.
     pub fn check_column_ranks_ordered(&self, world: &SimWorld) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_column_ranks_ordered_cached(world, &cache)
+    }
+
+    fn check_column_ranks_ordered_cached(
+        &self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         world.hit("oracle.column_ranks_ordered_checked");
 
         let validate_snapshot = |label: &str, snap: &Snapshot| -> Result<()> {
@@ -3927,16 +4060,55 @@ impl InvariantOracle {
         };
 
         for (host_name, handle) in &world.servers {
-            if let Some(server) = handle.server() {
-                let snap = server.snapshot()?;
-                validate_snapshot(host_name, &snap)?;
+            if handle.server().is_some()
+                && let Some(snap) = cache.server(host_name)
+            {
+                validate_snapshot(host_name, snap)?;
             }
         }
         for client_name in world.client_names() {
-            let merged = world.client_merged_snapshot_on(&client_name)?;
-            validate_snapshot(&client_name, &merged)?;
+            let merged = cache
+                .client(&client_name)
+                .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
+            validate_snapshot(&client_name, merged)?;
         }
         Ok(())
+    }
+}
+
+/// Per-step read-only cache of every live server's `Snapshot` and every live client's
+/// `merged_snapshot`, populated once per `check_step_invariants` / `check_quiescent_invariants`
+/// pass so sub-checks share identical immutable snapshots without redundant SQLite reads or
+/// snapshot merges/clones.
+pub(crate) struct StepSnapshotCache {
+    servers: BTreeMap<String, Snapshot>,
+    clients: BTreeMap<String, Snapshot>,
+}
+
+impl StepSnapshotCache {
+    pub(crate) fn capture(world: &SimWorld) -> Result<Self> {
+        let mut servers = BTreeMap::new();
+        for (host_name, handle) in &world.servers {
+            if let Some(server) = handle.server() {
+                servers.insert(host_name.clone(), server.snapshot()?);
+            }
+        }
+        let mut clients = BTreeMap::new();
+        for client_name in world.client_names() {
+            clients.insert(
+                client_name.clone(),
+                world.client_merged_snapshot_on(&client_name)?,
+            );
+        }
+        Ok(Self { servers, clients })
+    }
+
+    pub(crate) fn server(&self, host_name: &str) -> Option<&Snapshot> {
+        self.servers.get(host_name)
+    }
+
+    pub(crate) fn client(&self, client_name: &str) -> Option<&Snapshot> {
+        self.clients.get(client_name)
     }
 }
 

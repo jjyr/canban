@@ -30,7 +30,9 @@ use crate::{
     world::SimWorld,
 };
 use canban_app_server::WebPushSendOutcome;
-use canban_bot_connector::{InboundEvent, TELEGRAM_MAX_UTF16_UNITS};
+use canban_bot_connector::{
+    DISCORD_MAX_CHARS, FEISHU_MAX_CHARS, InboundEvent, SLACK_MAX_CHARS, TELEGRAM_MAX_UTF16_UNITS,
+};
 use canban_bots::ChannelPlatform;
 
 /// Materialized deterministic Bot/Chat/ACP/MCP operation for Chaos DST replay & shrinking.
@@ -115,7 +117,7 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             project_scoped: rng.random_bool(0.50),
             tag,
         },
-        1 | 17 => BotChaosOp::DispatchCardMcp {
+        1 => BotChaosOp::DispatchCardMcp {
             project_scoped: rng.random_bool(0.50),
             tag,
         },
@@ -125,16 +127,21 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             with_permission: rng.random_bool(0.35),
             tag,
         },
-        4 => BotChaosOp::ChatSteer {
-            thread_pick: rng.random_range(0..16),
-            with_image: rng.random_bool(0.50),
-            tag,
-        },
-        5 => BotChaosOp::ChatCancelOrNewContext {
-            thread_pick: rng.random_range(0..16),
-            new_context: rng.random_bool(0.50),
-        },
-        6 | 7 => BotChaosOp::McpToolCall {
+        5 => {
+            if rng.random_bool(0.50) {
+                BotChaosOp::ChatSteer {
+                    thread_pick: rng.random_range(0..16),
+                    with_image: rng.random_bool(0.50),
+                    tag,
+                }
+            } else {
+                BotChaosOp::ChatCancelOrNewContext {
+                    thread_pick: rng.random_range(0..16),
+                    new_context: rng.random_bool(0.50),
+                }
+            }
+        }
+        6 => BotChaosOp::McpToolCall {
             untrusted: rng.random_bool(0.45),
             tool_pick: rng.random_range(0..4),
             tag,
@@ -147,7 +154,7 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
         9 => BotChaosOp::MarkChatRead {
             thread_pick: rng.random_range(0..16),
         },
-        10 => BotChaosOp::UpdateBotConfig {
+        10 | 17 => BotChaosOp::UpdateBotConfig {
             bot_pick: rng.random_range(0..16),
             preset_auto: rng.random_bool(0.50),
             model_pick: rng.random_range(0..3),
@@ -169,7 +176,7 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             host_pick: rng.random_range(0..8),
             tag,
         },
-        19 | 20 => BotChaosOp::ChannelChaosOp {
+        4 | 7 | 19 | 20 => BotChaosOp::ChannelChaosOp {
             op_pick: rng.random_range(0..2),
             tag,
         },
@@ -1676,7 +1683,7 @@ pub fn execute_bot_chaos_op(
                 host_pick.wrapping_add(*tag as usize),
                 1 + ((*tag % 3) as u8),
                 2 + ((*tag % 2) as u8),
-                ((*tag / 2) % 2) == 0,
+                (host_pick.wrapping_add(*tag as usize) % 2) == 0,
                 *tag,
             )?;
         }
@@ -2013,24 +2020,36 @@ pub fn execute_bot_chaos_op(
                     "CHAOS CHANNELS: raw {mp_name} secret leaked in ChannelAccountSummary!"
                 );
                 if let Some(mp_acc_id) = created_mp["account"]["id"].as_str().map(str::to_owned) {
+                    let mp_limit = match mp_platform {
+                        ChannelPlatform::Discord => DISCORD_MAX_CHARS,
+                        ChannelPlatform::Slack => SLACK_MAX_CHARS,
+                        ChannelPlatform::Feishu => FEISHU_MAX_CHARS,
+                        ChannelPlatform::Telegram => TELEGRAM_MAX_UTF16_UNITS,
+                    };
+                    let mut long_reply = format!("Chaos {mp_name} long reply {tag}: ");
+                    while long_reply.chars().count() <= mp_limit + 220 {
+                        long_reply.push_str("chunk-payload-segment-0123456789 ");
+                    }
+                    let mp_msg_id = format!("mp-in-{tag}");
+                    let mut delivered_mp = false;
                     if let Some(srv) = world.server(&host) {
                         let outbound_before = channel.recorded_for(&mp_acc_id).len();
                         acp.enqueue_turn(SimAcpScriptedTurn {
                             updates: vec![json!({
                                 "sessionUpdate": "agent_message_chunk",
-                                "content": { "type": "text", "text": format!("Chaos {mp_name} reply {tag}") }
+                                "content": { "type": "text", "text": long_reply }
                             })],
                             ..SimAcpScriptedTurn::default()
                         });
-                        channel.push_inbound(InboundEvent {
-                            update_id: 0,
+                        let inbound_ev = InboundEvent {
+                            update_id: 10_000 + i64::from(*tag),
                             account_id: mp_acc_id.clone(),
                             platform: mp_platform,
                             chat_id: mp_chat_id.clone(),
                             topic_id: None,
                             chat_title: None,
                             is_group: false,
-                            message_id: format!("mp-in-{tag}"),
+                            message_id: mp_msg_id.clone(),
                             sender_user_id: "chaos-mp-owner".to_owned(),
                             sender_username: Some("chaos_mp_owner".to_owned()),
                             sender_display_name: "Chaos MP Owner".to_owned(),
@@ -2040,17 +2059,70 @@ pub fn execute_bot_chaos_op(
                             reply_to_bot: false,
                             text: format!("Chaos {mp_name} ping {tag}"),
                             received_at_ms: srv.now_ms(),
-                        });
+                        };
+                        channel.push_inbound(inbound_ev.clone());
                         if srv.poll_channels_once().is_ok() {
                             let _ = world.wait_until(5_000, |_| {
-                                Ok(channel.recorded_for(&mp_acc_id).len() > outbound_before)
+                                Ok(channel.recorded_for(&mp_acc_id).len() >= outbound_before + 2)
                             });
-                            if channel
-                                .recorded_for(&mp_acc_id)
+                            let recorded_after = channel.recorded_for(&mp_acc_id);
+                            let new_ops: Vec<_> = recorded_after
                                 .iter()
-                                .any(|op| op.platform == mp_platform && op.chat_id == mp_chat_id)
-                            {
+                                .skip(outbound_before)
+                                .filter(|op| op.platform == mp_platform && op.chat_id == mp_chat_id)
+                                .collect();
+                            if !new_ops.is_empty() {
+                                for op in &new_ops {
+                                    ensure!(
+                                        !op.text.is_empty() && op.text.chars().count() <= mp_limit,
+                                        "CHAOS CHANNELS: {mp_name} outbound chunk len={} exceeded limit {mp_limit}",
+                                        op.text.chars().count()
+                                    );
+                                }
                                 world.hit("chaos.channels.multiplatform_lifecycle");
+                                world.hit(&format!("chaos.channels.{mp_name}_turn"));
+                                if new_ops.len() >= 2 {
+                                    world.hit("chaos.channels.chunked_reply");
+                                }
+                                delivered_mp = true;
+                            }
+                        }
+
+                        // Duplicate inbound `message_id` replay must be deduplicated (0 extra ACP turns / outbound sends).
+                        if delivered_mp && let Some(srv_dup) = world.server(&host) {
+                            let prompts_before_dup: usize = acp
+                                .state()
+                                .lock()
+                                .unwrap()
+                                .sessions
+                                .values()
+                                .map(|s| s.prompt_history.len())
+                                .sum();
+                            let outbound_before_dup = channel.recorded_for(&mp_acc_id).len();
+                            channel.push_inbound(InboundEvent {
+                                received_at_ms: srv_dup.now_ms(),
+                                ..inbound_ev
+                            });
+                            if srv_dup.poll_channels_once().is_ok() {
+                                let _ = world.advance(std::time::Duration::from_millis(500));
+                                let prompts_after_dup: usize = acp
+                                    .state()
+                                    .lock()
+                                    .unwrap()
+                                    .sessions
+                                    .values()
+                                    .map(|s| s.prompt_history.len())
+                                    .sum();
+                                let outbound_after_dup = channel.recorded_for(&mp_acc_id).len();
+                                ensure!(
+                                    prompts_after_dup == prompts_before_dup,
+                                    "CHAOS CHANNELS: duplicate {mp_name} message_id '{mp_msg_id}' triggered extra ACP turn ({prompts_before_dup} -> {prompts_after_dup})"
+                                );
+                                ensure!(
+                                    outbound_after_dup == outbound_before_dup,
+                                    "CHAOS CHANNELS: duplicate {mp_name} message_id '{mp_msg_id}' triggered extra outbound send ({outbound_before_dup} -> {outbound_after_dup})"
+                                );
+                                world.hit("chaos.channels.duplicate_replay_deduped");
                             }
                         }
                     }

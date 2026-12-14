@@ -838,6 +838,7 @@ name = "canban-sim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "canban-acp",
  "canban-app-server",
  "canban-bot-connector",
@@ -857,6 +858,7 @@ dependencies = [
  "canban-types",
  "canban-ui",
  "canban-ui-kit",
+ "canban-web",
  "clap",
  "flate2",
  "nsh-base",
@@ -866,6 +868,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tower",
  "turmoil",
  "zstd 0.13.4",
 ]

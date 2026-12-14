@@ -53,6 +53,9 @@ enum Command {
         /// Number of consecutive seeds per scenario (default: 1).
         #[arg(long, default_value_t = 1)]
         seeds: u64,
+        /// Parallel worker threads (default: 1; e.g. `--jobs 4`).
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
         /// Operations per chaos run.
         #[arg(long, default_value_t = 40)]
         ops: usize,
@@ -542,6 +545,7 @@ struct CorpusFailure {
 
 #[derive(Clone, Debug)]
 struct SuiteFailure {
+    index: usize,
     seed: u64,
     scenario: &'static str,
     ops: usize,
@@ -932,6 +936,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.comment_draft_survives_sync",
     "client_pages.mobile_terminal_keyboard_enter",
     "client_pages.mobile_chat_embed_and_refresh_checked",
+    "mobile_ui.rapid_nav_dom_bounded",
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
     "review_events.git_client_rpcs",
@@ -1030,6 +1035,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_gateway.push_foreground_suppression",
     "web_gateway.push_gone_and_failure_pruning",
     "web_gateway.bounce_recovery",
+    "web.wasm_brotli_and_etag_verified",
     "multi_host_web_payload.mobile_strip_verified",
     "multi_host_web_payload.if_none_match_verified",
     "multi_host_web_payload.gzip_compression_verified",
@@ -1229,6 +1235,7 @@ const WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "web_gateway.push_foreground_suppression",
     "web_gateway.push_gone_and_failure_pruning",
     "web_gateway.bounce_recovery",
+    "web.wasm_brotli_and_etag_verified",
 ];
 
 const MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE: &[&str] = &[
@@ -1883,6 +1890,7 @@ fn run_suite(
     scenario: Option<String>,
     base_seed: u64,
     seeds: u64,
+    jobs: usize,
     ops: usize,
     shrink_on_fail: bool,
     replay_file: Option<PathBuf>,
@@ -2009,89 +2017,159 @@ fn run_suite(
             },
         ) as TimeoutHook
     });
-    let watchdog = WatchdogHandle::start(seed_timeout, trace_dir.clone(), timeout_hook);
-    let mut early_err: Option<anyhow::Error> = None;
+    let watchdog = Arc::new(WatchdogHandle::start(
+        seed_timeout,
+        trace_dir.clone(),
+        timeout_hook,
+    ));
+    let total = plan.len();
+    let workers = jobs.max(1).min(total.max(1));
+    let plan_ref = Arc::new(plan);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let shrink_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let early_err: Arc<Mutex<Option<(usize, anyhow::Error)>>> = Arc::new(Mutex::new(None));
 
-    for entry in plan {
-        println!(
-            "START {:<20} seed={:<12} ops={}",
-            entry.scenario.name(),
-            entry.seed,
-            entry.ops,
-        );
-        let _ = io::stdout().flush();
+    std::thread::scope(|scope| {
+        for worker_id in 0..workers {
+            let plan = Arc::clone(&plan_ref);
+            let next_idx = Arc::clone(&next_idx);
+            let stop = Arc::clone(&stop);
+            let digests = digests.clone();
+            let passed_count = Arc::clone(&passed_count);
+            let failures = Arc::clone(&failures);
+            let total_coverage = Arc::clone(&total_coverage);
+            let total_wire = Arc::clone(&total_wire);
+            let watchdog = Arc::clone(&watchdog);
+            let shrink_lock = Arc::clone(&shrink_lock);
+            let early_err = Arc::clone(&early_err);
+            let trace_dir = trace_dir.clone();
+            scope.spawn(move || {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                    let Some(entry) = plan.get(idx) else {
+                        break;
+                    };
+                    if workers > 1 {
+                        println!(
+                            "[{}/{total} w{worker_id}] START {:<20} seed={:<12} ops={}",
+                            idx + 1,
+                            entry.scenario.name(),
+                            entry.seed,
+                            entry.ops,
+                        );
+                    } else {
+                        println!(
+                            "START {:<20} seed={:<12} ops={}",
+                            entry.scenario.name(),
+                            entry.seed,
+                            entry.ops,
+                        );
+                    }
+                    let _ = io::stdout().flush();
 
-        watchdog.begin_seed(0, entry.scenario, entry.seed, entry.ops);
-        let t0 = Instant::now();
-        let (res, cov, wire) = execute_seed_caught(entry.scenario, entry.seed, entry.ops);
-        watchdog.end_seed(0);
-        total_coverage.lock().unwrap().merge(&cov);
-        total_wire.lock().unwrap().merge(&wire);
+                    watchdog.begin_seed(worker_id, entry.scenario, entry.seed, entry.ops);
+                    let t0 = Instant::now();
+                    let (res, cov, wire) =
+                        execute_seed_caught(entry.scenario, entry.seed, entry.ops);
+                    watchdog.end_seed(worker_id);
+                    total_coverage.lock().unwrap().merge(&cov);
+                    total_wire.lock().unwrap().merge(&wire);
 
-        match res {
-            Ok(digest) => {
-                digests.record(entry.scenario, entry.seed, entry.ops, digest);
-                passed_count.fetch_add(1, Ordering::Relaxed);
-                println!(
-                    "PASS  {:<20} seed={:<12} digest={:#018x} ({:.2}s)",
-                    entry.scenario.name(),
-                    entry.seed,
-                    digest,
-                    t0.elapsed().as_secs_f64()
-                );
-            }
-            Err(e) => {
-                let saved =
-                    write_failure_log(&trace_dir, entry.seed, entry.scenario.name(), entry.ops, &e);
-                let replay = replay_cmd(entry.seed, entry.scenario.name(), entry.ops);
-                eprintln!(
-                    "FAIL  {:<20} seed={} ops={}\nReplay: {replay}\n{}Error:  {e:#}",
-                    entry.scenario.name(),
-                    entry.seed,
-                    entry.ops,
-                    saved
-                        .map(|p| format!("Log:    {}\n", p.display()))
-                        .unwrap_or_default(),
-                );
-                let mut shrunk = None;
-                if shrink_on_fail
-                    && entry.scenario == Scenario::Chaos
-                    && let Ok(Some(report)) = scenarios::chaos::shrink(entry.seed, entry.ops)
-                {
-                    print_shrink_report(&report);
-                    shrunk = Some(build_shrunk_report(&report));
+                    match res {
+                        Ok(digest) => {
+                            digests.record(entry.scenario, entry.seed, entry.ops, digest);
+                            passed_count.fetch_add(1, Ordering::Relaxed);
+                            if workers > 1 {
+                                println!(
+                                    "[{}/{total} w{worker_id}] PASS  {:<20} seed={:<12} digest={:#018x} ({:.2}s)",
+                                    idx + 1,
+                                    entry.scenario.name(),
+                                    entry.seed,
+                                    digest,
+                                    t0.elapsed().as_secs_f64()
+                                );
+                            } else {
+                                println!(
+                                    "PASS  {:<20} seed={:<12} digest={:#018x} ({:.2}s)",
+                                    entry.scenario.name(),
+                                    entry.seed,
+                                    digest,
+                                    t0.elapsed().as_secs_f64()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let saved = write_failure_log(
+                                &trace_dir,
+                                entry.seed,
+                                entry.scenario.name(),
+                                entry.ops,
+                                &e,
+                            );
+                            let replay = replay_cmd(entry.seed, entry.scenario.name(), entry.ops);
+                            eprintln!(
+                                "FAIL  {:<20} seed={} ops={}\nReplay: {replay}\n{}Error:  {e:#}",
+                                entry.scenario.name(),
+                                entry.seed,
+                                entry.ops,
+                                saved
+                                    .map(|p| format!("Log:    {}\n", p.display()))
+                                    .unwrap_or_default(),
+                            );
+                            let mut shrunk = None;
+                            if shrink_on_fail && entry.scenario == Scenario::Chaos {
+                                let _shrink_guard = shrink_lock.lock().unwrap();
+                                if let Ok(Some(report)) =
+                                    scenarios::chaos::shrink(entry.seed, entry.ops)
+                                {
+                                    print_shrink_report(&report);
+                                    shrunk = Some(build_shrunk_report(&report));
+                                }
+                            }
+                            let fail_report = build_failure_report(
+                                entry.scenario.name(),
+                                entry.seed,
+                                entry.ops,
+                                format!("{e:#}"),
+                                false,
+                                shrunk,
+                            );
+                            failures.lock().unwrap().push(SuiteFailure {
+                                index: idx,
+                                seed: entry.seed,
+                                scenario: entry.scenario.name(),
+                                ops: entry.ops,
+                                replay,
+                                report: fail_report,
+                            });
+                            if !continue_on_error {
+                                stop.store(true, Ordering::SeqCst);
+                                let mut slot = early_err.lock().unwrap();
+                                if slot.as_ref().is_none_or(|(prev_idx, _)| idx < *prev_idx) {
+                                    *slot = Some((idx, e));
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
-                let fail_report = build_failure_report(
-                    entry.scenario.name(),
-                    entry.seed,
-                    entry.ops,
-                    format!("{e:#}"),
-                    false,
-                    shrunk,
-                );
-                failures.lock().unwrap().push(SuiteFailure {
-                    seed: entry.seed,
-                    scenario: entry.scenario.name(),
-                    ops: entry.ops,
-                    replay,
-                    report: fail_report,
-                });
-                if !continue_on_error {
-                    early_err = Some(e);
-                    break;
-                }
-            }
+            });
         }
-    }
+    });
 
     drop(watchdog);
 
     let passed = passed_count.load(Ordering::Relaxed);
-    let recorded = failures.lock().unwrap();
+    let mut recorded = failures.lock().unwrap();
+    recorded.sort_by_key(|f| f.index);
     let cov = total_coverage.lock().unwrap();
     let failed = recorded.len() as u64;
 
-    if let Some(err) = early_err {
+    if let Some((_, err)) = early_err.lock().unwrap().take() {
         let report = SimReport {
             command: "run",
             scenario: report_scenario,
@@ -2608,6 +2686,7 @@ fn main() -> Result<()> {
             None,
             2026,
             1,
+            1,
             40,
             false,
             None,
@@ -2622,6 +2701,7 @@ fn main() -> Result<()> {
             scenario,
             seed,
             seeds,
+            jobs,
             ops,
             shrink,
             replay_file,
@@ -2635,6 +2715,7 @@ fn main() -> Result<()> {
             scenario,
             seed,
             seeds,
+            jobs,
             ops,
             shrink,
             replay_file,

@@ -30,6 +30,13 @@ use std::{
 const APPLY: &str = "Apply simulated snapshot";
 const OPEN: &str = "Open standalone terminal";
 const OPEN_CARD_SHELL: &str = "Open card shell";
+const NAV_TAB_CHATS: &str = "Nav stress tab chats";
+const NAV_TAB_BOARD: &str = "Nav stress tab board";
+const NAV_TAB_SETTINGS: &str = "Nav stress tab settings";
+const NAV_PUSH_CHAT: &str = "Nav stress push chat";
+const NAV_PUSH_CARD: &str = "Nav stress push card";
+const NAV_PUSH_TERM: &str = "Nav stress push terminal";
+const NAV_POP: &str = "Nav stress pop";
 const LONG_UNBROKEN_ACTION_TITLE: &str = "ApproveVeryLongUnbrokenActionCardTitleWithoutSpacesToVerifyMobileWrappingAndNoOverflow1234567890";
 const LONG_UNBROKEN_ACTION_BODY: &str = "https://example.invalid/very/long/unbroken/path/segment/without/spaces/that/must/wrap/cleanly/on/mobile/viewport/width_412px_without_overflow_0123456789abcdef";
 const BACKGROUND_NON_STREAMING_MSG: &str =
@@ -360,6 +367,20 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     world.hit("client_pages.comment_draft_survives_sync");
     verify_standalone(now_ms, &terminal_id, &frames)?;
     verify_mobile_chat_refresh_and_embeds(now_ms, card_id, project_id, &frames[0])?;
+    let stress_thread_id = frames[0]
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+    verify_rapid_navigation_dom_bound(
+        now_ms,
+        &terminal_id,
+        card_id,
+        &stress_thread_id,
+        &frames[0],
+    )?;
+    world.hit("mobile_ui.rapid_nav_dom_bounded");
     let template_project = frames[0]
         .projects
         .first()
@@ -1111,5 +1132,161 @@ fn verify_mobile_keyboard_sink() -> Result<()> {
     ensure!(empty.changed("a") == "a");
     ensure!(empty.key_press("Backspace") == Some("\x7f"));
     ensure!(empty.changed("").is_empty());
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct MobileNavStressProbeProps {
+    #[prop(default)]
+    snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    terminal_id: Prop<String>,
+    #[prop(default)]
+    card_id: Prop<String>,
+    #[prop(default)]
+    thread_id: Prop<String>,
+}
+
+#[component]
+fn MobileNavStressProbe(props: MobileNavStressProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    let state = MobileState::new();
+    let snapshot: Snapshot =
+        serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
+    let hosts = snapshot.host_summaries.values().cloned().collect();
+    batch(move || {
+        ui.runtime_clock.set(now_ms);
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snapshot);
+    });
+    let terminal_id = props.terminal_id.get_untracked();
+    let card_id = props.card_id.get_untracked();
+    let thread_id = props.thread_id.get_untracked();
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(NAV_TAB_CHATS)
+                .on_press(move |_: &()| state.select_tab(mobile::MobileTab::Chats)),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NAV_TAB_BOARD)
+                .on_press(move |_: &()| state.select_tab(mobile::MobileTab::Board)),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NAV_TAB_SETTINGS)
+                .on_press(move |_: &()| state.select_tab(mobile::MobileTab::Settings)),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NAV_PUSH_CHAT)
+                .on_press(move |_: &()| state.push_chat(thread_id.clone())),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NAV_PUSH_CARD)
+                .on_press(move |_: &()| {
+                    state.push_card(card_id.clone(), mobile::CardSegment::Conversation)
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NAV_PUSH_TERM)
+                .on_press(move |_: &()| state.push_terminal(terminal_id.clone())),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NAV_POP)
+                .on_press(move |_: &()| state.pop()),
+        )
+        .child(mobile::screen(ui, state))
+}
+
+fn verify_rapid_navigation_dom_bound(
+    now_ms: u64,
+    terminal_id: &str,
+    card_id: &str,
+    thread_id: &str,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(412.), px(915.)));
+    core.set_components(nsh_base::registry());
+    let snap_val = json!(snapshot);
+    let terminal_id = terminal_id.to_owned();
+    let card_id = card_id.to_owned();
+    let thread_id = thread_id.to_owned();
+    core.mount_root(&Root::new::<MobileNavStressProbe>(move || {
+        MobileNavStressProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            terminal_id: terminal_id.clone().into(),
+            card_id: card_id.clone().into(),
+            thread_id: thread_id.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    let mut baseline_settled: Option<usize> = None;
+    let mut baseline_peak: Option<usize> = None;
+
+    for cycle in 1..=10usize {
+        let mut cycle_peak = mounted.kinds.len();
+
+        mounted.press(&mut core, &clock, NAV_TAB_CHATS)?;
+        mounted.press(&mut core, &clock, NAV_PUSH_CHAT)?;
+        cycle_peak = cycle_peak.max(mounted.kinds.len());
+        mounted.press(&mut core, &clock, NAV_POP)?;
+
+        mounted.press(&mut core, &clock, NAV_TAB_BOARD)?;
+        mounted.press(&mut core, &clock, NAV_PUSH_CARD)?;
+        cycle_peak = cycle_peak.max(mounted.kinds.len());
+        mounted.press(&mut core, &clock, NAV_POP)?;
+
+        mounted.press(&mut core, &clock, NAV_TAB_SETTINGS)?;
+        mounted.press(&mut core, &clock, NAV_PUSH_TERM)?;
+        cycle_peak = cycle_peak.max(mounted.kinds.len());
+        mounted.press(&mut core, &clock, NAV_POP)?;
+
+        mounted.press(&mut core, &clock, NAV_TAB_CHATS)?;
+        let settled = mounted.kinds.len();
+        ensure!(
+            settled > 0,
+            "mobile rapid-nav stress cycle {cycle} ended with 0 mounted nodes"
+        );
+        if let Some(base) = baseline_settled {
+            ensure!(
+                settled <= base,
+                "mobile rapid-nav DOM node leak detected at cycle {cycle}: live nodes={settled} > cycle-1 baseline={base}"
+            );
+        } else {
+            baseline_settled = Some(settled);
+        }
+        if let Some(base_peak) = baseline_peak {
+            ensure!(
+                cycle_peak <= base_peak,
+                "mobile rapid-nav peak DOM node growth detected at cycle {cycle}: peak={cycle_peak} > cycle-1 peak={base_peak}"
+            );
+        } else {
+            baseline_peak = Some(cycle_peak);
+        }
+    }
+
     Ok(())
 }

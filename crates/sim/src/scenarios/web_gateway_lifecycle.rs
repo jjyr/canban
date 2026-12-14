@@ -13,12 +13,24 @@
 //! 6. Abrupt server crash + bounce recovery preserving `web_sessions`, surviving
 //!    `web_push_subscriptions`, and persisted VAPID keys under SQLite integrity & quiescent
 //!    invariants.
-use std::time::Duration;
+use std::{
+    fs::OpenOptions,
+    io::Read as _,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result, ensure};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
 use canban_app_server::WebPushSendOutcome;
 use canban_types::WebPushMessage;
+use canban_web::GatewayBackend;
+use flate2::read::GzDecoder;
 use serde_json::json;
+use tower::ServiceExt as _;
 
 use crate::{
     oracle::InvariantOracle,
@@ -525,6 +537,10 @@ pub fn run(seed: u64) -> Result<u64> {
             web_push.recorded().len()
         );
 
+        // 7. In-process HTTP Static Asset Serving: Brotli `.wasm.br` preference, stale/oversized
+        //    `.br` fallback, strong/weak `If-None-Match` -> `304`, and cache invalidation on update.
+        verify_web_wasm_brotli_and_etag(world)?;
+
         world.heal_and_quiesce(15_000)?;
         InvariantOracle::check_sqlite_integrity(world)?;
         oracle.check_quiescent_invariants(world)?;
@@ -532,6 +548,257 @@ pub fn run(seed: u64) -> Result<u64> {
 
         Ok(finalize_digest(world))
     })
+}
+
+fn write_asset_with_mtime(path: &Path, bytes: &[u8], epoch_secs: u64) -> Result<()> {
+    std::fs::write(path, bytes).with_context(|| format!("write asset {}", path.display()))?;
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open asset for mtime {}", path.display()))?;
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(epoch_secs))
+        .with_context(|| format!("set mtime on {}", path.display()))?;
+    Ok(())
+}
+
+fn verify_web_wasm_brotli_and_etag(world: &mut crate::world::SimWorld) -> Result<()> {
+    let srv = world
+        .server(HOST)
+        .context("server missing for web asset verification")?;
+    let assets_dir = tempfile::tempdir().context("create temp web assets dir")?;
+    let wasm_path = assets_dir.path().join("canban_web.wasm");
+    let br_path = assets_dir.path().join("canban_web.wasm.br");
+
+    let mut raw_v1 = Vec::with_capacity(4096);
+    raw_v1.extend_from_slice(b"\0asm\x01\0\0\0");
+    raw_v1.extend(std::iter::repeat_n(b'A', 4088));
+    let br_v1 = b"CANBAN-SIM-BROTLI-V1-PAYLOAD".to_vec();
+
+    write_asset_with_mtime(&wasm_path, &raw_v1, 1_700_000_100)?;
+    write_asset_with_mtime(&br_path, &br_v1, 1_700_000_200)?;
+
+    let app = canban_web::router(
+        GatewayBackend::InProcess(srv),
+        Some(assets_dir.path().to_path_buf()),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime for web asset verification")?;
+
+    rt.block_on(async {
+        // 1. Fresh sibling `.wasm.br` is preferred when client accepts `br`.
+        let req = Request::builder()
+            .uri("/canban_web.wasm")
+            .header(header::ACCEPT_ENCODING, "gzip, br")
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        ensure!(
+            resp.status() == StatusCode::OK,
+            "expected 200 OK for .wasm.br, got {}",
+            resp.status()
+        );
+        ensure!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                == Some("br"),
+            "expected Content-Encoding: br, got {:?}",
+            resp.headers().get(header::CONTENT_ENCODING)
+        );
+        ensure!(
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok())
+                == Some("Accept-Encoding"),
+            "expected Vary: Accept-Encoding, got {:?}",
+            resp.headers().get(header::VARY)
+        );
+        ensure!(
+            resp.headers()
+                .get("x-canban-raw-size")
+                .and_then(|v| v.to_str().ok())
+                == Some(raw_v1.len().to_string().as_str()),
+            "expected X-Canban-Raw-Size={}, got {:?}",
+            raw_v1.len(),
+            resp.headers().get("x-canban-raw-size")
+        );
+        let etag_v1 = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .context("missing ETag header on /canban_web.wasm")?
+            .to_owned();
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await?;
+        ensure!(
+            body.as_ref() == br_v1.as_slice(),
+            "expected sibling .wasm.br body bytes, got {} bytes",
+            body.len()
+        );
+
+        // 2. Strong and weak `If-None-Match` return `304 Not Modified` with empty body.
+        for candidate in [etag_v1.clone(), format!("W/{etag_v1}")] {
+            let req = Request::builder()
+                .uri("/canban_web.wasm")
+                .header(header::ACCEPT_ENCODING, "br, gzip")
+                .header(header::IF_NONE_MATCH, candidate.as_str())
+                .body(Body::empty())?;
+            let resp = app.clone().oneshot(req).await?;
+            ensure!(
+                resp.status() == StatusCode::NOT_MODIFIED,
+                "expected 304 Not Modified for If-None-Match={candidate}, got {}",
+                resp.status()
+            );
+            ensure!(
+                resp.headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    == Some(etag_v1.as_str()),
+                "304 response must echo ETag {etag_v1}, got {:?}",
+                resp.headers().get(header::ETAG)
+            );
+            ensure!(
+                resp.headers()
+                    .get(header::VARY)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("Accept-Encoding"),
+                "304 response must include Vary: Accept-Encoding"
+            );
+            let body = to_bytes(resp.into_body(), 1024 * 1024).await?;
+            ensure!(
+                body.is_empty(),
+                "304 Not Modified must have empty body, got {} bytes",
+                body.len()
+            );
+        }
+
+        // 3. Stale `.wasm.br` (`br_mtime < raw_mtime`) falls back to gzip (and raw without Accept-Encoding).
+        write_asset_with_mtime(&br_path, &br_v1, 1_700_000_050)?;
+        let req = Request::builder()
+            .uri("/canban_web.wasm")
+            .header(header::ACCEPT_ENCODING, "br, gzip")
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        ensure!(
+            resp.status() == StatusCode::OK,
+            "expected 200 OK on stale .br fallback, got {}",
+            resp.status()
+        );
+        ensure!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                == Some("gzip"),
+            "stale .wasm.br must fall back to gzip, got {:?}",
+            resp.headers().get(header::CONTENT_ENCODING)
+        );
+        let gz_body = to_bytes(resp.into_body(), 1024 * 1024).await?;
+        let mut decoded = Vec::new();
+        GzDecoder::new(gz_body.as_ref()).read_to_end(&mut decoded)?;
+        ensure!(
+            decoded == raw_v1,
+            "gzip fallback body did not decompress to raw_v1"
+        );
+
+        let req_raw = Request::builder()
+            .uri("/canban_web.wasm")
+            .body(Body::empty())?;
+        let resp_raw = app.clone().oneshot(req_raw).await?;
+        ensure!(
+            resp_raw.status() == StatusCode::OK
+                && resp_raw.headers().get(header::CONTENT_ENCODING).is_none(),
+            "request without Accept-Encoding must return raw uncompressed wasm"
+        );
+        let raw_body = to_bytes(resp_raw.into_body(), 1024 * 1024).await?;
+        ensure!(
+            raw_body.as_ref() == raw_v1.as_slice(),
+            "raw fallback body did not match raw_v1"
+        );
+
+        // 4. Oversized `.wasm.br` (`len >= raw_len`) is rejected and falls back to gzip.
+        let oversized_br = vec![b'X'; raw_v1.len() + 64];
+        write_asset_with_mtime(&br_path, &oversized_br, 1_700_000_300)?;
+        let req = Request::builder()
+            .uri("/canban_web.wasm")
+            .header(header::ACCEPT_ENCODING, "br, gzip")
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        ensure!(
+            resp.status() == StatusCode::OK
+                && resp
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("gzip"),
+            "oversized .wasm.br must fall back to gzip, got status={} encoding={:?}",
+            resp.status(),
+            resp.headers().get(header::CONTENT_ENCODING)
+        );
+
+        // 5. Updating `.wasm` on disk invalidates cache and yields a new ETag (`200 OK` for old ETag).
+        let mut raw_v2 = Vec::with_capacity(4224);
+        raw_v2.extend_from_slice(b"\0asm\x01\0\0\0");
+        raw_v2.extend(std::iter::repeat_n(b'B', 4216));
+        let br_v2 = b"CANBAN-SIM-BROTLI-V2-UPDATED".to_vec();
+        write_asset_with_mtime(&wasm_path, &raw_v2, 1_700_000_400)?;
+        write_asset_with_mtime(&br_path, &br_v2, 1_700_000_500)?;
+
+        let req = Request::builder()
+            .uri("/canban_web.wasm")
+            .header(header::ACCEPT_ENCODING, "br, gzip")
+            .header(header::IF_NONE_MATCH, etag_v1.as_str())
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        ensure!(
+            resp.status() == StatusCode::OK,
+            "updated .wasm with stale If-None-Match must return 200 OK, got {}",
+            resp.status()
+        );
+        ensure!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                == Some("br"),
+            "updated .wasm with fresh .wasm.br must serve br"
+        );
+        let etag_v2 = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .context("missing ETag header on updated /canban_web.wasm")?
+            .to_owned();
+        ensure!(
+            etag_v2 != etag_v1,
+            "updated .wasm must produce a new ETag (still {etag_v1})"
+        );
+        ensure!(
+            resp.headers()
+                .get("x-canban-raw-size")
+                .and_then(|v| v.to_str().ok())
+                == Some(raw_v2.len().to_string().as_str()),
+            "updated .wasm X-Canban-Raw-Size mismatch"
+        );
+        let body_v2 = to_bytes(resp.into_body(), 1024 * 1024).await?;
+        ensure!(
+            body_v2.as_ref() == br_v2.as_slice(),
+            "updated .wasm did not serve updated .wasm.br payload"
+        );
+
+        let req_304_v2 = Request::builder()
+            .uri("/canban_web.wasm")
+            .header(header::ACCEPT_ENCODING, "br, gzip")
+            .header(header::IF_NONE_MATCH, etag_v2.as_str())
+            .body(Body::empty())?;
+        let resp_304_v2 = app.clone().oneshot(req_304_v2).await?;
+        ensure!(
+            resp_304_v2.status() == StatusCode::NOT_MODIFIED,
+            "new ETag {etag_v2} must yield 304 Not Modified"
+        );
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    world.hit("web.wasm_brotli_and_etag_verified");
+    Ok(())
 }
 
 fn pair_new_session(world: &mut crate::world::SimWorld, label: &str) -> Result<(String, String)> {

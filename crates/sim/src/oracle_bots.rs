@@ -25,17 +25,27 @@ use canban_mcp::{
 };
 use serde_json::json;
 
-use crate::world::SimWorld;
+use crate::{oracle::StepSnapshotCache, world::SimWorld};
 
 /// Runs all universal Bot/Chat/ACP/MCP invariants across every live server and client in `world`.
 pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
+    let cache = StepSnapshotCache::capture(world)?;
+    check_bots_invariants_cached(world, &cache)
+}
+
+pub(crate) fn check_bots_invariants_cached(
+    world: &SimWorld,
+    cache: &StepSnapshotCache,
+) -> Result<()> {
     check_untrusted_hard_wall_policy()?;
 
     for (host_name, handle) in &world.servers {
         let Some(server) = handle.server() else {
             continue;
         };
-        let snap = server.snapshot()?;
+        let Some(snap) = cache.server(host_name) else {
+            continue;
+        };
 
         // 1. `max_agents` concurrency cap never exceeded by active ACP sessions.
         let max_agents = server.config().scheduler.max_agents;
@@ -443,7 +453,7 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
         let Some(_client) = world.client_named(&client_name) else {
             continue;
         };
-        let Ok(merged) = world.client_merged_snapshot_on(&client_name) else {
+        let Some(merged) = cache.client(&client_name) else {
             continue;
         };
         for bot in &merged.bots {
@@ -492,18 +502,26 @@ pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
 /// and PendingActions: asserts 100% parity between every connected server's authoritative
 /// snapshot and every client's `merged_snapshot` after quiescence.
 pub fn check_bots_client_server_parity(world: &SimWorld) -> Result<()> {
+    let cache = StepSnapshotCache::capture(world)?;
+    check_bots_client_server_parity_cached(world, &cache)
+}
+
+pub(crate) fn check_bots_client_server_parity_cached(
+    world: &SimWorld,
+    cache: &StepSnapshotCache,
+) -> Result<()> {
     for client_name in world.client_names() {
         let Some(client) = world.client_named(&client_name) else {
             continue;
         };
         let has_local = client.capabilities().local_host;
-        let Ok(merged) = world.client_merged_snapshot_on(&client_name) else {
+        let Some(merged) = cache.client(&client_name) else {
             continue;
         };
         let summaries = world.client_host_summaries_on(&client_name);
 
         for (host_name, handle) in &world.servers {
-            let Some(server) = handle.server() else {
+            let Some(_server) = handle.server() else {
                 continue;
             };
             let client_host_id = if host_name == "local-server" {
@@ -523,7 +541,9 @@ pub fn check_bots_client_server_parity(world: &SimWorld) -> Result<()> {
                 continue;
             }
 
-            let server_snap = server.snapshot()?;
+            let Some(server_snap) = cache.server(host_name) else {
+                continue;
+            };
             let qualifies_for_host = |id: &str| -> bool {
                 match canban_types::split_qualified_host_id(id) {
                     Some((h, _)) => h == client_host_id,

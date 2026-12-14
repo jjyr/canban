@@ -8,6 +8,7 @@ description = "Deterministic Simulation Testing (DST) harness over tokio-rs/turm
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 canban-acp.workspace = true
 canban-app-server.workspace = true
 canban-bot-connector.workspace = true
@@ -27,6 +28,7 @@ canban-transport.workspace = true
 canban-types.workspace = true
 canban-ui = { path = "../ui", default-features = false, features = ["native-client"] }
 canban-ui-kit.workspace = true
+canban-web.workspace = true
 clap.workspace = true
 flate2.workspace = true
 nsh-base.workspace = true
@@ -36,5 +38,6 @@ rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tower = { version = "0.5", default-features = false, features = ["util"] }
 turmoil = "0.7"
 zstd.workspace = true
