@@ -79,6 +79,9 @@ pub fn event_body_version(event: &canban_types::Event) -> u64 {
         .unwrap_or(event.created_at)
 }
 
+pub const DESKTOP_CARD_TIMELINE_MAX_ENTRIES: usize = 24;
+pub const DESKTOP_CARD_TIMELINE_MAX_EVENTS: usize = 300;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardTimelineState {
     pub events: Vec<Event>,
@@ -273,6 +276,7 @@ pub struct Ui {
     pub snapshot_epoch: Signal<u64>,
     pub env_sync_epoch: Signal<u64>,
     pub card_timelines: Signal<BTreeMap<String, CardTimelineState>>,
+    pub(crate) card_timeline_lru: Stored<Vec<String>>,
     pub(crate) committed_writes: Stored<submission::CommittedWrites>,
     pub(crate) in_flight_mutations: Stored<submission::InFlightMutations>,
     pub(crate) base_snapshot: Stored<Option<Snapshot>>,
@@ -1076,6 +1080,7 @@ impl Ui {
             snapshot_epoch: signal(0),
             env_sync_epoch: signal(0),
             card_timelines: signal(BTreeMap::new()),
+            card_timeline_lru: stored(Vec::new()),
             committed_writes: stored(Default::default()),
             in_flight_mutations: stored(Default::default()),
             base_snapshot: stored(None),
@@ -1629,6 +1634,47 @@ impl Ui {
             .with(|timelines| timelines.get(card_id).cloned().unwrap_or_default())
     }
 
+    fn touch_card_timeline_lru(self, card_id: &str) {
+        self.card_timeline_lru.with(|lru| {
+            if let Some(pos) = lru.iter().position(|id| id == card_id) {
+                lru.remove(pos);
+            }
+            lru.push(card_id.to_owned());
+        });
+    }
+
+    fn touch_and_evict_card_timelines(
+        self,
+        timelines: &mut BTreeMap<String, CardTimelineState>,
+        card_id: &str,
+    ) {
+        let pinned = self.card.get_untracked();
+        self.card_timeline_lru.with(|lru| {
+            if let Some(pos) = lru.iter().position(|id| id == card_id) {
+                lru.remove(pos);
+            }
+            lru.push(card_id.to_owned());
+            lru.retain(|id| timelines.contains_key(id));
+            while timelines.len() > DESKTOP_CARD_TIMELINE_MAX_ENTRIES {
+                let evict_idx = lru.iter().position(|id| id != &pinned && id != card_id);
+                if let Some(idx) = evict_idx {
+                    let evict_id = lru.remove(idx);
+                    timelines.remove(&evict_id);
+                } else {
+                    let fallback = timelines
+                        .keys()
+                        .find(|id| id.as_str() != pinned.as_str() && id.as_str() != card_id)
+                        .cloned();
+                    if let Some(evict_id) = fallback {
+                        timelines.remove(&evict_id);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     pub fn overlay_card_timeline_writes(self, card_id: &str) {
         if card_id.is_empty() {
             return;
@@ -1637,6 +1683,7 @@ impl Ui {
             self.card_timelines.update(|timelines| {
                 let entry = timelines.entry(card_id.to_owned()).or_default();
                 writes.overlay_card_events(card_id, &mut entry.events);
+                cap_card_timeline_events(entry);
                 if let Some(first) = entry.events.first() {
                     entry.oldest_seq = Some(
                         entry
@@ -1644,6 +1691,7 @@ impl Ui {
                             .map_or(first.sequence, |old| old.min(first.sequence)),
                     );
                 }
+                self.touch_and_evict_card_timelines(timelines, card_id);
             });
         });
     }
@@ -1657,6 +1705,7 @@ impl Ui {
             .with_untracked(|m| m.get(&card_id).cloned())
             .unwrap_or_default();
         if existing.loading {
+            self.touch_card_timeline_lru(&card_id);
             return;
         }
         let project_id = self
@@ -1665,6 +1714,7 @@ impl Ui {
         if !existing.initialized {
             self.card_timelines.update(|m| {
                 m.entry(card_id.clone()).or_default().loading = true;
+                self.touch_and_evict_card_timelines(m, &card_id);
             });
             let cid = card_id.clone();
             self.spawn(async move {
@@ -1690,6 +1740,7 @@ impl Ui {
                                     writes,
                                     &cid,
                                 );
+                                self.touch_and_evict_card_timelines(m, &cid);
                             });
                         });
                         if let Some(target_seq) = self.card_event.get_untracked() {
@@ -1716,6 +1767,7 @@ impl Ui {
             return;
         }
 
+        self.touch_card_timeline_lru(&card_id);
         let snapshot_last_seq = self
             .index
             .with_untracked(|idx| idx.last_event_by_card.get(&card_id).copied().unwrap_or(0));
@@ -1723,6 +1775,7 @@ impl Ui {
             let after_seq = existing.highwater;
             self.card_timelines.update(|m| {
                 m.entry(card_id.clone()).or_default().loading = true;
+                self.touch_and_evict_card_timelines(m, &card_id);
             });
             let cid = card_id.clone();
             self.spawn(async move {
@@ -1746,6 +1799,7 @@ impl Ui {
                                     writes,
                                     &cid,
                                 );
+                                self.touch_and_evict_card_timelines(m, &cid);
                             });
                         });
                     }
@@ -1789,6 +1843,7 @@ impl Ui {
             .with_untracked(|idx| idx.cards.get(&card_id).map(|c| c.project_id.clone()));
         self.card_timelines.update(|m| {
             m.entry(card_id.clone()).or_default().loading_older = true;
+            self.touch_and_evict_card_timelines(m, &card_id);
         });
         let cid = card_id.clone();
         self.spawn(async move {
@@ -1813,6 +1868,7 @@ impl Ui {
                                 writes,
                                 &cid,
                             );
+                            self.touch_and_evict_card_timelines(m, &cid);
                         });
                     });
                 }
@@ -1844,6 +1900,7 @@ impl Ui {
         let after_seq = target_seq.saturating_sub(20);
         self.card_timelines.update(|m| {
             m.entry(card_id.clone()).or_default().loading_older = true;
+            self.touch_and_evict_card_timelines(m, &card_id);
         });
         let cid = card_id.clone();
         self.spawn(async move {
@@ -1867,6 +1924,7 @@ impl Ui {
                                 writes,
                                 &cid,
                             );
+                            self.touch_and_evict_card_timelines(m, &cid);
                         });
                     });
                 }
@@ -3073,6 +3131,20 @@ pub fn confirmed_max_sequence(events: &[Event]) -> u64 {
         .unwrap_or(0)
 }
 
+fn cap_card_timeline_events(state: &mut CardTimelineState) {
+    if state.events.len() > DESKTOP_CARD_TIMELINE_MAX_EVENTS {
+        let drop_count = state.events.len() - DESKTOP_CARD_TIMELINE_MAX_EVENTS;
+        state.events.drain(..drop_count);
+        state.oldest_seq = state
+            .events
+            .iter()
+            .find(|e| e.data["pending"] != true)
+            .map(|e| e.sequence)
+            .or_else(|| state.events.first().map(|e| e.sequence));
+        state.has_more_before = true;
+    }
+}
+
 pub fn apply_tail_page(
     state: &mut CardTimelineState,
     mut events: Vec<Event>,
@@ -3096,6 +3168,7 @@ pub fn apply_tail_page(
         .max(confirmed_max_sequence(&events));
     state.has_more_before = has_more_before;
     state.events = events;
+    cap_card_timeline_events(state);
     state.loading = false;
     state.initialized = true;
 }
@@ -3157,6 +3230,7 @@ pub fn apply_incremental_page(
         .highwater
         .max(highwater)
         .max(confirmed_max_sequence(&state.events));
+    cap_card_timeline_events(state);
     state.loading = false;
     state.initialized = true;
 }
@@ -3178,6 +3252,7 @@ pub fn apply_older_page(
     }
     .or_else(|| state.events.first().map(|e| e.sequence));
     state.has_more_before = has_more_before;
+    cap_card_timeline_events(state);
     state.loading_older = false;
 }
 
@@ -3193,6 +3268,7 @@ pub fn apply_around_page(
     writes.overlay_card_events(card_id, &mut state.events);
     state.oldest_seq = state.events.first().map(|e| e.sequence);
     state.has_more_before = has_more_before;
+    cap_card_timeline_events(state);
     state.loading_older = false;
 }
 

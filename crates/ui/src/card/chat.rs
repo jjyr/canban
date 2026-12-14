@@ -99,9 +99,19 @@ struct CardThreadMeta {
     thread_id: String,
     thread_created_at: Option<u64>,
     last_sequence: u64,
+    unread_count: u64,
     active_acp_state: Option<AcpSessionState>,
     active_profile_id: Option<String>,
     open_actions: Vec<PendingAction>,
+}
+
+#[derive(Default)]
+struct CardChatSyncState {
+    loaded_thread_id: String,
+    initialized: bool,
+    last_loaded_seq: u64,
+    in_flight_seq: Option<u64>,
+    last_marked_read_seq: u64,
 }
 
 /// Resolve the Card's canonical `ChatThread` id from `Snapshot.chat_threads` (supporting
@@ -180,6 +190,7 @@ fn build_thread_meta(ui: Ui, card_id: &str) -> CardThreadMeta {
             thread_id,
             thread_created_at: thread.map(|t| t.created_at),
             last_sequence: thread.map(|t| t.last_sequence).unwrap_or(0),
+            unread_count: thread.map(|t| t.unread_count).unwrap_or(0),
             active_acp_state,
             active_profile_id,
             open_actions,
@@ -224,31 +235,84 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
     let expanded_tools: Signal<BTreeSet<String>> = signal(BTreeSet::new());
     let expanded_thinking: Signal<BTreeSet<String>> = signal(BTreeSet::new());
     let fetch_epoch = stored(0u64);
+    let sync_state = stored(CardChatSyncState::default());
 
-    // Fetch paginated chat messages whenever thread_id or last_sequence advances.
+    // Fetch paginated chat messages whenever thread_id changes or last_sequence advances.
+    // Once initialized, fetch incrementally via `after_sequence` and skip unrelated metadata
+    // changes (e.g. `active_acp_state`, `open_actions`) when `last_sequence` has not advanced.
     effect(move || {
         let m = meta.get();
         let tid = m.thread_id.clone();
         let seq = m.last_sequence;
-        let ticket = fetch_epoch.get().wrapping_add(1);
-        fetch_epoch.replace(ticket);
+        let unread_count = m.unread_count;
 
         if !crate::backend::is_connected() {
             return;
         }
-        if messages.with_untracked(Vec::is_empty) {
+
+        let fetch_plan = sync_state.with(|st| {
+            if st.loaded_thread_id != tid {
+                st.loaded_thread_id = tid.clone();
+                st.initialized = false;
+                st.last_loaded_seq = 0;
+                st.in_flight_seq = Some(seq);
+                st.last_marked_read_seq = 0;
+                Some(None)
+            } else if st.in_flight_seq.is_some_and(|in_flight| in_flight >= seq) {
+                None
+            } else if !st.initialized {
+                st.in_flight_seq = Some(seq);
+                Some(None)
+            } else if seq > st.last_loaded_seq {
+                st.in_flight_seq = Some(seq);
+                Some(Some(st.last_loaded_seq))
+            } else {
+                None
+            }
+        });
+
+        let Some(after_seq) = fetch_plan else {
+            if unread_count > 0 && seq > 0 {
+                let should_mark_read = sync_state.with(|st| {
+                    if st.loaded_thread_id == tid && seq > st.last_marked_read_seq {
+                        st.last_marked_read_seq = seq;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if should_mark_read {
+                    let tid_read = tid.clone();
+                    ui.spawn(async move {
+                        let _ = blocking(move || {
+                            crate::backend::call_routed(
+                                "chat.mark_read",
+                                json!({ "thread_id": tid_read, "sequence": seq }),
+                                None,
+                            )
+                        })
+                        .await;
+                    });
+                }
+            }
+            return;
+        };
+
+        let ticket = fetch_epoch.get().wrapping_add(1);
+        fetch_epoch.replace(ticket);
+
+        if after_seq.is_none() && messages.with_untracked(Vec::is_empty) {
             loading.set(true);
         }
         ui.spawn(async move {
             let tid_req = tid.clone();
-            let result = blocking(move || {
-                crate::backend::call_routed(
-                    "chat.messages.list",
-                    json!({ "thread_id": tid_req, "limit": 200 }),
-                    None,
-                )
-            })
-            .await;
+            let mut params = json!({ "thread_id": tid_req, "limit": 200 });
+            if let Some(after) = after_seq {
+                params["after_sequence"] = json!(after.saturating_sub(1));
+            }
+            let result =
+                blocking(move || crate::backend::call_routed("chat.messages.list", params, None))
+                    .await;
             if fetch_epoch.get() != ticket {
                 return;
             }
@@ -260,10 +324,42 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                         .cloned()
                         .and_then(|v| serde_json::from_value(v).ok())
                         .unwrap_or_default();
-                    let last_seq = parsed.last().map(|msg| msg.sequence).unwrap_or(seq);
-                    messages.set(parsed);
+                    let last_seq = parsed
+                        .last()
+                        .map(|msg| msg.sequence)
+                        .unwrap_or(seq)
+                        .max(seq);
+                    if after_seq.is_none() {
+                        messages.set(parsed);
+                    } else if !parsed.is_empty() {
+                        messages.update(|existing| {
+                            for msg in parsed {
+                                if let Some(slot) = existing.iter_mut().find(|m| m.id == msg.id) {
+                                    *slot = msg;
+                                } else {
+                                    existing.push(msg);
+                                }
+                            }
+                            existing.sort_by_key(|m| (m.sequence, m.created_at));
+                        });
+                    }
+                    let should_mark_read = sync_state.with(|st| {
+                        if st.loaded_thread_id == tid {
+                            st.initialized = true;
+                            st.last_loaded_seq = st.last_loaded_seq.max(last_seq);
+                            st.in_flight_seq = None;
+                            if unread_count > 0
+                                && last_seq > 0
+                                && last_seq > st.last_marked_read_seq
+                            {
+                                st.last_marked_read_seq = last_seq;
+                                return true;
+                            }
+                        }
+                        false
+                    });
                     load_error.set(String::new());
-                    if last_seq > 0 {
+                    if should_mark_read {
                         let tid_read = tid.clone();
                         let _ = blocking(move || {
                             crate::backend::call_routed(
@@ -280,12 +376,26 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                 }
                 Ok(Err(err)) => {
                     let msg = err.to_string();
+                    sync_state.with(|st| {
+                        if st.loaded_thread_id == tid {
+                            st.in_flight_seq = None;
+                            if msg.contains("Chat thread not found") {
+                                st.initialized = true;
+                                st.last_loaded_seq = st.last_loaded_seq.max(seq);
+                            }
+                        }
+                    });
                     // Thread may not be materialized yet on cards that only have legacy comments.
                     if !msg.contains("Chat thread not found") {
                         load_error.set(msg);
                     }
                 }
                 Err(err) => {
+                    sync_state.with(|st| {
+                        if st.loaded_thread_id == tid {
+                            st.in_flight_seq = None;
+                        }
+                    });
                     load_error.set(err.to_string());
                 }
             }

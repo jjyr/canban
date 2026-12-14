@@ -1076,10 +1076,26 @@ fn bot_row_item(
                 )
                 .child(right),
         )
-        .child(when(
-            move || hovered.get(),
-            move || mini_icon_btn(Icon::Settings, "Bot Settings", false, on_settings.clone()),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .opacity(move || if hovered.get() { 1.0_f32 } else { 0.0_f32 })
+                .pointer_events(move || {
+                    if hovered.get() {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .child(mini_icon_btn(
+                    Icon::Settings,
+                    "Bot Settings",
+                    false,
+                    on_settings,
+                )),
+        )
 }
 
 fn external_group_item(
