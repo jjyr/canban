@@ -135,11 +135,33 @@ pub struct RemoteTransportWireSnapshot {
 /// Real-time events emitted by [`RemoteClient`] across all connected hosts.
 #[derive(Clone, Debug)]
 pub enum ClientEvent {
-    Host { host_id: String, event: AppEvent },
-    UpdateChanged { host_id: String, state: Value },
-    UtilitiesChanged { host_id: String, state: Value },
-    UsageChanged { host_id: String, state: Value },
-    HerdrInstall { host_id: String, state: Value },
+    Host {
+        host_id: String,
+        event: AppEvent,
+    },
+    UpdateChanged {
+        host_id: String,
+        state: Value,
+    },
+    UtilitiesChanged {
+        host_id: String,
+        state: Value,
+    },
+    UsageChanged {
+        host_id: String,
+        state: Value,
+    },
+    HerdrInstall {
+        host_id: String,
+        state: Value,
+    },
+    ChatDelta {
+        host_id: String,
+        seq: u64,
+        thread_id: String,
+        patch: Option<Value>,
+        message: Option<Value>,
+    },
 }
 
 struct RemoteHostSlot {
@@ -5414,6 +5436,20 @@ async fn local_push_supervisor(
                         state,
                     });
                 }
+                Ok(Some(PushFrame::ChatDelta {
+                    seq,
+                    thread_id,
+                    patch,
+                    message,
+                })) => {
+                    rc.emit(ClientEvent::ChatDelta {
+                        host_id: "local".into(),
+                        seq,
+                        thread_id,
+                        patch,
+                        message,
+                    });
+                }
                 Ok(None) | Err(_) => break,
             }
         }
@@ -6005,6 +6041,20 @@ async fn host_supervisor_task(
                         }
                         Ok(Some(PushFrame::HerdrInstall(state))) => {
                             rc.emit(ClientEvent::HerdrInstall { host_id: host_id.clone(), state });
+                        }
+                        Ok(Some(PushFrame::ChatDelta {
+                            seq,
+                            thread_id,
+                            patch,
+                            message,
+                        })) => {
+                            rc.emit(ClientEvent::ChatDelta {
+                                host_id: host_id.clone(),
+                                seq,
+                                thread_id,
+                                patch,
+                                message,
+                            });
                         }
                         Ok(None) => {
                             rc.mark_slot_disconnected(

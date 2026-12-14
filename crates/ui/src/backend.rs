@@ -18,11 +18,32 @@ use std::{path::PathBuf, sync::Arc};
 /// Host-scoped event or side-channel push payload delivered by a [`UiBackend`] subscription.
 #[derive(Clone, Debug)]
 pub enum BackendEvent {
-    Host { host_id: String, event: AppEvent },
-    UpdateChanged { host_id: String, state: Value },
-    UtilitiesChanged { host_id: String, state: Value },
-    UsageChanged { host_id: String, state: Value },
-    HerdrInstall { host_id: String, state: Value },
+    Host {
+        host_id: String,
+        event: AppEvent,
+    },
+    UpdateChanged {
+        host_id: String,
+        state: Value,
+    },
+    UtilitiesChanged {
+        host_id: String,
+        state: Value,
+    },
+    UsageChanged {
+        host_id: String,
+        state: Value,
+    },
+    HerdrInstall {
+        host_id: String,
+        state: Value,
+    },
+    ChatDelta {
+        host_id: String,
+        thread_id: String,
+        patch: Option<Value>,
+        message: Option<Value>,
+    },
 }
 
 impl BackendEvent {
@@ -42,6 +63,18 @@ impl BackendEvent {
             canban_client::ClientEvent::HerdrInstall { host_id, state } => {
                 Self::HerdrInstall { host_id, state }
             }
+            canban_client::ClientEvent::ChatDelta {
+                host_id,
+                seq: _,
+                thread_id,
+                patch,
+                message,
+            } => Self::ChatDelta {
+                host_id,
+                thread_id,
+                patch,
+                message,
+            },
         }
     }
 
@@ -65,7 +98,8 @@ impl BackendEvent {
             | Self::UpdateChanged { host_id, .. }
             | Self::UtilitiesChanged { host_id, .. }
             | Self::UsageChanged { host_id, .. }
-            | Self::HerdrInstall { host_id, .. } => host_id,
+            | Self::HerdrInstall { host_id, .. }
+            | Self::ChatDelta { host_id, .. } => host_id,
         }
     }
 

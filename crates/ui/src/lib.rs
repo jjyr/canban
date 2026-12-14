@@ -276,11 +276,20 @@ pub enum BackendRefreshAction {
     Full,
 }
 
+#[derive(Clone, Debug)]
+pub struct ChatDeltaPush {
+    pub host_id: String,
+    pub thread_id: String,
+    pub patch: Option<serde_json::Value>,
+    pub message: Option<serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BackendEventPlan {
     pub local_update_pushes: Vec<serde_json::Value>,
     pub local_utility_pushes: Vec<serde_json::Value>,
     pub usage_pushes: Vec<(String, serde_json::Value)>,
+    pub chat_deltas: Vec<ChatDeltaPush>,
     pub host_events: Vec<backend::BackendEvent>,
     pub notification_resync: bool,
     pub refresh_local_side_channels: bool,
@@ -324,6 +333,19 @@ pub fn plan_backend_events(
                 plan.usage_pushes.push((host_id, state));
             }
             backend::BackendEvent::HerdrInstall { .. } => {}
+            backend::BackendEvent::ChatDelta {
+                host_id,
+                thread_id,
+                patch,
+                message,
+            } => {
+                plan.chat_deltas.push(ChatDeltaPush {
+                    host_id,
+                    thread_id,
+                    patch,
+                    message,
+                });
+            }
             ev @ backend::BackendEvent::Host { .. } => {
                 plan.host_events.push(ev);
             }
@@ -411,6 +433,15 @@ pub(crate) fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) 
     }
     for (host_id, state) in plan.usage_pushes {
         utilities::apply_usage_push(ui, &host_id, state);
+    }
+    for delta in plan.chat_deltas {
+        chats::state::apply_chat_delta_event(
+            ui,
+            &delta.host_id,
+            &delta.thread_id,
+            delta.patch,
+            delta.message,
+        );
     }
     if plan.host_events.is_empty() {
         return;

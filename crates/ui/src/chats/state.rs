@@ -3,7 +3,7 @@ use crate::presenter::{Ui, dispatch_complete};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
-    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
+    ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
     OrchestratorConfig, PendingAction, PendingActionStatus, PermissionPreset, Project, ResourceRef,
     RuntimeConfig, Snapshot, ThreadOwner, bot_thread_id, is_global_project_id,
@@ -359,6 +359,7 @@ pub struct State {
     pub bot_search_focus: Signal<u64>,
     pub bot_search_focus_handled: Stored<u64>,
     pub channel: super::channel_state::ChannelState,
+    pending_thread_reloads: Stored<BTreeSet<String>>,
     request_seq: Stored<u64>,
 }
 
@@ -400,6 +401,7 @@ impl State {
             bot_search_focus: signal(0),
             bot_search_focus_handled: stored(0),
             channel: super::channel_state::ChannelState::new(),
+            pending_thread_reloads: stored(BTreeSet::new()),
             request_seq: stored(0),
         }
     }
@@ -2547,6 +2549,101 @@ pub fn load_bot_commands(ui: Ui, bot_id: String, acp_agent: String) {
     });
 }
 
+pub fn apply_chat_delta_event(
+    ui: Ui,
+    host_id: &str,
+    thread_id: &str,
+    patch: Option<Value>,
+    message: Option<Value>,
+) {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let qualified_tid = if !host_id.is_empty()
+        && host_id != "local"
+        && canban_types::split_qualified_host_id(tid).is_none()
+    {
+        canban_types::qualify_host_id(host_id, tid)
+    } else {
+        tid.to_owned()
+    };
+
+    let selected_tid = ui.chats.selected_thread.try_get().unwrap_or_default();
+    let on_chats = ui.page.try_get().as_deref() == Some("chats");
+
+    let parsed_patch = patch
+        .and_then(|v| serde_json::from_value::<ChatDeltaPatch>(v).ok())
+        .or_else(|| {
+            message
+                .and_then(|v| serde_json::from_value::<ChatMessage>(v).ok())
+                .map(|message| ChatDeltaPatch::FullMessage { message })
+        });
+    let Some(delta_patch) = parsed_patch else {
+        if selected_tid == qualified_tid {
+            load_thread_messages(ui, qualified_tid, true);
+        }
+        return;
+    };
+
+    let Some(mut map) = ui.chats.threads.try_get() else {
+        return;
+    };
+
+    let is_initialized = map.get(&qualified_tid).is_some_and(|st| st.initialized);
+    if !is_initialized {
+        if selected_tid == qualified_tid {
+            load_thread_messages(ui, qualified_tid, true);
+        }
+        return;
+    }
+
+    let mut needs_fallback = false;
+    let mut mark_read_seq = None;
+    if let Some(entry) = map.get_mut(&qualified_tid) {
+        let prev_highwater = entry.highwater_sequence;
+        if let ChatDeltaPatch::FullMessage { ref message } = delta_patch {
+            if let Some(key) = message.client_request_key.as_deref() {
+                entry.messages.retain(|m| {
+                    !(m.id.starts_with("optimistic:")
+                        && m.client_request_key.as_deref() == Some(key))
+                });
+            }
+            if prev_highwater > 0 && message.sequence > prev_highwater.saturating_add(1) {
+                needs_fallback = true;
+            }
+        }
+        if delta_patch.apply_to(&mut entry.messages) {
+            if matches!(delta_patch, ChatDeltaPatch::FullMessage { .. }) {
+                entry.messages.sort_by_key(|m| m.sequence);
+            }
+            entry.highwater_sequence = entry
+                .messages
+                .iter()
+                .filter(|m| !m.id.starts_with("optimistic:"))
+                .map(|m| m.sequence)
+                .max()
+                .unwrap_or(entry.highwater_sequence);
+            if on_chats
+                && selected_tid == qualified_tid
+                && entry.highwater_sequence > prev_highwater
+            {
+                mark_read_seq = Some(entry.highwater_sequence);
+            }
+        } else {
+            needs_fallback = true;
+        }
+    }
+    let _ = ui.chats.threads.try_set(map);
+
+    if let Some(seq) = mark_read_seq {
+        mark_thread_read(ui, qualified_tid.clone(), seq);
+    }
+    if needs_fallback && selected_tid == qualified_tid {
+        load_thread_messages(ui, qualified_tid, true);
+    }
+}
+
 pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
     if !ui.has_rpc_dispatcher() {
         return;
@@ -2556,8 +2653,14 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
         .threads
         .with_untracked(|map| map.get(&thread_id).is_some_and(|st| st.loading));
     if already_loading {
+        ui.chats.pending_thread_reloads.with(|set| {
+            set.insert(thread_id);
+        });
         return;
     }
+    ui.chats.pending_thread_reloads.with(|set| {
+        set.remove(&thread_id);
+    });
     let after_seq = if incremental {
         ui.chats.threads.with_untracked(|map| {
             map.get(&thread_id)
@@ -2590,11 +2693,12 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
     let tid_cb = thread_id.clone();
     ui.spawn(async move {
         let res = ui.call_pane_rpc("chat.messages.list", params).await;
-        match res {
+        let scope_alive = match res {
             Ok(val) => {
                 let incoming: Vec<ChatMessage> =
                     serde_json::from_value(val["messages"].clone()).unwrap_or_default();
                 let mut latest_seq = 0u64;
+                let mut alive = false;
                 if let Some(mut map) = ui.chats.threads.try_get() {
                     let entry = map.entry(tid_cb.clone()).or_default();
                     entry.loading = false;
@@ -2645,19 +2749,31 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                         .max()
                         .unwrap_or(entry.highwater_sequence);
                     latest_seq = entry.highwater_sequence;
-                    let _ = ui.chats.threads.try_set(map);
+                    alive = ui.chats.threads.try_set(map);
                 }
                 if latest_seq > 0 {
-                    mark_thread_read(ui, tid_cb, latest_seq);
+                    mark_thread_read(ui, tid_cb.clone(), latest_seq);
                 }
+                alive
             }
             Err(err) => {
                 if let Some(mut map) = ui.chats.threads.try_get() {
                     let entry = map.entry(tid_cb.clone()).or_default();
                     entry.loading = false;
                     entry.error = err.to_string();
-                    let _ = ui.chats.threads.try_set(map);
+                    ui.chats.threads.try_set(map)
+                } else {
+                    false
                 }
+            }
+        };
+        if scope_alive {
+            let needs_reload = ui
+                .chats
+                .pending_thread_reloads
+                .with(|set| set.remove(&tid_cb));
+            if needs_reload {
+                load_thread_messages(ui, tid_cb, true);
             }
         }
     });

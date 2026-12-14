@@ -18,6 +18,12 @@ pub enum PushFrame {
     UtilitiesChanged(Value),
     UsageChanged(Value),
     HerdrInstall(Value),
+    ChatDelta {
+        seq: u64,
+        thread_id: String,
+        patch: Option<Value>,
+        message: Option<Value>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +62,7 @@ fn static_event_topic(raw: Option<&str>, previous: &Value, params: &Value) -> &'
         Some("execution") => "execution",
         Some("host") => "host",
         Some("bot_commands") => "bot_commands",
+        Some("chat") => "chat",
         Some("application") => "application",
         _ => change_topic(true, previous, params),
     }
@@ -136,6 +143,30 @@ impl AsyncSubscribeStream {
                 }
                 Some("herdr.install") => {
                     return Ok(Some(PushFrame::HerdrInstall(msg["params"]["state"].take())));
+                }
+                Some("chat.delta") => {
+                    let seq = msg["params"]["seq"].as_u64().unwrap_or(0);
+                    let thread_id = msg["params"]["thread_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if thread_id.is_empty() {
+                        continue;
+                    }
+                    let patch = msg["params"]
+                        .as_object_mut()
+                        .and_then(|o| o.remove("patch"))
+                        .filter(|v| !v.is_null());
+                    let message = msg["params"]
+                        .as_object_mut()
+                        .and_then(|o| o.remove("message"))
+                        .filter(|v| !v.is_null());
+                    return Ok(Some(PushFrame::ChatDelta {
+                        seq,
+                        thread_id,
+                        patch,
+                        message,
+                    }));
                 }
                 _ => continue,
             }
