@@ -121,14 +121,14 @@ mod tests {
             );
             let srv = handle.server().expect("server running");
             let loaded_cfg = srv.config();
-            assert!(!loaded_cfg.profiles.is_empty());
-            for prof in &loaded_cfg.profiles {
+            assert!(!loaded_cfg.runtimes.is_empty());
+            for rt in &loaded_cfg.runtimes {
                 assert_eq!(
-                    prof.command().first().map(String::as_str),
+                    rt.command().first().map(String::as_str),
                     Some("/bin/echo"),
-                    "[{host}] profile {} did not load simulated /bin/echo command: {:?}",
-                    prof.id,
-                    prof.command()
+                    "[{host}] runtime {} did not load simulated /bin/echo command: {:?}",
+                    rt.id,
+                    rt.command()
                 );
             }
             assert_eq!(handle.exec.hostname(), host);

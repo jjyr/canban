@@ -3340,8 +3340,8 @@ impl InvariantOracle {
                     MAX_INLINE_FREQUENT, UNASSIGNED_OPTION_ID, build_assignee_options,
                     frequent_assignees, inline_frequent_assignees,
                 };
-                let default_profiles = canban_types::Config::default().profiles;
-                let enabled_ids: BTreeSet<&str> = default_profiles
+                let default_runtimes = canban_types::Config::default().runtimes;
+                let enabled_ids: BTreeSet<&str> = default_runtimes
                     .iter()
                     .filter(|p| p.enabled)
                     .map(|p| p.id.as_str())
@@ -3350,7 +3350,7 @@ impl InvariantOracle {
                     let freq = frequent_assignees(
                         reused.cards.values(),
                         Some(&proj.id),
-                        &default_profiles,
+                        &default_runtimes,
                         Some("developer"),
                         MAX_DROPDOWN_FREQUENT,
                     );
@@ -3396,7 +3396,7 @@ impl InvariantOracle {
                     for mode in [AssigneePickerMode::Draft, AssigneePickerMode::Card] {
                         for cur in [None, Some("codex")] {
                             let opts = build_assignee_options(
-                                &default_profiles,
+                                &default_runtimes,
                                 Some(proj),
                                 &freq,
                                 cur,

@@ -3751,10 +3751,10 @@ steps:
 }
 
 fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Result<()> {
-    let profiles = canban_types::Config::default().profiles;
+    let runtimes = canban_types::Config::default().runtimes;
     ensure!(
-        profiles.iter().filter(|p| p.enabled).count() >= GROUPING_MIN_PROFILES,
-        "default profiles fixture must exercise grouped assignee picker (>= {GROUPING_MIN_PROFILES})"
+        runtimes.iter().filter(|p| p.enabled).count() >= GROUPING_MIN_PROFILES,
+        "default runtimes fixture must exercise grouped assignee picker (>= {GROUPING_MIN_PROFILES})"
     );
 
     // 1. Empty-history fallback: at most 1 enabled default_agent, or empty when disabled.
@@ -3762,7 +3762,7 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
     let empty_fb = frequent_assignees(
         no_cards.iter(),
         Some("empty-project"),
-        &profiles,
+        &runtimes,
         Some("developer"),
         MAX_DROPDOWN_FREQUENT,
     );
@@ -3773,7 +3773,7 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
             && !empty_fb[0].from_project,
         "empty card history must fall back to 1 default_agent: {empty_fb:?}"
     );
-    let mut disabled_default_profiles = profiles.clone();
+    let mut disabled_default_profiles = runtimes.clone();
     if let Some(dev) = disabled_default_profiles
         .iter_mut()
         .find(|p| p.id == "developer")
@@ -3897,7 +3897,7 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
     let freq_a = frequent_assignees(
         idx.cards.values(),
         Some(&pid_a),
-        &profiles,
+        &runtimes,
         Some("developer"),
         MAX_DROPDOWN_FREQUENT,
     );
@@ -3929,7 +3929,7 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
     let freq_after_remove = frequent_assignees(
         cards_with_removed.iter(),
         Some(&pid_a),
-        &profiles,
+        &runtimes,
         Some("developer"),
         MAX_DROPDOWN_FREQUENT,
     );
@@ -3940,8 +3940,8 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
         "removed cards must not count toward project frequency: {freq_after_remove:?}"
     );
 
-    // Disabled profile exclusion.
-    let mut codex_disabled = profiles.clone();
+    // Disabled runtime exclusion.
+    let mut codex_disabled = runtimes.clone();
     if let Some(c) = codex_disabled.iter_mut().find(|p| p.id == "codex") {
         c.enabled = false;
     }
@@ -3988,7 +3988,7 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
         },
     );
     let draft_opts = build_assignee_options(
-        &profiles,
+        &runtimes,
         Some(&proj_a_override),
         &freq_a,
         None,
@@ -4027,7 +4027,7 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
     );
 
     let card_unassigned = build_assignee_options(
-        &profiles,
+        &runtimes,
         Some(&proj_a_override),
         &freq_a,
         None,
@@ -4038,7 +4038,7 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
         "Card mode without assignee must omit Unassign row"
     );
     let card_assigned = build_assignee_options(
-        &profiles,
+        &runtimes,
         Some(&proj_a_override),
         &freq_a,
         Some("codex"),
@@ -4052,17 +4052,18 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
         "Card mode with assignee must expose Unassign and mark codex selected"
     );
 
-    // <= 4 enabled profiles must remain flat (no group headers).
-    let small_profiles: Vec<canban_types::Profile> = profiles.iter().take(4).cloned().collect();
+    // <= 4 enabled runtimes must remain flat (no group headers).
+    let small_runtimes: Vec<canban_types::RuntimeConfig> =
+        runtimes.iter().take(4).cloned().collect();
     let small_freq = frequent_assignees(
         idx.cards.values(),
         Some(&pid_a),
-        &small_profiles,
+        &small_runtimes,
         Some("developer"),
         MAX_DROPDOWN_FREQUENT,
     );
     let small_opts = build_assignee_options(
-        &small_profiles,
+        &small_runtimes,
         Some(&proj_a_override),
         &small_freq,
         None,

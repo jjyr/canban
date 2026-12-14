@@ -1077,15 +1077,15 @@ impl SimWorld {
             let cfg_path = config_dir.join("agents.json");
             if !cfg_path.exists() {
                 let mut sim_cfg = Config::default();
-                for prof in &mut sim_cfg.profiles {
-                    prof.argv = Some(vec!["/bin/echo".into(), "{prompt}".into()]);
-                    prof.resume_argv = Some(vec![
+                for rt in &mut sim_cfg.runtimes {
+                    rt.argv = Some(vec!["/bin/echo".into(), "{prompt}".into()]);
+                    rt.resume_argv = Some(vec![
                         "/bin/echo".into(),
                         "--resume".into(),
                         "{session_id}".into(),
                         "{prompt}".into(),
                     ]);
-                    prof.exit = Some(canban_types::ExitAction::Input {
+                    rt.exit = Some(canban_types::ExitAction::Input {
                         text: "/exit\r".into(),
                     });
                 }
@@ -3644,7 +3644,7 @@ mod tests {
         );
 
         // Launch a real agent terminal through `terminal.create` (which exercises both
-        // `canban_profiles::executable_with_runner` and
+        // `canban_runtimes::executable_with_runner` and
         // `canban_herdr::Client::launch_with_policy_unset_and_size`).
         let dir = world.project_dir("zero-probe-proj").expect("project_dir");
         let proj = world

@@ -908,6 +908,10 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     // Phase 1A: backend DST migrations
     "card_automation.rank_move_compaction",
     "card_automation.resolve_reopen_auto_archive",
+    "card_automation.legacy_profiles_config_compat",
+    "card_automation.card_bot_slug_mention",
+    "card_automation.card_runtime_mention_role_free",
+    "card_automation.role_free_runtime_and_bot_workflow",
     "env_sync.secret_masking_and_warm_pty",
     "workflow_faults.external_secret_stripping",
     "herdr.standalone_git_workbench",

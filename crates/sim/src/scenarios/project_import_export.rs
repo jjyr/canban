@@ -2839,7 +2839,7 @@ steps:
             let cfg = world.server("remote-b").unwrap().config();
             ensure!(cfg.default_agent == "developer");
             let qa = cfg
-                .profiles
+                .runtimes
                 .iter()
                 .find(|p| p.id == "qa")
                 .context("qa missing")?;
@@ -2968,7 +2968,7 @@ steps:
         )?;
         {
             let cfg = world.server("remote-b").unwrap().config();
-            let rev = cfg.profiles.iter().find(|p| p.id == "reviewer").unwrap();
+            let rev = cfg.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
             ensure!(
                 rev.command()[0] == "/bin/agy-modified"
                     && rev.resume_command()[0] == "/bin/agy-modified"
@@ -2997,7 +2997,7 @@ steps:
                 .server("remote-b")
                 .unwrap()
                 .config()
-                .profiles
+                .runtimes
                 .iter()
                 .find(|p| p.id == "agy")
                 .unwrap()

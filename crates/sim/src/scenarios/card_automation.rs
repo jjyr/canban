@@ -1387,6 +1387,338 @@ steps:
         );
         world.hit("card_automation.resolve_reopen_auto_archive");
 
+        // =====================================================================
+        // Unified Card `@<bot-slug>` / `@<runtime-id>` Mentions, Role-Free
+        // Workflows, and Legacy `config.json` `"profiles"` Deserialization
+        // =====================================================================
+        {
+            // 1. Legacy `config.json` compatibility: `"profiles": [...]` deserializes into
+            //    `Config.runtimes`, while re-serialization emits `"runtimes"`.
+            let mut legacy_val = serde_json::to_value(canban_types::Config::default())?;
+            let legacy_obj = legacy_val
+                .as_object_mut()
+                .context("Config default must serialize to JSON object")?;
+            legacy_obj.remove("runtimes");
+            legacy_obj.insert("default_agent".into(), json!("codex"));
+            legacy_obj.insert(
+                "profiles".into(),
+                json!([
+                    {
+                        "id": "codex",
+                        "preset": "codex",
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "enabled": true
+                    },
+                    {
+                        "id": "agy",
+                        "preset": "agy",
+                        "model": "gemini-4-neon",
+                        "effort": "medium",
+                        "enabled": true
+                    }
+                ]),
+            );
+            let legacy_json = serde_json::to_string(&legacy_val)?;
+            let legacy_cfg: canban_types::Config = serde_json::from_str(&legacy_json)
+                .context("legacy config JSON with 'profiles' key must deserialize into Config")?;
+            ensure!(
+                legacy_cfg.runtimes.len() == 2
+                    && legacy_cfg.runtimes[0].id == "codex"
+                    && legacy_cfg.runtimes[0].model.as_deref() == Some("gpt-5.4")
+                    && legacy_cfg.runtimes[0].effort.as_deref() == Some("high")
+                    && legacy_cfg.runtimes[1].id == "agy"
+                    && legacy_cfg.runtimes[1].model.as_deref() == Some("gemini-4-neon"),
+                "legacy 'profiles' JSON did not populate Config.runtimes faithfully: {:?}",
+                legacy_cfg.runtimes
+            );
+            let serialized = serde_json::to_value(&legacy_cfg)?;
+            ensure!(
+                serialized.get("runtimes").is_some() && serialized.get("profiles").is_none(),
+                "Config serialization must emit 'runtimes' (not legacy 'profiles'): {serialized}"
+            );
+            world.hit("card_automation.legacy_profiles_config_compat");
+
+            // 2. Create a custom enabled Bot (`sec-auditor`) on `remote-a` with explicit
+            //    engine, model, reasoning effort, and role instruction.
+            let sec_bot_resp = world.server_call(
+                "remote-a",
+                "bot.create",
+                json!({
+                    "name": "Sec Auditor",
+                    "slug": "sec-auditor",
+                    "acp_agent": "agy",
+                    "model": "gemini-4-neon",
+                    "reasoning_effort": "high",
+                    "role_instruction": "Audit security boundaries strictly.",
+                }),
+            )?;
+            let sec_bot_id = sec_bot_resp["bot"]["id"]
+                .as_str()
+                .context("bot.create missing bot.id")?
+                .to_owned();
+
+            let unified_dir = world.project_dir(&format!("unified-rt-{seed}"))?;
+            exec_remote.register_git_repo(&unified_dir, SimGitRepo::default());
+            let unified_proj = world.client_call(
+                "project.create",
+                json!({
+                    "host_id": "remote-a",
+                    "name": "Unified Runtimes & Bots",
+                    "directory": unified_dir,
+                    "workspace": { "create_worktree": false, "sync_base": false },
+                }),
+                None,
+            )?;
+            let pid_u = unified_proj["id"].as_str().unwrap().to_owned();
+            let src_u = world.client_call(
+                "workflow.sources",
+                json!({ "project_id": pid_u }),
+                Some(&pid_u),
+            )?;
+
+            // 3. Role-free Workflow targeting BOTH a direct Runtime (`override: agy`) and
+            //    a custom Bot (`bot: sec-auditor`) with zero legacy Profile!
+            let role_free_wf_yaml = r#"schema: 14
+id: role-free-unified-flow
+name: Role-Free Runtime and Bot Flow
+workspace:
+  create_worktree: false
+  sync_base: false
+on:
+  develop:
+    event: card.column_entered
+    match:
+      column: develop
+    start_at: agent:runtime_step
+steps:
+  - id: agent:runtime_step
+    uses: agent
+    with:
+      override: codex
+      instruction: Implement directly using role-free codex runtime.
+    next: agent:bot_step
+  - id: agent:bot_step
+    uses: agent
+    with:
+      bot: sec-auditor
+      instruction: Audit implementation with sec-auditor bot.
+    next: __end
+  - id: __end
+    uses: complete
+"#;
+            let _ = world.client_call(
+                "workflow.apply",
+                json!({
+                    "project_id": pid_u,
+                    "revision": src_u["revision"],
+                    "sources": [{ "filename": "role-free.yaml", "source": role_free_wf_yaml }],
+                }),
+                Some(&pid_u),
+            )?;
+
+            // 4a. Card `@<bot-slug>` mention (prose scanning without explicit `mentions` array):
+            //     resolves and dispatches `sec-auditor` with its configured engine/model/effort/instruction.
+            let c_mention = world.client_call(
+                "card.create",
+                json!({
+                    "view": "full",
+                    "project_id": pid_u,
+                    "title": "Unified Mention Dispatch",
+                    "stage": "backlog",
+                }),
+                Some(&pid_u),
+            )?;
+            let cid_m = c_mention["id"].as_str().unwrap().to_owned();
+            let raw_cm = strip(&cid_m);
+            let bot_cmt = world.client_call(
+                "comment.add",
+                json!({
+                    "card_id": cid_m,
+                    "body": "Please check auth boundary @sec-auditor",
+                }),
+                Some(&pid_u),
+            )?;
+            let bot_cmt_id = bot_cmt["id"].as_str().context("bot comment id")?.to_owned();
+            {
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                let qs: Vec<_> = snap
+                    .questions
+                    .iter()
+                    .filter(|q| q.card_id == raw_cm && q.comment_id == bot_cmt_id)
+                    .collect();
+                ensure!(
+                    qs.len() == 1 && qs[0].profile_id == "sec-auditor",
+                    "expected exactly 1 Question for @sec-auditor mention, got {qs:?}"
+                );
+                let tid = qs[0]
+                    .terminal_id
+                    .as_deref()
+                    .context("@sec-auditor Question missing terminal_id")?;
+                let term = snap
+                    .terminals
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .context("@sec-auditor TerminalEntry missing")?;
+                let rt = &term
+                    .agent
+                    .as_ref()
+                    .context("@sec-auditor TerminalEntry missing agent")?
+                    .profile;
+                ensure!(
+                    rt.id == "sec-auditor"
+                        && rt.is_identity()
+                        && rt.is_agy()
+                        && rt.model.as_deref() == Some("gemini-4-neon")
+                        && rt.effort.as_deref() == Some("high")
+                        && rt.role_instruction == "Audit security boundaries strictly.",
+                    "dispatched @sec-auditor runtime config mismatch: {rt:?}"
+                );
+            }
+            // Disabled Bot must be rejected when explicitly mentioned, then re-enabled.
+            let _ = world.server_call(
+                "remote-a",
+                "bot.update",
+                json!({ "bot_id": sec_bot_id, "enabled": false }),
+            )?;
+            let disabled_err = world
+                .client_call(
+                    "comment.add",
+                    json!({
+                        "card_id": cid_m,
+                        "body": "Ping disabled @sec-auditor",
+                        "mentions": ["sec-auditor"],
+                    }),
+                    Some(&pid_u),
+                )
+                .expect_err("disabled Bot mention must be rejected");
+            ensure!(
+                format!("{disabled_err:#}")
+                    .to_lowercase()
+                    .contains("disabled"),
+                "expected disabled Bot error, got: {disabled_err:#}"
+            );
+            let _ = world.server_call(
+                "remote-a",
+                "bot.update",
+                json!({ "bot_id": sec_bot_id, "enabled": true }),
+            )?;
+            world.hit("card_automation.card_bot_slug_mention");
+
+            // 4b. Card `@<runtime-id>` mention (prose scanning without explicit `mentions` array):
+            //     dispatches role-free directly using configured `@codex` and `@claude` runtimes.
+            let rt_cmt = world.client_call(
+                "comment.add",
+                json!({
+                    "card_id": cid_m,
+                    "body": "Compare directly with @codex and @claude",
+                }),
+                Some(&pid_u),
+            )?;
+            let rt_cmt_id = rt_cmt["id"]
+                .as_str()
+                .context("runtime comment id")?
+                .to_owned();
+            {
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                let qs: Vec<_> = snap
+                    .questions
+                    .iter()
+                    .filter(|q| q.card_id == raw_cm && q.comment_id == rt_cmt_id)
+                    .collect();
+                ensure!(
+                    qs.len() == 2,
+                    "expected 2 Questions for @codex and @claude mentions, got {qs:?}"
+                );
+                for expected_rt in ["codex", "claude"] {
+                    let q = qs
+                        .iter()
+                        .find(|q| q.profile_id == expected_rt)
+                        .with_context(|| format!("missing @{expected_rt} Question: {qs:?}"))?;
+                    let tid = q
+                        .terminal_id
+                        .as_deref()
+                        .with_context(|| format!("@{expected_rt} Question missing terminal_id"))?;
+                    let term = snap
+                        .terminals
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .with_context(|| format!("@{expected_rt} TerminalEntry missing"))?;
+                    let rt = &term
+                        .agent
+                        .as_ref()
+                        .context("runtime TerminalEntry missing agent")?
+                        .profile;
+                    ensure!(
+                        rt.id == expected_rt
+                            && !rt.is_identity()
+                            && rt.role_instruction.trim().is_empty(),
+                        "expected role-free @{expected_rt} runtime dispatch, got {rt:?}"
+                    );
+                }
+            }
+            world.hit("card_automation.card_runtime_mention_role_free");
+
+            // 5. Run the role-free Workflow (`override: codex` -> `bot: sec-auditor`) on a fresh
+            //    unassigned Card entering `develop` and verify both steps complete cleanly!
+            let c_wf = world.client_call(
+                "card.create",
+                json!({
+                    "view": "full",
+                    "project_id": pid_u,
+                    "title": "Role-Free Workflow Card",
+                    "stage": "develop",
+                }),
+                Some(&pid_u),
+            )?;
+            let raw_cwf = strip(c_wf["id"].as_str().unwrap());
+            world.wait_until(15_000, |w| {
+                let snap = w.server("remote-a").unwrap().snapshot()?;
+                Ok(snap.workflow_runs.iter().any(|r| {
+                    r.card_id.as_deref() == Some(raw_cwf.as_str()) && r.state == "completed"
+                }))
+            })?;
+            {
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                let card_thread = snap
+                    .chat_threads
+                    .iter()
+                    .find(|t| {
+                        matches!(
+                            &t.owner,
+                            canban_bots::ThreadOwner::Resource(r)
+                                if r.kind == "card" && r.id == raw_cwf
+                        )
+                    })
+                    .context("role-free workflow card thread missing")?;
+                let msgs_resp = world.server_call(
+                    "remote-a",
+                    "chat.messages.list",
+                    json!({ "thread_id": card_thread.id }),
+                )?;
+                let msgs: Vec<canban_bots::ChatMessage> =
+                    serde_json::from_value(msgs_resp["messages"].clone())
+                        .context("deserialize role-free workflow messages")?;
+                let has_role_free_codex = msgs.iter().any(|m| {
+                    m.sender_kind == canban_bots::ChatSenderKind::Agent
+                        && m.status == canban_bots::ChatMessageStatus::Completed
+                        && m.sender_id == "codex"
+                        && m.profile_id.as_deref() == Some("codex")
+                });
+                let has_sec_bot = msgs.iter().any(|m| {
+                    m.sender_kind == canban_bots::ChatSenderKind::Bot
+                        && m.status == canban_bots::ChatMessageStatus::Completed
+                        && m.sender_id == sec_bot_id
+                        && m.profile_id.as_deref() == Some("agy")
+                });
+                ensure!(
+                    has_role_free_codex && has_sec_bot,
+                    "role-free workflow must complete both role-free codex step and sec-auditor bot step; msgs={msgs:?}"
+                );
+            }
+            world.hit("card_automation.role_free_runtime_and_bot_workflow");
+        }
+
         world.heal_and_quiesce(10_000)?;
         oracle.check_quiescent_invariants(world)?;
 

@@ -751,14 +751,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "thread_id": bad_thread_id,
                 "profile_id": "nonexistent-profile-xyz",
                 "client_request_key": format!("acp-bad-prof-{seed}"),
-                "text": "Should fail with Profile not found",
+                "text": "Should fail with Runtime not found",
             }),
         );
         ensure!(
             bad_send.as_ref().err().is_some_and(|e| e
                 .to_string()
-                .contains("Profile not found: nonexistent-profile-xyz")),
-            "unknown explicit profile_id must return Profile not found error, got: {bad_send:?}"
+                .contains("Runtime not found: nonexistent-profile-xyz")),
+            "unknown explicit profile_id must return Runtime not found error, got: {bad_send:?}"
         );
 
         // Explicit `acp_agent = "agy"` on a Conversation must launch `AcpBackendKind::Agy`

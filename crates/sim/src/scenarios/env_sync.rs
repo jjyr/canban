@@ -8,7 +8,7 @@ use crate::{
     world::{SimWorldConfig, run_with_world},
 };
 use anyhow::{Context, Result, ensure};
-use canban_types::{EnvEntryMeta, EnvPreviewRow, EnvWriteEntry, Profile};
+use canban_types::{EnvEntryMeta, EnvPreviewRow, EnvWriteEntry, RuntimeConfig};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -595,7 +595,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // `resolve_runtime_env`: all 10 protected `CANBAN_*` keys stay immutable & never unset!
         {
             let cfg = local_srv.config();
-            let dev_prof = cfg.profiles.iter().find(|p| p.id == "developer").unwrap();
+            let dev_prof = cfg.runtimes.iter().find(|p| p.id == "developer").unwrap();
             let project_obj = local_srv
                 .snapshot()?
                 .projects
@@ -945,7 +945,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // `config.agents.save(op: "replace_profiles")` preserves target host SQLite Agent Env & Secrets!
         let cat = local_srv.call("agent.catalog", json!({}))?;
-        let raw_profiles: Vec<Profile> = serde_json::from_value(cat["raw_profiles"].clone())?;
+        let raw_profiles: Vec<RuntimeConfig> = serde_json::from_value(cat["raw_profiles"].clone())?;
         let _ = local_srv.call(
             "config.agents.save",
             json!({ "op": "replace_profiles", "profiles": raw_profiles }),
@@ -967,7 +967,7 @@ pub fn run(seed: u64) -> Result<u64> {
         {
             let dev_prof = local_srv
                 .config()
-                .profiles
+                .runtimes
                 .into_iter()
                 .find(|p| p.id == "developer")
                 .unwrap();
