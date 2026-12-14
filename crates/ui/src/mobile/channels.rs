@@ -11,6 +11,7 @@ use super::{
     },
 };
 use crate::InFlightMutationKind;
+use crate::chats::channel_state::channel_docs_url;
 use crate::presenter::Ui;
 use canban_types::{
     ChannelAccountStatus, ChannelAccountSummary, ChannelPlatform, ChannelPolicyConfig, DmPolicy,
@@ -717,7 +718,17 @@ pub(crate) fn bind_channel_sheet_body(
                     return view()
                         .w_full()
                         .py_3()
+                        .gap_2()
                         .child(mobile_footnote("No accounts configured"))
+                        .child(
+                            view().flex_row().child(
+                                mobile_inline_button("Setup docs ↗", Variant::Quiet, move |_| {
+                                    crate::links::open(ui, channel_docs_url(None));
+                                })
+                                .min_h(px(44.))
+                                .min_w(px(44.)),
+                            ),
+                        )
                         .into_element();
                 }
                 let cur = selected_account_id.get();
@@ -791,6 +802,15 @@ pub(crate) fn bind_channel_sheet_body(
                         list = list.child(hairline_divider());
                     }
                 }
+                list = list.child(
+                    view().pt_1().flex_row().justify_end().child(
+                        mobile_inline_button("Setup docs ↗", Variant::Quiet, move |_| {
+                            crate::links::open(ui, channel_docs_url(None));
+                        })
+                        .min_h(px(44.))
+                        .min_w(px(44.)),
+                    ),
+                );
                 list.into_element()
             } else {
                 let verify_cb = on_verify;
@@ -830,6 +850,20 @@ pub(crate) fn bind_channel_sheet_body(
                                 .min_h(px(44.))
                                 .min_w(px(44.))
                                 .disabled(move || verifying.get()),
+                            )
+                            .child(
+                                mobile_inline_button(
+                                    move || format!("{} docs ↗", platform.get().display_name()),
+                                    Variant::Quiet,
+                                    move |_| {
+                                        crate::links::open(
+                                            ui,
+                                            channel_docs_url(Some(platform.get_untracked())),
+                                        );
+                                    },
+                                )
+                                .min_h(px(44.))
+                                .min_w(px(44.)),
                             )
                             .child(dynamic(move || {
                                 if let Some(handle) = verified_handle.get() {
@@ -1246,6 +1280,27 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                             .min_w(px(44.))
                                             .disabled(move || add_busy.get()),
                                         )
+                                        .child(
+                                            mobile_inline_button(
+                                                move || {
+                                                    format!(
+                                                        "{} docs ↗",
+                                                        add_platform.get().display_name()
+                                                    )
+                                                },
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    crate::links::open(
+                                                        ui,
+                                                        channel_docs_url(Some(
+                                                            add_platform.get_untracked(),
+                                                        )),
+                                                    );
+                                                },
+                                            )
+                                            .min_h(px(44.))
+                                            .min_w(px(44.)),
+                                        )
                                         .child(dynamic(move || {
                                             if let Some(handle) = verified_handle.get() {
                                                 view()
@@ -1409,14 +1464,27 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     ))
                     .child(dynamic(move || {
                         let m = model.get();
-                        let add_btn = mobile_inline_button(
-                            "+ Add Channel",
-                            Variant::Quiet,
-                            move |_| add_open.set(true),
-                        )
-                        .min_h(px(44.))
-                        .min_w(px(44.))
-                        .into_element();
+                        let accounts_trailing = view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                mobile_inline_button("Docs ↗", Variant::Quiet, move |_| {
+                                    crate::links::open(ui, channel_docs_url(None));
+                                })
+                                .min_h(px(44.))
+                                .min_w(px(44.)),
+                            )
+                            .child(
+                                mobile_inline_button(
+                                    "+ Add Channel",
+                                    Variant::Quiet,
+                                    move |_| add_open.set(true),
+                                )
+                                .min_h(px(44.))
+                                .min_w(px(44.)),
+                            )
+                            .into_element();
 
                         let accounts_section = if m.accounts.is_empty() {
                             view()
@@ -1424,7 +1492,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .child(
                                     view()
                                         .px_4()
-                                        .child(section_header("ACCOUNTS", Some(add_btn))),
+                                        .child(section_header("ACCOUNTS", Some(accounts_trailing))),
                                 )
                                 .child(hairline_divider())
                                 .child(empty_state(
@@ -1711,7 +1779,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .child(
                                     view()
                                         .px_4()
-                                        .child(section_header("ACCOUNTS", Some(add_btn))),
+                                        .child(section_header("ACCOUNTS", Some(accounts_trailing))),
                                 )
                                 .child(hairline_list_inset(rows, 16.0))
                         };

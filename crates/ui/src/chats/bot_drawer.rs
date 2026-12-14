@@ -806,19 +806,39 @@ fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(compact_action(
-                    move || {
-                        if bind_open.get() { "Cancel" } else { "+ Bind" }
-                    },
-                    Variant::Quiet,
-                    move |_| {
-                        if ui.chats.channel.bind_draft.with_untracked(|d| d.open) {
-                            channel_state::close_bind_panel(ui);
-                        } else {
-                            channel_state::open_bind_panel(ui);
-                        }
-                    },
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            compact_action("Docs ↗", Variant::Quiet, move |_| {
+                                let target_platform =
+                                    ui.chats.channel.bind_draft.with_untracked(|d| {
+                                        (d.open && d.tab == BindSourceTab::NewAccount)
+                                            .then_some(d.platform)
+                                    });
+                                crate::links::open(
+                                    ui,
+                                    channel_state::channel_docs_url(target_platform),
+                                );
+                            })
+                            .accessibility_label("Open Channels setup docs"),
+                        )
+                        .child(compact_action(
+                            move || {
+                                if bind_open.get() { "Cancel" } else { "+ Bind" }
+                            },
+                            Variant::Quiet,
+                            move |_| {
+                                if ui.chats.channel.bind_draft.with_untracked(|d| d.open) {
+                                    channel_state::close_bind_panel(ui);
+                                } else {
+                                    channel_state::open_bind_panel(ui);
+                                }
+                            },
+                        )),
+                ),
         )
         .child(dynamic(move || {
             let data = channel_data.get();
@@ -1261,14 +1281,40 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                             .into_element(),
                     }))
                     .child(
-                        view().flex_row().items_center().justify_end().child(
-                            compact_action("Verify", Variant::Secondary, move |_| {
-                                channel_state::verify_channel_credentials(ui, false);
-                            })
-                            .disabled(move || {
-                                matches!(verify.get(), ChannelVerifyStatus::Verifying)
-                            }),
-                        ),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                compact_action(
+                                    move || format!("{} docs ↗", platform.get().display_name()),
+                                    Variant::Quiet,
+                                    move |_| {
+                                        let url = channel_state::channel_docs_url(Some(
+                                            platform.get_untracked(),
+                                        ));
+                                        crate::links::open(ui, url);
+                                    },
+                                )
+                                .accessibility_label(move || {
+                                    Some(
+                                        format!(
+                                            "Open {} setup docs",
+                                            platform.get().display_name()
+                                        )
+                                        .into(),
+                                    )
+                                }),
+                            )
+                            .child(
+                                compact_action("Verify", Variant::Secondary, move |_| {
+                                    channel_state::verify_channel_credentials(ui, false);
+                                })
+                                .disabled(move || {
+                                    matches!(verify.get(), ChannelVerifyStatus::Verifying)
+                                }),
+                            ),
                     )
                     .child(dynamic(move || match verify.get() {
                         ChannelVerifyStatus::Idle => view().into_element(),

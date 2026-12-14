@@ -12,6 +12,23 @@ use nsh_core::prelude::*;
 use serde_json::json;
 use std::collections::BTreeSet;
 
+/// Overview documentation URL for external Bot Channels on canban.dev.
+pub const CHANNEL_DOCS_URL: &str = "https://canban.dev/docs/bots-and-channels/";
+/// Pairing and binding policy section anchor URL on canban.dev.
+pub const CHANNEL_PAIRING_DOCS_URL: &str =
+    "https://canban.dev/docs/bots-and-channels/#pairing-and-policies";
+
+/// Canonical external channel documentation URL, optionally anchored to a specific platform.
+pub fn channel_docs_url(platform: Option<ChannelPlatform>) -> &'static str {
+    match platform {
+        None => CHANNEL_DOCS_URL,
+        Some(ChannelPlatform::Telegram) => "https://canban.dev/docs/bots-and-channels/#telegram",
+        Some(ChannelPlatform::Discord) => "https://canban.dev/docs/bots-and-channels/#discord",
+        Some(ChannelPlatform::Slack) => "https://canban.dev/docs/bots-and-channels/#slack",
+        Some(ChannelPlatform::Feishu) => "https://canban.dev/docs/bots-and-channels/#feishu",
+    }
+}
+
 /// Three-tier unified Mode selector (`Strict | Balanced | Auto`) shown in the Desktop Bot Drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BotPermissionTier {

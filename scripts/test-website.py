@@ -361,11 +361,21 @@ class WebsiteTest(unittest.TestCase):
             "xapp-", "xoxb-", "Feishu", "open.feishu.cn", "XXXX-XX",
             "canban pairing list", "canban pairing approve", "canban pairing reject",
             "XChaCha20-Poly1305", "canban-sim",
+            "@BotFather", "/newbot", "/setprivacy", "37377", "4014",
+            "connections:write", "app_mention", "message.im", "message.channels", "message.groups",
+            "cli_", "im.message.receive_v1", "Pending Pairings", "Unified", "Isolated", "Mention only",
         ):
             self.assertIn(term, bots_md)
-        for lang in ("zh", "zh-tw", "ja", "ko"):
+        for lang in website.LANGUAGE_CODES:
+            bots_html = (self.output / website.route(lang, "docs/bots-and-channels").lstrip("/") / "index.html").read_text()
+            for anchor in ("outbound-only-platforms", "telegram", "discord", "slack", "feishu", "pairing-and-policies", "dm-pairing", "turn-complete-replies", "faq"):
+                self.assertIn(f'id="{anchor}"', bots_html, (lang, anchor))
+            self.assertIn('class="code-block"', bots_html, lang)
             localized_bots_md = (self.output / website.md_route(lang, "docs/bots-and-channels").lstrip("/")).read_text()
-            for term in ("Telegram", "Discord", "Slack", "Feishu", "canban pairing approve", "XXXX-XX"):
+            for term in (
+                "Telegram", "Discord", "Slack", "Feishu", "canban pairing approve", "XXXX-XX",
+                "@BotFather", "Message Content Intent", "4014", "xapp-", "xoxb-", "im.message.receive_v1",
+            ):
                 self.assertIn(term, localized_bots_md, (lang, term))
 
         workflows_doc_md = (self.output / "docs/workflows.md").read_text()
@@ -478,6 +488,8 @@ class WebsiteTest(unittest.TestCase):
         self.assertIn("Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.", llms_full)
         self.assertIn("canban webui", llms_full)
         self.assertIn("canban pairing approve", llms_full)
+        self.assertIn("im.message.receive_v1", llms_full)
+        self.assertIn("Message Content Intent", llms_full)
         self.assertIn("schema: 14", llms_full)
         self.assertNotIn("Obtainium", llms_full)
         self.assertIn("canban --human snapshot", llms_full)

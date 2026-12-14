@@ -71,25 +71,41 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
     let err = ui.chats.channel.settings_error;
 
     settings_section("Channels", "")
-        .trailing(compact_action(
-            move || {
-                if add_open.get() {
-                    "Cancel"
-                } else {
-                    "+ Add Account"
-                }
-            },
-            Variant::Primary,
-            move |_| {
-                let next = !add_open.get_untracked();
-                add_open.set(next);
-                if !next {
-                    channel_state::clear_settings_draft(ui);
-                } else {
-                    err.set(String::new());
-                }
-            },
-        ))
+        .trailing(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    view()
+                        .tooltip(hint_tooltip(channel_state::CHANNEL_DOCS_URL))
+                        .child(
+                            compact_action("Docs ↗", Variant::Quiet, move |_| {
+                                crate::links::open(ui, channel_state::channel_docs_url(None));
+                            })
+                            .accessibility_label("Open Channels setup docs"),
+                        ),
+                )
+                .child(compact_action(
+                    move || {
+                        if add_open.get() {
+                            "Cancel"
+                        } else {
+                            "+ Add Account"
+                        }
+                    },
+                    Variant::Primary,
+                    move |_| {
+                        let next = !add_open.get_untracked();
+                        add_open.set(next);
+                        if !next {
+                            channel_state::clear_settings_draft(ui);
+                        } else {
+                            err.set(String::new());
+                        }
+                    },
+                )),
+        )
         .child(when(
             move || add_open.get(),
             move || {
@@ -129,7 +145,38 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                         move || !err.with(String::is_empty),
                         move || notice(move || err.get(), Tone::Danger),
                     ))
-                    .child(plat_row)
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(plat_row)
+                            .child(
+                                compact_action(
+                                    move || {
+                                        format!("{} setup docs ↗", platform.get().display_name())
+                                    },
+                                    Variant::Quiet,
+                                    move |_| {
+                                        let url = channel_state::channel_docs_url(Some(
+                                            platform.get_untracked(),
+                                        ));
+                                        crate::links::open(ui, url);
+                                    },
+                                )
+                                .accessibility_label(move || {
+                                    Some(
+                                        format!(
+                                            "Open {} setup docs",
+                                            platform.get().display_name()
+                                        )
+                                        .into(),
+                                    )
+                                }),
+                            ),
+                    )
                     .child(dynamic(move || match platform.get() {
                         ChannelPlatform::Telegram | ChannelPlatform::Discord => {
                             let placeholder = if platform.get() == ChannelPlatform::Telegram {

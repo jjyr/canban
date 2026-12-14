@@ -131,6 +131,31 @@
         "markdown": "`crates/bot-connector` 中的所有頻道連接器均由你的 `canband` 主機**純出站連線**，無需暴露公網 HTTPS 入口或設定 Webhook。\n\n| 平台 | 傳輸方式（純出站） | 所需憑證（Vault 靜態加密） |\n| --- | --- | --- |\n| **Telegram** | Bot API 長輪詢（`getUpdates`） | `@BotFather` 機器人權杖 |\n| **Discord** | Gateway WebSocket（需開啟 **Message Content Intent**） | Discord Bot 權杖 |\n| **Slack** | **Socket Mode** WebSocket | 應用級權杖（`xapp-...`）+ 機器人權杖（`xoxb-...`） |\n| **飛書（Feishu）** | **長連線模式**（`open.feishu.cn` WebSocket） | App ID + App Secret |\n\n- **Vault 靜態加密（`XChaCha20-Poly1305`）**：所有頻道權杖均以本機 256 位元 `vault.key`（`0600`）加密儲存於 `<CANBAN_HOME>/canban.sqlite`（`vault_entries`），不使用明文環境變數。\n- **側邊欄頻道徽章**：已綁定機器人在可折疊 `Machine -> Project` 側邊欄（`⌘\\`）顯示即時頻道徽章。"
       },
       {
+        "id": "telegram",
+        "heading": "Telegram",
+        "markdown": "Canban 透過 Telegram Bot API HTTPS 長輪詢（`getUpdates`，單次最長 30 秒）接收訊息，支援私訊、群組、超級群組與論壇主題（`message_thread_id`），長回覆會自動依 Telegram 的 4096 UTF-16 碼元上限安全分段。\n\n### 1. 透過 `@BotFather` 建立機器人\n\n1. 在 Telegram 中找到 **`@BotFather`** 並傳送 `/newbot`。\n2. 依提示設定機器人顯示名稱及以 `bot` 結尾的使用者名稱。\n3. 複製產生的 **HTTP API Token**（例如 `123456:ABC-DEF…`）。\n\n### 2. 在 Canban 中 Verify 並綁定\n\n1. 開啟 **Settings → Channels → + Add Account**（或在 **Bot Drawer → Channels → + Bind → New Account** 中直接建立）。\n2. 選擇 **Telegram**，貼上 BotFather Token，點選 **Verify**（呼叫 `getMe` 驗證 `@username` 與機器人 ID）。\n3. 點選 **Add Account** 或 **Bind Now**，接著依 [DM Pairing](#pairing-and-policies) 完成首次私訊配對。\n\n### 3. 群組聊天與關閉 Group Privacy（`/setprivacy`）\n\n- Telegram 新建機器人預設啟用 **Group Privacy**，群組內只會收到 `/` 指令、`@bot_username` 提及以及對機器人訊息的回覆。\n- 若需要記錄群內未被提及的環境上下文緩衝（預設最多 20 則訊息）或使用 `Trigger: Always`，請向 `@BotFather` 傳送 `/setprivacy`，選取你的機器人並改為 **Disable**；若機器人已在群組中，建議移出後重新加入以立即套用。\n\n### 4. 與既有 Webhook 衝突說明\n\n- 若該 Token 先前設定過 Webhook，或同時有其他程式輪詢同一個 Token，Telegram 會拒絕 `getUpdates` 並傳回 HTTP `409 Conflict`。\n- 連接 Canban 前請先清除舊的 Webhook：\n\n```sh\ncurl -fsSL \"https://api.telegram.org/bot<YOUR_BOT_TOKEN>/deleteWebhook\"\n```"
+      },
+      {
+        "id": "discord",
+        "heading": "Discord",
+        "markdown": "Canban 透過 **Discord Gateway WebSocket v10**（`wss://gateway.discord.gg/?v=10&encoding=json`）接收 `MESSAGE_CREATE` 事件，並透過 REST API v10 傳送回覆（自動依 2000 字元分段）。\n\n### 1. 建立 Application 並取得 Bot Token\n\n1. 開啟 [Discord Developer Portal](https://discord.com/developers/applications)，點選 **New Application**。\n2. 切換至左側 **Bot** 分頁，點選 **Reset Token** 並複製 **Bot Token**。\n\n### 2. 必須開啟 `Message Content Intent`\n\n1. 在 **Bot** 頁面捲動至 **Privileged Gateway Intents**。\n2. 開啟 **`Message Content Intent`** 開關並點選 **Save Changes**。\n\n> **必需 Intent 說明**：Canban 連線 Gateway 時請求的 Intent 遮罩為 `37377`（`GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT`，定義於 `crates/bot-connector/src/discord.rs`）。若未開啟 **Message Content Intent**，Discord 會立即以關閉碼 **`4014`**（`Disallowed intent(s)`）斷開連線，帳號狀態會轉為 `Auth error`。\n\n### 3. 透過 OAuth2 URL Generator 邀請機器人加入伺服器\n\n1. 開啟 **OAuth2 → URL Generator**。\n2. 在 **Scopes** 勾選 **`bot`**。\n3. 在 **Bot Permissions** 至少勾選 **View Channels**、**Send Messages**、**Send Messages in Threads** 與 **Read Message History**。\n4. 開啟頁面底部產生的邀請連結，將機器人加入你的 Discord 伺服器。\n\n### 4. 在 Canban 中 Verify 並綁定\n\n1. 在 Canban 選擇 **Discord**，貼上 **Bot Token** 後點選 **Verify**（呼叫 `GET /users/@me`）。\n2. 儲存或綁定後，向機器人傳送任意私訊以觸發 [DM Pairing](#pairing-and-policies)。"
+      },
+      {
+        "id": "slack",
+        "heading": "Slack（Socket Mode）",
+        "markdown": "Canban 透過 **Slack Socket Mode**（`apps.connections.open` + WebSocket）接收 `events_api` 訊息，並以 Slack Web API（`auth.test`、`chat.postMessage`、`chat.update`）回覆（支援 `thread_ts` 討論串回覆與 3900 字元分段），無需公網 Request URL。\n\n### 1. 使用 Slack App Manifest 快速建立應用\n\n1. 開啟 [api.slack.com/apps](https://api.slack.com/apps) → **Create New App** → **From a manifest**。\n2. 選擇工作區，切換至 **YAML** 分頁並貼上以下 Manifest：\n\n```yaml\ndisplay_information:\n  name: Canban Bot\n  description: Local-first Canban Bot connected via Socket Mode\nfeatures:\n  bot_user:\n    display_name: Canban Bot\n    always_online: true\noauth_config:\n  scopes:\n    bot:\n      - app_mentions:read\n      - chat:write\n      - channels:history\n      - groups:history\n      - im:history\n      - im:read\n      - im:write\n      - mpim:history\nsettings:\n  event_subscriptions:\n    bot_events:\n      - app_mention\n      - message.im\n      - message.channels\n      - message.groups\n      - message.mpim\n  org_deploy_enabled: false\n  socket_mode_enabled: true\n  token_rotation_enabled: false\n```\n\n3. 確認包含所需 Bot Scopes 與 Event Subscriptions（`app_mention`、`message.im`、`message.channels`、`message.groups`、`message.mpim`），點選 **Create**。\n\n### 2. 開啟 Socket Mode 並產生 App-Level Token（`xapp-…`）\n\n1. 確認左側 **Socket Mode** 已切換為 **ON**。\n2. 開啟 **Basic Information → App-Level Tokens**，點選 **Generate Token and Scopes**。\n3. 加入 **`connections:write`** 權限並產生，複製以 **`xapp-…`** 開頭的 App Token。\n\n### 3. 安裝至工作區並取得 Bot Token（`xoxb-…`）\n\n1. 開啟 **OAuth & Permissions**，點選 **Install to Workspace**（每次變更權限後皆需重新點擊 **Reinstall to Workspace**）。\n2. 複製以 **`xoxb-…`** 開頭的 **Bot User OAuth Token**。\n3. 若要在頻道內對話，請先於該 Slack 頻道輸入 `/invite @Canban Bot` 邀請機器人加入。\n\n### 4. 在 Canban 中 Verify 並綁定\n\n1. 在 Canban 選擇 **Slack**，依序填入 **Bot Token（`xoxb-…`）** 與 **App Token（`xapp-…`）**。\n2. 點選 **Verify**（使用 Bot Token 呼叫 `auth.test` 驗證身分）並儲存/綁定，連線器會自動以 `xapp-…` 建立 Socket Mode 長連線。"
+      },
+      {
+        "id": "feishu",
+        "heading": "飛書（長連線）",
+        "markdown": "Canban 透過 **飛書開放平台**（`open.feishu.cn`）的 **長連線 WebSocket**（`/callback/ws/endpoint`，proto3 `pbbp2.Frame`）接收事件，並透過 Open API（`tenant_access_token/internal`、`/open-apis/bot/v3/info`、`/open-apis/im/v1/messages`）收發回覆（自動依 3500 字元分段）。\n\n### 1. 建立企業自建應用並取得憑證\n\n1. 登入 [飛書開放平台](https://open.feishu.cn/app)，點選 **建立企業自建應用（创建企业自建应用）**。\n2. 進入 **憑證與基礎資訊（凭证与基础信息）**，複製 **`App ID（cli_…）`** 與 **`App Secret`**。\n\n### 2. 新增「機器人」能力並開通訊息權限\n\n1. 進入 **新增應用能力（添加应用能力）**，啟用 **機器人（机器人）**（必須啟用，否則 `/open-apis/bot/v3/info` 驗證會失敗）。\n2. 進入 **權限管理（权限管理）**，開通訊息收發所需權限：\n   - `im:message`（取得與傳送訊息）\n   - `im:message.p2p_msg:readonly`（接收使用者傳給機器人的私訊）\n   - `im:message.group_at_msg:readonly`（接收群組中 `@機器人` 的訊息；如需群內環境緩衝或 `Trigger: Always`，請再加開 `im:message.group_msg`）\n   - `im:message:send_as_bot`（以機器人身分傳送訊息）\n\n### 3. 設定「使用長連線接收事件」並訂閱 `im.message.receive_v1`\n\n1. 先在 Canban 中新增此飛書帳號（填入 **`App ID（cli_…）`** 與 **`App Secret`**，點選 **Verify** 並儲存），讓 Canban 主動建立出站長連線。\n2. 回到飛書開放平台，進入 **事件與回呼（事件与回调）→ 事件設定（事件配置）**。\n3. 訂閱方式選擇 **「使用長連線接收事件（使用长连接接收事件）」**（切勿選擇 HTTP Webhook），點選儲存。\n4. 點選 **新增事件（添加事件）**，搜尋並訂閱 **`im.message.receive_v1`**（接收訊息 v2.0）。\n\n### 4. 建立版本並發布生效\n\n1. 進入 **版本管理與發布（版本管理与发布）**，點選 **建立版本（创建版本）**。\n2. 確認應用 **可用範圍** 包含你自己，點選 **發布（发布）**（若組織需審核，請待管理員核准）。\n\n> **重要提醒**：飛書的機器人能力、權限與 `im.message.receive_v1` 事件訂閱必須在建立版本並**發布生效**後才會真正推送事件。"
+      },
+      {
+        "id": "pairing-and-policies",
+        "heading": "DM Pairing 配對與綁定策略",
+        "markdown": "### 綁定後的下一步：完成 DM Pairing\n\n新建 Channel Account 與 Binding 預設採用 **`DM Policy: Pairing`**，避免未知外部帳號在未經核准前觸發本機 Bot：\n\n1. 在 Telegram、Discord、Slack 或飛書中向剛綁定的機器人傳送任意私訊（例如 `hi`）。\n2. Canban 會在聊天室自動回覆一組 **6 碼大寫配對碼**（有效期限 **1 小時**，排除易混淆字元 `0/O/1/I`，重複私訊冷卻 60 秒），同時在 Canban 產生待審核請求。\n3. 在 **Settings → Channels**、**Bot Drawer → Channels**、**Mobile Channels** 或 **Attention Inbox** 的 **Pending Pairings** 核對對象與配對碼，點選 **Approve**。\n4. 核准後機器人會在外部聊天室回覆確認，後續私訊即可正常對話。\n\n透過介面點選 Approve 會將該發送者加入 `allowlisted_user_ids`（非 Owner 外部使用者一律以 `UntrustedExternal` 信任層級於隔離執行緒運行）。若需授予完整 `TrustedOwner` 權限與 `Unified` 主執行緒合併能力，可將該平台使用者 ID 加入 `owner_user_ids` 或透過 RPC 傳入 `as_owner: true`。\n\n### 綁定策略對照表\n\n下表與 **Bot Drawer → Channels**、行動端 **Bind Channel** 介面及 `crates/bots/src/channel_dto.rs` 的 `ChannelPolicyConfig` 一一對應：\n\n| 策略項目 | 選項（UI / Schema） | 行為說明 |\n| --- | --- | --- |\n| **DM Scope** (`dm_scope`) | `Unified` (`unified_main`，預設) | Owner 的私訊與 Canban 內該 Bot 的主執行緒共享上下文；非 Owner 私訊一律強制隔離。 |\n| **DM Scope** (`dm_scope`) | `Isolated` (`per_peer`) | 即使 Owner 的私訊亦使用依聊天室隔離的獨立執行緒（`thread:channel:<account>:<bot>:<chat>`）。 |\n| **DM Policy** (`dm_policy`) | `Pairing` (`pairing`，預設) | 未授權私訊發送者會收到 6 碼配對碼，等待於 **Pending Pairings** 審核。 |\n| **DM Policy** (`dm_policy`) | `Allowlist` (`allowlist`) | 僅允許 `owner_user_ids` 與 `allowlisted_user_ids` 中的使用者私訊，其餘靜默略過。 |\n| **DM Policy** (`dm_policy`) | `Open` (`open`) | 允許任意外部使用者私訊（非 Owner 仍隔離且標記為 `UntrustedExternal`）。 |\n| **DM Policy** (`dm_policy`) | `Disabled` (`disabled`，API/策略項) | 略過所有非 Owner 私訊。 |\n| **Group** (`group_policy`) | `Allowlist` (`allowlist`，預設) | 僅處理 `allowlisted_group_ids` 白名單中的群組/頻道。 |\n| **Group** (`group_policy`) | `Open` (`open`) | 接受機器人所在任意群組/頻道的訊息（仍受 Trigger 與 Sender 策略約束）。 |\n| **Trigger** (`group_trigger`) | `Mention only` (`mention_only`，預設) | 僅於被 `@提及` 或直接回覆機器人時觸發；未被提及的群組訊息會寫入有界環境緩衝（預設 20 則）而不觸發對話輪次。 |\n| **Trigger** (`group_trigger`) | `Always` (`always`) | 群組內每則具權限的訊息皆觸發機器人回覆。 |\n| **Sender** (`group_sender_policy`) | `Owner` (`owner_only`，預設) | 群組內僅已設定的 Owner 可觸發機器人。 |\n| **Sender** (`group_sender_policy`) | `Allowlist` (`allowlist`) | 群組內 Owner 與白名單使用者可觸發機器人。 |\n| **Sender** (`group_sender_policy`) | `Approval` (`everyone_untrusted`) | 群組內任意成員皆可觸發，一律視為 `UntrustedExternal`（敏感操作須人工核准）。 |\n\n此外，路由引擎內建防機器人迴圈保護（`max_bot_hops`，預設 `2`），會在配對或排程前攔截外部機器人之間的無限互回。"
+      },
+      {
         "id": "dm-pairing",
         "heading": "私訊配對（XXXX-XX）與存取控制",
         "markdown": "陌生私訊不會自動觸發 Agent 執行。`crates/bot-connector` 會回覆 6 碼配對碼（`XXXX-XX`），待你於主機核准後才允許對話：\n\n```sh\ncanban pairing list\ncanban pairing approve ABCD-EF\ncanban pairing reject ABCD-EF\n```\n\n- **防機器人迴圈守衛**：在配對與分發前先檢查 `max_bot_hops`，避免多個機器人互相觸發無限回覆。"
@@ -157,6 +182,22 @@
       [
         "Canban 會在回覆過程中頻繁使用 editMessage 串流更新嗎？",
         "不會。回覆會在 Agent 完成回合後整則送出，保持對話整潔並避免觸發平台頻率限制。"
+      ],
+      [
+        "為什麼 Discord 連線後回報關閉碼 4014 或顯示 Auth error？",
+        "關閉碼 4014 代表 Disallowed intent(s)。Canban 連線 Discord Gateway 時請求 Intent 37377（包含 MESSAGE_CONTENT）。請至 Discord Developer Portal 的 Bot 分頁，在 Privileged Gateway Intents 開啟 Message Content Intent 並儲存，再回 Canban 點選 Test。"
+      ],
+      [
+        "為什麼 Slack Verify 通過了，但傳訊息沒有反應或 Socket Mode 報錯？",
+        "Verify 僅使用 Bot Token（xoxb-）呼叫 auth.test，而接收事件仰賴 Socket Mode 與 App-Level Token（xapp-）。請確認已開啟 Socket Mode、xapp- 具備 connections:write 權限、Event Subscriptions 已加入 app_mention 與 message.im/message.channels/message.groups、變更權限後已重新安裝至工作區，並已將機器人邀請至該頻道。"
+      ],
+      [
+        "為什麼飛書 Verify 成功了，卻一直收不到訊息？",
+        "請檢查飛書開放平台的三項設定：第一，事件與回呼的訂閱方式必須選擇「使用長連線接收事件」而非 HTTP Webhook（儲存前需先在 Canban 啟動該帳號連線）；第二，已啟用機器人能力、開通訊息權限並訂閱 im.message.receive_v1；第三，務必於「版本管理與發布」建立新版本並發布生效。"
+      ],
+      [
+        "為什麼 Telegram 出現 409 Conflict 或無法拉取訊息？",
+        "Canban 透過 getUpdates 長輪詢拉取訊息。若該 Bot Token 先前設定過 Webhook，或同時有其他程序輪詢同一個 Token，Telegram 會傳回 409 衝突。請先呼叫 deleteWebhook 端點清除舊 Webhook，並停止其他使用該 Token 的程序。"
       ]
     ]
   },
