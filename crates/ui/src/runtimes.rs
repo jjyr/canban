@@ -1,27 +1,79 @@
 //! Registry projections reused by Settings and the Card mention composer.
-pub use canban_profiles::{addressed, remove_address};
-use canban_types::Profile;
+pub use canban_runtimes::{addressed, remove_address};
+use canban_types::{Bot, RuntimeConfig};
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 
-/// Merge `@profile` mentions from one or more prose sources with explicit selections,
+/// Materialize a `RuntimeConfig` view for an enabled `Bot` so Card `@mention`
+/// autocomplete, recipient resolution, and Assignee pickers treat `@<bot.slug>`
+/// and `@<runtime.id>` uniformly.
+pub fn bot_as_runtime(bot: &Bot) -> RuntimeConfig {
+    let id = if !bot.slug.trim().is_empty() {
+        bot.slug.trim().to_owned()
+    } else {
+        bot.id.clone()
+    };
+    let engine = if !bot.acp_agent.trim().is_empty() {
+        Some(bot.acp_agent.trim().to_owned())
+    } else if !bot.profile_id.trim().is_empty() {
+        Some(bot.profile_id.trim().to_owned())
+    } else {
+        None
+    };
+    RuntimeConfig {
+        id,
+        name: Some(bot.name.clone()),
+        enabled: bot.enabled,
+        identity: true,
+        preset: engine,
+        model: bot.model.clone(),
+        effort: bot.reasoning_effort.clone(),
+        orchestrator: bot.orchestrator.clone(),
+        role_instruction: bot.role_instruction.clone(),
+        ..RuntimeConfig::default()
+    }
+}
+
+/// Merge enabled `Bot`s (`@<bot.slug>`) and enabled `RuntimeConfig`s (`@<runtime.id>`)
+/// into a single deduplicated target list (enabled Bots take precedence on id collisions).
+pub fn merged_targets(runtimes: &[RuntimeConfig], bots: &[Bot]) -> Vec<RuntimeConfig> {
+    let mut out = Vec::with_capacity(bots.len() + runtimes.len());
+    for bot in bots.iter().filter(|b| b.enabled) {
+        let rt = bot_as_runtime(bot);
+        if !rt.id.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &RuntimeConfig| existing.id == rt.id)
+        {
+            out.push(rt);
+        }
+    }
+    for rt in runtimes.iter().filter(|r| r.enabled) {
+        if !rt.id.is_empty() && !out.iter().any(|existing| existing.id == rt.id) {
+            out.push(rt.clone());
+        }
+    }
+    out
+}
+
+/// Merge `@runtime` / `@bot` mentions from one or more prose sources with explicit selections,
 /// excluding any recipients suppressed by chip dismissal.
 pub fn active_recipients(
     sources: &[&str],
     explicit: &[String],
     suppressed: &[String],
-    profiles: &[Profile],
+    runtimes: &[RuntimeConfig],
 ) -> Vec<String> {
     let mut ids = Vec::new();
     for source in sources {
-        for id in addressed(source, profiles) {
+        for id in addressed(source, runtimes) {
             if !ids.contains(&id) {
                 ids.push(id);
             }
         }
     }
     for id in explicit {
-        if profiles.iter().any(|p| p.enabled && p.id == *id) && !ids.contains(id) {
+        if runtimes.iter().any(|p| p.enabled && p.id == *id) && !ids.contains(id) {
             ids.push(id.clone());
         }
     }
@@ -38,14 +90,14 @@ pub fn active_recipients_with_assignee(
     explicit: &[String],
     assignee: Option<&str>,
     suppressed: &[String],
-    profiles: &[Profile],
+    runtimes: &[RuntimeConfig],
 ) -> Vec<String> {
-    let base = active_recipients(sources, explicit, &[], profiles);
+    let base = active_recipients(sources, explicit, &[], runtimes);
     if !base.is_empty() {
-        return active_recipients(sources, explicit, suppressed, profiles);
+        return active_recipients(sources, explicit, suppressed, runtimes);
     }
     if let Some(aid) = assignee
-        && profiles.iter().any(|p| p.enabled && p.id == aid)
+        && runtimes.iter().any(|p| p.enabled && p.id == aid)
         && !suppressed.iter().any(|s| s == aid)
     {
         return vec![aid.to_owned()];
@@ -53,27 +105,27 @@ pub fn active_recipients_with_assignee(
     Vec::new()
 }
 
-pub fn registry(profiles: Signal<Vec<Profile>>) -> SectionGroup {
-    settings_section("Agent profiles", "").child(registry_items(profiles))
+pub fn registry(runtimes: Signal<Vec<RuntimeConfig>>) -> SectionGroup {
+    settings_section("Runtimes", "").child(registry_items(runtimes))
 }
 /// Content-only projection for composition inside the screen's settings group.
-pub fn registry_items(profiles: Signal<Vec<Profile>>) -> impl IntoElement {
+pub fn registry_items(runtimes: Signal<Vec<RuntimeConfig>>) -> impl IntoElement {
     dynamic(move || {
         view().min_w(px(0.)).gap_2().children(
-            profiles
+            runtimes
                 .get()
                 .into_iter()
-                .map(|profile| {
-                    let (provider_icon, provider_name) = provider(&profile);
-                    let model_badge = if profile.is_orchestrator() {
-                        Some(profile.effective_model())
+                .map(|runtime| {
+                    let (provider_icon, provider_name) = provider(&runtime);
+                    let model_badge = if runtime.is_orchestrator() {
+                        Some(runtime.effective_model())
                     } else {
-                        profile.model.clone()
+                        runtime.model.clone()
                     };
-                    let effort_badge = if profile.is_orchestrator() {
+                    let effort_badge = if runtime.is_orchestrator() {
                         None
                     } else {
-                        profile.effort.clone()
+                        runtime.effort.clone()
                     };
                     view()
                         .min_w(px(0.))
@@ -91,7 +143,7 @@ pub fn registry_items(profiles: Signal<Vec<Profile>>) -> impl IntoElement {
                                 .min_w(px(0.))
                                 .child(icon(provider_icon).w(px(14.)).h(px(14.)).flex_shrink_0())
                                 .child(
-                                    label(format!("@{}", profile.id))
+                                    label(format!("@{}", runtime.id))
                                         .font_weight(FontWeight::MEDIUM)
                                         .truncate(),
                                 )
@@ -107,11 +159,6 @@ pub fn registry_items(profiles: Signal<Vec<Profile>>) -> impl IntoElement {
                                     view().into_element()
                                 }),
                         )
-                        .child(muted(if profile.role_instruction.is_empty() {
-                            "No fixed role instruction".into()
-                        } else {
-                            profile.role_instruction
-                        }))
                         .into_element()
                 })
                 .collect::<Vec<_>>(),
@@ -153,20 +200,20 @@ pub fn agent_icon(key: &str) -> Icon {
 }
 
 /// Same provider identity on Cards, Terminal inventory and tabs.
-pub fn provider(profile: &Profile) -> (Icon, String) {
-    let command = profile.command_name();
+pub fn provider(runtime: &RuntimeConfig) -> (Icon, String) {
+    let command = runtime.command_name();
     let provider_key = match command.as_str() {
         "codex" | "claude" => command.as_str(),
-        _ => profile.preset.as_deref().unwrap_or_else(|| {
-            if !profile.is_identity() && canban_profiles::display_name(&profile.id).is_some() {
-                profile.id.as_str()
+        _ => runtime.preset.as_deref().unwrap_or_else(|| {
+            if !runtime.is_identity() && canban_runtimes::display_name(&runtime.id).is_some() {
+                runtime.id.as_str()
             } else {
                 &command
             }
         }),
     };
     if let Some(tpl) = provider_key.strip_prefix("herdr:") {
-        let name = canban_profiles::display_name(tpl)
+        let name = canban_runtimes::display_name(tpl)
             .map(str::to_owned)
             .unwrap_or_else(|| tpl.to_owned());
         return (agent_icon(tpl), name);
@@ -176,47 +223,47 @@ pub fn provider(profile: &Profile) -> (Icon, String) {
         "claude" => (Icon::Claude, "Claude".into()),
         other => (
             agent_icon(other),
-            canban_profiles::display_name(other)
+            canban_runtimes::display_name(other)
                 .map(str::to_owned)
-                .or_else(|| profile.name.clone())
+                .or_else(|| runtime.name.clone())
                 .unwrap_or_else(|| other.to_owned()),
         ),
     }
 }
 
-/// Effective provider display for a profile in an optional Project context (respecting `agent_overrides`).
+/// Effective provider display for a runtime in an optional Project context (respecting `agent_overrides`).
 pub fn effective_provider(
-    profile: &Profile,
+    runtime: &RuntimeConfig,
     project: Option<&canban_types::Project>,
 ) -> (Icon, String, bool) {
-    if profile.is_identity()
+    if runtime.is_identity()
         && let Some(proj) = project
         && let Some(ov) = proj
             .agent_overrides
-            .get(&profile.id)
+            .get(&runtime.id)
             .map(canban_types::ProjectAgentOverride::normalized)
             .filter(|ov| !ov.is_empty())
     {
         if let Some(override_id) = ov.agent.as_deref() {
             let clean_id = override_id.strip_prefix("herdr:").unwrap_or(override_id);
-            let label = canban_profiles::display_name(clean_id)
+            let label = canban_runtimes::display_name(clean_id)
                 .map(str::to_owned)
                 .unwrap_or_else(|| clean_id.to_owned());
             return (agent_icon(override_id), label, true);
         }
-        let (mark, label) = provider(profile);
+        let (mark, label) = provider(runtime);
         return (mark, label, true);
     }
-    let (mark, label) = provider(profile);
+    let (mark, label) = provider(runtime);
     (mark, label, false)
 }
 
-/// Effective provider display name for a profile in an optional Project context (respecting `agent_overrides`).
+/// Effective provider display name for a runtime in an optional Project context (respecting `agent_overrides`).
 pub fn effective_provider_name(
-    profile: &Profile,
+    runtime: &RuntimeConfig,
     project: Option<&canban_types::Project>,
 ) -> (String, bool) {
-    let (_, label, overridden) = effective_provider(profile, project);
+    let (_, label, overridden) = effective_provider(runtime, project);
     (label, overridden)
 }
 
@@ -225,37 +272,37 @@ mod mention_tests {
     use super::*;
     #[test]
     fn prose_mentions_are_addressed_while_code_and_quotes_are_ignored() {
-        let profiles = canban_types::Config::default().profiles;
+        let runtimes = canban_types::Config::default().runtimes;
         assert_eq!(
-            addressed("@codex @claude explain this", &profiles),
+            addressed("@codex @claude explain this", &runtimes),
             vec!["codex", "claude"]
         );
         assert_eq!(
-            addressed("Please ask @claude, and let (@codex) review.", &profiles),
+            addressed("Please ask @claude, and let (@codex) review.", &runtimes),
             vec!["claude", "codex"]
         );
-        assert!(addressed("> @claude quoted", &profiles).is_empty());
-        assert!(addressed("Use `@claude` inline or email user@codex", &profiles).is_empty());
-        assert!(addressed("```md\n@claude in fence\n```", &profiles).is_empty());
-        assert!(addressed("\\@claude escaped", &profiles).is_empty());
+        assert!(addressed("> @claude quoted", &runtimes).is_empty());
+        assert!(addressed("Use `@claude` inline or email user@codex", &runtimes).is_empty());
+        assert!(addressed("```md\n@claude in fence\n```", &runtimes).is_empty());
+        assert!(addressed("\\@claude escaped", &runtimes).is_empty());
         assert_eq!(
             remove_address(
                 "  @codex  @codex\n@claude  explain\n  details",
                 "claude",
-                &profiles
+                &runtimes
             ),
             "@codex explain\n  details"
         );
         assert_eq!(
-            remove_address("@codex\n  question", "codex", &profiles),
+            remove_address("@codex\n  question", "codex", &runtimes),
             "question"
         );
         assert_eq!(
-            remove_address("@codex @claude explain this", "claude", &profiles),
+            remove_address("@codex @claude explain this", "claude", &runtimes),
             "@codex explain this"
         );
         assert_eq!(
-            remove_address("Please ask @claude to check", "claude", &profiles),
+            remove_address("Please ask @claude to check", "claude", &runtimes),
             "Please ask @claude to check"
         );
     }

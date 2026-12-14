@@ -975,7 +975,7 @@ fn bot_row_item(
     on_click: impl Fn() + 'static,
     on_settings: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
-    let icon_kind = crate::profiles::agent_icon(&bot.acp_agent.trim().to_ascii_lowercase());
+    let icon_kind = crate::runtimes::agent_icon(&bot.acp_agent.trim().to_ascii_lowercase());
     let hovered = signal(false);
 
     let mut right = view().flex_row().items_center().gap_1().flex_shrink_0();

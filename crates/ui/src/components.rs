@@ -71,7 +71,7 @@ pub fn run_panel(ui: Ui, entry: TerminalEntry) -> impl IntoElement {
                     ui.open_card_with_terminal(card_id.clone(), Some(row_id.clone()));
                 },
             ));
-        } else if crate::terminals::model::can_resume(&row, &ui.profiles.get_untracked()) {
+        } else if crate::terminals::model::can_resume(&row, &ui.runtimes.get_untracked()) {
             let row_id = row.id.clone();
             panel = panel.child(
                 action("Resume Agent", Variant::Secondary, move |_| {

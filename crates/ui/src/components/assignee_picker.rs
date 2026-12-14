@@ -5,7 +5,7 @@
 //! the current Project's (or global fallback's) recent Card assignments in the
 //! in-memory `SnapshotIndex` without extra backend RPCs or storage fields.
 use crate::presenter::Ui;
-use canban_types::{Card, Profile, Project};
+use canban_types::{Card, Project, RuntimeConfig};
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 use std::{
@@ -103,7 +103,7 @@ fn rank_window(
 pub fn frequent_assignees<'a>(
     cards: impl IntoIterator<Item = &'a Card>,
     project_id: Option<&str>,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     default_agent: Option<&str>,
     limit: usize,
 ) -> Vec<FrequentAssignee> {
@@ -198,17 +198,17 @@ pub fn inline_frequent_assignees(
 }
 
 fn profile_option(
-    prof: &Profile,
+    prof: &RuntimeConfig,
     project: Option<&Project>,
     count: usize,
     current: Option<&str>,
     group: Option<&str>,
 ) -> PickerOption {
-    let (prov_icon, prov_name, overridden) = crate::profiles::effective_provider(prof, project);
+    let (prov_icon, prov_name, overridden) = crate::runtimes::effective_provider(prof, project);
     let base_detail = if prof.is_identity() {
-        format!("Identity · {prov_name}")
+        format!("Bot · {prov_name}")
     } else {
-        prov_name.clone()
+        format!("Runtime · {prov_name}")
     };
     let detail = match (overridden, count > 0) {
         (true, true) => format!("{base_detail} · Override · {count}x"),
@@ -227,7 +227,9 @@ fn profile_option(
         keywords.push(name.to_owned());
     }
     if prof.is_identity() {
-        keywords.push("identity".into());
+        keywords.push("bot".into());
+    } else {
+        keywords.push("runtime".into());
     }
     if overridden {
         keywords.push("override".into());
@@ -252,13 +254,13 @@ fn profile_option(
 /// Builds deduplicated `PickerOption` items for `SearchPopover`, grouping into `Frequent`
 /// and `All Agents` when at least `GROUPING_MIN_PROFILES` enabled profiles exist.
 pub fn build_assignee_options(
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     project: Option<&Project>,
     frequent: &[FrequentAssignee],
     current_assignee: Option<&str>,
     mode: AssigneePickerMode,
 ) -> Vec<PickerOption> {
-    let enabled: Vec<&Profile> = profiles.iter().filter(|p| p.enabled).collect();
+    let enabled: Vec<&RuntimeConfig> = profiles.iter().filter(|p| p.enabled).collect();
     if enabled.is_empty() {
         return Vec::new();
     }
@@ -287,7 +289,7 @@ pub fn build_assignee_options(
     }
 
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut frequent_entries: Vec<(&Profile, &FrequentAssignee)> = Vec::new();
+    let mut frequent_entries: Vec<(&RuntimeConfig, &FrequentAssignee)> = Vec::new();
     for item in frequent {
         if frequent_entries.len() >= MAX_DROPDOWN_FREQUENT {
             break;
@@ -353,20 +355,20 @@ pub fn draft_assignee_picker(
     on_change: impl Fn(Option<String>) + 'static,
 ) -> impl IntoElement {
     let on_change: Rc<dyn Fn(Option<String>)> = Rc::new(on_change);
-    let has_enabled = computed(move || ui.profiles.with(|ps| ps.iter().any(|p| p.enabled)));
+    let has_enabled = computed(move || !ui.mention_targets().is_empty());
 
     when(move || has_enabled.get(), {
         let on_change = on_change.clone();
         move || {
             let frequent_memo = computed(move || {
                 let pid = project_id.get();
-                let profs = ui.profiles.get();
+                let targets = ui.mention_targets();
                 let def = ui.default_agent.get();
                 ui.index.with(|idx| {
                     frequent_assignees(
                         idx.cards.values(),
                         Some(&pid),
-                        &profs,
+                        &targets,
                         Some(&def),
                         MAX_DROPDOWN_FREQUENT,
                     )
@@ -379,15 +381,14 @@ pub fn draft_assignee_picker(
                     .and_then(|s| normalize_assignee(Some(&s)).map(str::to_owned));
                 let pid = project_id.get();
                 let proj = ui.index.with(|idx| idx.projects.get(&pid).cloned());
+                let targets = ui.mention_targets();
                 let (icon, detail) = cur
                     .as_deref()
                     .and_then(|aid| {
-                        ui.profiles.with(|ps| {
-                            ps.iter().find(|p| p.id == aid).map(|p| {
-                                let (ic, name, _) =
-                                    crate::profiles::effective_provider(p, proj.as_ref());
-                                (ic, name)
-                            })
+                        targets.iter().find(|p| p.id == aid).map(|p| {
+                            let (ic, name, _) =
+                                crate::runtimes::effective_provider(p, proj.as_ref());
+                            (ic, name)
                         })
                     })
                     .unwrap_or_else(|| (Icon::Agent, "Unassigned".into()));
@@ -404,26 +405,27 @@ pub fn draft_assignee_picker(
                 let inline = inline_frequent_assignees(&freq, cur.as_deref());
                 let pid = project_id.get();
                 let proj = ui.index.with(|idx| idx.projects.get(&pid).cloned());
-                ui.profiles.with(|ps| {
-                    inline
-                        .into_iter()
-                        .filter_map(|item| {
-                            let prof = ps.iter().find(|p| p.enabled && p.id == item.profile_id)?;
-                            let (ic, prov_name, _) =
-                                crate::profiles::effective_provider(prof, proj.as_ref());
-                            let detail = if item.count > 0 {
-                                format!("{prov_name} · {}x", item.count)
-                            } else {
-                                prov_name
-                            };
-                            Some(QuickPickChip {
-                                profile_id: item.profile_id,
-                                icon: ic,
-                                detail,
-                            })
+                let targets = ui.mention_targets();
+                inline
+                    .into_iter()
+                    .filter_map(|item| {
+                        let prof = targets
+                            .iter()
+                            .find(|p| p.enabled && p.id == item.profile_id)?;
+                        let (ic, prov_name, _) =
+                            crate::runtimes::effective_provider(prof, proj.as_ref());
+                        let detail = if item.count > 0 {
+                            format!("{prov_name} · {}x", item.count)
+                        } else {
+                            prov_name
+                        };
+                        Some(QuickPickChip {
+                            profile_id: item.profile_id,
+                            icon: ic,
+                            detail,
                         })
-                        .collect::<Vec<_>>()
-                })
+                    })
+                    .collect::<Vec<_>>()
             });
 
             let trigger = press_target()
@@ -484,7 +486,7 @@ pub fn draft_assignee_picker(
             let popover = search_popover(
                 trigger,
                 move || {
-                    let profs = ui.profiles.get();
+                    let profs = ui.mention_targets();
                     let pid = project_id.get();
                     let proj = ui.index.with(|idx| idx.projects.get(&pid).cloned());
                     let freq = frequent_memo.get();
@@ -602,14 +604,14 @@ pub fn card_header_assignee_picker(ui: Ui) -> impl IntoElement {
             .assignee
             .as_deref()
             .and_then(|s| normalize_assignee(Some(s)).map(str::to_owned));
+        let targets = ui.mention_targets();
         let assignee_icon = assignee
             .as_deref()
             .and_then(|aid| {
-                ui.profiles.with(|ps| {
-                    ps.iter()
-                        .find(|p| p.id == aid)
-                        .map(|p| crate::profiles::effective_provider(p, proj.as_ref()).0)
-                })
+                targets
+                    .iter()
+                    .find(|p| p.id == aid)
+                    .map(|p| crate::runtimes::effective_provider(p, proj.as_ref()).0)
             })
             .unwrap_or(Icon::Agent);
         let active = c.active();
@@ -630,7 +632,7 @@ pub fn card_header_assignee_picker(ui: Ui) -> impl IntoElement {
                 else {
                     return Vec::new();
                 };
-                let profs = ui.profiles.get();
+                let profs = ui.mention_targets();
                 let def = ui.default_agent.get();
                 ui.index.with(|idx| {
                     frequent_assignees(
@@ -708,7 +710,7 @@ pub fn card_header_assignee_picker(ui: Ui) -> impl IntoElement {
                     let Some(m) = trigger_model.get() else {
                         return Vec::new();
                     };
-                    let profs = ui.profiles.get();
+                    let profs = ui.mention_targets();
                     let proj = ui
                         .index
                         .with(|idx| idx.projects.get(&m.project_id).cloned());

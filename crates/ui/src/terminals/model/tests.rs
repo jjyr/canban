@@ -110,7 +110,7 @@ fn fixture() -> Snapshot {
     for (idx, (project, card)) in [("p1", "c1"), ("p2", "c2")].into_iter().enumerate() {
         s.projects.push(serde_json::from_value(json!({"id":project,"name":project,"directory":"/tmp/project","workflow":Workflow::default(),"created_at":1})).unwrap());
         s.cards.push(serde_json::from_value(json!({"id":card,"project_id":project,"number":1,"title":"Same title","body":"","stage":"develop","revision":1,"created_at":1})).unwrap());
-        let profile = Config::default().profiles[0].clone();
+        let profile = Config::default().runtimes[0].clone();
         let tid = Conversation::key(card, &profile.id);
         let mut a = canban_scheduler::agent_run(
             project,
@@ -227,7 +227,7 @@ fn tree_keeps_projects_and_profiles_distinct_and_excludes_unassigned_recovery() 
 #[test]
 fn live_invocation_precedes_queued_followup_and_resume_keeps_identity() {
     let mut s = fixture();
-    let key = Conversation::key("c1", &Config::default().profiles[0].id);
+    let key = Conversation::key("c1", &Config::default().runtimes[0].id);
     s.terminals[0].agent.as_mut().unwrap().pending = Some(QueuedAssignment {
         stage: "develop".into(),
         trigger: "comment".into(),
@@ -264,7 +264,7 @@ fn live_invocation_precedes_queued_followup_and_resume_keeps_identity() {
 fn closed_archived_and_missing_bindings_never_create_viewers_or_implicit_resume() {
     let mut s = fixture();
     s.terminals[0].agent.as_mut().unwrap().observed = Some(json!({"state":"finished"}));
-    let mut profiles = Config::default().profiles;
+    let mut profiles = Config::default().runtimes;
     profiles[0].resume_argv = Some(vec!["resume".into()]);
     let row = conversations(&s)
         .into_iter()
@@ -292,7 +292,7 @@ fn closed_archived_and_missing_bindings_never_create_viewers_or_implicit_resume(
 #[test]
 fn unified_entries_keep_numeric_names_across_agent_resume_and_shell_lifetimes() {
     let mut s = fixture();
-    let key = Conversation::key("c1", &Config::default().profiles[0].id);
+    let key = Conversation::key("c1", &Config::default().runtimes[0].id);
     let label = s.terminals.iter().find(|t| t.id == key).unwrap().number;
     s.terminals.push(TerminalEntry {
         id: "manual".into(),
@@ -462,7 +462,7 @@ fn automatic_labels_follow_execution_stage_and_profile_without_changing_binding(
 #[test]
 fn input_gating_has_a_specific_lifecycle_label_and_keeps_binding_identity() {
     let mut s = fixture();
-    let key = Conversation::key("c1", &Config::default().profiles[0].id);
+    let key = Conversation::key("c1", &Config::default().runtimes[0].id);
     for (connection, close, label) in [
         ("connecting", "", "Connecting"),
         ("unavailable", "", "Disconnected"),
@@ -577,7 +577,7 @@ fn card_destination_requires_choice_and_remembers_only_live_selection() {
         .observed = Some(json!({"state":"finished"}));
     assert_eq!(
         direct(&card_entries(&s), Some(&preferred)),
-        Some(Conversation::key("c1", &Config::default().profiles[0].id))
+        Some(Conversation::key("c1", &Config::default().runtimes[0].id))
     );
     s.terminals[0].agent.as_mut().unwrap().terminal = None;
     assert_eq!(direct(&card_entries(&s), Some(&preferred)), None);
@@ -605,7 +605,7 @@ fn closed_terminal_never_attaches_until_reopened_in_place() {
 fn card_live_entries_unify_workflow_agents_ephemeral_cli_agents_and_card_shells() {
     use canban_ui_kit::Icon;
     let mut s = fixture();
-    let prof_id = Config::default().profiles[0].id.clone();
+    let prof_id = Config::default().runtimes[0].id.clone();
     s.terminals.push(TerminalEntry {
         id: "agent-ephemeral".into(),
         conversation_id: None,
@@ -717,7 +717,7 @@ fn card_live_entries_unify_workflow_agents_ephemeral_cli_agents_and_card_shells(
 #[test]
 fn default_card_terminal_prefers_recent_live_otherwise_first_active_entry() {
     let mut s = fixture();
-    let prof_id = Config::default().profiles[0].id.clone();
+    let prof_id = Config::default().runtimes[0].id.clone();
     s.terminals.push(TerminalEntry {
         id: "agent-second".into(),
         conversation_id: None,
@@ -917,7 +917,7 @@ fn card_open_collapses_terminal_by_default_while_terminal_and_pill_entries_expan
     let (_owner, ()) = nsh_core::element::create_root(|| {
         let ui = crate::presenter::Ui::new();
         let mut s = fixture();
-        let prof_id = Config::default().profiles[0].id.clone();
+        let prof_id = Config::default().runtimes[0].id.clone();
         // Place the manual shell ahead of the Agent in terminal creation order so
         // first-live fallback (`c1-shell`) is distinguishable from explicit Agent selection (`c1:developer`).
         s.terminals[0].number = 2;
@@ -1091,7 +1091,7 @@ fn closing_terminal_with_non_done_agent_prompts_for_confirmation_while_done_and_
     let (_owner, ()) = nsh_core::element::create_root(|| {
         let ui = crate::presenter::Ui::new();
         let mut s = fixture();
-        let prof_id = Config::default().profiles[0].id.clone();
+        let prof_id = Config::default().runtimes[0].id.clone();
         let conv_c1 = Conversation::key("c1", &prof_id);
         let conv_c2 = Conversation::key("c2", &prof_id);
 
@@ -1649,7 +1649,7 @@ fn worktree_scopes_isolate_tabs_and_cycle_hide_empty_branches_and_regroup_on_cd(
                 "c1".into()
             ))
         );
-        let conv_c1 = Conversation::key("c1", &Config::default().profiles[0].id);
+        let conv_c1 = Conversation::key("c1", &Config::default().runtimes[0].id);
         let card_tabs: Vec<_> = crate::terminals::scope_tabs(ui)
             .into_iter()
             .map(|e| e.saved.id)
@@ -1733,7 +1733,7 @@ fn global_new_terminal_opens_in_project_root_while_in_page_new_tab_inherits_curr
         ui.project.set("p1".into());
 
         // Select Card c1's agent terminal first on Terminals page, then run in-page `new_tab`:
-        let conv_c1 = Conversation::key("c1", &Config::default().profiles[0].id);
+        let conv_c1 = Conversation::key("c1", &Config::default().runtimes[0].id);
         ui.open_terminal(conv_c1);
         crate::terminals::new_tab(ui);
         let in_page_id = ui.terminal_selection.get_untracked();

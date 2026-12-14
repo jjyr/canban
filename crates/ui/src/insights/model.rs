@@ -6,7 +6,7 @@
 
 use canban_types::{
     ActivityBucket, ActivityDetail, ActivityKind, ActivitySegment, Card, CardContent, DwellLane,
-    Event, ExecutionTrigger, Profile, Snapshot,
+    Event, ExecutionTrigger, RuntimeConfig, Snapshot,
 };
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike};
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,7 +63,7 @@ pub enum InsightsMetric {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentGroup {
     #[default]
-    Profile,
+    RuntimeConfig,
     Model,
 }
 
@@ -403,7 +403,7 @@ impl ViewOptions {
             comparison: Comparison::Previous,
             heatmap_metric: HeatmapMetric::Resolved,
             hourly_metric: ActivityMetric::Merged,
-            agent_group: AgentGroup::Profile,
+            agent_group: AgentGroup::RuntimeConfig,
             trend_days: 14,
             exclude_initial_sync: true,
         }
@@ -2028,7 +2028,7 @@ pub fn timeline_lanes<Tz: TimeZone>(
             }
             (ActivityKind::Agent, ActivityDetail::Agent(agent)) => {
                 let (lane_key, sublabel) = match agent_group {
-                    AgentGroup::Profile => (
+                    AgentGroup::RuntimeConfig => (
                         if agent.profile_id == "manual" {
                             format!("Manual ({})", agent.provider)
                         } else {
@@ -2212,7 +2212,7 @@ pub fn compute_dashboard<Tz: TimeZone>(
     activity: &ActivityInput,
     scope_project: Option<&str>,
     tz: &Tz,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     opts: ViewOptions,
 ) -> Dashboard {
     compute_dashboard_scoped(
@@ -2235,7 +2235,7 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
     scope_project: Option<&str>,
     scope_host: Option<&str>,
     tz: &Tz,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     opts: ViewOptions,
 ) -> Dashboard {
     let ViewOptions {
@@ -3013,7 +3013,7 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
                 profiles
                     .iter()
                     .find(|p| p.id == run.profile_id)
-                    .map(Profile::provider_name)
+                    .map(RuntimeConfig::provider_name)
             })
             .or_else(|| {
                 snapshot
@@ -3034,7 +3034,7 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
                 profiles
                     .iter()
                     .find(|p| p.id == run.profile_id)
-                    .map(Profile::effective_model)
+                    .map(RuntimeConfig::effective_model)
             })
             .unwrap_or_else(|| "default".into());
         let group_key = format!("{}:{}", run.profile_id, provider.to_ascii_lowercase());
@@ -4789,12 +4789,12 @@ mod tests {
         events.last_mut().unwrap().data["state"] = json!("completed");
         events.push(events[1].clone());
         let profiles = vec![
-            Profile {
+            RuntimeConfig {
                 id: "codex".into(),
                 preset: Some("codex".into()),
                 ..Default::default()
             },
-            Profile {
+            RuntimeConfig {
                 id: "reviewer".into(),
                 preset: Some("claude".into()),
                 ..Default::default()
@@ -5185,13 +5185,13 @@ mod tests {
         ];
 
         let profiles = vec![
-            Profile {
+            RuntimeConfig {
                 id: "developer".into(),
                 preset: Some("claude".into()),
                 model: Some("claude-sonnet-4".into()),
                 ..Default::default()
             },
-            Profile {
+            RuntimeConfig {
                 id: "reviewer".into(),
                 preset: Some("claude".into()),
                 model: Some("claude-sonnet-4".into()),

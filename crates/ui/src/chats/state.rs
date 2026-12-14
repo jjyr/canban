@@ -5,8 +5,8 @@ use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
-    OrchestratorConfig, PendingAction, PendingActionStatus, PermissionPreset, Profile, Project,
-    ResourceRef, Snapshot, ThreadOwner, bot_thread_id, is_global_project_id,
+    OrchestratorConfig, PendingAction, PendingActionStatus, PermissionPreset, Project, ResourceRef,
+    RuntimeConfig, Snapshot, ThreadOwner, bot_thread_id, is_global_project_id,
     is_orchestrator_model_id,
 };
 use nsh_core::prelude::*;
@@ -1163,7 +1163,7 @@ pub fn thread_supports_image(
     }
 }
 
-pub fn has_available_acp_runtime(runtimes: &AcpRuntimesState, profiles: &[Profile]) -> bool {
+pub fn has_available_acp_runtime(runtimes: &AcpRuntimesState, profiles: &[RuntimeConfig]) -> bool {
     if runtimes.loaded {
         runtimes.installed_count() > 0
     } else {
@@ -2746,7 +2746,7 @@ pub fn handle_submit_shortcut(ui: Ui) {
         return;
     }
     let available = ui.chats.acp_runtimes.with_untracked(|r| {
-        ui.profiles
+        ui.runtimes
             .with_untracked(|p| has_available_acp_runtime(r, p))
     });
     if !available {
@@ -2788,7 +2788,7 @@ pub fn handle_steer_shortcut(ui: Ui) {
         return;
     }
     let available = ui.chats.acp_runtimes.with_untracked(|r| {
-        ui.profiles
+        ui.runtimes
             .with_untracked(|p| has_available_acp_runtime(r, p))
     });
     if !available {

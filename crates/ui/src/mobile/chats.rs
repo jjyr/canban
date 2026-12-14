@@ -689,7 +689,7 @@ fn thread_conversation_project_id(thread: &ChatThreadSummary) -> Option<&str> {
 }
 
 fn build_chats_list_model(ui: Ui) -> ChatsListModel {
-    let profiles = ui.profiles.get();
+    let profiles = ui.runtimes.get();
     let runtimes = ui.chats.acp_runtimes.get();
     let has_acp_runtime = has_available_acp_runtime(&runtimes, &profiles);
     let installed_acp_count = runtimes.runtimes.iter().filter(|r| r.installed).count();
@@ -1139,7 +1139,7 @@ fn acp_runtime_picker_list(
             .map(|rt| {
                 let rid = rt.id.clone();
                 let is_sel = current.eq_ignore_ascii_case(&rid);
-                let icon_kind = crate::profiles::agent_icon(&rt.id);
+                let icon_kind = crate::runtimes::agent_icon(&rt.id);
                 let title = if rt.name.trim().is_empty() {
                     rt.id.clone()
                 } else {
@@ -2005,7 +2005,7 @@ fn format_thread_acp_label(
 }
 
 fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
-    let profiles = ui.profiles.get();
+    let profiles = ui.runtimes.get();
     let runtimes = ui.chats.acp_runtimes.get();
     let has_acp_runtime = has_available_acp_runtime(&runtimes, &profiles);
     ui.snapshot.with(|s| {
@@ -3532,7 +3532,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         .flex_row()
                         .child(dynamic(move || {
                             let m = model.get();
-                            let ic = crate::profiles::agent_icon(&m.bot_acp_agent);
+                            let ic = crate::runtimes::agent_icon(&m.bot_acp_agent);
                             let (pill_bg, pill_fg) = tone_colors(Tone::Neutral);
                             press_target()
                                 .min_h(px(44.))

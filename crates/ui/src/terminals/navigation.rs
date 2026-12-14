@@ -59,7 +59,7 @@ pub fn resume(ui: Ui, id: &str) {
     else {
         return;
     };
-    if !model::can_resume(&row, &ui.profiles.get_untracked()) {
+    if !model::can_resume(&row, &ui.runtimes.get_untracked()) {
         ui.operation_error
             .set("Exact resume is unavailable. Open the Card for recovery.".into());
         return;

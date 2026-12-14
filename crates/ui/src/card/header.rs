@@ -145,11 +145,11 @@ fn terminal_button(ui: Ui) -> View {
             (Icon::Terminal, tint, tip)
         } else if let Some(aid) = assignee {
             let ic = ui
-                .profiles
+                .runtimes
                 .with(|ps| {
                     ps.iter()
                         .find(|p| p.id == aid)
-                        .map(|p| crate::profiles::provider(p).0)
+                        .map(|p| crate::runtimes::provider(p).0)
                 })
                 .unwrap_or(Icon::Agent);
             let tip = format!(

@@ -1463,7 +1463,7 @@ pub fn execute(ui: Ui, id: &str) {
         "toggle-awake" => crate::utilities::toggle_awake(ui),
         "refresh-usage" => crate::utilities::usage(ui, crate::utilities::host(ui), true),
         "reload-config" => dispatch(ui, "config.reload", json!({})),
-        "copy-skill-command" => crate::agents_setup::copy_skill_command(ui),
+        "copy-skill-command" => crate::runtimes_setup::copy_skill_command(ui),
         "check-herdr" => dispatch(ui, "herdr.status", json!({})),
         "check-updates" => crate::updates::check(ui),
         "install-update" => crate::updates::install(ui),

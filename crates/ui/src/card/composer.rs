@@ -57,18 +57,17 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let cancelled_stream = stored(false);
 
     let role_options = computed(move || {
-        let mut bots: Vec<BotPickerOption> = ui.snapshot.with(|snap| {
-            let mut custom_bots: Vec<BotPickerOption> = snap
-                .bots
+        let mut options: Vec<BotPickerOption> = ui.bots.with(|bots| {
+            let mut custom_bots: Vec<BotPickerOption> = bots
                 .iter()
-                .filter(|b| {
-                    b.enabled
-                        && !crate::chats::state::is_main_bot(b)
-                        && b.scope == canban_types::BotScope::Specialist
-                })
+                .filter(|b| b.enabled && !crate::chats::state::is_main_bot(b))
                 .map(|b| BotPickerOption {
                     bot_id: Some(b.id.clone()),
-                    slug: b.slug.clone(),
+                    slug: if b.slug.trim().is_empty() {
+                        b.id.clone()
+                    } else {
+                        b.slug.clone()
+                    },
                     profile_id: if b.acp_agent.trim().is_empty() {
                         b.profile_id.clone()
                     } else {
@@ -79,8 +78,16 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             custom_bots.sort_by(|a, b| a.slug.cmp(&b.slug));
             custom_bots
         });
-        bots.dedup_by(|a, b| a.slug == b.slug);
-        bots
+        for rt in ui.runtimes.get().into_iter().filter(|r| r.enabled) {
+            if !options.iter().any(|o| o.slug == rt.id) {
+                options.push(BotPickerOption {
+                    bot_id: None,
+                    slug: rt.id.clone(),
+                    profile_id: rt.id,
+                });
+            }
+        }
+        options
     });
 
     let streaming = computed({
@@ -137,12 +144,12 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 .map(|o| o.profile_id.clone())
                 .or_else(|| (!role.trim().is_empty()).then_some(role.clone()));
             let assignee = ui.current_card().and_then(|c| c.assignee);
-            let mentions = crate::profiles::active_recipients_with_assignee(
+            let mentions = crate::runtimes::active_recipients_with_assignee(
                 &[&body],
                 &current_draft.recipients,
                 profile_id.as_deref().or(assignee.as_deref()),
                 &current_draft.suppressed_recipients,
-                &ui.profiles.get_untracked(),
+                &ui.mention_targets_untracked(),
             );
             let submitted_mentions = mentions.clone();
             let card_id = card.clone();

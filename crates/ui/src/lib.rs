@@ -3,8 +3,6 @@ use anyhow::Result;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod activity;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod agents_setup;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod archive;
 pub mod backend;
 #[cfg(target_arch = "wasm32")]
@@ -46,13 +44,15 @@ pub mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod presence;
 pub mod presenter;
-pub mod profiles;
 pub mod projects;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rail;
 #[cfg(not(target_arch = "wasm32"))]
 mod references;
 pub mod review;
+pub mod runtimes;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod runtimes_setup;
 #[cfg(not(target_arch = "wasm32"))]
 mod screens;
 #[cfg(not(target_arch = "wasm32"))]
@@ -248,7 +248,7 @@ pub(crate) fn workspace_root() -> impl IntoElement {
                 last_cfg_host.set(target);
                 ui.agent_catalog.set(serde_json::Value::Null);
                 if page == "settings" || page == "agent-setup" {
-                    agents_setup::refresh_catalog(ui);
+                    runtimes_setup::refresh_catalog(ui);
                 }
             }
         }

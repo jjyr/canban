@@ -494,7 +494,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .into_iter()
                         .map(|rt| {
                             let rid = rt.id.clone();
-                            let icon_kind = crate::profiles::agent_icon(&rt.id);
+                            let icon_kind = crate::runtimes::agent_icon(&rt.id);
                             let title = if rt.name.trim().is_empty() {
                                 rt.id.clone()
                             } else {

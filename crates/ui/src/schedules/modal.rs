@@ -60,10 +60,10 @@ impl ModalState {
         let is_global = is_global_project_id(&actual_pid);
         let host_cfg = crate::backend::config_for_host(&target_hid);
         let default_prof = host_cfg
-            .profiles
+            .runtimes
             .iter()
             .find(|p| p.enabled && p.id == host_cfg.default_agent)
-            .or_else(|| host_cfg.profiles.iter().find(|p| p.enabled))
+            .or_else(|| host_cfg.runtimes.iter().find(|p| p.enabled))
             .map(|p| p.id.clone())
             .unwrap_or_else(|| crate::sessions::default_profile(ui));
         let first_col = if !is_global {
@@ -449,7 +449,7 @@ fn launch_agent_config(ui: Ui, fresh: bool) {
     let prompt = ui.schedules.agent_prompt.get_untracked();
     let profile = crate::sessions::default_profile(ui);
     if profile.is_empty() {
-        ui.notify("Configure a default Agent profile in Settings first.");
+        ui.notify("Configure a default Runtime in Settings first.");
         return;
     }
     let mut params = json!({
@@ -686,7 +686,7 @@ pub fn create_modal(ui: Ui) -> impl IntoElement {
                                                 let host_cfg =
                                                     crate::backend::config_for_host(&target_hid);
                                                 let enabled_profs: Vec<_> = host_cfg
-                                                    .profiles
+                                                    .runtimes
                                                     .iter()
                                                     .filter(|p| p.enabled)
                                                     .collect();
@@ -896,12 +896,12 @@ pub fn create_modal(ui: Ui) -> impl IntoElement {
                                         });
                                         let host_profs: Vec<_> =
                                             crate::backend::config_for_host(&hid)
-                                                .profiles
+                                                .runtimes
                                                 .into_iter()
                                                 .filter(|p| p.enabled)
                                                 .collect();
                                         let profiles = if host_profs.is_empty() {
-                                            ui.profiles.get()
+                                            ui.runtimes.get()
                                         } else {
                                             host_profs
                                         };

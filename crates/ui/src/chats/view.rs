@@ -84,7 +84,7 @@ struct ComposerFooterModel {
 }
 
 fn acp_runtime_icon(agent_id: &str) -> Icon {
-    crate::profiles::agent_icon(&agent_id.trim().to_ascii_lowercase())
+    crate::runtimes::agent_icon(&agent_id.trim().to_ascii_lowercase())
 }
 
 fn build_header_model(ui: Ui) -> HeaderModel {
@@ -1421,7 +1421,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
             .chats
             .threads
             .with(|m| m.get(&thread_id).cloned().unwrap_or_default());
-        let profiles = ui.profiles.get();
+        let profiles = ui.runtimes.get();
         let runtimes = ui.chats.acp_runtimes.get();
         let has_acp_runtime = state::has_available_acp_runtime(&runtimes, &profiles);
         let installed_runtime_count = runtimes.installed_count();
@@ -4161,7 +4161,7 @@ fn composer(ui: Ui) -> impl IntoElement {
 
     let footer_model = computed(move || {
         let thread_id = ui.chats.selected_thread.get();
-        let profiles = ui.profiles.get();
+        let profiles = ui.runtimes.get();
         let runtimes = ui.chats.acp_runtimes.get();
         let has_acp_runtime = state::has_available_acp_runtime(&runtimes, &profiles);
         let msg_streaming = ui.chats.threads.with(|m| {

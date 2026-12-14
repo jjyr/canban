@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn fuzzy_terms_numbers_unicode_and_agent_metadata_filter_only_matching_children() {
         let mut s = fixture();
-        let profile = Config::default().profiles[0].clone();
+        let profile = Config::default().runtimes[0].clone();
         let a = canban_scheduler::agent_run(
             "b",
             "three",

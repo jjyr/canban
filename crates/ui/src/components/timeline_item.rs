@@ -950,7 +950,7 @@ fn render_narrative(
                             return;
                         }
                         let mentions =
-                            crate::profiles::addressed(&updated, &ui.profiles.get_untracked());
+                            crate::runtimes::addressed(&updated, &ui.mention_targets_untracked());
                         edit_error.set(String::new());
                         let cid_done = save_cid.clone();
                         dispatch_complete(
@@ -1152,24 +1152,25 @@ fn agent_avatar_icon(ui: Ui, event: &Event, profile: &str) -> Icon {
             .as_str()
             .and_then(|id| s.terminals.iter().find(|t| t.id == id))
             .and_then(|t| t.agent.as_ref())
-            .map(|a| crate::profiles::provider(&a.profile).0)
+            .map(|a| crate::runtimes::provider(&a.profile).0)
     }) {
         return mark;
     }
     let found = ui
-        .all_profiles
+        .all_runtimes
         .with_untracked(|all| all.iter().find(|p| p.id == profile).cloned())
         .or_else(|| {
-            ui.profiles
-                .with_untracked(|all| all.iter().find(|p| p.id == profile).cloned())
+            ui.mention_targets_untracked()
+                .into_iter()
+                .find(|p| p.id == profile)
         });
     if let Some(p) = found {
         return ui.snapshot.with_untracked(|s| {
             let project = s.projects.iter().find(|proj| proj.id == event.project_id);
-            crate::profiles::effective_provider(&p, project).0
+            crate::runtimes::effective_provider(&p, project).0
         });
     }
-    crate::profiles::agent_icon(profile)
+    crate::runtimes::agent_icon(profile)
 }
 
 /// Agents use their colored provider icon; the local user uses the GitHub avatar

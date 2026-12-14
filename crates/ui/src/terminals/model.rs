@@ -26,7 +26,7 @@ pub fn conversations(snapshot: &Snapshot) -> Vec<OverviewRow> {
 pub fn closed(row: &OverviewRow) -> bool {
     row.agent().is_none_or(|a| a.finished())
 }
-pub fn can_resume(row: &OverviewRow, profiles: &[Profile]) -> bool {
+pub fn can_resume(row: &OverviewRow, profiles: &[RuntimeConfig]) -> bool {
     row.card.archived_at.is_none()
         && closed(row)
         && row.agent().is_some_and(|a| {

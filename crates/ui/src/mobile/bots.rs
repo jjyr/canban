@@ -423,7 +423,7 @@ fn render_bot_row(row: BotListRow, now_ms: u64, state: MobileState) -> AnyElemen
         .as_deref()
         .map(|raw| format_plain_preview(raw, 68))
         .filter(|s| !s.is_empty());
-    let provider_icon = crate::profiles::agent_icon(&row.acp_agent);
+    let provider_icon = crate::runtimes::agent_icon(&row.acp_agent);
     let age_text = (row.last_message_at > 0).then(|| compact_age(now_ms, row.last_message_at));
     let title_color = if row.builtin { ACCENT } else { TEXT };
 

@@ -215,10 +215,11 @@ pub struct Ui {
     pub card_view_card: Option<Memo<Option<Card>>>,
     pub active_project: Memo<Option<Project>>,
     pub github_account: Memo<GitHubAccount>,
+    pub bots: Memo<Vec<Bot>>,
     pub notification_delivery: Stored<canban_notifications::DeliveryTracker>,
     pub notification_resync: Stored<bool>,
-    pub profiles: Signal<Vec<Profile>>,
-    pub all_profiles: Signal<Vec<Profile>>,
+    pub runtimes: Signal<Vec<RuntimeConfig>>,
+    pub all_runtimes: Signal<Vec<RuntimeConfig>>,
     pub default_agent: Signal<String>,
     pub onboarded: Signal<bool>,
     pub agent_catalog: Signal<Value>,
@@ -342,8 +343,8 @@ impl Default for Ui {
         Self::new()
     }
 }
-fn ordered_enabled_profiles(all: &[Profile], default_agent: &str) -> Vec<Profile> {
-    let mut enabled: Vec<Profile> = all.iter().filter(|p| p.enabled).cloned().collect();
+fn ordered_enabled_runtimes(all: &[RuntimeConfig], default_agent: &str) -> Vec<RuntimeConfig> {
+    let mut enabled: Vec<RuntimeConfig> = all.iter().filter(|p| p.enabled).cloned().collect();
     enabled.sort_by_key(|p| {
         let rank = if p.id == default_agent {
             0usize
@@ -554,7 +555,7 @@ impl Ui {
             .default_agent
             .with_untracked(|v| v == &cfg.default_agent)
             && self.onboarded.get_untracked() == cfg.onboarded
-            && self.all_profiles.with_untracked(|v| v == &cfg.profiles)
+            && self.all_runtimes.with_untracked(|v| v == &cfg.runtimes)
             && self.max_agents.get_untracked() == cfg.scheduler.max_agents
             && self.idle_minutes.get_untracked() == cfg.scheduler.idle_minutes
             && self.terminal_env_mode.get_untracked() == cfg.terminal_env_mode;
@@ -564,25 +565,40 @@ impl Ui {
         batch(move || {
             self.default_agent.set(cfg.default_agent.clone());
             self.onboarded.set(cfg.onboarded);
-            self.all_profiles.set(cfg.profiles.clone());
-            self.profiles
-                .set(ordered_enabled_profiles(&cfg.profiles, &cfg.default_agent));
+            self.all_runtimes.set(cfg.runtimes.clone());
+            self.runtimes
+                .set(ordered_enabled_runtimes(&cfg.runtimes, &cfg.default_agent));
             self.max_agents.set(cfg.scheduler.max_agents);
             self.idle_minutes.set(cfg.scheduler.idle_minutes);
             self.terminal_env_mode.set(cfg.terminal_env_mode);
         });
     }
 
-    pub(crate) fn update_profiles(self, f: impl FnOnce(&mut Vec<Profile>, &mut String)) {
-        let mut all = self.all_profiles.get_untracked();
+    pub(crate) fn update_runtimes(self, f: impl FnOnce(&mut Vec<RuntimeConfig>, &mut String)) {
+        let mut all = self.all_runtimes.get_untracked();
         let mut def = self.default_agent.get_untracked();
         f(&mut all, &mut def);
-        let enabled = ordered_enabled_profiles(&all, &def);
+        let enabled = ordered_enabled_runtimes(&all, &def);
         batch(move || {
             self.default_agent.set(def);
-            self.all_profiles.set(all);
-            self.profiles.set(enabled);
+            self.all_runtimes.set(all);
+            self.runtimes.set(enabled);
         });
+    }
+
+    /// Tracked unified Card `@mention` & Assignee targets: enabled Bots (`@<bot.slug>`)
+    /// merged with enabled Runtimes (`@<runtime.id>`).
+    pub fn mention_targets(self) -> Vec<RuntimeConfig> {
+        let runtimes = self.runtimes.get();
+        let bots = self.bots.get();
+        crate::runtimes::merged_targets(&runtimes, &bots)
+    }
+
+    /// Untracked unified Card `@mention` & Assignee targets.
+    pub fn mention_targets_untracked(self) -> Vec<RuntimeConfig> {
+        let runtimes = self.runtimes.get_untracked();
+        let bots = self.snapshot.with_untracked(|s| s.bots.clone());
+        crate::runtimes::merged_targets(&runtimes, &bots)
     }
     pub fn active_project_host(self) -> String {
         let pid = self.project.get_untracked();
@@ -905,6 +921,7 @@ impl Ui {
             snapshot.with(|s| s.projects.iter().find(|p| p.id == pid).cloned())
         });
         let github_account = computed(move || snapshot.with(|s| s.github.clone()));
+        let bots = computed(move || snapshot.with(|s| s.bots.clone()));
         let utility = signal(json!({"preferences":{"theme":"canban"},"awake":false}));
         let utility_clock = signal(initial_now / 1000);
         Self {
@@ -986,6 +1003,7 @@ impl Ui {
             card_view_card: None,
             active_project,
             github_account,
+            bots,
             notification_delivery: stored(Default::default()),
             notification_resync: stored(true),
             pending_remote_project: stored(None),
@@ -1021,11 +1039,11 @@ impl Ui {
                     .max_agents,
             ),
             terminal_env_mode: signal(crate::backend::config_for_host("local").terminal_env_mode),
-            profiles: signal({
+            runtimes: signal({
                 let cfg = crate::backend::config_for_host("local");
-                ordered_enabled_profiles(&cfg.profiles, &cfg.default_agent)
+                ordered_enabled_runtimes(&cfg.runtimes, &cfg.default_agent)
             }),
-            all_profiles: signal(crate::backend::config_for_host("local").profiles),
+            all_runtimes: signal(crate::backend::config_for_host("local").runtimes),
             default_agent: signal(crate::backend::config_for_host("local").default_agent),
             onboarded: signal(crate::backend::config_for_host("local").onboarded),
             agent_catalog: signal(Value::Null),
@@ -1192,8 +1210,8 @@ impl Ui {
             card_terminal_open: signal(false),
             card_terminal_width: signal(520.),
             card_terminal_focused: signal(false),
-            profiles: signal(self.profiles.get_untracked()),
-            all_profiles: signal(self.all_profiles.get_untracked()),
+            runtimes: signal(self.runtimes.get_untracked()),
+            all_runtimes: signal(self.all_runtimes.get_untracked()),
             default_agent: signal(self.default_agent.get_untracked()),
             max_agents: signal(self.max_agents.get_untracked()),
             idle_minutes: signal(self.idle_minutes.get_untracked()),
@@ -2540,12 +2558,12 @@ pub fn dispatch_complete(
                             let has_missing_secrets = value["missing_secrets"]
                                 .as_array()
                                 .is_some_and(|a| !a.is_empty());
-                            let has_missing_profiles = value["missing_profiles"]
+                            let has_missing_runtimes = value["missing_profiles"]
                                 .as_array()
                                 .is_some_and(|a| !a.is_empty());
-                            if has_missing_secrets || has_missing_profiles {
+                            if has_missing_secrets || has_missing_runtimes {
                                 ui.notify(format!(
-                                    "Restored project \"{name}\" · reconfigure missing secrets/profiles in Settings"
+                                    "Restored project \"{name}\" · reconfigure missing secrets/runtimes in Settings"
                                 ));
                             } else {
                                 ui.notify(format!("Restored project \"{name}\""));

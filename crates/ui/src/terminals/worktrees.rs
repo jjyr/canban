@@ -1130,7 +1130,7 @@ pub async fn menu(ui: Ui, wt: ManagedWorktree, at: Option<Point<Points>>) {
         MenuItem::new("Open Shell in Worktree").on_select(move || open_shell(ui, &wt_shell)),
     ];
 
-    for p in ui.profiles.get_untracked() {
+    for p in ui.runtimes.get_untracked() {
         let wt_agent = wt.clone();
         let pid = p.id.clone();
         items.push(
@@ -1650,12 +1650,12 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                                                 });
                                                 let profiles =
                                                     crate::backend::config_for_host(&hid)
-                                                        .profiles
+                                                        .runtimes
                                                         .into_iter()
                                                         .filter(|p| p.enabled)
                                                         .collect::<Vec<_>>();
                                                 let profiles = if profiles.is_empty() {
-                                                    ui.profiles.get()
+                                                    ui.runtimes.get()
                                                 } else {
                                                     profiles
                                                 };

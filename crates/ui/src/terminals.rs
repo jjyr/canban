@@ -655,13 +655,13 @@ fn gallery_create_entry(ui: Ui, params: serde_json::Value) -> String {
             ui.snapshot
                 .with_untracked(|s| s.projects.iter().find(|p| p.id == pid).cloned())
         });
-        ui.profiles
+        ui.runtimes
             .with_untracked(|ps| {
                 ps.iter()
                     .find(|p| p.id == def)
                     .or_else(|| ps.first())
                     .map(|p| {
-                        let (_, _, _) = crate::profiles::effective_provider(p, project.as_ref());
+                        let (_, _, _) = crate::runtimes::effective_provider(p, project.as_ref());
                         project
                             .as_ref()
                             .filter(|_| p.is_identity())

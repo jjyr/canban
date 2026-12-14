@@ -1,7 +1,7 @@
 //! Decorate parsed inline nodes; code and link labels are never reparsed as prose.
 use super::NODE;
 use crate::index::LinkLookup;
-use canban_types::Profile;
+use canban_types::RuntimeConfig;
 #[cfg(test)]
 use canban_types::Snapshot;
 use nsh_base::text_view::{Block, CustomNode, Document, Inline};
@@ -23,7 +23,7 @@ fn token_link(
     token: &str,
     trigger: char,
     lookup: &LinkLookup,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     known_tags: &BTreeMap<String, String>,
     project: &str,
 ) -> Option<String> {
@@ -48,7 +48,7 @@ fn token_link(
 fn text_nodes(
     text: &str,
     lookup: &LinkLookup,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     known_tags: &BTreeMap<String, String>,
     project: &str,
 ) -> Vec<Inline> {
@@ -99,7 +99,7 @@ fn text_nodes(
 fn inlines(
     nodes: &mut Vec<Inline>,
     lookup: &LinkLookup,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     known_tags: &BTreeMap<String, String>,
     project: &str,
     prose: bool,
@@ -136,7 +136,7 @@ fn inlines(
 fn blocks(
     nodes: &mut [Block],
     lookup: &LinkLookup,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     known_tags: &BTreeMap<String, String>,
     project: &str,
     prose: bool,
@@ -186,7 +186,7 @@ fn blocks(
 pub(super) fn decorate_indexed(
     document: &mut Document,
     lookup: &LinkLookup,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     known_tags: &BTreeMap<String, String>,
     project: &str,
 ) {
@@ -214,7 +214,7 @@ pub(super) fn decorate_indexed(
 pub(super) fn decorate(
     document: &mut Document,
     s: &Snapshot,
-    profiles: &[Profile],
+    profiles: &[RuntimeConfig],
     known_tags: &BTreeMap<String, String>,
     project: &str,
 ) {
@@ -299,7 +299,7 @@ mod tests {
         decorate(
             &mut doc,
             &Snapshot::default(),
-            &canban_types::Config::default().profiles,
+            &canban_types::Config::default().runtimes,
             &BTreeMap::new(),
             "p",
         );
@@ -324,7 +324,7 @@ mod tests {
         decorate(
             &mut doc,
             &Snapshot::default(),
-            &canban_types::Config::default().profiles,
+            &canban_types::Config::default().runtimes,
             &known,
             "p",
         );

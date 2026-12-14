@@ -391,7 +391,7 @@ pub fn popover(ui: Ui) -> impl IntoElement {
         let all_rows = ui.overview_rows.get();
         let entries = ui.terminal_entries.get();
         let counts = ui.reminder_counts.get();
-        let profiles = ui.profiles.get();
+        let profiles = ui.runtimes.get();
         let idx = ui.index.get();
 
         ui.snapshot.with(|s| {
@@ -1281,7 +1281,7 @@ pub fn describe_row_at(
 
     let profile_icon = row
         .agent()
-        .map(|a| crate::profiles::provider(&a.profile).0)
+        .map(|a| crate::runtimes::provider(&a.profile).0)
         .unwrap_or(Icon::Agent);
     let stage_detail = row
         .agent()
@@ -1939,7 +1939,7 @@ fn prepare_overview_row(
     s: &canban_types::Snapshot,
     idx: &crate::index::SnapshotIndex,
     counts: &std::collections::BTreeMap<String, canban_notifications::ReminderCount>,
-    profiles: &[canban_types::Profile],
+    profiles: &[canban_types::RuntimeConfig],
     row: OverviewRow,
     show_project: bool,
 ) -> PreparedOverviewRow {
@@ -2116,7 +2116,7 @@ fn activity_panel(
         let entries = ui.terminal_entries.get();
         let counts = ui.reminder_counts.get();
         let items = ui.reminders.get();
-        let profiles = ui.profiles.get();
+        let profiles = ui.runtimes.get();
         let idx = ui.index.get();
         ui.snapshot.with(|s| {
             let scope = if !raw_scope.is_empty()
@@ -2299,7 +2299,7 @@ pub fn agent_row(ui: Ui, row: OverviewRow, selected: bool) -> impl IntoElement {
     let prepared = ui.snapshot.with_untracked(|s| {
         ui.index.with_untracked(|idx| {
             ui.reminder_counts.with_untracked(|counts| {
-                ui.profiles.with_untracked(|profiles| {
+                ui.runtimes.with_untracked(|profiles| {
                     prepare_overview_row(ui, s, idx, counts, profiles, row, true)
                 })
             })

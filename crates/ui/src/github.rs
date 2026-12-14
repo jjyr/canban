@@ -653,7 +653,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         let d = draft.get_untracked();
         let is_github = kind.get_untracked() != "local";
         let submit_project = target.get_untracked();
-        let profiles = ui.profiles.get_untracked();
+        let profiles = ui.runtimes.get_untracked();
         let start_stage = start_after_create
             .replace(false)
             .then(|| start_stage_for_target.get_untracked().map(|(id, _)| id))
@@ -662,7 +662,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
             let mentions = if start_stage.is_some() {
                 Vec::new()
             } else {
-                crate::profiles::active_recipients_with_assignee(
+                crate::runtimes::active_recipients_with_assignee(
                     &[&d.instructions],
                     &[],
                     d.assignee.as_deref(),
@@ -675,7 +675,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
             let mentions = if start_stage.is_some() {
                 Vec::new()
             } else {
-                crate::profiles::active_recipients_with_assignee(
+                crate::runtimes::active_recipients_with_assignee(
                     &[&d.title, &d.body],
                     &d.recipients,
                     d.assignee.as_deref(),
@@ -772,7 +772,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         }
     });
     effect(move || {
-        let profiles = ui.profiles.get();
+        let profiles = ui.runtimes.get();
         let t = local_title.get();
         let b = local.get();
         let assigned = draft.with(|d| d.assignee.clone());
@@ -782,14 +782,14 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         }
         let assigned_slice: Vec<String> = assigned.into_iter().collect();
         let present =
-            crate::profiles::active_recipients(&[&t, &b], &assigned_slice, &[], &profiles);
+            crate::runtimes::active_recipients(&[&t, &b], &assigned_slice, &[], &profiles);
         let next: Vec<String> = cur.into_iter().filter(|id| present.contains(id)).collect();
         if next != draft.with_untracked(|d| d.suppressed_recipients.clone()) {
             draft.update(|d| d.suppressed_recipients = next);
         }
     });
     effect(move || {
-        let profiles = ui.profiles.get();
+        let profiles = ui.runtimes.get();
         let text = instructions.get();
         let assigned = draft.with(|d| d.assignee.clone());
         let cur = instructions_suppressed.get_untracked();
@@ -797,7 +797,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
             return;
         }
         let assigned_slice: Vec<String> = assigned.into_iter().collect();
-        let present = crate::profiles::active_recipients(&[&text], &assigned_slice, &[], &profiles);
+        let present = crate::runtimes::active_recipients(&[&text], &assigned_slice, &[], &profiles);
         let next: Vec<String> = cur.into_iter().filter(|id| present.contains(id)).collect();
         if next != instructions_suppressed.get_untracked() {
             instructions_suppressed.set(next);
@@ -973,9 +973,9 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                             .child(local_view)
                             .child(when(
                                 move || {
-                                    let profiles = ui.profiles.get();
+                                    let profiles = ui.runtimes.get();
                                     let d = draft.get();
-                                    !crate::profiles::active_recipients_with_assignee(
+                                    !crate::runtimes::active_recipients_with_assignee(
                                         &[&d.title, &d.body],
                                         &d.recipients,
                                         d.assignee.as_deref(),
@@ -1119,10 +1119,10 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                             .child(instructions_view)
                             .child(when(
                                 move || {
-                                    let profiles = ui.profiles.get();
+                                    let profiles = ui.runtimes.get();
                                     let text = instructions.get();
                                     let assigned = draft.with(|d| d.assignee.clone());
-                                    !crate::profiles::active_recipients_with_assignee(
+                                    !crate::runtimes::active_recipients_with_assignee(
                                         &[&text],
                                         &[],
                                         assigned.as_deref(),

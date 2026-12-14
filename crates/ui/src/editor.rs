@@ -173,20 +173,20 @@ pub fn recipient_chips_with_assignee(
 ) -> impl IntoElement {
     let on_dismiss = std::rc::Rc::new(on_dismiss);
     dynamic(move || {
-        let profiles = ui.profiles.get();
+        let targets = ui.mention_targets();
         let texts: Vec<String> = sources.iter().map(|s| s.get()).collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let assigned = assignee();
         let exp = explicit();
         let sup = suppressed();
         let has_explicit =
-            !crate::profiles::active_recipients(&refs, &exp, &[], &profiles).is_empty();
-        let recipients = crate::profiles::active_recipients_with_assignee(
+            !crate::runtimes::active_recipients(&refs, &exp, &[], &targets).is_empty();
+        let recipients = crate::runtimes::active_recipients_with_assignee(
             &refs,
             &exp,
             assigned.as_deref(),
             &sup,
-            &profiles,
+            &targets,
         );
         view().flex_row().flex_wrap().gap_1().children(
             recipients
@@ -202,15 +202,15 @@ pub fn recipient_chips_with_assignee(
                         format!("@{id} ×")
                     };
                     action(chip_label, Variant::Quiet, move |_| {
-                        let profiles = ui.profiles.get_untracked();
+                        let targets = ui.mention_targets_untracked();
                         let mut still_in_prose = false;
                         for src in &sources {
                             let cur = src.get_untracked();
-                            let updated = crate::profiles::remove_address(&cur, &id, &profiles);
+                            let updated = crate::runtimes::remove_address(&cur, &id, &targets);
                             if updated != cur {
                                 src.set(updated.clone());
                             }
-                            if crate::profiles::addressed(&updated, &profiles).contains(&id) {
+                            if crate::runtimes::addressed(&updated, &targets).contains(&id) {
                                 still_in_prose = true;
                             }
                         }

@@ -210,7 +210,7 @@ pub fn controls(
             },
         ))
         .child(when(
-            move || comment && !ui.profiles.get().is_empty(),
+            move || comment && !ui.mention_targets().is_empty(),
             move || {
                 let anchor = element_ref();
                 chrome_button_disabled(
@@ -219,12 +219,12 @@ pub fn controls(
                     move || ui.current_card().is_none_or(|c| c.archived_at.is_some()),
                     move |_| {
                         use nsh_core::element::desktop::{MenuItem, popup_menu_at};
-                        let profiles = ui.profiles.get_untracked();
+                        let targets = ui.mention_targets_untracked();
                         ui.spawn(async move {
                             let Some(bounds) = anchor.measure().await else {
                                 return;
                             };
-                            let items = profiles
+                            let items = targets
                                 .into_iter()
                                 .map(|p| {
                                     let id = p.id.clone();

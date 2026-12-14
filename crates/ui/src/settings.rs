@@ -65,7 +65,7 @@ impl SectionId {
             "hosts" => Some(Self::Hosts),
             "updates" => Some(Self::Updates),
             "scheduling" => Some(Self::Scheduling),
-            "agents" | "engines" => Some(Self::Agents),
+            "agents" | "engines" | "runtimes" => Some(Self::Agents),
             "diagnostics" => Some(Self::Diagnostics),
             "storage" => Some(Self::Storage),
             "acknowledgements" | "about" | "licenses" => Some(Self::Acknowledgements),
@@ -87,7 +87,7 @@ impl SectionId {
             Self::Hosts => "Hosts & Pairing",
             Self::Updates => "Updates",
             Self::Scheduling => "Scheduling",
-            Self::Agents => "ACP Runtimes",
+            Self::Agents => "Runtimes",
             Self::Diagnostics => "Diagnostics & Runtime",
             Self::Storage => "Storage & Archives",
             Self::Acknowledgements => "About & Licenses",
@@ -1075,9 +1075,13 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                             crate::components::scheduling::settings(ui)
                                                 .into_element()
                                         }
-                                        SectionId::Agents => {
-                                            acp_runtimes_section(ui).into_element()
-                                        }
+                                        SectionId::Agents => view()
+                                            .gap_5()
+                                            .child(acp_runtimes_section(ui))
+                                            .child(crate::runtimes_setup::global_settings_section(
+                                                ui,
+                                            ))
+                                            .into_element(),
                                         SectionId::Diagnostics => {
                                             crate::diagnostics::section_view(ui).into_element()
                                         }
@@ -1183,7 +1187,7 @@ fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
             };
             for rt in entries {
                 let rid = rt.id.clone();
-                let icon_kind = crate::profiles::agent_icon(&rt.id.trim().to_ascii_lowercase());
+                let icon_kind = crate::runtimes::agent_icon(&rt.id.trim().to_ascii_lowercase());
                 let subtitle = if let Some(path) = rt.path.as_deref().filter(|p| !p.is_empty()) {
                     path.to_owned()
                 } else {

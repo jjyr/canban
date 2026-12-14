@@ -3273,12 +3273,12 @@ fn execution_mode_section(
 
 fn cardless_mode_fields(ui: Ui, item: &ScheduleItem) -> impl IntoElement {
     let host_profs: Vec<_> = crate::backend::config_for_host(&item.host_id)
-        .profiles
+        .runtimes
         .into_iter()
         .filter(|p| p.enabled)
         .collect();
     let profiles = if host_profs.is_empty() {
-        ui.profiles.get()
+        ui.runtimes.get()
     } else {
         host_profs
     };
@@ -3297,7 +3297,7 @@ fn cardless_mode_fields(ui: Ui, item: &ScheduleItem) -> impl IntoElement {
         .border_l_1()
         .border_color(BORDER)
         .child(
-            view().gap_1().child(muted("Agent Profile")).child(
+            view().gap_1().child(muted("Runtime")).child(
                 view()
                     .flex_row()
                     .flex_wrap()

@@ -22,7 +22,7 @@ pub struct CachedPreview {
 #[derive(Clone, Debug, PartialEq)]
 enum Destination {
     Card(String),
-    Profile(String),
+    RuntimeConfig(String),
     Tag(String),
     Attachment(String),
     Web(String),
@@ -33,7 +33,7 @@ fn destination(raw: &str) -> Destination {
         return Destination::Card(id.into());
     }
     if let Some(id) = raw.strip_prefix("profile:").filter(|id| !id.is_empty()) {
-        return Destination::Profile(id.into());
+        return Destination::RuntimeConfig(id.into());
     }
     if let Some(tag) = raw
         .strip_prefix("tag:")
@@ -130,15 +130,16 @@ fn local_preview(ui: Ui, url: &str, title: &str) -> Preview {
                     value.excerpt = "This local Card is unavailable.".into();
                 }
             }
-            Destination::Profile(id) => {
+            Destination::RuntimeConfig(id) => {
                 if let Some(p) = ui
-                    .profiles
-                    .with_untracked(|profiles| profiles.iter().find(|p| p.id == id).cloned())
+                    .mention_targets_untracked()
+                    .into_iter()
+                    .find(|p| p.id == id)
                 {
                     value.title = format!("@{}", p.id);
-                    value.detail = format!("{} · Agent profile", crate::profiles::provider(&p).1);
+                    value.detail = format!("{} · Runtime", crate::runtimes::provider(&p).1);
                     value.excerpt = if p.role_instruction.is_empty() {
-                        "Open profile settings".into()
+                        "Open runtime settings".into()
                     } else {
                         excerpt(&p.role_instruction)
                     };
@@ -216,9 +217,9 @@ pub fn open(ui: Ui, url: &str) {
                     .set("This local Card is unavailable".into());
             }
         }
-        Destination::Profile(id) => {
+        Destination::RuntimeConfig(id) => {
             if ui
-                .profiles
+                .runtimes
                 .with_untracked(|profiles| profiles.iter().any(|p| p.id == id))
             {
                 ui.open_settings_section("agents");
@@ -409,7 +410,7 @@ pub fn reader(ui: Ui, body: impl Fn() -> String + 'static) -> nsh_base::TextView
         let lookup = ui.link_lookup.get();
         let proj = project.get();
         let known_tags = ui.known_tags.with(|kt| kt.for_project(Some(&proj)));
-        ui.profiles.with(|profiles| {
+        ui.runtimes.with(|profiles| {
             document::decorate_indexed(&mut document, &lookup, profiles, &known_tags, &proj);
         });
         document
@@ -433,7 +434,7 @@ mod tests {
         assert_eq!(destination("card:abc"), Destination::Card("abc".into()));
         assert_eq!(
             destination("profile:developer"),
-            Destination::Profile("developer".into())
+            Destination::RuntimeConfig("developer".into())
         );
         assert_eq!(destination("tag:ui-kit"), Destination::Tag("ui-kit".into()));
         assert_eq!(destination("tag:#前端"), Destination::Tag("前端".into()));

@@ -117,7 +117,7 @@ impl State {
             comparison: signal(Comparison::Previous),
             heatmap_metric: signal(HeatmapMetric::Resolved),
             hourly_metric: signal(ActivityMetric::Merged),
-            agent_group: signal(AgentGroup::Profile),
+            agent_group: signal(AgentGroup::RuntimeConfig),
             trend_days: signal(14),
             exclude_initial_sync: signal(true),
             timeline_full_24h: signal(false),
@@ -967,7 +967,7 @@ pub fn intent(ui: Ui, operation: &str) {
         "hourly-runs" => ui.insights.hourly_metric.set(ActivityMetric::Runs),
         "metric-time" => ui.insights.metric.set(InsightsMetric::Time),
         "metric-tasks" => ui.insights.metric.set(InsightsMetric::Tasks),
-        "group-profile" => ui.insights.agent_group.set(AgentGroup::Profile),
+        "group-profile" => ui.insights.agent_group.set(AgentGroup::RuntimeConfig),
         "group-model" => ui.insights.agent_group.set(AgentGroup::Model),
         "sort-time" => ui.insights.project_sort.set(ProjectSort::Time),
         "sort-leverage" => ui.insights.project_sort.set(ProjectSort::Leverage),
@@ -2489,7 +2489,7 @@ fn render_agents(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
     let agent_group = ui.insights.agent_group.get();
 
     let mut rows: Vec<AgentRankRow> = match agent_group {
-        AgentGroup::Profile => dash
+        AgentGroup::RuntimeConfig => dash
             .profile_stats
             .iter()
             .map(|p| {
@@ -2577,9 +2577,9 @@ fn render_agents(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                 row()
                     .child(choice(
                         ui,
-                        "Profile",
+                        "Runtime",
                         "group-profile",
-                        agent_group == AgentGroup::Profile,
+                        agent_group == AgentGroup::RuntimeConfig,
                     ))
                     .child(choice(
                         ui,
@@ -2825,14 +2825,14 @@ fn render_loading_skeleton(narrow: bool) -> View {
         .child(agents_skel)
 }
 
-fn merged_insights_profiles(ui: Ui) -> Vec<canban_types::Profile> {
-    let mut out = ui.all_profiles.get();
+fn merged_insights_profiles(ui: Ui) -> Vec<canban_types::RuntimeConfig> {
+    let mut out = ui.all_runtimes.get();
     let mut seen: BTreeSet<String> = out.iter().map(|p| p.id.clone()).collect();
     let host_ids: Vec<String> = ui
         .snapshot
         .with(|s| s.host_summaries.keys().cloned().collect());
     for hid in host_ids {
-        for p in crate::backend::config_for_host(&hid).profiles {
+        for p in crate::backend::config_for_host(&hid).runtimes {
             if seen.insert(p.id.clone()) {
                 out.push(p);
             }

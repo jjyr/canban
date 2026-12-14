@@ -214,12 +214,12 @@ fn mobile_card_row(
         )
     } else {
         card.assignee.as_deref().map(|aid| {
-            let ic = ui.profiles.with_untracked(|ps| {
-                ps.iter()
-                    .find(|p| p.id == aid)
-                    .map(|p| crate::profiles::provider(p).0)
-                    .unwrap_or_else(|| crate::profiles::agent_icon(aid))
-            });
+            let targets = ui.mention_targets_untracked();
+            let ic = targets
+                .iter()
+                .find(|p| p.id == aid)
+                .map(|p| crate::runtimes::provider(p).0)
+                .unwrap_or_else(|| crate::runtimes::agent_icon(aid));
             actor_pill(ic, format!("@{aid}"), Tone::Neutral, false).into_element()
         })
     };
@@ -1057,12 +1057,11 @@ pub(crate) fn create_card_sheet_body(
         })
     });
     let profiles: Vec<(String, Icon)> = untracked(|| {
-        ui.profiles
-            .get_untracked()
+        ui.mention_targets_untracked()
             .into_iter()
             .filter(|p| p.enabled)
             .map(|p| {
-                let ic = crate::profiles::provider(&p).0;
+                let ic = crate::runtimes::provider(&p).0;
                 (p.id, ic)
             })
             .collect()

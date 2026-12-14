@@ -209,7 +209,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                     .into_element();
                 }
                 let runtimes = ui.chats.acp_runtimes.get();
-                let profiles = ui.profiles.get();
+                let profiles = ui.runtimes.get();
                 let acp_ok = crate::chats::state::has_available_acp_runtime(&runtimes, &profiles);
                 return view()
                     .flex_1()

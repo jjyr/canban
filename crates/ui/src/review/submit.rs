@@ -512,15 +512,15 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
         }))
 }
 
-fn host_profiles_for_review(ui: Ui) -> Vec<canban_types::Profile> {
+fn host_profiles_for_review(ui: Ui) -> Vec<canban_types::RuntimeConfig> {
     let hid = untracked(|| ui.active_project_host());
-    let list: Vec<canban_types::Profile> = crate::backend::config_for_host(&hid)
-        .profiles
+    let list: Vec<canban_types::RuntimeConfig> = crate::backend::config_for_host(&hid)
+        .runtimes
         .into_iter()
         .filter(|p| p.enabled)
         .collect();
     if list.is_empty() {
-        ui.profiles.get_untracked()
+        ui.runtimes.get_untracked()
     } else {
         list
     }
@@ -539,7 +539,7 @@ fn profile_picker(ui: Ui, selected: Signal<String>) -> impl IntoElement {
         let mark = profiles
             .iter()
             .find(|p| p.id == display)
-            .map(|p| crate::profiles::effective_provider(p, proj_for_icon.as_ref()).0)
+            .map(|p| crate::runtimes::effective_provider(p, proj_for_icon.as_ref()).0)
             .unwrap_or(Icon::Agent);
         (mark, display)
     });
@@ -562,7 +562,7 @@ fn profile_picker(ui: Ui, selected: Signal<String>) -> impl IntoElement {
                             .map(|p| {
                                 let pid = p.id.clone();
                                 let (prov, overridden) =
-                                    crate::profiles::effective_provider_name(&p, proj.as_ref());
+                                    crate::runtimes::effective_provider_name(&p, proj.as_ref());
                                 let suffix = if overridden {
                                     format!("{prov} · Project override")
                                 } else {

@@ -140,7 +140,7 @@ pub fn refresh_catalog_for_host(ui: Ui, host_id: &str) {
         let _ = ui.agent_catalog_loading_host.try_with(|h| *h = None);
         match result {
             Ok(Ok(mut val)) => {
-                let cur_profiles = ui.all_profiles.try_get().unwrap_or_default();
+                let cur_profiles = ui.all_runtimes.try_get().unwrap_or_default();
                 let ops: Vec<Value> = ui
                     .pending_catalog_ops
                     .try_with(|list| {
@@ -173,7 +173,7 @@ pub fn refresh_catalog_for_host(ui: Ui, host_id: &str) {
     });
 }
 
-fn sync_catalog_agents_with_profiles(cat: &mut Value, profiles: &[Profile]) {
+fn sync_catalog_agents_with_profiles(cat: &mut Value, profiles: &[RuntimeConfig]) {
     let Some(agents) = cat["agents"].as_array_mut() else {
         return;
     };
@@ -222,7 +222,7 @@ struct RawProfileOptions {
 fn apply_op_to_catalog(cat: &mut Value, payload: &Value, resolved_cfg: Option<&Config>) {
     if cat.is_null() {
         if let Some(cfg) = resolved_cfg {
-            sync_catalog_agents_with_profiles(cat, &cfg.profiles);
+            sync_catalog_agents_with_profiles(cat, &cfg.runtimes);
         }
         return;
     }
@@ -512,15 +512,15 @@ fn apply_op_to_catalog(cat: &mut Value, payload: &Value, resolved_cfg: Option<&C
         _ => {}
     }
     if let Some(cfg) = resolved_cfg {
-        sync_catalog_agents_with_profiles(cat, &cfg.profiles);
+        sync_catalog_agents_with_profiles(cat, &cfg.runtimes);
     }
 }
 
-fn builtin_profile_seed(id: &str) -> Option<Profile> {
-    canban_profiles::builtin_catalog()
+fn builtin_profile_seed(id: &str) -> Option<RuntimeConfig> {
+    canban_runtimes::builtin_catalog()
         .into_iter()
         .find(|e| e.id == id)
-        .map(|entry| Profile {
+        .map(|entry| RuntimeConfig {
             id: entry.id.clone(),
             name: Some(entry.display_name),
             enabled: true,
@@ -531,7 +531,7 @@ fn builtin_profile_seed(id: &str) -> Option<Profile> {
         })
 }
 
-fn peer_inherited_options(all: &[Profile], prof: &Profile) -> RawProfileOptions {
+fn peer_inherited_options(all: &[RuntimeConfig], prof: &RuntimeConfig) -> RawProfileOptions {
     let Some(preset) = prof.preset.as_deref() else {
         return RawProfileOptions::default();
     };
@@ -561,7 +561,7 @@ fn merge_orchestrator_pair(
     }
 }
 
-fn fallback_default_agent(all: &[Profile], default_agent: &mut String) {
+fn fallback_default_agent(all: &[RuntimeConfig], default_agent: &mut String) {
     if !all.iter().any(|p| p.id == *default_agent && p.enabled)
         && let Some(fallback) = all
             .iter()
@@ -573,7 +573,7 @@ fn fallback_default_agent(all: &[Profile], default_agent: &mut String) {
 }
 
 fn apply_op_to_profiles(
-    all: &mut Vec<Profile>,
+    all: &mut Vec<RuntimeConfig>,
     default_agent: &mut String,
     payload: &Value,
     raw_catalog: &Value,
@@ -686,7 +686,7 @@ fn apply_op_to_profiles(
                     if let Some(argv_val) = payload.get("argv") {
                         if argv_val.is_null() {
                             if let Some(preset) = prof.preset.as_deref()
-                                && let Some(entry) = canban_profiles::builtin_catalog()
+                                && let Some(entry) = canban_runtimes::builtin_catalog()
                                     .into_iter()
                                     .find(|e| e.id == preset)
                             {
@@ -802,7 +802,7 @@ fn apply_op_to_profiles(
                         existing.role_instruction = instr.trim().to_owned();
                     }
                 } else {
-                    all.push(Profile {
+                    all.push(RuntimeConfig {
                         id: id.clone(),
                         name: trim_non_empty(payload.get("name")),
                         enabled,
@@ -844,7 +844,7 @@ fn apply_op_to_profiles(
                             .collect()
                     })
                     .unwrap_or_default();
-                let new_prof = Profile {
+                let new_prof = RuntimeConfig {
                     id: id.clone(),
                     name: trim_non_empty(payload.get("name")),
                     enabled: payload["enabled"].as_bool().unwrap_or(true),
@@ -873,13 +873,13 @@ fn apply_op_to_profiles(
 pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&Config) + 'static) {
     let raw_cat = ui.agent_catalog.get_untracked();
     if !crate::backend::is_connected() {
-        ui.update_profiles(|all, def| apply_op_to_profiles(all, def, &payload, &raw_cat));
+        ui.update_runtimes(|all, def| apply_op_to_profiles(all, def, &payload, &raw_cat));
         ui.agent_catalog
             .update(|cat| apply_op_to_catalog(cat, &payload, None));
         let cfg = Config {
             default_agent: ui.default_agent.get_untracked(),
             onboarded: ui.onboarded.get_untracked(),
-            profiles: ui.all_profiles.get_untracked(),
+            runtimes: ui.all_runtimes.get_untracked(),
             ..Default::default()
         };
         on_ok(&cfg);
@@ -888,7 +888,7 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
     if ui.is_method_pending("config.agents.save") {
         return;
     }
-    let prev_all = ui.all_profiles.get_untracked();
+    let prev_all = ui.all_runtimes.get_untracked();
     let prev_def = ui.default_agent.get_untracked();
     let prev_onboarded = ui.onboarded.get_untracked();
     let prev_cat = raw_cat.clone();
@@ -900,7 +900,7 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
             .pending_catalog_ops
             .try_with(|list| list.push((next_epoch, payload.clone())));
     }
-    ui.update_profiles(|all, def| apply_op_to_profiles(all, def, &payload, &raw_cat));
+    ui.update_runtimes(|all, def| apply_op_to_profiles(all, def, &payload, &raw_cat));
     ui.agent_catalog
         .update(|cat| apply_op_to_catalog(cat, &payload, None));
 
@@ -915,7 +915,7 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
         }
         Err(_) => {
             batch(|| {
-                ui.update_profiles(|all, def| {
+                ui.update_runtimes(|all, def| {
                     *all = prev_all;
                     *def = prev_def;
                 });
@@ -926,8 +926,8 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
     });
 }
 
-fn fallback_catalog_entries(all_profiles: &[Profile]) -> Vec<Value> {
-    let builtin = canban_profiles::builtin_catalog();
+fn fallback_catalog_entries(all_profiles: &[RuntimeConfig]) -> Vec<Value> {
+    let builtin = canban_runtimes::builtin_catalog();
     let mut rows = Vec::new();
     for entry in &builtin {
         let existing = all_profiles
@@ -967,7 +967,7 @@ fn fallback_catalog_entries(all_profiles: &[Profile]) -> Vec<Value> {
                 .map(|tpl| vec![tpl.to_owned(), "{prompt}".to_owned()])
                 .unwrap_or_default();
             let supports_orchestrator = !is_herdr
-                && canban_profiles::catalog_entry_for_profile(prof)
+                && canban_runtimes::catalog_entry_for_runtime(prof)
                     .is_some_and(|e| e.supports_orchestrator);
             rows.push(json!({
                 "id": prof.id,
@@ -996,13 +996,13 @@ fn catalog_agents(ui: Ui) -> Vec<Value> {
     if let Some(arr) = catalog["agents"].as_array() {
         return arr.clone();
     }
-    fallback_catalog_entries(&ui.all_profiles.get())
+    fallback_catalog_entries(&ui.all_runtimes.get())
 }
 
 #[derive(Clone, Default)]
 struct EngineCatalogCaps {
     engine_id: String,
-    models: Vec<canban_profiles::ModelOption>,
+    models: Vec<canban_runtimes::ModelOption>,
     efforts: Vec<String>,
     supports_model: bool,
     supports_effort: bool,
@@ -1010,7 +1010,7 @@ struct EngineCatalogCaps {
 }
 
 impl EngineCatalogCaps {
-    fn single_models(&self) -> Vec<canban_profiles::ModelOption> {
+    fn single_models(&self) -> Vec<canban_runtimes::ModelOption> {
         self.models
             .iter()
             .filter(|m| !is_orchestrator_model_id(&m.id))
@@ -1018,12 +1018,12 @@ impl EngineCatalogCaps {
             .collect()
     }
 
-    fn planner_models(&self) -> Vec<canban_profiles::ModelOption> {
-        canban_profiles::agy_orchestrator_planner_models(&self.models)
+    fn planner_models(&self) -> Vec<canban_runtimes::ModelOption> {
+        canban_runtimes::agy_orchestrator_planner_models(&self.models)
     }
 
-    fn worker_models(&self) -> Vec<canban_profiles::ModelOption> {
-        canban_profiles::agy_orchestrator_worker_models(&self.models)
+    fn worker_models(&self) -> Vec<canban_runtimes::ModelOption> {
+        canban_runtimes::agy_orchestrator_worker_models(&self.models)
     }
 
     fn model_label(&self, model_id: &str) -> String {
@@ -1053,12 +1053,12 @@ impl EngineCatalogCaps {
         {
             return (!levels.is_empty()).then(|| levels.clone());
         }
-        if let Some(entry) = canban_profiles::builtin_catalog()
+        if let Some(entry) = canban_runtimes::builtin_catalog()
             .into_iter()
             .find(|e| e.id == self.engine_id || e.binary == self.engine_id)
         {
             let resolved =
-                canban_profiles::model_supported_efforts(&entry, &self.models, Some(mid))?;
+                canban_runtimes::model_supported_efforts(&entry, &self.models, Some(mid))?;
             return (!resolved.is_empty()).then_some(resolved);
         }
         Some(default_efforts)
@@ -1078,7 +1078,7 @@ impl EngineCatalogCaps {
     }
 }
 
-fn engine_key_for_profile(profile: &Profile) -> String {
+fn engine_key_for_profile(profile: &RuntimeConfig) -> String {
     if let Some(preset) = profile.preset.as_deref() {
         return preset.to_owned();
     }
@@ -1097,7 +1097,7 @@ fn catalog_caps_for_engine(rows: &[Value], engine_key: &str) -> EngineCatalogCap
         .find(|r| r["id"].as_str() == Some(engine_key) || r["binary"].as_str() == Some(engine_key))
     {
         let engine_id = row["id"].as_str().unwrap_or(engine_key).to_owned();
-        let models: Vec<canban_profiles::ModelOption> = row["models"]
+        let models: Vec<canban_runtimes::ModelOption> = row["models"]
             .as_array()
             .map(|arr| {
                 arr.iter()
@@ -1127,7 +1127,7 @@ fn catalog_caps_for_engine(rows: &[Value], engine_key: &str) -> EngineCatalogCap
                                     .collect()
                             })
                             .unwrap_or_default();
-                        Some(canban_profiles::ModelOption {
+                        Some(canban_runtimes::ModelOption {
                             id: id.to_owned(),
                             label: if label.is_empty() {
                                 id.to_owned()
@@ -1209,7 +1209,7 @@ fn raw_profile_options(catalog_val: &Value, profile_id: &str) -> Option<RawProfi
     })
 }
 
-fn preset_default_argv(rows: &[Value], profile: &Profile) -> Option<Vec<String>> {
+fn preset_default_argv(rows: &[Value], profile: &RuntimeConfig) -> Option<Vec<String>> {
     if let Some(row) = rows
         .iter()
         .find(|r| r["id"].as_str() == Some(profile.id.as_str()))
@@ -1227,7 +1227,7 @@ fn preset_default_argv(rows: &[Value], profile: &Profile) -> Option<Vec<String>>
         if let Some(tpl) = preset.strip_prefix("herdr:") {
             return Some(vec![tpl.to_owned(), "{prompt}".to_owned()]);
         }
-        if let Some(entry) = canban_profiles::builtin_catalog()
+        if let Some(entry) = canban_runtimes::builtin_catalog()
             .into_iter()
             .find(|e| e.id == preset)
         {
@@ -1237,7 +1237,11 @@ fn preset_default_argv(rows: &[Value], profile: &Profile) -> Option<Vec<String>>
     None
 }
 
-fn raw_profile_has_custom_argv(catalog_val: &Value, rows: &[Value], profile: &Profile) -> bool {
+fn raw_profile_has_custom_argv(
+    catalog_val: &Value,
+    rows: &[Value],
+    profile: &RuntimeConfig,
+) -> bool {
     let Some(default_argv) = preset_default_argv(rows, profile) else {
         return false;
     };
@@ -1267,7 +1271,7 @@ fn assemble_command_argv(command_raw: &str, args_raw: &str) -> Result<Vec<String
         return Err("Command cannot be empty".into());
     }
     let mut argv = vec![cmd.to_owned()];
-    let rest = canban_profiles::split_posix_words(args_raw).map_err(|e| format!("{e:#}"))?;
+    let rest = canban_runtimes::split_posix_words(args_raw).map_err(|e| format!("{e:#}"))?;
     argv.extend(rest);
     Ok(argv)
 }
@@ -1364,7 +1368,7 @@ fn agent_command_inline_editor(
                                         if let Some(def) = def_c.as_ref() {
                                             let next_bin = def.first().cloned().unwrap_or_default();
                                             let next_args = if def.len() > 1 {
-                                                canban_profiles::join_posix_words(&def[1..])
+                                                canban_runtimes::join_posix_words(&def[1..])
                                             } else {
                                                 String::new()
                                             };
@@ -1433,8 +1437,8 @@ impl OrchestratorRoleKind {
 
     fn default_model(self) -> &'static str {
         match self {
-            Self::Planner => canban_profiles::AGY_DEFAULT_PLANNER_MODEL,
-            Self::Worker => canban_profiles::AGY_DEFAULT_WORKER_MODEL,
+            Self::Planner => canban_runtimes::AGY_DEFAULT_PLANNER_MODEL,
+            Self::Worker => canban_runtimes::AGY_DEFAULT_WORKER_MODEL,
         }
     }
 }
@@ -1782,7 +1786,7 @@ fn orchestrator_role_row(
     ui: Ui,
     role: OrchestratorRoleKind,
     row_label: &'static str,
-    candidate_models: Vec<canban_profiles::ModelOption>,
+    candidate_models: Vec<canban_runtimes::ModelOption>,
     explicit_model: Option<String>,
     inherited_model: Option<String>,
     explicit_effort: Option<String>,
@@ -1899,7 +1903,7 @@ fn orchestrator_role_row(
         } else {
             None
         };
-        let default_eff = canban_profiles::default_agy_effort_for_model(&caps.models, active_model);
+        let default_eff = canban_runtimes::default_agy_effort_for_model(&caps.models, active_model);
         let eff_label = match (&valid_exp_e, &valid_inh_e) {
             (Some(e), _) => format!("Effort: {e} ▾"),
             (None, Some(inh)) => format!("Effort: {inh} (auto) ▾"),
@@ -2255,12 +2259,12 @@ fn custom_model_inline_editor(
 
 fn engine_display_name(ui: Ui, id: &str) -> String {
     if let Some(tpl) = id.strip_prefix("herdr:") {
-        return canban_profiles::display_name(tpl).unwrap_or(tpl).to_owned();
+        return canban_runtimes::display_name(tpl).unwrap_or(tpl).to_owned();
     }
-    if let Some(name) = canban_profiles::display_name(id) {
+    if let Some(name) = canban_runtimes::display_name(id) {
         return name.to_owned();
     }
-    ui.all_profiles
+    ui.all_runtimes
         .with_untracked(|list| {
             list.iter()
                 .find(|p| p.id == id)
@@ -2270,17 +2274,17 @@ fn engine_display_name(ui: Ui, id: &str) -> String {
 }
 
 fn engine_icon(id: &str) -> Icon {
-    crate::profiles::agent_icon(id)
+    crate::runtimes::agent_icon(id)
 }
 
 fn enabled_engine_options(ui: Ui) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for prof in ui.all_profiles.get() {
+    for prof in ui.all_runtimes.get() {
         if !prof.is_identity() && prof.enabled {
             let name = prof
                 .name
                 .clone()
-                .or_else(|| canban_profiles::display_name(&prof.id).map(str::to_owned))
+                .or_else(|| canban_runtimes::display_name(&prof.id).map(str::to_owned))
                 .unwrap_or_else(|| prof.id.clone());
             out.push((prof.id.clone(), name));
         }
@@ -2467,7 +2471,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
 
     effect(move || {
         let agents = catalog_agents(ui);
-        let all = ui.all_profiles.get();
+        let all = ui.all_runtimes.get();
         let onboarded = ui.onboarded.get();
         if seeded.with(|s| *s) && !enabled_set.with_untracked(BTreeSet::is_empty) {
             return;
@@ -2849,7 +2853,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                                             let Some(id) = item["id"].as_str().map(str::to_owned) else {
                                                                 continue;
                                                             };
-                                                            if let Some(prof) = cfg.profiles.iter().find(|p| p.id == id) {
+                                                            if let Some(prof) = cfg.runtimes.iter().find(|p| p.id == id) {
                                                                 item["enabled"] = json!(prof.enabled);
                                                                 if prof.is_identity() {
                                                                     let new_eng = roles_for_cb.get(&id).cloned().or_else(|| prof.preset.clone());
@@ -2867,7 +2871,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                                             }
                                                         }
                                                     }
-                                                    sync_catalog_agents_with_profiles(cat, &cfg.profiles);
+                                                    sync_catalog_agents_with_profiles(cat, &cfg.runtimes);
                                                 });
                                             }
                                             ui.navigate(back_target);
@@ -2915,7 +2919,7 @@ fn agent_env_inline_editor(
                 .justify_between()
                 .child(
                     muted(
-                        "Per-profile Secrets & Variables (local to this host; overrides Global).",
+                        "Per-runtime Secrets & Variables (local to this host; overrides Global).",
                     )
                     .text_size(px(12.)),
                 )
@@ -2976,7 +2980,7 @@ fn agent_env_toggle_button(
     })
 }
 
-/// Global Settings section for Agents, Custom CLI Agents, Default `@identity`, and Role Identities.
+/// Global Settings section for machine-level CLI Runtimes (`agy`, `codex`, `claude`, `pi`, …).
 pub fn global_settings_section(ui: Ui) -> impl IntoElement {
     if ui.agent_catalog.with_untracked(Value::is_null) || !ui.agent_catalog_loading.get_untracked()
     {
@@ -2984,12 +2988,6 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
     }
 
     let show_all_catalog = signal(false);
-    let adding_identity = signal(false);
-    let new_role_id = signal(String::new());
-    let new_role_engine = signal(String::new());
-    let new_role_prompt = signal(String::new());
-    let editing_role = signal(Option::<String>::None);
-    let editing_prompt = signal(String::new());
 
     let adding_custom_agent = signal(false);
     let custom_agent_id = signal(String::new());
@@ -3007,10 +3005,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
     let skill_cmd = skill_install_command();
     let skill_cmd_copy = skill_cmd.clone();
 
-    settings_section(
-        "Agents & Identities",
-        "Manage enabled CLI Agents, @identities, and the default interactive Agent.",
-    )
+    settings_section("CLI Runtimes", "")
     .trailing(
         view()
             .flex_row()
@@ -3021,7 +3016,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                 move || ui.settings_host.get() != "local",
                 move || {
                     compact_action(
-                        format!("Copy profiles from {}", crate::platform::LOCAL_HOST_NAME),
+                        format!("Copy runtimes from {}", crate::platform::LOCAL_HOST_NAME),
                         Variant::Secondary,
                         move |_| {
                             let target = ui.settings_host.get_untracked();
@@ -3031,13 +3026,13 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                 json!({
                                     "host_id": target,
                                     "op": "replace_profiles",
-                                    "profiles": local_cfg.profiles,
+                                    "profiles": local_cfg.runtimes,
                                     "default_agent": local_cfg.default_agent,
                                 }),
                                 move |_| {
                                     refresh_catalog(ui);
                                     ui.notify(format!(
-                                        "Copied Agent & @identity profiles from {} (existing target Env & Secrets preserved)",
+                                        "Copied runtimes from {} (existing target Env & Secrets preserved)",
                                         crate::platform::LOCAL_HOST_NAME
                                     ));
                                 },
@@ -3070,15 +3065,25 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
     )
     .child(
         settings_group().row(settings_row(
-            "Default Agent",
-            "Used when a Workflow step omits profile, and pre-selected for reviews, Workflows, and @.",
+            "Default Runtime",
+            "",
             dynamic(move || {
                 let current_default = ui.default_agent.get();
-                let enabled_profiles = ui.profiles.get();
-                let cur_mark = enabled_profiles
+                let all_enabled = ui.runtimes.get();
+                let direct_enabled: Vec<RuntimeConfig> = all_enabled
+                    .iter()
+                    .filter(|p| !p.is_identity())
+                    .cloned()
+                    .collect();
+                let enabled_runtimes = if direct_enabled.is_empty() {
+                    all_enabled
+                } else {
+                    direct_enabled
+                };
+                let cur_mark = enabled_runtimes
                     .iter()
                     .find(|p| p.id == current_default)
-                    .map(|p| crate::profiles::provider(p).0)
+                    .map(|p| crate::runtimes::provider(p).0)
                     .unwrap_or(Icon::Agent);
                 compact_action_with_icon(
                     cur_mark,
@@ -3086,13 +3091,13 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                     Variant::Secondary,
                     move |_| {
                         use nsh_core::element::desktop::{MenuItem, popup_menu};
-                        let list = enabled_profiles.clone();
+                        let list = enabled_runtimes.clone();
                         ui.spawn(async move {
                             let items: Vec<MenuItem> = list
                                 .into_iter()
                                 .map(|p| {
                                     let pid = p.id.clone();
-                                    let (_, prov) = crate::profiles::provider(&p);
+                                    let (_, prov) = crate::runtimes::provider(&p);
                                     MenuItem::new(format!("@{} · {prov}", p.id)).on_select(
                                         move || {
                                             dispatch_agents_save(
@@ -3115,431 +3120,6 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
     )
     .child(
         view()
-            .gap_2()
-            .pt_1()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(label("Identities").font_weight(FontWeight::SEMIBOLD))
-                    .child(compact_action(
-                        move || {
-                            if adding_identity.get() {
-                                "Cancel"
-                            } else {
-                                "+ Identity"
-                            }
-                        },
-                        Variant::Quiet,
-                        move |_| {
-                            if !adding_identity.get_untracked() {
-                                let first_eng = enabled_engine_options(ui)
-                                    .first()
-                                    .map(|(id, _)| id.clone())
-                                    .unwrap_or_else(|| "codex".into());
-                                new_role_engine.set(first_eng);
-                                new_role_id.set(String::new());
-                                new_role_prompt.set(String::new());
-                            }
-                            adding_identity.update(|v| *v = !*v);
-                        },
-                    )),
-            )
-            .child(when(
-                move || adding_identity.get(),
-                move || {
-                    view()
-                        .p_3()
-                        .gap_2p5()
-                        .rounded(px(RADIUS))
-                        .border_1()
-                        .border_color(BORDER)
-                        .bg(SURFACE)
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    view().w(px(200.)).child(
-                                        bound_field(
-                                            move || new_role_id.get(),
-                                            move |v| new_role_id.set(v.to_owned()),
-                                            "qa, architect…",
-                                        )
-                                        .label("Identity ID"),
-                                    ),
-                                )
-                                .child(dynamic(move || {
-                                    let engines = enabled_engine_options(ui);
-                                    let cur = new_role_engine.get();
-                                    segmented()
-                                        .children(engines.into_iter().map(|(eid, ename)| {
-                                            let click_id = eid.clone();
-                                            let check_id = eid.clone();
-                                            let cur_c = cur.clone();
-                                            let mark = engine_icon(&eid);
-                                            compact_segment(
-                                                ename,
-                                                Some(mark),
-                                                move || cur_c == check_id,
-                                                move |_| new_role_engine.set(click_id.clone()),
-                                            )
-                                            .into_element()
-                                        }))
-                                        .into_element()
-                                })),
-                        )
-                        .child(
-                            bound_field(
-                                move || new_role_prompt.get(),
-                                move |v| new_role_prompt.set(v.to_owned()),
-                                "Role instruction (optional)…",
-                            )
-                            .label("Role instruction"),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .justify_end()
-                                .gap_2()
-                                .child(compact_action(
-                                    "Add Identity",
-                                    Variant::Primary,
-                                    move |_| {
-                                        let id = new_role_id.get_untracked();
-                                        let eng = new_role_engine.get_untracked();
-                                        let prompt = new_role_prompt.get_untracked();
-                                        dispatch_agents_save(
-                                            ui,
-                                            json!({
-                                                "op": "upsert_identity",
-                                                "id": id,
-                                                "engine": eng,
-                                                "role_instruction": prompt,
-                                            }),
-                                            move |_| {
-                                                adding_identity.set(false);
-                                            },
-                                        );
-                                    },
-                                )),
-                        )
-                },
-            ))
-            .child(dynamic(move || {
-                let all = ui.all_profiles.get();
-                let cat_val = ui.agent_catalog.get();
-                let cat_rows = catalog_agents(ui);
-                let engines = enabled_engine_options(ui);
-                let identities: Vec<Profile> =
-                    all.iter().filter(|p| p.is_identity()).cloned().collect();
-                let active_edit = editing_role.get();
-                let active_custom_model = custom_model_target.get();
-                let total_identities = identities.len();
-                view()
-                    .rounded(px(RADIUS))
-                    .border_1()
-                    .border_color(BORDER)
-                    .bg(SURFACE)
-                    .overflow_hidden()
-                    .min_w(px(0.))
-                    .children(identities.into_iter().enumerate().map(|(idx, prof)| {
-                        let pid = prof.id.clone();
-                        let (mark, prov_name) = crate::profiles::provider(&prof);
-                        let is_builtin_role = matches!(
-                            pid.as_str(),
-                            "planner" | "developer" | "reviewer" | "merger"
-                        );
-                        let is_editing = active_edit.as_deref() == Some(pid.as_str());
-                        let is_editing_custom_model =
-                            active_custom_model.as_deref() == Some(pid.as_str());
-                        let eng_key = engine_key_for_profile(&prof);
-                        let caps = catalog_caps_for_engine(&cat_rows, &eng_key);
-                        let raw_opts = raw_profile_options(&cat_val, &pid);
-                        let explicit_model = raw_opts
-                            .as_ref()
-                            .map(|r| r.model.clone())
-                            .unwrap_or_else(|| prof.model.clone());
-                        let explicit_effort = raw_opts
-                            .as_ref()
-                            .map(|r| r.effort.clone())
-                            .unwrap_or_else(|| prof.effort.clone());
-                        let explicit_orch = raw_opts
-                            .as_ref()
-                            .map(|r| r.orchestrator.clone())
-                            .unwrap_or_else(|| prof.effective_orchestrator());
-                        let peer_opts = peer_inherited_options(&all, &prof);
-                        let is_orch_mode = caps.supports_orchestrator
-                            && explicit_model
-                                .as_deref()
-                                .or(prof.model.as_deref())
-                                .is_some_and(is_orchestrator_model_id);
-                        let engines_for_menu = engines.clone();
-                        let switch_pid = pid.clone();
-                        let role_text = prof.role_instruction.clone();
-                        let short_desc = builtin_role_summary(&pid, &role_text);
-                        let edit_pid = pid.clone();
-                        let edit_seed = role_text.clone();
-                        let del_pid = pid.clone();
-                        let toggle_pid = pid.clone();
-                        let prof_enabled = prof.enabled;
-
-                        let mut row = view().px_3p5().py_2p5().gap_2();
-                        if idx + 1 < total_identities {
-                            row = row.border_b_1().border_color(BORDER);
-                        }
-                        row
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2p5()
-                                            .min_w(px(0.))
-                                            .flex_1()
-                                            .child(
-                                                icon_tinted(
-                                                    mark,
-                                                    if prof_enabled { TEXT } else { MUTED },
-                                                )
-                                                .w(px(16.))
-                                                .h(px(16.)),
-                                            )
-                                            .child(
-                                                label(format!("@{pid}"))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if prof_enabled {
-                                                        TEXT
-                                                    } else {
-                                                        MUTED
-                                                    }),
-                                            )
-                                            .child(
-                                                muted(short_desc)
-                                                    .text_size(px(12.))
-                                                    .truncate()
-                                                    .min_w(px(0.))
-                                                    .flex_1(),
-                                            )
-                                            .child(when(
-                                                move || !prof_enabled,
-                                                || badge("Disabled"),
-                                            )),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(compact_action(
-                                                format!("{prov_name} ▾"),
-                                                Variant::Secondary,
-                                                move |_| {
-                                                    use nsh_core::element::desktop::{
-                                                        MenuItem, popup_menu,
-                                                    };
-                                                    let opts = engines_for_menu.clone();
-                                                    let target_role = switch_pid.clone();
-                                                    ui.spawn(async move {
-                                                        let items: Vec<MenuItem> = opts
-                                                            .into_iter()
-                                                            .map(|(eid, ename)| {
-                                                                let r = target_role.clone();
-                                                                MenuItem::new(format!(
-                                                                    "{ename} (@{eid})"
-                                                                ))
-                                                                .on_select(move || {
-                                                                    dispatch_agents_save(
-                                                                        ui,
-                                                                        json!({
-                                                                            "op": "upsert_identity",
-                                                                            "id": r,
-                                                                            "engine": eid,
-                                                                            "enabled": true,
-                                                                        }),
-                                                                        |_| {},
-                                                                    );
-                                                                })
-                                                            })
-                                                            .collect();
-                                                        if !items.is_empty() {
-                                                            popup_menu(items).await;
-                                                        }
-                                                    });
-                                                },
-                                            ))
-                                            .child(profile_model_effort_buttons(
-                                                ui,
-                                                pid.clone(),
-                                                prof.model.clone(),
-                                                explicit_model.clone(),
-                                                prof.effort.clone(),
-                                                explicit_effort.clone(),
-                                                true,
-                                                caps.clone(),
-                                                custom_model_target,
-                                                custom_model_draft,
-                                            ))
-                                            .child(agent_env_toggle_button(
-                                                ui,
-                                                pid.clone(),
-                                                env_target,
-                                            ))
-                                            .child(compact_action(
-                                                if is_editing { "Done" } else { "Prompt" },
-                                                Variant::Quiet,
-                                                move |_| {
-                                                    if editing_role.get_untracked().as_deref()
-                                                        == Some(edit_pid.as_str())
-                                                    {
-                                                        editing_role.set(None);
-                                                    } else {
-                                                        editing_prompt.set(edit_seed.clone());
-                                                        editing_role.set(Some(edit_pid.clone()));
-                                                    }
-                                                },
-                                            ))
-                                            .child(compact_action(
-                                                if prof_enabled { "Disable" } else { "Enable" },
-                                                Variant::Quiet,
-                                                move |_| {
-                                                    dispatch_agents_save(
-                                                        ui,
-                                                        json!({
-                                                            "op": "toggle_agent",
-                                                            "id": toggle_pid,
-                                                            "enabled": !prof_enabled,
-                                                        }),
-                                                        |_| {},
-                                                    );
-                                                },
-                                            ))
-                                            .child(when(
-                                                move || !is_builtin_role,
-                                                move || {
-                                                    let d = del_pid.clone();
-                                                    compact_action(
-                                                        "Delete",
-                                                        Variant::Danger,
-                                                        move |_| {
-                                                            dispatch_agents_save(
-                                                                ui,
-                                                                json!({
-                                                                    "op": "delete_profile",
-                                                                    "id": d,
-                                                                }),
-                                                                |_| {},
-                                                            );
-                                                        },
-                                                    )
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(if is_orch_mode {
-                                view()
-                                    .pl(px(23.))
-                                    .child(global_orchestrator_subpanel(
-                                        ui,
-                                        pid.clone(),
-                                        explicit_model,
-                                        explicit_orch,
-                                        peer_opts.orchestrator,
-                                        true,
-                                        caps.clone(),
-                                        custom_model_target,
-                                        custom_model_draft,
-                                    ))
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            })
-                            .child(if is_editing_custom_model {
-                                custom_model_inline_editor(
-                                    ui,
-                                    pid.clone(),
-                                    explicit_effort,
-                                    caps,
-                                    custom_model_target,
-                                    custom_model_draft,
-                                )
-                            } else {
-                                view().into_element()
-                            })
-                            .child(if is_editing {
-                                let save_id = pid.clone();
-                                let cur_engine =
-                                    prof.preset.clone().unwrap_or_else(|| prof.command_name());
-                                view()
-                                    .gap_2()
-                                    .pt_1()
-                                    .child(
-                                        bound_field(
-                                            move || editing_prompt.get(),
-                                            move |v| editing_prompt.set(v.to_owned()),
-                                            "Role instruction…",
-                                        )
-                                        .label("Edit role instruction"),
-                                    )
-                                    .child(view().flex_row().justify_end().child(compact_action(
-                                        "Save prompt",
-                                        Variant::Primary,
-                                        move |_| {
-                                            let next_prompt = editing_prompt.get_untracked();
-                                            let id_c = save_id.clone();
-                                            let eng_c = cur_engine.clone();
-                                            dispatch_agents_save(
-                                                ui,
-                                                json!({
-                                                    "op": "upsert_identity",
-                                                    "id": id_c,
-                                                    "engine": eng_c,
-                                                    "role_instruction": next_prompt,
-                                                    "enabled": prof_enabled,
-                                                }),
-                                                move |_| {
-                                                    editing_role.set(None);
-                                                },
-                                            );
-                                        },
-                                    )))
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            })
-                            .child({
-                                let check_pid = pid.clone();
-                                let mount_pid = pid;
-                                when(
-                                    move || {
-                                        env_target.get().as_deref() == Some(check_pid.as_str())
-                                    },
-                                    move || {
-                                        agent_env_inline_editor(
-                                            ui,
-                                            mount_pid.clone(),
-                                            ui.settings_host,
-                                            env_target,
-                                        )
-                                    },
-                                )
-                            })
-                            .into_element()
-                    }))
-            })),
-    )
-    .child(
-        view()
             .gap_2p5()
             .pt_2()
             .child(
@@ -3547,7 +3127,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(label("Enabled CLI Agents").font_weight(FontWeight::SEMIBOLD))
+                    .child(label("Enabled Runtimes").font_weight(FontWeight::SEMIBOLD))
                     .child(compact_action(
                         move || {
                             if adding_custom_agent.get() {
@@ -3581,7 +3161,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                         .child(
                             view()
                                 .gap_1()
-                                .child(muted("Agent ID").text_size(px(12.)))
+                                .child(muted("Runtime ID").text_size(px(12.)))
                                 .child(
                                     bound_field(
                                         move || custom_agent_id.get(),
@@ -3589,9 +3169,9 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                             custom_agent_error.set(String::new());
                                             custom_agent_id.set(v.to_owned());
                                         },
-                                        "Agent ID (e.g. agy-modified)",
+                                        "Runtime ID (e.g. agy-modified)",
                                     )
-                                    .label("Agent ID"),
+                                    .label("Runtime ID"),
                                 ),
                         )
                         .child(
@@ -3647,12 +3227,12 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                         .flex_1(),
                                 )
                                 .child(compact_action(
-                                    "Save Custom Agent",
+                                    "Save Custom Runtime",
                                     Variant::Primary,
                                     move |_| {
                                         let id = custom_agent_id.get_untracked().trim().to_owned();
                                         if id.is_empty() {
-                                            custom_agent_error.set("Agent ID cannot be empty".into());
+                                            custom_agent_error.set("Runtime ID cannot be empty".into());
                                             return;
                                         }
                                         let argv = match assemble_command_argv(
@@ -3689,12 +3269,12 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
             ))
             .child(dynamic(move || {
                 let rows = catalog_agents(ui);
-                let all_profs = ui.all_profiles.get();
+                let all_profs = ui.all_runtimes.get();
                 let cat_val = ui.agent_catalog.get();
                 let probing = cat_val.is_null() && ui.agent_catalog_loading.get();
                 let active_custom_model = custom_model_target.get();
                 let active_command = command_target.get();
-                let enabled_direct: Vec<Profile> = all_profs
+                let enabled_direct: Vec<RuntimeConfig> = all_profs
                     .into_iter()
                     .filter(|p| !p.is_identity() && p.enabled)
                     .collect();
@@ -3797,7 +3377,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                     .min_w(px(0.))
                                     .children(enabled_direct.into_iter().enumerate().map(|(idx, prof)| {
                                         let pid = prof.id.clone();
-                                        let (mark, prov_name) = crate::profiles::provider(&prof);
+                                        let (mark, prov_name) = crate::runtimes::provider(&prof);
                                         let eng_key = engine_key_for_profile(&prof);
                                         let caps = catalog_caps_for_engine(&rows, &eng_key);
                                         let raw_opts = raw_profile_options(&cat_val, &pid);
@@ -3839,7 +3419,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                             .cloned()
                                             .unwrap_or_else(|| pid.clone());
                                         let seed_args = if effective_argv.len() > 1 {
-                                            canban_profiles::join_posix_words(&effective_argv[1..])
+                                            canban_runtimes::join_posix_words(&effective_argv[1..])
                                         } else {
                                             String::new()
                                         };
@@ -4266,8 +3846,8 @@ fn project_custom_model_inline_editor(
 }
 
 fn inherited_project_options(
-    all_profiles: &[Profile],
-    prof: &Profile,
+    all_profiles: &[RuntimeConfig],
+    prof: &RuntimeConfig,
     override_agent: Option<&str>,
 ) -> RawProfileOptions {
     let global_eng = engine_key_for_profile(prof);
@@ -4294,7 +3874,7 @@ fn inherited_project_options(
         .and_then(|p| p.model.as_deref().map(str::trim))
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let peer_is_orch = peer.is_some_and(Profile::is_orchestrator);
+    let peer_is_orch = peer.is_some_and(RuntimeConfig::is_orchestrator);
     let peer_effort = if peer_is_orch {
         None
     } else {
@@ -4302,7 +3882,7 @@ fn inherited_project_options(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    let peer_orch = peer.and_then(Profile::effective_orchestrator);
+    let peer_orch = peer.and_then(RuntimeConfig::effective_orchestrator);
     if same_engine {
         let model = prof.model.clone().or(peer_model);
         let is_orch = model.as_deref().is_some_and(is_orchestrator_model_id);
@@ -4344,9 +3924,9 @@ pub fn project_overrides_editor(
     });
 
     dynamic(move || {
-        let all = ui.all_profiles.get();
+        let all = ui.all_runtimes.get();
         let cat_rows = catalog_agents(ui);
-        let identities: Vec<Profile> = all
+        let identities: Vec<RuntimeConfig> = all
             .iter()
             .filter(|p| p.is_identity() && p.enabled)
             .cloned()
@@ -4449,7 +4029,7 @@ pub fn project_overrides_editor(
                     .border_color(BORDER)
                     .children(identities.into_iter().map(|prof| {
                         let role_id = prof.id.clone();
-                        let (global_icon, global_prov) = crate::profiles::provider(&prof);
+                        let (global_icon, global_prov) = crate::runtimes::provider(&prof);
                         let global_eng_key = engine_key_for_profile(&prof);
                         let current_ov = cur_map
                             .get(&role_id)
@@ -4787,7 +4367,7 @@ mod tests {
             ]
         });
         let mut profiles = vec![
-            Profile {
+            RuntimeConfig {
                 id: "codex".into(),
                 enabled: true,
                 identity: false,
@@ -4796,7 +4376,7 @@ mod tests {
                 effort: Some("medium".into()),
                 ..Default::default()
             },
-            Profile {
+            RuntimeConfig {
                 id: "developer".into(),
                 enabled: true,
                 identity: true,

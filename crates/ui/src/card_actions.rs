@@ -146,7 +146,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
     insert_at += 1;
     if !inactive {
         let mut assign_items: Vec<MenuItem> = ui
-            .profiles
+            .runtimes
             .get_untracked()
             .into_iter()
             .filter(|p| p.enabled)

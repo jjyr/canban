@@ -56,7 +56,7 @@ pub fn open(ui: Ui, card: String, profile: String) {
 }
 
 pub fn default_review_profile(ui: Ui) -> String {
-    ui.profiles
+    ui.runtimes
         .with(|profiles| {
             profiles
                 .iter()
@@ -70,7 +70,7 @@ pub fn default_review_profile(ui: Ui) -> String {
 /// enabled profile. Shared by standalone worktree launches and review submission.
 pub fn default_profile(ui: Ui) -> String {
     let def = ui.default_agent.get_untracked();
-    ui.profiles
+    ui.runtimes
         .with_untracked(|profiles| {
             profiles
                 .iter()

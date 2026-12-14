@@ -170,7 +170,7 @@ impl CardTileModel {
                 .into_iter()
                 .filter_map(|req| {
                     let agent = req.agent.as_ref()?;
-                    let (provider_icon, provider_name) = crate::profiles::provider(&agent.profile);
+                    let (provider_icon, provider_name) = crate::runtimes::provider(&agent.profile);
                     #[cfg(not(target_arch = "wasm32"))]
                     let wait_detail = req
                         .runtime_wait()
@@ -541,11 +541,11 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
     let assignee_badge = (!has_live_agents).then_some(()).and_then(|()| {
         card.assignee.as_deref().map(|aid| {
             let (provider_icon, provider_name) = ui
-                .profiles
+                .runtimes
                 .with(|ps| {
                     ps.iter()
                         .find(|p| p.id == aid)
-                        .map(crate::profiles::provider)
+                        .map(crate::runtimes::provider)
                 })
                 .unwrap_or((Icon::Agent, "Agent".into()));
             (aid.to_owned(), provider_icon, provider_name)

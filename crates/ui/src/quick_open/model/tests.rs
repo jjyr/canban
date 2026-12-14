@@ -36,7 +36,7 @@ fn fixture() -> Snapshot {
         links: vec![],
         card_ids: vec![],
     });
-    let profile = Config::default().profiles[0].clone();
+    let profile = Config::default().runtimes[0].clone();
     let tid = Conversation::key("c1", &profile.id);
     let att = canban_scheduler::agent_run(
         "p1",
@@ -99,7 +99,7 @@ fn candidates_distinguish_duplicate_numbers_and_keep_one_agent_conversation() {
     assert_eq!(agents.len(), 1);
     assert_eq!(
         agents[0].target,
-        Target::Agent(Conversation::key("c1", &Config::default().profiles[0].id))
+        Target::Agent(Conversation::key("c1", &Config::default().runtimes[0].id))
     );
     assert!(agents[0].detail.contains("Canban"));
 }
@@ -184,7 +184,7 @@ fn card_numbers_use_numeric_order() {
 #[test]
 fn quick_open_excludes_archived_removed_and_merged_cards_and_their_sessions() {
     let mut s = fixture();
-    let profile = Config::default().profiles[0].clone();
+    let profile = Config::default().runtimes[0].clone();
 
     let mut archived: Card = serde_json::from_value(json!({
         "id": "c-archived",

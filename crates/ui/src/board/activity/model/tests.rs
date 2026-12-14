@@ -36,7 +36,7 @@ fn fixture() -> Snapshot {
 }
 
 fn agent_terminal(s: &mut Snapshot, card: &str, profile: usize, state: &str) -> String {
-    let prof = Config::default().profiles[profile].clone();
+    let prof = Config::default().runtimes[profile].clone();
     let tid = Conversation::key(card, &prof.id);
     let mut a = canban_scheduler::agent_run(
         card,
@@ -90,7 +90,7 @@ fn attention_unifies_review_and_input_by_card_and_ignores_working_and_archived()
         next_stage: None,
     });
     let review = agent_terminal(&mut s, "review", 0, "completed");
-    // Same Card has a Review gate and another Profile requiring input: still one.
+    // Same Card has a Review gate and another RuntimeConfig requiring input: still one.
     agent_terminal(&mut s, "review", 1, "blocked");
     s.cards[1].human_gate = Some(HumanGate {
         reason: "Review needed".into(),

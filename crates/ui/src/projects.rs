@@ -1380,7 +1380,7 @@ pub fn new_project_form(
                             .self_start(),
                         )
                         .content(view().pt_2().child(
-                            crate::agents_setup::project_overrides_editor(
+                            crate::runtimes_setup::project_overrides_editor(
                                 ui,
                                 agent_overrides,
                                 target_host,

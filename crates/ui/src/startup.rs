@@ -304,7 +304,7 @@ impl BootProgress {
                 self.set_app_substep("storage", SubStepState::Ok, None);
                 self.set_app_substep("workflow", SubStepState::Active, Some(&progress.detail));
                 self.percent = self.percent.max(60);
-                self.status_line = "Loading agent profiles…".into();
+                self.status_line = "Loading runtimes…".into();
             }
             "workflow" => {
                 self.set_app_substep("connect", SubStepState::Ok, None);

@@ -135,7 +135,7 @@ fn contextual_commands(ui: Ui, raw_query: &str) -> Vec<(usize, SearchChoice)> {
                 ),
             });
         }
-        for prof in ui.profiles.get().into_iter().filter(|p| p.enabled) {
+        for prof in ui.runtimes.get().into_iter().filter(|p| p.enabled) {
             let assigned = card.assignee.as_deref() == Some(prof.id.as_str());
             dynamic_cmds.push(DynamicCommand {
                 id: format!("cmd:assign-card:{}", prof.id),

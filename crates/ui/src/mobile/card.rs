@@ -66,11 +66,11 @@ struct CardHeaderModel {
 }
 
 fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
-    let all_profiles = ui.profiles.get();
-    let profiles: Vec<(String, Icon)> = all_profiles
+    let all_targets = ui.mention_targets();
+    let profiles: Vec<(String, Icon)> = all_targets
         .iter()
         .filter(|p| p.enabled)
-        .map(|p| (p.id.clone(), crate::profiles::provider(p).0))
+        .map(|p| (p.id.clone(), crate::runtimes::provider(p).0))
         .collect();
     ui.snapshot.with(|s| {
         let card: &Card = s.cards.iter().find(|c| c.id == card_id)?;
@@ -190,11 +190,11 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
             ];
         }
         let assignee_icon = card.assignee.as_deref().map(|aid| {
-            all_profiles
+            all_targets
                 .iter()
                 .find(|p| p.id == aid)
-                .map(|p| crate::profiles::provider(p).0)
-                .unwrap_or_else(|| crate::profiles::agent_icon(aid))
+                .map(|p| crate::runtimes::provider(p).0)
+                .unwrap_or_else(|| crate::runtimes::agent_icon(aid))
         });
         Some(CardHeaderModel {
             id: card.id.clone(),
@@ -659,9 +659,9 @@ fn mobile_timeline_item(ui: Ui, event: Event, narrative: bool) -> AnyElement {
                                         ui.editing_comment.set(None);
                                         return;
                                     }
-                                    let mentions = crate::profiles::addressed(
+                                    let mentions = crate::runtimes::addressed(
                                         &updated,
-                                        &ui.profiles.get_untracked(),
+                                        &ui.mention_targets_untracked(),
                                     );
                                     edit_error.set(String::new());
                                     let cid_done = save_cid.clone();
@@ -1011,7 +1011,7 @@ fn conversation_view(
                         let assignee_chip = m.assignee.as_ref().map(|a| {
                             let ic = m
                                 .assignee_icon
-                                .unwrap_or_else(|| crate::profiles::agent_icon(a));
+                                .unwrap_or_else(|| crate::runtimes::agent_icon(a));
                             let (bg, fg) = tone_colors(Tone::Neutral);
                             view()
                                 .px_2()

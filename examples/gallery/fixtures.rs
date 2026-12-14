@@ -1055,7 +1055,7 @@ pub fn workspace_with_card_terminals() -> canban_types::Snapshot {
     use canban_types::*;
     let mut s = workspace();
     let dev_profile = agent_config()
-        .profiles
+        .runtimes
         .into_iter()
         .find(|p| p.id == "developer")
         .unwrap();
@@ -1245,7 +1245,7 @@ pub fn project_activity() -> canban_types::Snapshot {
                 1,
                 "develop",
                 "stage_entry",
-                Config::default().profiles[0].clone(),
+                Config::default().runtimes[0].clone(),
                 "Fixture".into(),
                 None,
             );
@@ -1331,7 +1331,7 @@ pub fn overview() -> canban_types::Snapshot {
         }
         .into();
         card.human_gate = None;
-        let profile = Config::default().profiles[0].clone();
+        let profile = Config::default().runtimes[0].clone();
         let run_tid = Conversation::key(&card.id, &profile.id);
         let mut run = canban_scheduler::agent_run(
             &card.project_id,
@@ -1420,7 +1420,7 @@ pub fn overview() -> canban_types::Snapshot {
         push_agent_terminal(&mut s, run);
         s.cards.push(card);
     }
-    let default_prof = Config::default().profiles[0].id.clone();
+    let default_prof = Config::default().runtimes[0].id.clone();
     let card0_tid = Conversation::key(&s.cards[0].id, &default_prof);
     let card2_tid = Conversation::key(&s.cards[2].id, &default_prof);
     // Multi-reason and long-title row exercises compact layout and both direct actions.
@@ -2079,7 +2079,7 @@ pub fn board_cards() -> canban_types::Snapshot {
     // Running Card: status chips, branch and the pulsing Agent share one footer.
     s.cards[1].branch = Some("canban/gallery/2".into());
     let profile = Config::default()
-        .profiles
+        .runtimes
         .into_iter()
         .find(|p| p.id == "developer")
         .unwrap();
@@ -2261,7 +2261,7 @@ pub fn board_cards() -> canban_types::Snapshot {
     conflict.stage = "review".into();
     conflict.branch = Some("canban/gallery/8".into());
     let merger_profile = Config::default()
-        .profiles
+        .runtimes
         .into_iter()
         .find(|p| p.id == "merger")
         .unwrap();
@@ -2389,7 +2389,7 @@ pub fn board_cards() -> canban_types::Snapshot {
     multi_agent.branch = Some("canban/gallery/10-popover".into());
     multi_agent.attention = None;
     let multi_dev_profile = Config::default()
-        .profiles
+        .runtimes
         .into_iter()
         .find(|p| p.id == "developer")
         .unwrap();
@@ -3168,7 +3168,7 @@ pub fn agent_config() -> canban_types::Config {
     // demonstrates enabled-agent gating + custom identities (`@qa`) + dual-role Orchestrator mode
     // (`@merger` uses `orchestrator` with Planner `Claude Opus 5.5 (high)` and Worker
     // `Gemini 4 Hydrogen (medium)` while `@reviewer` uses single-model `gemini-4-carbon` / `medium`).
-    cfg.profiles.push(Profile {
+    cfg.runtimes.push(RuntimeConfig {
         id: "agy".into(),
         enabled: true,
         preset: Some("agy".into()),
@@ -3176,15 +3176,15 @@ pub fn agent_config() -> canban_types::Config {
         effort: Some("medium".into()),
         ..Default::default()
     });
-    if let Some(claude) = cfg.profiles.iter_mut().find(|p| p.id == "claude") {
+    if let Some(claude) = cfg.runtimes.iter_mut().find(|p| p.id == "claude") {
         claude.enabled = false;
     }
-    if let Some(rev) = cfg.profiles.iter_mut().find(|p| p.id == "reviewer") {
+    if let Some(rev) = cfg.runtimes.iter_mut().find(|p| p.id == "reviewer") {
         rev.preset = Some("agy".into());
         rev.model = Some("gemini-4-carbon".into());
         rev.effort = Some("medium".into());
     }
-    if let Some(merger) = cfg.profiles.iter_mut().find(|p| p.id == "merger") {
+    if let Some(merger) = cfg.runtimes.iter_mut().find(|p| p.id == "merger") {
         merger.preset = Some("agy".into());
         merger.model = Some("orchestrator".into());
         merger.effort = None;
@@ -3195,7 +3195,7 @@ pub fn agent_config() -> canban_types::Config {
             worker_effort: Some("medium".into()),
         });
     }
-    cfg.profiles.push(Profile {
+    cfg.runtimes.push(RuntimeConfig {
         id: "qa".into(),
         enabled: true,
         identity: true,
@@ -3206,13 +3206,13 @@ pub fn agent_config() -> canban_types::Config {
         ..Default::default()
     });
     let tmp = std::env::temp_dir().join("canban-gallery-profiles-fixture");
-    canban_profiles::resolve(cfg.clone(), &tmp).unwrap_or(cfg)
+    canban_runtimes::resolve(cfg.clone(), &tmp).unwrap_or(cfg)
 }
 
 pub fn agent_catalog() -> serde_json::Value {
     let installed_bins = ["codex", "claude", "agy", "gemini"];
     let enabled_ids = ["codex", "agy"];
-    let agents: Vec<serde_json::Value> = canban_profiles::builtin_catalog()
+    let agents: Vec<serde_json::Value> = canban_runtimes::builtin_catalog()
         .into_iter()
         .map(|entry| {
             let inst = installed_bins.contains(&entry.id.as_str());
@@ -5008,13 +5008,13 @@ pub fn terminal_managed_reclaim() -> canban_types::Snapshot {
     let mut s = workspace();
     let cfg = agent_config();
     let dev_profile = cfg
-        .profiles
+        .runtimes
         .iter()
         .find(|p| p.id == "developer")
         .unwrap()
         .clone();
     let rev_profile = cfg
-        .profiles
+        .runtimes
         .iter()
         .find(|p| p.id == "reviewer")
         .cloned()
@@ -5725,7 +5725,7 @@ pub fn website_showcase(ui: canban_ui::presenter::Ui, scene: &str) {
 
     // Card #2 active workflow run so Board shows live agent + workflow progress.
     let dev_profile = Config::default()
-        .profiles
+        .runtimes
         .into_iter()
         .find(|p| p.id == "developer")
         .unwrap();
@@ -6015,35 +6015,35 @@ pub fn website_showcase(ui: canban_ui::presenter::Ui, scene: &str) {
 /// Option C Desktop & Mobile `Chats` fixture: pinned `* Chief` with `[All | Needs You | Briefings]`,
 /// project bot `@canban`, specialist bot `@qa`, streaming/rich `ChatMessage` parts, inline
 /// `ActionCard`s (including an offline remote host action), and a Card Chat-First thread.
-fn option_c_profiles() -> Vec<canban_types::Profile> {
-    use canban_types::Profile;
+fn option_c_profiles() -> Vec<canban_types::RuntimeConfig> {
+    use canban_types::RuntimeConfig;
     vec![
-        Profile {
+        RuntimeConfig {
             id: "planner".into(),
             name: Some("Agy · Gemini 4 Neon".into()),
             enabled: true,
             identity: true,
             preset: Some("agy".into()),
             model: Some("gemini-4-neon".into()),
-            ..Profile::default()
+            ..RuntimeConfig::default()
         },
-        Profile {
+        RuntimeConfig {
             id: "developer".into(),
             name: Some("Codex · GPT-5.3 Codex".into()),
             enabled: true,
             identity: true,
             preset: Some("codex".into()),
             model: Some("gpt-5.3-codex".into()),
-            ..Profile::default()
+            ..RuntimeConfig::default()
         },
-        Profile {
+        RuntimeConfig {
             id: "reviewer".into(),
             name: Some("Pi · Claude Sonnet 4".into()),
             enabled: true,
             identity: true,
             preset: Some("pi".into()),
             model: Some("claude-sonnet-4".into()),
-            ..Profile::default()
+            ..RuntimeConfig::default()
         },
     ]
 }
@@ -6648,8 +6648,8 @@ pub fn option_c_chats(ui: canban_ui::presenter::Ui, _chief_conflict: bool) {
     ];
 
     let profiles = option_c_profiles();
-    ui.profiles.set(profiles.clone());
-    ui.all_profiles.set(profiles);
+    ui.runtimes.set(profiles.clone());
+    ui.all_runtimes.set(profiles);
     ui.hosts.set(hosts);
     ui.snapshot.set(snap);
     ui.chats.drawer_open.set(false);
@@ -6842,8 +6842,8 @@ pub fn option_c_chats_onboarding(ui: canban_ui::presenter::Ui) {
         rt.path = None;
     }
 
-    ui.profiles.set(Vec::new());
-    ui.all_profiles.set(Vec::new());
+    ui.runtimes.set(Vec::new());
+    ui.all_runtimes.set(Vec::new());
     ui.hosts.set(hosts);
     ui.snapshot.set(snap);
     ui.chats.acp_runtimes.set(missing_runtimes);

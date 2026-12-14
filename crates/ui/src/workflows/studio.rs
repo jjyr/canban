@@ -1695,14 +1695,14 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
         "agent" => {
             let pid = id.clone();
             let agent_profiles = computed(move || {
-                let profiles = ui.profiles.get();
+                let profiles = ui.runtimes.get();
                 let proj = ui.current_project();
                 profiles
                     .into_iter()
                     .filter(|prof| prof.enabled)
                     .map(|prof| {
                         let (mark, _, _) =
-                            crate::profiles::effective_provider(&prof, proj.as_ref());
+                            crate::runtimes::effective_provider(&prof, proj.as_ref());
                         (prof.id, mark)
                     })
                     .collect::<Vec<_>>()
@@ -2190,14 +2190,14 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
                         if node.with(|n| n.max_conflict == 0) {
                             return None;
                         }
-                        let profiles = ui.profiles.get();
+                        let profiles = ui.runtimes.get();
                         let proj = ui.current_project();
                         Some(
                             profiles
                                 .into_iter()
                                 .map(|prof| {
                                     let (mark, _, _) =
-                                        crate::profiles::effective_provider(&prof, proj.as_ref());
+                                        crate::runtimes::effective_provider(&prof, proj.as_ref());
                                     (prof.id, mark)
                                 })
                                 .collect::<Vec<_>>(),

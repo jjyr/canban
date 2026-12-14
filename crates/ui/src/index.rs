@@ -238,7 +238,7 @@ fn running_agents_indexed(card_terminals: &[&TerminalEntry]) -> Vec<RunningAgent
         })
         .filter_map(|t| {
             let agent = t.agent.as_ref()?;
-            let (provider_icon, provider_name) = crate::profiles::provider(&agent.profile);
+            let (provider_icon, provider_name) = crate::runtimes::provider(&agent.profile);
             #[cfg(not(target_arch = "wasm32"))]
             let wait_detail = t
                 .runtime_wait()

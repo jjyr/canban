@@ -1,7 +1,7 @@
 //! Standalone native component gallery. Never opens a Canban home or runtime.
 mod fixtures;
 mod mobile;
-use canban_ui::{presenter::Ui, profiles, review};
+use canban_ui::{presenter::Ui, review, runtimes};
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -245,7 +245,7 @@ fn controls() -> impl IntoElement {
     ui.apply_config(&fixtures::agent_config());
     let input =
         signal("Card inline editing with @developer mention and `code` alignment check".into());
-    let profile_fixture = signal(canban_types::Config::default().profiles);
+    let profile_fixture = signal(canban_types::Config::default().runtimes);
     let count = signal(0_u32);
     let directory = signal("~/Workspace/".to_owned());
     let directory_listing = signal(PathListing {
@@ -790,8 +790,8 @@ fn controls() -> impl IntoElement {
                         }))
                 })
                 .child(canban_ui::components::scheduling::settings(ui))
-                .child(canban_ui::agents_setup::canban_skill_onboarding_section(ui))
-                .child(profiles::registry(profile_fixture))
+                .child(canban_ui::runtimes_setup::canban_skill_onboarding_section(ui))
+                .child(runtimes::registry(profile_fixture))
                 .child(canban_ui::components::workflow::run_view(fixtures::workflow()))
                 .child(review::diff_panel(fixtures::review()))
                 .child(canban_ui::utilities::terminal_settings(ui))
@@ -1082,7 +1082,7 @@ fn assignee_picker_scene() -> impl IntoElement {
 
     let mut small_cfg = cfg.clone();
     small_cfg
-        .profiles
+        .runtimes
         .retain(|p| matches!(p.id.as_str(), "codex" | "agy" | "developer" | "reviewer"));
     let small_ui = Ui::new();
     small_ui.apply_config(&small_cfg);
@@ -1105,7 +1105,7 @@ fn assignee_picker_scene() -> impl IntoElement {
             .child(
                 panel()
                     .gap_3()
-                    .child(label("1. New Card · Unassigned (6 enabled profiles → Frequent + All Agents, Top 2 pills)"))
+                    .child(label("1. New Card · Unassigned (6 enabled runtimes → Frequent + All Agents, Top 2 pills)"))
                     .child(
                         canban_ui::components::assignee_picker::draft_assignee_picker(
                             draft_ui,
@@ -1181,7 +1181,7 @@ fn assignee_picker_scene() -> impl IntoElement {
             .child(
                 panel()
                     .gap_3()
-                    .child(label("4. Small Profile Set (4 enabled profiles → flat list without group headers)"))
+                    .child(label("4. Small Runtime Set (4 enabled runtimes → flat list without group headers)"))
                     .child(
                         canban_ui::components::assignee_picker::draft_assignee_picker(
                             small_ui,
@@ -1536,7 +1536,7 @@ pub fn Gallery() -> impl IntoElement {
                     "-i".into(),
                     "{prompt}".into(),
                 ];
-                if let Some(agy) = cfg.profiles.iter_mut().find(|p| p.id == "agy") {
+                if let Some(agy) = cfg.runtimes.iter_mut().find(|p| p.id == "agy") {
                     agy.argv = Some(custom_argv.clone());
                 }
                 ui.apply_config(&cfg);
@@ -1584,7 +1584,7 @@ pub fn Gallery() -> impl IntoElement {
             };
             snapshot.github_issues.push(canban_types::GitHubIssueSnapshot { id:"source".into(),project_id:snapshot.cards[0].project_id.clone(),source,title:snapshot.cards[0].title.clone(),body:"## GitHub description\n\nThis is the remote source. Local context remains separate.".into(),state:if pr {"draft".into()} else {"open".into()},author_id:1,author_login:"octocat".into(),labels:vec![],assignees:vec![],updated_at:String::new(),synced_at:canban_types::now(),pr_head_sha:None,pr_checks:None });
         }
-        let prof = canban_types::Config::default().profiles[0].clone();
+        let prof = canban_types::Config::default().runtimes[0].clone();
         let fixture_tid = canban_types::Conversation::key("card-1", &prof.id);
         let mut attempt = canban_scheduler::agent_run(
             &snapshot.cards[0].project_id,
@@ -1662,7 +1662,7 @@ pub fn Gallery() -> impl IntoElement {
             card.stage = "backlog".into();
             snapshot.cards.push(card);
         }
-        snapshot.cards[0].body = "## Body Markdown\n\n**Bold body** and *italic body*.\n\nLocal: [Related Card](card:card-2) · Tag: #search\n\nProfile: @developer\n\n[Example website](https://example.com/) and [GitHub Issue](https://github.com/jjyr/canban/issues/1)\n\nLiteral: `@developer #2 #search`".into();
+        snapshot.cards[0].body = "## Body Markdown\n\n**Bold body** and *italic body*.\n\nLocal: [Related Card](card:card-2) · Tag: #search\n\nRuntime: @developer\n\n[Example website](https://example.com/) and [GitHub Issue](https://github.com/jjyr/canban/issues/1)\n\nLiteral: `@developer #2 #search`".into();
         let mut comment = fixtures::timeline();
         comment.id = "reference-comment".into();
         comment.card_id = "card-1".into();
@@ -1770,20 +1770,20 @@ pub fn Gallery() -> impl IntoElement {
             }
             _ => {}
         }
-        ui.all_profiles.set(vec![
-            canban_types::Profile {
+        ui.all_runtimes.set(vec![
+            canban_types::RuntimeConfig {
                 id: "developer".into(),
                 preset: Some("codex".into()),
                 model: Some("gpt-5.4".into()),
                 ..Default::default()
             },
-            canban_types::Profile {
+            canban_types::RuntimeConfig {
                 id: "reviewer".into(),
                 preset: Some("claude".into()),
                 model: Some("claude-sonnet-4-6".into()),
                 ..Default::default()
             },
-            canban_types::Profile {
+            canban_types::RuntimeConfig {
                 id: "planner".into(),
                 preset: Some("codex".into()),
                 model: Some("gpt-5.4".into()),
@@ -1938,7 +1938,7 @@ pub fn Gallery() -> impl IntoElement {
                     }))
                     .child(action("Silent idle #1", Variant::Quiet, move |_| {
                         ui.snapshot.update(|s| {
-                            let prof = canban_types::Config::default().profiles[0].clone();
+                            let prof = canban_types::Config::default().runtimes[0].clone();
                             let idle_tid = canban_types::Conversation::key("card-1", &prof.id);
                             let turn = s
                                 .terminals
@@ -2534,7 +2534,7 @@ pub fn Gallery() -> impl IntoElement {
         ui.snapshot.set(s);
         let id = canban_types::Conversation::key(
             "overview-card-2",
-            &canban_types::Config::default().profiles[0].id,
+            &canban_types::Config::default().runtimes[0].id,
         );
         ui.open_terminal(id.clone());
         canban_ui::terminals::close_tab(ui, &id);
@@ -3434,14 +3434,14 @@ pub fn Gallery() -> impl IntoElement {
                 .child(action("Terminals", Variant::Secondary, move |_| {
                     scene.set("workspace".into());
                     ui.snapshot.set(fixtures::terminal_workspace());
-                    let mut profiles=canban_types::Config::default().profiles;
+                    let mut profiles=canban_types::Config::default().runtimes;
                     for p in &mut profiles {p.argv=Some(vec!["fixture-agent".into()]);p.resume_argv=Some(vec!["fixture-agent".into(),"--resume".into(),"{session_id}".into()]);}
-                    ui.profiles.set(profiles);
+                    ui.runtimes.set(profiles);
                     ui.navigate("terminals");
                     ui.terminal_sidebar.set(true);
                     ui.open_terminal(canban_types::Conversation::key(
                         "overview-card-2",
-                        &canban_types::Config::default().profiles[0].id,
+                        &canban_types::Config::default().runtimes[0].id,
                     ));
                 }))
                 .child(action("Many Terminal Tabs", Variant::Secondary, move |_| {
@@ -3466,7 +3466,7 @@ pub fn Gallery() -> impl IntoElement {
                     ui.terminal_sidebar.set(true);
                     let id = canban_types::Conversation::key(
                         "overview-card-2",
-                        &canban_types::Config::default().profiles[0].id,
+                        &canban_types::Config::default().runtimes[0].id,
                     );
                     ui.open_terminal(id.clone());
                     canban_ui::terminals::close_tab(ui, &id);
@@ -3812,20 +3812,20 @@ pub fn Gallery() -> impl IntoElement {
                         .activity
                         .set(std::rc::Rc::new(fixtures::insights_activity()));
                     ui.insights.anchor_ms.set(Some(fixtures::INSIGHTS_NOW));
-                    ui.all_profiles.set(vec![
-                        canban_types::Profile {
+                    ui.all_runtimes.set(vec![
+                        canban_types::RuntimeConfig {
                             id: "developer".into(),
                             preset: Some("codex".into()),
                             model: Some("gpt-5.4".into()),
                             ..Default::default()
                         },
-                        canban_types::Profile {
+                        canban_types::RuntimeConfig {
                             id: "reviewer".into(),
                             preset: Some("claude".into()),
                             model: Some("claude-sonnet-4-6".into()),
                             ..Default::default()
                         },
-                        canban_types::Profile {
+                        canban_types::RuntimeConfig {
                             id: "planner".into(),
                             preset: Some("codex".into()),
                             model: Some("gpt-5.4".into()),

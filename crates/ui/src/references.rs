@@ -43,7 +43,7 @@ pub fn context(body: &str, offset: u32) -> Option<(u32, char, String)> {
     // Reuse the shared code/email/quote/fence boundary without altering offsets.
     let mut check = prefix.clone();
     check.replace_range(start..start + 1, "@");
-    if !crate::profiles::mention_context(&check, offset) {
+    if !crate::runtimes::mention_context(&check, offset) {
         return None;
     }
     Some((
@@ -161,7 +161,7 @@ pub fn attach_with_commands(
                     .insert_text
                     .as_ref()
                     .is_some_and(|text| text.as_ref() == format!("@{id} "))
-                    && ui.profiles.with_untracked(|p| p.iter().any(|p| p.id == id))
+                    && ui.mention_targets_untracked().iter().any(|p| p.id == id)
                 {
                     on_mention(id);
                 }
@@ -233,7 +233,7 @@ pub fn attach_with_commands(
                 .is_some_and(|c| c.github_issue().is_some());
             let mut items = local_candidates_with_format(
                 &snapshot,
-                &ui.profiles.get_untracked(),
+                &ui.runtimes.get_untracked(),
                 &local_tags,
                 &target,
                 trigger,
@@ -348,7 +348,7 @@ fn remote_source(
 #[cfg(test)]
 fn local_candidates(
     snapshot: &canban_types::Snapshot,
-    profiles: &[canban_types::Profile],
+    runtimes: &[canban_types::RuntimeConfig],
     target: &str,
     trigger: char,
     query: &str,
@@ -356,7 +356,7 @@ fn local_candidates(
 ) -> Vec<EditorCompletionItem> {
     local_candidates_with_format(
         snapshot,
-        profiles,
+        runtimes,
         &BTreeSet::new(),
         target,
         trigger,
@@ -369,7 +369,7 @@ fn local_candidates(
 #[allow(clippy::too_many_arguments)]
 fn local_candidates_with_format(
     snapshot: &canban_types::Snapshot,
-    profiles: &[canban_types::Profile],
+    runtimes: &[canban_types::RuntimeConfig],
     local_tags: &BTreeSet<String>,
     target: &str,
     trigger: char,
@@ -389,52 +389,66 @@ fn local_candidates_with_format(
                         || snapshot.host_of(&b.id) == operating_host)
             })
             .collect();
-        if !bots.is_empty() {
-            bots.sort_by(|a, b| {
-                crate::chats::state::is_main_bot(b)
-                    .cmp(&crate::chats::state::is_main_bot(a))
-                    .then_with(|| a.slug.cmp(&b.slug))
-            });
-            return bots
-                .into_iter()
-                .enumerate()
-                .map(|(i, b)| {
-                    let is_main = crate::chats::state::is_main_bot(b);
-                    let display = crate::chats::state::bot_display_name(b);
-                    let agent = b.acp_agent.trim();
-                    let host_suffix = if has_remote && !is_main {
-                        let hid = snapshot.host_of(&b.id);
-                        format!(" · {}", snapshot.host_display_name(hid))
-                    } else {
-                        String::new()
-                    };
-                    let detail = if agent.is_empty() {
-                        format!("{display}{host_suffix}")
-                    } else {
-                        format!("{display} · {agent}{host_suffix}")
-                    };
-                    item(b.slug.clone(), detail, format!("@{} ", b.slug), range, i)
-                })
-                .collect();
+        bots.sort_by(|a, b| {
+            crate::chats::state::is_main_bot(b)
+                .cmp(&crate::chats::state::is_main_bot(a))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for b in bots {
+            let slug = b.slug.trim();
+            if slug.is_empty() || !seen.insert(slug.to_owned()) {
+                continue;
+            }
+            let is_main = crate::chats::state::is_main_bot(b);
+            let display = crate::chats::state::bot_display_name(b);
+            let agent = b.acp_agent.trim();
+            let host_suffix = if has_remote && !is_main {
+                let hid = snapshot.host_of(&b.id);
+                format!(" · {}", snapshot.host_display_name(hid))
+            } else {
+                String::new()
+            };
+            let detail = if agent.is_empty() {
+                format!("{display}{host_suffix}")
+            } else {
+                format!("{display} · {agent}{host_suffix}")
+            };
+            let order = out.len();
+            out.push(item(
+                slug.to_owned(),
+                detail,
+                format!("@{slug} "),
+                range,
+                order,
+            ));
         }
         let project = snapshot.projects.iter().find(|p| p.id == target);
-        return profiles
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let (prov, overridden) = crate::profiles::effective_provider_name(p, project);
-                let detail = if p.is_identity() {
-                    if overridden {
-                        format!("Role · {prov} (Project override)")
-                    } else {
-                        format!("Role · {prov}")
-                    }
+        for p in runtimes.iter().filter(|p| p.enabled) {
+            if !seen.insert(p.id.clone()) {
+                continue;
+            }
+            let (prov, overridden) = crate::runtimes::effective_provider_name(p, project);
+            let detail = if p.is_identity() {
+                if overridden {
+                    format!("Bot · {prov} (Project override)")
                 } else {
-                    format!("Agent · {prov}")
-                };
-                item(p.id.clone(), detail, format!("@{} ", p.id), range, i)
-            })
-            .collect();
+                    format!("Bot · {prov}")
+                }
+            } else {
+                format!("Runtime · {prov}")
+            };
+            let order = out.len();
+            out.push(item(
+                p.id.clone(),
+                detail,
+                format!("@{} ", p.id),
+                range,
+                order,
+            ));
+        }
+        return out;
     }
 
     let query_lower = query.to_lowercase();
@@ -597,7 +611,7 @@ mod tests {
     #[test]
     fn query_is_applied_before_the_limit_and_replacement_tracks_the_current_caret() {
         let s = snapshot();
-        let profiles = canban_types::Config::default().profiles;
+        let profiles = canban_types::Config::default().runtimes;
         let range = EditorRange::new(
             nsh_base::editor::EditorPosition::new(0, 0),
             nsh_base::editor::EditorPosition::new(0, 7),
@@ -627,7 +641,7 @@ mod tests {
         s.projects.push(serde_json::from_value(json!({"id":"p2","name":"Other","directory":"/fixture2","created_at":1,"workflow":canban_types::Workflow::default()})).unwrap());
         s.cards.push(serde_json::from_value(json!({"id":"other-card","project_id":"p2","number":9,"title":"Cross project needle","body":"Context","stage":"backlog","revision":1,"created_at":1})).unwrap());
         s.projects[0].tags = vec!["bug".into()];
-        let profiles = canban_types::Config::default().profiles;
+        let profiles = canban_types::Config::default().runtimes;
         let range = EditorRange::new(
             nsh_base::editor::EditorPosition::new(0, 0),
             nsh_base::editor::EditorPosition::new(0, 5),
@@ -688,7 +702,7 @@ mod tests {
         s.projects[0].tags = vec!["bug".into(), "ui-kit".into(), "前端".into()];
         s.cards[0].body = "Track #bug and #ui-kit".into();
         s.cards[1].body = "Another #bug".into();
-        let profiles = canban_types::Config::default().profiles;
+        let profiles = canban_types::Config::default().runtimes;
         let range = EditorRange::new(
             nsh_base::editor::EditorPosition::new(0, 0),
             nsh_base::editor::EditorPosition::new(0, 4),

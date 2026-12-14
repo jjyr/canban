@@ -434,7 +434,7 @@ mod tests {
                 1,
                 "develop",
                 "interactive",
-                canban_types::Config::default().profiles[0].clone(),
+                canban_types::Config::default().runtimes[0].clone(),
                 "task".into(),
                 None,
             );
@@ -664,7 +664,7 @@ mod tests {
             2,
             "develop",
             "workflow",
-            canban_types::Config::default().profiles[0].clone(),
+            canban_types::Config::default().runtimes[0].clone(),
             "task".into(),
             None,
         );

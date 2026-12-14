@@ -48,7 +48,7 @@ impl Entry {
             .and_then(|r| r.agent())
             .map(|a| &a.profile)
         {
-            return Some(crate::profiles::provider(profile));
+            return Some(crate::runtimes::provider(profile));
         }
         let engine = self.saved.agent_engine.as_deref().or_else(|| {
             let r = self.saved.runtime.as_ref()?;
@@ -58,8 +58,8 @@ impl Entry {
         })?;
         let clean = engine.strip_prefix("herdr:").unwrap_or(engine);
         Some((
-            crate::profiles::agent_icon(clean),
-            canban_profiles::display_name(clean)
+            crate::runtimes::agent_icon(clean),
+            canban_runtimes::display_name(clean)
                 .map(str::to_owned)
                 .unwrap_or_else(|| clean.to_owned()),
         ))
