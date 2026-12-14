@@ -6,13 +6,13 @@ Status: Active contract (reconciled 2026-12-10). Shared mobile UI (`crates/ui/sr
 
 Full mobile client connected to remote `canband` daemons over Noise_XX end-to-end encrypted TCP (Tailscale or pinned private TCP):
 
-- **Chats** (default tab) powered by 100% Robot (ACP/Bot) conversations and unified actionable items (`Needs you`, unread `Chats`, Main & Custom Bots, streaming ACP feed, status + jump Card embeds, inline action cards, and Bot Settings).
+- **Chats** (default tab) powered by 100% Robot (ACP/Bot) conversations and unified actionable items (`Needs you`, unread `Chats`, Main & Custom Bots, streaming ACP feed, status + jump Card embeds, inline action cards, and **Bot Settings** including per-Bot external **Channels** bindings and pending DM pairings).
 - **Board** with pinned stage pills, horizontally swipeable stage pager (`Carousel`), flat hairline Card rows aligned with desktop `CardTile` hierarchy, Card creation with Agent Assignee selection, and searchable Project switching.
 - **Card workspace** with **`Conversation | Diff | Shell`** switched via the top `SegmentedControl` (giving `Diff` and `Shell` exclusive horizontal scroll ownership):
   - **`Conversation`**: Task/context, Timeline, Workflow Retry / approval controls, Edit Card sheet, and `@agent` quick-mention composer (100% Robot ACP/Bot execution).
   - **`Diff`**: Borderless single-column unified Git Diff with file selector pills, line-wrap toggle, and `Return for rework` / `Deliver…`.
   - **`Shell`**: Portable manual human shell PTY (`canban-terminal` over `nsh_base::term` + `GhosttyEmulator`) strictly for ad-hoc human terminal operations, with accessory key bar (`Esc`, `Tab`, `Ctrl`, arrows, `^C`, `⤢`) and Interrupt/Fullscreen controls.
-- **Settings** with flat hairline **`Schedules`** entry (pushing the configured Schedules & recent runs view), `Hosts`, `Preferences` (device-local `Theme` and `Daily Cutoff`), and `Sync` queue/conflict resolution + Diagnostics.
+- **Settings** with flat hairline **`Schedules`** entry (pushing the configured Schedules & recent runs view), **`Channels`** (managing Telegram, Discord, Slack, and Feishu accounts plus global DM pairing approvals in both native Mobile and the Mobile Web App; see [Bot Channels](bot-channels.md)), `Hosts`, `Preferences` (device-local `Theme` and `Daily Cutoff`), and `Sync` queue/conflict resolution + Diagnostics.
 - **Offline Board, Card, and Chat editing** across all stages; see [Offline editing and synchronization](offline-sync.md).
 - **Single-address pairing** with Noise_XX E2EE, pinned host public keys (`?pk=<base64url>`), Tailscale WhoIs auto-auth, and on-demand Tailnet discovery.
 

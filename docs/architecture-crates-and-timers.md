@@ -9,6 +9,8 @@ Accepted architecture update, 2026-11-11: the [unified workflow engine](product/
 | Component | Cargo package | Directory | Responsibility |
 | --- | --- | --- | --- |
 | AppServer | canban-app-server | crates/app-server | Shared operations, composition, lifecycle, adapter entry, and routing to module owners |
+| Bots | canban-bots | crates/bots | Layer 1 Bot definitions, slugs, cross-bot trust routing rules, and WASM-safe external channel/binding/pairing DTOs |
+| Bot Connector | canban-bot-connector | crates/bot-connector | Native-only outbound external messaging transports (Telegram, Discord, Slack, Feishu), deterministic inbound routing/policy engine, and UTF-16/Markdown formatting & chunking |
 | Kanban | canban-kanban | crates/kanban | Projects, Boards, cards, stage/attention state, and card timing attributes |
 | Workflow Engine | canban-workflow-engine | crates/workflow-engine | Validate declarative definitions; interpret entries, run/step transitions and approvals through one engine |
 | Scheduler | canban-scheduler | crates/scheduler | Routing/default selection, queue/readiness, timed triggers, and generic Session execution |

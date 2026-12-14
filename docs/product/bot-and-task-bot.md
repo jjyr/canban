@@ -26,6 +26,7 @@ Layer 2: Card + Task Bot (Isolated Execution)
 - **Dedicated isolated working directory:** Every Bot runs in its own `~/.canban/bots/<bot_id>/` working directory for Bot-scoped scratchpads, memory, and configuration — never inside a Project's primary Git checkout or a Card worktree.
 - **Orchestration & delegation only:** A Bot handles free-form chat, cross-project reasoning, scheduled briefings/checks, and task delegation by creating or updating Cards on Project Boards. Concrete repository edits, branch changes, and delivery flows belong to Layer 2 (`Card + Task Bot`).
 - **Inline Card embeds are status + entry only:** When a Bot creates or references a Card in Chat, the inline embed renders compact live status (Card number, title, stage, active status, diff/PR summary) and a direct entry action (**Open Task Bot** / **Open Card**). It never embeds a full Card editor, Diff viewer, or duplicate Task Bot transcript inside the Bot chat feed.
+- **External Bot Channels:** Layer 1 Bots can bind to external messaging platforms (Telegram, Discord, Slack, and Feishu) over outbound-only transports with Vault-encrypted credentials, deterministic routing precedence, DM pairing, and strict `TrustedOwner` vs `UntrustedExternal` isolation. See [Bot Channels](../bot-channels.md).
 
 ## Layer 2: Card + Task Bot
 

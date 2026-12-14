@@ -21,6 +21,14 @@ Status: native macOS (AppKit/Metal) and Linux (GTK4) desktop workbench with simu
 
 [Desktop utilities](desktop-utilities.md) covers the shared bottom bar, subscription Usage, Caffeine, persisted appearance, command catalog and cross-Project Card creation.
 
+## Bot Channels (Telegram, Discord, Slack, Feishu)
+
+`crates/bot-connector` (`canban-bot-connector`), `crates/bots` (`canban-bots`), `crates/app-server/src/channels.rs`, `crates/cli`, and `crates/ui` (`channels_settings.rs`, `chats/bot_drawer.rs`, `mobile/channels.rs`, `mobile/bots.rs`) implement outbound-only external messaging channels for Layer 1 Bots across **Telegram** (Bot API long polling + HTML formatting with plain-text fallback), **Discord** (Gateway WebSocket intents `37377` + REST API v10), **Slack** (Socket Mode WebSocket `xapp-...` + Web API `xoxb-...`), and **Feishu** (Long-Connection proto3 `pbbp2.Frame` WebSocket + Open API on `open.feishu.cn`):
+
+- **Vault security & deterministic routing:** Credentials are encrypted at rest in SQLite Vault (`namespace = "channel_account"`) and redacted to `*_hint` fields in all DTOs/RPCs. Inbound routing enforces `Topic > Group > Direct > Account > default_bot_id` precedence, anti-bot-loop protection (`DEFAULT_MAX_BOT_HOPS = 2`), strict `TrustedOwner` vs `UntrustedExternal` isolation (non-Owner DMs always use isolated per-peer threads), bounded group ambient buffers (`ambient_buffer_limit = 20`), and turn-completion outbound delivery with platform-specific chunking.
+- **DM pairing, CLI & RPCs:** Unknown DM peers receive a 6-character `XXXX-XX` pairing code (1h TTL, 60s cooldown) surfaced in **Needs You**, **Settings → Channels**, **Bot Settings → Channels**, and `canban pairing list|approve|reject` alongside `channel.account.*`, `channel.binding.*`, and `channel.pairing.*` JSON-RPC methods.
+- **DST channel oracle:** `crates/sim` (`SimChannelTransport` in `crates/sim/src/channel_fake.rs` and `check_channel_protocol_invariants` in `crates/sim/src/oracle.rs`) verifies multi-platform protocol invariants, offset crash recovery, DM scope isolation, binding precedence, and dual-write failpoints (`FP_CHANNEL_AFTER_POLL_BEFORE_OFFSET_COMMIT`, `FP_CHANNEL_OFFSET_AFTER_MSG_BEFORE_DISPATCH`, `FP_CHANNEL_AFTER_SEND_BEFORE_ACK`). See [Bot Channels](bot-channels.md).
+
 ## Noise_XX TCP End-to-End Encryption & Public-Key Auth (2026-11-27)
 
 `canban-transport`, `canban-types`, `canban-storage`, `canban-client`, `canban-app-server`, `canban-cli`, `canban-ui`, and `canban-sim` implement mandatory `Noise_XX_25519_ChaChaPoly_BLAKE2s` E2EE over TCP (`snow`, pure Rust, `CBN1` wire preface, zero silent plaintext downgrade; legacy plaintext clients receive JSON-RPC `-32002` and disconnect), advancing `DESKTOP_API` to **94**:
