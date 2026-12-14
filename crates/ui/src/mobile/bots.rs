@@ -23,12 +23,12 @@ use canban_types::{
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::{Haptic, prelude::*};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Compact external channel badge rendered on a Bot row (`[●TG]`).
+/// Compact external channel badge rendered on a Bot row (status dot + platform icon).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BotChannelBadge {
-    pub platform_code: String,
+    pub platform: ChannelPlatform,
     pub status: ChannelAccountStatus,
 }
 
@@ -37,7 +37,7 @@ pub(crate) struct BotChannelBadge {
 pub(crate) struct NestedExternalThreadRow {
     pub thread_id: String,
     pub title: String,
-    pub platform_code: String,
+    pub platform: String,
     pub unread: u64,
     pub needs_you: usize,
     pub last_message_at: u64,
@@ -62,22 +62,22 @@ pub(crate) struct BotListRow {
     pub nested_threads: Vec<NestedExternalThreadRow>,
 }
 
-pub(crate) fn platform_short_code(platform: ChannelPlatform) -> &'static str {
-    platform.short_code()
+pub(crate) fn channel_platform_icon(platform: ChannelPlatform) -> Icon {
+    match platform {
+        ChannelPlatform::Telegram => Icon::Telegram,
+        ChannelPlatform::Discord => Icon::Discord,
+        ChannelPlatform::Slack => Icon::Slack,
+        ChannelPlatform::Feishu => Icon::Feishu,
+    }
 }
 
-pub(crate) fn platform_short_code_str(raw: &str) -> String {
+pub(crate) fn channel_platform_icon_str(raw: &str) -> Icon {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "telegram" | "tg" => "TG".to_owned(),
-        "slack" | "sl" => "SL".to_owned(),
-        "discord" | "dc" => "DC".to_owned(),
-        "feishu" | "lark" | "fs" => "FS".to_owned(),
-        other if !other.is_empty() => other
-            .chars()
-            .take(2)
-            .collect::<String>()
-            .to_ascii_uppercase(),
-        _ => "TG".to_owned(),
+        "telegram" | "tg" => Icon::Telegram,
+        "discord" | "dc" => Icon::Discord,
+        "slack" | "sl" => Icon::Slack,
+        "feishu" | "lark" | "fs" => Icon::Feishu,
+        _ => Icon::MessageSquare,
     }
 }
 
@@ -151,7 +151,7 @@ fn badges_for_bot(s: &Snapshot, bot_id: &str) -> Vec<BotChannelBadge> {
             && seen_accounts.insert(acc.id.clone())
         {
             out.push(BotChannelBadge {
-                platform_code: platform_short_code(acc.platform).to_owned(),
+                platform: acc.platform,
                 status: acc.status,
             });
         }
@@ -162,7 +162,7 @@ fn badges_for_bot(s: &Snapshot, bot_id: &str) -> Vec<BotChannelBadge> {
         }
         if seen_accounts.insert(acc.id.clone()) {
             out.push(BotChannelBadge {
-                platform_code: platform_short_code(acc.platform).to_owned(),
+                platform: acc.platform,
                 status: acc.status,
             });
         }
@@ -213,7 +213,7 @@ fn nested_threads_for_bot(
             NestedExternalThreadRow {
                 thread_id: t.id.clone(),
                 title,
-                platform_code: platform_short_code_str(&ext.platform),
+                platform: ext.platform.clone(),
                 unread: t.unread_count,
                 needs_you,
                 last_message_at: t.last_message_at,
@@ -365,7 +365,7 @@ pub(crate) fn build_bots_list(
             if !bot_hit {
                 nested_threads.retain(|n| {
                     n.title.to_ascii_lowercase().contains(&q_lower)
-                        || n.platform_code.to_ascii_lowercase().contains(&q_lower)
+                        || n.platform.to_ascii_lowercase().contains(&q_lower)
                 });
                 if nested_threads.is_empty() {
                     continue;
@@ -406,11 +406,10 @@ fn channel_badge_pill(badge: &BotChannelBadge) -> View {
         .flex_shrink_0()
         .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
         .child(
-            text(badge.platform_code.clone())
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .font_family(MONO_FONT)
-                .text_color(MUTED),
+            icon_tinted(channel_platform_icon(badge.platform), MUTED)
+                .w(px(13.))
+                .h(px(13.))
+                .flex_shrink_0(),
         )
 }
 
@@ -598,13 +597,14 @@ fn render_nested_external_row(
                         .py_0p5()
                         .rounded(px(4.))
                         .bg(INSET)
+                        .items_center()
+                        .justify_center()
                         .flex_shrink_0()
                         .child(
-                            text(row.platform_code)
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .font_family(MONO_FONT)
-                                .text_color(MUTED),
+                            icon_tinted(channel_platform_icon_str(&row.platform), MUTED)
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0(),
                         ),
                 ),
         )
@@ -845,6 +845,223 @@ fn engine_selector(ui: Ui, selected_agent: Signal<String>, selected_model: Signa
         }))
 }
 
+/// Split a trailing effort suffix (`-low`, `-medium`, `-high`, `-xhigh`, `-max`,
+/// or `/low`..`/max`) from an ACP model ID, returning `(base_id, canonical_effort)`.
+pub(crate) fn split_model_effort_suffix(model_id: &str) -> Option<(&str, &'static str)> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const SUFFIXES: &[(&str, &str)] = &[
+        ("-xhigh", "xhigh"),
+        ("/xhigh", "xhigh"),
+        ("-max", "xhigh"),
+        ("/max", "xhigh"),
+        ("-medium", "medium"),
+        ("/medium", "medium"),
+        ("-high", "high"),
+        ("/high", "high"),
+        ("-low", "low"),
+        ("/low", "low"),
+    ];
+    for &(suffix, effort) in SUFFIXES {
+        if lower.ends_with(suffix) {
+            let base = &trimmed[..trimmed.len() - suffix.len()];
+            if !base.is_empty() {
+                return Some((base, effort));
+            }
+        }
+    }
+    None
+}
+
+fn strip_label_effort_suffix(label: &str) -> String {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const TAGS: &[&str] = &[
+        "(xhigh)", "(x-high)", "(max)", "(medium)", "(med)", "(high)", "(low)",
+    ];
+    for tag in TAGS {
+        if lower.ends_with(tag) {
+            let stripped = trimmed[..trimmed.len() - tag.len()].trim_end();
+            if !stripped.is_empty() {
+                return stripped.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Collapse multi-variant effort-suffixed ACP models (`>= 2` effort variants or base + variant)
+/// into one clean base entry `(base_id, clean_label)`, while keeping single fixed-tier models
+/// standalone.
+pub(crate) fn collapse_mobile_acp_models(
+    models: &[chat_state::AcpChoiceOption],
+) -> Vec<(String, String)> {
+    struct FamilyInfo {
+        has_base: bool,
+        variants: usize,
+        base_entry: Option<(String, String)>,
+    }
+
+    let mut families: BTreeMap<String, FamilyInfo> = BTreeMap::new();
+    for m in models {
+        let raw_id = m.id.trim();
+        if raw_id.is_empty() {
+            continue;
+        }
+        let raw_label = m.name.trim();
+        if let Some((base, _)) = split_model_effort_suffix(raw_id) {
+            let key = base.to_ascii_lowercase();
+            let entry = families.entry(key).or_insert(FamilyInfo {
+                has_base: false,
+                variants: 0,
+                base_entry: None,
+            });
+            entry.variants += 1;
+        } else {
+            let key = raw_id.to_ascii_lowercase();
+            let label = if raw_label.is_empty() {
+                raw_id.to_owned()
+            } else {
+                raw_label.to_owned()
+            };
+            let entry = families.entry(key).or_insert(FamilyInfo {
+                has_base: false,
+                variants: 0,
+                base_entry: None,
+            });
+            entry.has_base = true;
+            if entry.base_entry.is_none() {
+                entry.base_entry = Some((raw_id.to_owned(), label));
+            }
+        }
+    }
+
+    let mut emitted = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in models {
+        let raw_id = m.id.trim();
+        if raw_id.is_empty() {
+            continue;
+        }
+        let raw_label = m.name.trim();
+        if let Some((base, _)) = split_model_effort_suffix(raw_id) {
+            let key = base.to_ascii_lowercase();
+            let collapsible = families
+                .get(&key)
+                .is_some_and(|f| f.variants >= 2 || (f.has_base && f.variants >= 1));
+            if collapsible {
+                if emitted.insert(key.clone()) {
+                    if let Some((base_id, base_label)) =
+                        families.get(&key).and_then(|f| f.base_entry.clone())
+                    {
+                        out.push((base_id, base_label));
+                    } else {
+                        let clean_label =
+                            if raw_label.is_empty() || raw_label.eq_ignore_ascii_case(raw_id) {
+                                base.to_owned()
+                            } else {
+                                let stripped = strip_label_effort_suffix(raw_label);
+                                if stripped.is_empty() || stripped.eq_ignore_ascii_case(raw_id) {
+                                    base.to_owned()
+                                } else {
+                                    stripped
+                                }
+                            };
+                        out.push((base.to_owned(), clean_label));
+                    }
+                }
+            } else if emitted.insert(raw_id.to_ascii_lowercase()) {
+                let label = if raw_label.is_empty() {
+                    raw_id.to_owned()
+                } else {
+                    raw_label.to_owned()
+                };
+                out.push((raw_id.to_owned(), label));
+            }
+        } else {
+            let key = raw_id.to_ascii_lowercase();
+            if emitted.insert(key) {
+                let label = if raw_label.is_empty() {
+                    raw_id.to_owned()
+                } else {
+                    raw_label.to_owned()
+                };
+                out.push((raw_id.to_owned(), label));
+            }
+        }
+    }
+    out
+}
+
+fn collapsed_models_for_agent(rt_state: &AcpRuntimesState, agent: &str) -> Vec<(String, String)> {
+    rt_state
+        .runtime(agent)
+        .and_then(|r| r.capabilities.as_ref())
+        .map(|c| collapse_mobile_acp_models(&c.models))
+        .unwrap_or_default()
+}
+
+/// Normalize a legacy saved effort-suffixed model ID on display/edit:
+/// matches its collapsed base family when available and extracts the effort
+/// tier if `reasoning_effort` is `None`.
+pub(crate) fn normalize_legacy_model_and_effort(
+    raw_model: Option<&str>,
+    raw_effort: Option<&str>,
+    rt_state: &AcpRuntimesState,
+    agent: &str,
+) -> (String, Option<String>) {
+    let trimmed_model = raw_model.map(str::trim).unwrap_or("");
+    let existing_effort = raw_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if trimmed_model.is_empty() {
+        return (String::new(), existing_effort);
+    }
+    let collapsed = collapsed_models_for_agent(rt_state, agent);
+    if collapsed
+        .iter()
+        .any(|(id, _)| id.eq_ignore_ascii_case(trimmed_model))
+    {
+        return (trimmed_model.to_owned(), existing_effort);
+    }
+    if let Some((base, suffix_effort)) = split_model_effort_suffix(trimmed_model) {
+        if let Some((canonical_base, _)) = collapsed
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(base))
+        {
+            return (
+                canonical_base.clone(),
+                existing_effort.or_else(|| Some(suffix_effort.to_owned())),
+            );
+        }
+        if collapsed.is_empty() {
+            return (
+                base.to_owned(),
+                existing_effort.or_else(|| Some(suffix_effort.to_owned())),
+            );
+        }
+    }
+    (trimmed_model.to_owned(), existing_effort)
+}
+
+fn matches_collapsed_model(cur: &str, candidate_id: &str, models: &[(String, String)]) -> bool {
+    let cur = cur.trim();
+    if cur.is_empty() {
+        return false;
+    }
+    if cur.eq_ignore_ascii_case(candidate_id) {
+        return true;
+    }
+    if models.iter().any(|(id, _)| id.eq_ignore_ascii_case(cur)) {
+        return false;
+    }
+    split_model_effort_suffix(cur).is_some_and(|(base, _)| base.eq_ignore_ascii_case(candidate_id))
+}
+
 /// Inline searchable model dropdown (`>= 44px` trigger + filter input + scrollable filtered list).
 pub(crate) fn searchable_model_dropdown(
     ui: Ui,
@@ -862,23 +1079,7 @@ pub(crate) fn searchable_model_dropdown(
         } else {
             AcpRuntimesState::fallback_preview()
         };
-        rt_state
-            .runtime(&cur_agent)
-            .and_then(|r| r.capabilities.as_ref())
-            .map(|c| {
-                c.models
-                    .iter()
-                    .map(|m| {
-                        let label = if m.name.trim().is_empty() {
-                            m.id.clone()
-                        } else {
-                            m.name.clone()
-                        };
-                        (m.id.clone(), label)
-                    })
-                    .collect::<Vec<(String, String)>>()
-            })
-            .unwrap_or_default()
+        collapsed_models_for_agent(&rt_state, &cur_agent)
     });
 
     view()
@@ -916,7 +1117,7 @@ pub(crate) fn searchable_model_dropdown(
                         let models = models_memo.get();
                         let display = models
                             .iter()
-                            .find(|(id, _)| id == cur_trimmed)
+                            .find(|(id, _)| matches_collapsed_model(cur_trimmed, id, &models))
                             .map(|(_, lbl)| lbl.clone())
                             .unwrap_or_else(|| cur_trimmed.to_owned());
                         text(display)
@@ -975,12 +1176,13 @@ pub(crate) fn searchable_model_dropdown(
                                 let show_default =
                                     q_lower.is_empty() || "default".contains(&q_lower);
                                 let filtered: Vec<(String, String)> = models
-                                    .into_iter()
+                                    .iter()
                                     .filter(|(id, label)| {
                                         q_lower.is_empty()
                                             || id.to_ascii_lowercase().contains(&q_lower)
                                             || label.to_ascii_lowercase().contains(&q_lower)
                                     })
+                                    .cloned()
                                     .collect();
                                 let exact_match = !q_trimmed.is_empty()
                                     && filtered
@@ -1034,7 +1236,7 @@ pub(crate) fn searchable_model_dropdown(
                                 }
 
                                 for (id, label) in filtered {
-                                    let active = cur == id;
+                                    let active = matches_collapsed_model(&cur, &id, &models);
                                     let id_click = id.clone();
                                     let show_id_sub = label != id;
                                     rows.push(
@@ -1488,31 +1690,38 @@ pub(crate) fn bot_settings_sheet_body(
         }
     });
 
+    let initial_agent = initial_bot
+        .as_ref()
+        .map(|b| b.acp_agent.clone())
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or(default_agent);
+    let (initial_model, initial_effort) = ui.chats.acp_runtimes.with_untracked(|raw_rt| {
+        let fallback;
+        let rt_state = if raw_rt.loaded {
+            raw_rt
+        } else {
+            fallback = AcpRuntimesState::fallback_preview();
+            &fallback
+        };
+        normalize_legacy_model_and_effort(
+            initial_bot.as_ref().and_then(|b| b.model.as_deref()),
+            initial_bot
+                .as_ref()
+                .and_then(|b| b.reasoning_effort.as_deref()),
+            rt_state,
+            &initial_agent,
+        )
+    });
+
     let name = signal(
         initial_bot
             .as_ref()
             .map(|b| format_bot_display_name(&b.name, b.builtin || b.is_main()))
             .unwrap_or_else(|| "Bot".to_owned()),
     );
-    let acp_agent = signal(
-        initial_bot
-            .as_ref()
-            .map(|b| b.acp_agent.clone())
-            .filter(|a| !a.trim().is_empty())
-            .unwrap_or(default_agent),
-    );
-    let model = signal(
-        initial_bot
-            .as_ref()
-            .and_then(|b| b.model.clone())
-            .unwrap_or_default(),
-    );
-    let effort_idx = signal(
-        initial_bot
-            .as_ref()
-            .map(|b| effort_index_from_str(b.reasoning_effort.as_deref()))
-            .unwrap_or(0),
-    );
+    let acp_agent = signal(initial_agent);
+    let model = signal(initial_model);
+    let effort_idx = signal(effort_index_from_str(initial_effort.as_deref()));
     let instruction = signal(
         initial_bot
             .as_ref()
@@ -1783,14 +1992,10 @@ pub(crate) fn bot_settings_sheet_body(
                             .as_ref()
                             .map(|a| a.status)
                             .unwrap_or(ChannelAccountStatus::Disconnected);
-                        let platform_code = acc_opt
+                        let platform_icon = acc_opt
                             .as_ref()
-                            .map(|a| a.platform.short_code())
-                            .unwrap_or("TG");
-                        let platform_name = acc_opt
-                            .as_ref()
-                            .map(|a| a.platform.display_name())
-                            .unwrap_or("Channel");
+                            .map(|a| channel_platform_icon(a.platform))
+                            .unwrap_or(Icon::MessageSquare);
                         let handle_label = acc_opt
                             .as_ref()
                             .and_then(|a| a.bot_username.as_deref())
@@ -1801,10 +2006,7 @@ pub(crate) fn bot_settings_sheet_body(
                             .policy_override
                             .as_ref()
                             .or_else(|| acc_opt.as_ref().map(|a| &a.policy));
-                        let policy_line = Some(match policy_ref {
-                            Some(p) => format!("{platform_name} · {}", format_policy_summary(p)),
-                            None => platform_name.to_owned(),
-                        });
+                        let policy_line = policy_ref.map(format_policy_summary);
 
                         let binding_id = binding.id.clone();
                         let binding_id_busy = binding.id.clone();
@@ -1838,7 +2040,13 @@ pub(crate) fn bot_settings_sheet_body(
                                                     .flex_shrink_0(),
                                             )
                                             .child(
-                                                text(format!("{platform_code} · {handle_label}"))
+                                                icon_tinted(platform_icon, TEXT)
+                                                    .w(px(15.))
+                                                    .h(px(15.))
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                text(handle_label)
                                                     .text_size(px(MOBILE_SUBHEAD))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(TEXT)
@@ -1948,8 +2156,13 @@ pub(crate) fn bot_settings_sheet_body(
                             .min_w(px(0.))
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .gap_1p5()
+                            .child(
+                                icon_tinted(channel_platform_icon(pairing.platform), MUTED)
+                                    .w(px(15.))
+                                    .h(px(15.))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 text(format!("{peer} · {}", pairing.code))
                                     .text_size(px(14.))

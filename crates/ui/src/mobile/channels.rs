@@ -2,7 +2,7 @@
 //! and 1-step `BindChannel` bottom sheet (`MobileSheet::BindChannel`).
 use super::{
     MobileSheet, MobileState,
-    bots::account_status_color,
+    bots::{account_status_color, channel_platform_icon},
     chrome::{
         MOBILE_BODY, MOBILE_SUBHEAD, confirm_destructive, empty_state, hairline_divider,
         hairline_list_inset, is_android, is_ios, mobile_button, mobile_footnote,
@@ -55,24 +55,6 @@ fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
             op
         }
     })
-}
-
-fn platform_index(platform: ChannelPlatform) -> usize {
-    match platform {
-        ChannelPlatform::Telegram => 0,
-        ChannelPlatform::Discord => 1,
-        ChannelPlatform::Slack => 2,
-        ChannelPlatform::Feishu => 3,
-    }
-}
-
-fn platform_for_index(idx: usize) -> ChannelPlatform {
-    match idx {
-        1 => ChannelPlatform::Discord,
-        2 => ChannelPlatform::Slack,
-        3 => ChannelPlatform::Feishu,
-        _ => ChannelPlatform::Telegram,
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -290,21 +272,57 @@ fn platform_selector(
     platform: Signal<ChannelPlatform>,
     on_switch: impl Fn() + Copy + 'static,
 ) -> View {
+    const PLATFORMS: [ChannelPlatform; 4] = [
+        ChannelPlatform::Telegram,
+        ChannelPlatform::Discord,
+        ChannelPlatform::Slack,
+        ChannelPlatform::Feishu,
+    ];
     view()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
-        .child(mobile_segmented_control(
-            &["Telegram", "Discord", "Slack", "Feishu"],
-            move || platform_index(platform.get()),
-            move |idx| {
-                let next = platform_for_index(idx);
-                if platform.get_untracked() != next {
-                    platform.set(next);
-                    on_switch();
-                }
-            },
-        ))
+        .min_h(px(48.))
+        .p_0p5()
+        .rounded(px(10.))
+        .bg(INSET)
+        .flex_row()
+        .items_center()
+        .gap_0p5()
+        .children(PLATFORMS.into_iter().map(move |plat| {
+            let active = move || platform.get() == plat;
+            press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .flex_1()
+                .min_w(px(44.))
+                .min_h(px(44.))
+                .h_full()
+                .rounded(px(8.))
+                .items_center()
+                .justify_center()
+                .accessibility_label(Some(SharedString::from(plat.display_name())))
+                .bg(move || {
+                    if active() {
+                        ACCENT_FILL.resolve()
+                    } else {
+                        CLEAR.resolve()
+                    }
+                })
+                .active(|s| s.opacity(0.72).scale(0.97))
+                .child(dynamic(move || {
+                    let color = if active() { ON_ACCENT } else { MUTED };
+                    icon_tinted(channel_platform_icon(plat), color)
+                        .w(px(20.))
+                        .h(px(20.))
+                }))
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    if platform.get_untracked() != plat {
+                        platform.set(plat);
+                        on_switch();
+                    }
+                })
+        }))
 }
 
 fn platform_cred_fields(
@@ -713,8 +731,7 @@ pub(crate) fn bind_channel_sheet_body(
                         .as_deref()
                         .map(|u| format!("@{}", u.trim_start_matches('@')))
                         .unwrap_or_else(|| acc.name.clone());
-                    let platform_code = acc.platform.short_code();
-                    let platform_name = acc.platform.display_name();
+                    let platform_icon = channel_platform_icon(acc.platform);
                     let row = press_target()
                         .w_full()
                         .min_w(px(0.))
@@ -733,32 +750,31 @@ pub(crate) fn bind_channel_sheet_body(
                                 .flex_1()
                                 .min_w(px(0.))
                                 .overflow_hidden()
-                                .gap_0p5()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
                                 .child(
                                     view()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .rounded_full()
-                                                .bg(account_status_color(acc.status))
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            text(format!("{platform_code} · {label}"))
-                                                .text_size(px(MOBILE_SUBHEAD))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(TEXT)
-                                                .truncate()
-                                                .min_w(px(0.)),
-                                        ),
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(account_status_color(acc.status))
+                                        .flex_shrink_0(),
                                 )
-                                .child(mobile_footnote(platform_name).truncate().min_w(px(0.))),
+                                .child(
+                                    icon_tinted(platform_icon, TEXT)
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    text(label)
+                                        .text_size(px(MOBILE_SUBHEAD))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(TEXT)
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                ),
                         )
                         .children(is_sel.then(|| {
                             icon_tinted(Icon::Check, ACCENT)
@@ -1292,11 +1308,22 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         .justify_between()
                                         .child(dynamic(move || {
                                             let p = edit_platform.get();
-                                            mobile_title(format!(
-                                                "Update {} ({})",
-                                                p.display_name(),
-                                                p.short_code()
-                                            ))
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w(px(0.))
+                                                .child(
+                                                    icon_tinted(channel_platform_icon(p), TEXT)
+                                                        .w(px(18.))
+                                                        .h(px(18.))
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    mobile_title("Update Credentials")
+                                                        .truncate()
+                                                        .min_w(px(0.)),
+                                                )
                                         }))
                                         .child(
                                             press_target()
@@ -1421,9 +1448,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .accounts
                                 .into_iter()
                                 .map(|acc| {
-                                    let platform_code = acc.platform.short_code();
-                                    let platform_name = acc.platform.display_name();
                                     let acc_platform = acc.platform;
+                                    let platform_icon = channel_platform_icon(acc_platform);
                                     let acc_app_id = acc.app_id.clone().unwrap_or_default();
                                     let handle = acc
                                         .bot_username
@@ -1459,35 +1485,28 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                         .flex_1()
                                                         .min_w(px(0.))
                                                         .overflow_hidden()
-                                                        .gap_0p5()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
                                                         .child(
                                                             view()
-                                                                .w_full()
-                                                                .min_w(px(0.))
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .gap_2()
-                                                                .child(
-                                                                    view()
-                                                                        .w(px(7.))
-                                                                        .h(px(7.))
-                                                                        .rounded_full()
-                                                                        .bg(st_color)
-                                                                        .flex_shrink_0(),
-                                                                )
-                                                                .child(
-                                                                    text(format!(
-                                                                        "{platform_code} · {handle}"
-                                                                    ))
-                                                                    .text_size(px(15.))
-                                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                                    .text_color(TEXT)
-                                                                    .truncate()
-                                                                    .min_w(px(0.)),
-                                                                ),
+                                                                .w(px(7.))
+                                                                .h(px(7.))
+                                                                .rounded_full()
+                                                                .bg(st_color)
+                                                                .flex_shrink_0(),
                                                         )
                                                         .child(
-                                                            mobile_footnote(platform_name)
+                                                            icon_tinted(platform_icon, TEXT)
+                                                                .w(px(16.))
+                                                                .h(px(16.))
+                                                                .flex_shrink_0(),
+                                                        )
+                                                        .child(
+                                                            text(handle)
+                                                                .text_size(px(15.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(TEXT)
                                                                 .truncate()
                                                                 .min_w(px(0.)),
                                                         ),
@@ -1702,7 +1721,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .pending_pairings
                                 .into_iter()
                                 .map(|(p, acc_handle)| {
-                                    let platform_code = p.platform.short_code();
+                                    let platform_icon = channel_platform_icon(p.platform);
                                     let peer = p
                                         .peer_username
                                         .as_deref()
@@ -1730,11 +1749,16 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                 .min_w(px(0.))
                                                 .flex_row()
                                                 .items_center()
-                                                .justify_between()
-                                                .gap_2()
+                                                .gap_1p5()
+                                                .child(
+                                                    icon_tinted(platform_icon, MUTED)
+                                                        .w(px(15.))
+                                                        .h(px(15.))
+                                                        .flex_shrink_0(),
+                                                )
                                                 .child(
                                                     text(format!(
-                                                        "{platform_code} · {peer} · {}{acc_tag}",
+                                                        "{peer} · {}{acc_tag}",
                                                         p.code
                                                     ))
                                                     .text_size(px(14.))

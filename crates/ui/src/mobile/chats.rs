@@ -1937,22 +1937,6 @@ struct ChatThreadViewModel {
     external_channel: Option<ExternalChannelMeta>,
 }
 
-fn format_external_platform_name(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "telegram" | "tg" => "Telegram".to_owned(),
-        "slack" | "sl" => "Slack".to_owned(),
-        "discord" | "dc" => "Discord".to_owned(),
-        other if !other.is_empty() => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => "Channel".to_owned(),
-            }
-        }
-        _ => "Telegram".to_owned(),
-    }
-}
-
 fn format_external_trigger_label(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "always" => "Always",
@@ -1975,7 +1959,6 @@ fn external_channel_header_lines(
     } else {
         format!("#{}", raw_title.trim_start_matches('#'))
     };
-    let platform = format_external_platform_name(&ext.platform);
     let trigger = format_external_trigger_label(&ext.trigger_mode);
     let line2 = match ext
         .account_handle
@@ -1983,8 +1966,8 @@ fn external_channel_header_lines(
         .map(|h| h.trim().trim_start_matches('@'))
         .filter(|s| !s.is_empty())
     {
-        Some(handle) => format!("{platform} · {trigger} · @{handle}"),
-        None => format!("{platform} · {trigger}"),
+        Some(handle) => format!("{trigger} · @{handle}"),
+        None => trigger.to_owned(),
     };
     (line1, line2)
 }
@@ -2262,11 +2245,26 @@ fn thread_settings_sheet_body(
     m: ChatThreadViewModel,
     open: Signal<bool>,
 ) -> impl IntoElement {
+    let (initial_model, initial_effort) = ui.chats.acp_runtimes.with_untracked(|raw_rt| {
+        let fallback;
+        let rt_state = if raw_rt.loaded {
+            raw_rt
+        } else {
+            fallback = AcpRuntimesState::fallback_preview();
+            &fallback
+        };
+        super::bots::normalize_legacy_model_and_effort(
+            m.bot_model.as_deref(),
+            m.reasoning_effort.as_deref(),
+            rt_state,
+            &m.bot_acp_agent,
+        )
+    });
     let title_sig = signal(m.title.clone());
     let agent_sig = signal(m.bot_acp_agent.clone());
-    let model_sig = signal(m.bot_model.clone().unwrap_or_default());
+    let model_sig = signal(initial_model);
     let effort_sig = signal(super::bots::effort_index_from_str(
-        m.reasoning_effort.as_deref(),
+        initial_effort.as_deref(),
     ));
     let saving = signal(false);
     let err_sig = signal(String::new());
@@ -4589,11 +4587,15 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 )
                 .child(dynamic(move || {
                     let m = model.get();
-                    let (line1, line2) = if let Some(ref ext) = m.external_channel {
+                    let (line1, line2, ext_icon) = if let Some(ref ext) = m.external_channel {
                         let (l1, l2) = external_channel_header_lines(ext, &m.title);
-                        (l1, Some(l2))
+                        (
+                            l1,
+                            Some(l2),
+                            Some(super::bots::channel_platform_icon_str(&ext.platform)),
+                        )
                     } else {
-                        (m.title, m.subtitle)
+                        (m.title, m.subtitle, None)
                     };
                     view()
                         .flex_1()
@@ -4609,11 +4611,23 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 .min_w(px(0.)),
                         )
                         .children(line2.map(|sub| {
-                            text(sub)
-                                .text_size(px(11.5))
-                                .text_color(MUTED)
-                                .truncate()
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap_1()
                                 .min_w(px(0.))
+                                .overflow_hidden()
+                                .children(ext_icon.map(|ic| {
+                                    icon_tinted(ic, MUTED).w(px(12.)).h(px(12.)).flex_shrink_0()
+                                }))
+                                .child(
+                                    text(sub)
+                                        .text_size(px(11.5))
+                                        .text_color(MUTED)
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                )
                         }))
                 }))
                 .child(view().flex_shrink_0().child(dynamic(move || {
