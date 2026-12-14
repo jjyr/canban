@@ -1,6 +1,6 @@
 # UI component inventory
 
-Status: implementation inventory, current contracts reconciled 2026-11-17. Dated verification entries retain their original scope; this documentation update adds no runtime acceptance. These modules are used by the native application; the Gallery imports the same implementations.
+Status: implementation inventory, current contracts reconciled 2026-11-17. Dated verification entries retain their original scope; this documentation update adds no runtime acceptance. These modules are used by the native application.
 
 | Component/layer | Module | NSH reuse and contract | Verification |
 | --- | --- | --- | --- |
@@ -23,9 +23,8 @@ Status: implementation inventory, current contracts reconciled 2026-11-17. Dated
 | Snapshot indexes | crates/ui/src/index.rs | Shared derived lookups; global event groups retain positions/latest sequences, and selected-Card history is materialized from the matching Snapshot | Snapshot index/reply-count regressions and native live-comment/reopen checks in [memory profiling](memory-profiling.md) |
 | Memory diagnostics | crates/profiler, scripts/profile.py and scripts/package.py | Opt-in PointsOfInterest intervals, symbol-preserving profiling configuration and profiling-only debugger attachment entitlements | UI Allocations/backend Time Profiler captures and package-signing checks in [memory profiling](memory-profiling.md); these do not establish a long-running memory plateau |
 | Product screens | crates/ui/src/screens.rs | Compose production components; application navigation only | Board and Card native checks |
-| Standalone Gallery | examples/gallery/main.rs and fixtures.rs | Imports production components from canban-ui; local fixture state without AppServer/data/Core | Run mise run gallery for component checks |
 
-Components use their current typed Rust inputs/events; longer-form component API docs can grow with the public surface. Menus/dialogs/rich-editor/virtual-list wrappers should be added when a concrete feature needs them, using NSH facilities first. Do not create parallel screen copies or claim unimplemented Gallery scenarios as tested. The [design-system conventions](ui-architecture.md) govern subsequent changes.
+Components use their current typed Rust inputs/events; longer-form component API docs can grow with the public surface. Menus/dialogs/rich-editor/virtual-list wrappers should be added when a concrete feature needs them, using NSH facilities first. Do not create parallel screen copies. The [design-system conventions](ui-architecture.md) govern subsequent changes.
 
 ## Interactive Agent components (2026-11-07)
 
