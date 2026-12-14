@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use canban_app_server::ChannelTransportFactory;
+use canban_app_server::{ChannelTransportCredentials, ChannelTransportFactory};
 use canban_bot_connector::{
     ChannelTransportError, InboundEvent, OutboundSend, PAIRING_CODE_ALPHABET, PAIRING_CODE_TTL_MS,
     TELEGRAM_MAX_UTF16_UNITS, channel_thread_id, utf16_len,
@@ -583,7 +583,16 @@ pub fn run(seed: u64) -> Result<u64> {
         // Part 3: 4,096 UTF-16 Chunking, Code Fences, Emoji & HTML Fallback
         // =========================================================================
         // Direct transport contract check: >4,096 UTF-16 units MUST be rejected with 400 MESSAGE_TOO_LONG.
-        let direct_tx = channel.build(&account_id, ChannelPlatform::Telegram, "tok", None, None)?;
+        let direct_tx = channel.build(
+            &account_id,
+            ChannelPlatform::Telegram,
+            ChannelTransportCredentials {
+                bot_token: "tok",
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
         let overlong_err = direct_tx
             .send_message(&OutboundSend {
                 chat_id: "grp-forum".to_owned(),

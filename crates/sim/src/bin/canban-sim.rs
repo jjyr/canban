@@ -1048,6 +1048,10 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "channel.pairing_expiry_and_approval_verified",
     "channel.group_security_ambient_and_loop_guard_verified",
     "channel.utf16_chunking_and_html_fallback_verified",
+    "channel.multiplatform_lifecycle_and_vault_verified",
+    "channel.parsers_and_feishu_proto3_verified",
+    "channel.untrusted_external_guardrail_under_default_auto_verified",
+    "acp.mode_and_reasoning_effort_verified",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1253,6 +1257,13 @@ const CHANNEL_SECURITY_AND_FORMATTING_REQUIRED_COVERAGE: &[&str] = &[
     "channel.utf16_chunking_and_html_fallback_verified",
 ];
 
+const CHANNEL_MULTIPLATFORM_AND_ACP_MODE_REQUIRED_COVERAGE: &[&str] = &[
+    "channel.multiplatform_lifecycle_and_vault_verified",
+    "channel.parsers_and_feishu_proto3_verified",
+    "channel.untrusted_external_guardrail_under_default_auto_verified",
+    "acp.mode_and_reasoning_effort_verified",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
@@ -1272,6 +1283,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::WorkflowBotAcpExecution => WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE,
         Scenario::ChannelTelegramLifecycle => CHANNEL_TELEGRAM_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::ChannelSecurityAndFormatting => CHANNEL_SECURITY_AND_FORMATTING_REQUIRED_COVERAGE,
+        Scenario::ChannelMultiplatformAndAcpMode => {
+            CHANNEL_MULTIPLATFORM_AND_ACP_MODE_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }
@@ -1310,6 +1324,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.chat_send_idempotent",
     "chaos.bots.mcp_tool_call",
     "chaos.bots.config_updated",
+    "chaos.bots.mode_and_effort_updated",
     "chaos.bots.schedule_ops",
     "chaos.bots.worktree_mcp",
     "chaos.bots.git_observe_milestone",
@@ -1318,6 +1333,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.commands_listed",
     "chaos.channels.telegram_lifecycle",
     "chaos.channels.pairing_and_group_guard",
+    "chaos.channels.multiplatform_lifecycle",
     "chaos.web.pair_and_push",
     "chaos.web.mobile_payload_budget",
     "chaos.web.flaky_queue_and_delta",

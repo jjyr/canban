@@ -820,10 +820,19 @@ pub fn execute_bot_chaos_op(
                 1 => json!("gemini-2.5-pro"),
                 _ => json!("gemini-2.5-flash"),
             };
-            let mode = match mode_pick % 3 {
+            let mode = match mode_pick % 4 {
                 0 => json!(null),
-                1 => json!("plan"),
-                _ => json!("act"),
+                1 => json!("strict"),
+                2 => json!("balanced"),
+                _ => json!("auto"),
+            };
+            let effort = match (bot_pick.wrapping_add(usize::from(*model_pick))) % 6 {
+                0 => json!(null),
+                1 => json!(""),
+                2 => json!("low"),
+                3 => json!("medium"),
+                4 => json!("high"),
+                _ => json!("max"),
             };
             let t0 = world.now_ms();
             match world.server_call(
@@ -834,6 +843,7 @@ pub fn execute_bot_chaos_op(
                     "permission_mode": if *preset_auto { "auto" } else { "strict" },
                     "model": model,
                     "mode": mode,
+                    "reasoning_effort": effort,
                 }),
             ) {
                 Ok(_) => {
@@ -845,7 +855,21 @@ pub fn execute_bot_chaos_op(
                         elapsed,
                         INTERACTIVE_SERVER_RPC_BUDGET_MS,
                     )?;
+                    if let Some(thread) = snap
+                        .chat_threads
+                        .get(*bot_pick % snap.chat_threads.len().max(1))
+                    {
+                        let _ = world.server_call(
+                            &host,
+                            "chat.thread.update",
+                            json!({
+                                "thread_id": thread.id,
+                                "reasoning_effort": effort,
+                            }),
+                        );
+                    }
                     world.hit("chaos.bots.config_updated");
+                    world.hit("chaos.bots.mode_and_effort_updated");
                 }
                 Err(err) if is_transient_chaos_err(&err) => {}
                 Err(err) => return Err(err),
@@ -1925,6 +1949,118 @@ pub fn execute_bot_chaos_op(
             if resolved_pairing {
                 world.hit("chaos.channels.pairing_and_group_guard");
             }
+
+            // Part C: Multi-platform channel (Discord / Slack / Feishu) create -> inbound -> outbound -> delete.
+            let (mp_platform, mp_name, mp_create, mp_secret, mp_chat_id) = match tag % 3 {
+                0 => (
+                    ChannelPlatform::Discord,
+                    "discord",
+                    json!({
+                        "platform": "discord",
+                        "name": format!("Chaos Discord {tag}"),
+                        "token": format!("dc-chaos-secret-{tag}"),
+                        "default_bot_id": MAIN_BOT_ID,
+                        "policy": {
+                            "dm_policy": "pairing",
+                            "dm_scope": "per_peer",
+                            "owner_user_ids": ["chaos-mp-owner"],
+                        },
+                    }),
+                    format!("dc-chaos-secret-{tag}"),
+                    format!("dc-chaos-chat-{tag}"),
+                ),
+                1 => (
+                    ChannelPlatform::Slack,
+                    "slack",
+                    json!({
+                        "platform": "slack",
+                        "name": format!("Chaos Slack {tag}"),
+                        "bot_token": format!("xoxb-chaos-secret-{tag}"),
+                        "app_token": format!("xapp-chaos-secret-{tag}"),
+                        "default_bot_id": MAIN_BOT_ID,
+                        "policy": {
+                            "dm_policy": "pairing",
+                            "dm_scope": "per_peer",
+                            "owner_user_ids": ["chaos-mp-owner"],
+                        },
+                    }),
+                    format!("xapp-chaos-secret-{tag}"),
+                    format!("C-chaos-{tag}"),
+                ),
+                _ => (
+                    ChannelPlatform::Feishu,
+                    "feishu",
+                    json!({
+                        "platform": "feishu",
+                        "name": format!("Chaos Feishu {tag}"),
+                        "app_id": format!("cli_chaos_{tag}"),
+                        "app_secret": format!("fs-chaos-secret-{tag}"),
+                        "default_bot_id": MAIN_BOT_ID,
+                        "policy": {
+                            "dm_policy": "pairing",
+                            "dm_scope": "per_peer",
+                            "owner_user_ids": ["chaos-mp-owner"],
+                        },
+                    }),
+                    format!("fs-chaos-secret-{tag}"),
+                    format!("oc_chaos_{tag}"),
+                ),
+            };
+            if let Ok(created_mp) = world.server_call(&host, "channel.account.create", mp_create) {
+                let summary_str = created_mp["account"].to_string();
+                ensure!(
+                    !summary_str.contains(&mp_secret),
+                    "CHAOS CHANNELS: raw {mp_name} secret leaked in ChannelAccountSummary!"
+                );
+                if let Some(mp_acc_id) = created_mp["account"]["id"].as_str().map(str::to_owned) {
+                    if let Some(srv) = world.server(&host) {
+                        let outbound_before = channel.recorded_for(&mp_acc_id).len();
+                        acp.enqueue_turn(SimAcpScriptedTurn {
+                            updates: vec![json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos {mp_name} reply {tag}") }
+                            })],
+                            ..SimAcpScriptedTurn::default()
+                        });
+                        channel.push_inbound(InboundEvent {
+                            update_id: 0,
+                            account_id: mp_acc_id.clone(),
+                            platform: mp_platform,
+                            chat_id: mp_chat_id.clone(),
+                            topic_id: None,
+                            chat_title: None,
+                            is_group: false,
+                            message_id: format!("mp-in-{tag}"),
+                            sender_user_id: "chaos-mp-owner".to_owned(),
+                            sender_username: Some("chaos_mp_owner".to_owned()),
+                            sender_display_name: "Chaos MP Owner".to_owned(),
+                            sender_is_bot: false,
+                            bot_hop_count: 0,
+                            mentions_bot: false,
+                            reply_to_bot: false,
+                            text: format!("Chaos {mp_name} ping {tag}"),
+                            received_at_ms: srv.now_ms(),
+                        });
+                        if srv.poll_channels_once().is_ok() {
+                            let _ = world.wait_until(5_000, |_| {
+                                Ok(channel.recorded_for(&mp_acc_id).len() > outbound_before)
+                            });
+                            if channel
+                                .recorded_for(&mp_acc_id)
+                                .iter()
+                                .any(|op| op.platform == mp_platform && op.chat_id == mp_chat_id)
+                            {
+                                world.hit("chaos.channels.multiplatform_lifecycle");
+                            }
+                        }
+                    }
+                    let _ = world.server_call(
+                        &host,
+                        "channel.account.delete",
+                        json!({ "account_id": mp_acc_id }),
+                    );
+                }
+            }
         }
     }
 
@@ -1939,7 +2075,10 @@ fn ensure_chaos_channel_account(world: &mut SimWorld, host: &str) -> Result<Opti
     };
     if let Some(existing) = list_val["accounts"]
         .as_array()
-        .and_then(|arr| arr.first())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a["platform"].as_str() == Some("telegram"))
+        })
         .and_then(|a| a["id"].as_str())
     {
         return Ok(Some(existing.to_owned()));

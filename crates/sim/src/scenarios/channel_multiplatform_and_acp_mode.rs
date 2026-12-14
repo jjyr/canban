@@ -1,0 +1,1315 @@
+//! Dedicated DST Scenario: Multi-Platform Channels (Discord, Slack, Feishu alongside Telegram),
+//! Pure Platform Parsers + Feishu Proto3 `pbbp2.Frame` Codec, `SourceTrust::UntrustedExternal`
+//! Guardrail under Default `Auto` Bot Mode, and Unified `Mode` (`Strict | Balanced | Auto`) +
+//! `reasoning_effort` Persistence & ACP Runtime Propagation.
+//!
+//! Coverage properties:
+//! - `channel.multiplatform_lifecycle_and_vault_verified`
+//! - `channel.parsers_and_feishu_proto3_verified`
+//! - `channel.untrusted_external_guardrail_under_default_auto_verified`
+//! - `acp.mode_and_reasoning_effort_verified`
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use canban_acp::{
+    AcpBackendKind, AcpExecutionMode, AcpModeOption, normalize_reasoning_effort,
+    resolve_backend_mode_id,
+};
+use canban_bot_connector::{
+    FeishuWsFrame, InboundEvent, channel_thread_id, decode_pbbp2_frame, encode_pbbp2_frame,
+    parse_discord_message_create, parse_feishu_event_payload, parse_slack_event_envelope,
+};
+use canban_bots::{
+    ChannelPlatform, ChatMessage, ChatMessageStatus, ChatSenderKind, MAIN_BOT_ID, PermissionMode,
+    PermissionPreset,
+};
+use canban_mcp::{JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpSourceTrust};
+use serde_json::{Value, json};
+
+use crate::{
+    acp_fake::SimAcpScriptedTurn,
+    oracle::InvariantOracle,
+    scenarios::finalize_digest,
+    world::{SimWorld, SimWorldConfig, run_with_world},
+};
+
+fn tool_call_req(id: i64, name: &str, arguments: Value) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: Some(JsonRpcId::Number(id)),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": name,
+            "arguments": arguments,
+        }),
+    }
+}
+
+fn parse_tool_json(resp: &JsonRpcResponse) -> Result<Value> {
+    ensure!(
+        resp.error.is_none(),
+        "unexpected MCP JSON-RPC error: {:?}",
+        resp.error
+    );
+    let result = resp
+        .result
+        .as_ref()
+        .context("MCP response missing result")?;
+    let text = result["content"][0]["text"]
+        .as_str()
+        .context("MCP tool response missing text content")?;
+    Ok(serde_json::from_str(text)?)
+}
+
+fn list_thread_messages(world: &SimWorld, thread_id: &str) -> Result<Vec<ChatMessage>> {
+    let srv = world.server("local-server").context("local-server down")?;
+    let res = srv.call(
+        "chat.messages.list",
+        json!({ "thread_id": thread_id, "limit": 200 }),
+    )?;
+    let msgs: Vec<ChatMessage> = serde_json::from_value(res["messages"].clone())?;
+    Ok(msgs)
+}
+
+fn wait_for_completed_assistant_count(
+    world: &mut SimWorld,
+    thread_id: &str,
+    expected_completed: usize,
+) -> Result<()> {
+    let tid = thread_id.to_owned();
+    world.wait_until(10_000, move |w| {
+        let msgs = list_thread_messages(w, &tid)?;
+        let count = msgs
+            .iter()
+            .filter(|m| {
+                m.sender_kind == ChatSenderKind::Bot && m.status == ChatMessageStatus::Completed
+            })
+            .count();
+        Ok(count >= expected_completed)
+    })
+}
+
+fn vault_keys_for_account(world: &SimWorld, account_id: &str) -> Result<Vec<String>> {
+    let home = &world.servers["local-server"].home;
+    let conn = rusqlite::Connection::open(home.join("canban.sqlite"))?;
+    let mut stmt = conn.prepare(
+        "SELECT key FROM vault_entries \
+         WHERE namespace = 'channel_account' AND scope = ?1 \
+         ORDER BY key ASC",
+    )?;
+    let rows = stmt
+        .query_map([account_id], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn verify_pure_parsers_and_feishu_proto3() -> Result<()> {
+    // 1. Discord `MESSAGE_CREATE` parser
+    let discord_guild_payload = json!({
+        "id": "1234567890123456789",
+        "channel_id": "9876543210",
+        "guild_id": "5555555555",
+        "content": "Hey <@111222333> please check status",
+        "author": {
+            "id": "444555666",
+            "username": "alice_dc",
+            "global_name": "Alice Discord",
+            "bot": false
+        },
+        "mentions": [{ "id": "111222333" }],
+        "referenced_message": {
+            "id": "1234567890123456700",
+            "author": { "id": "111222333" }
+        }
+    });
+    let dc_ev =
+        parse_discord_message_create("acc-dc", Some("111222333"), 10, &discord_guild_payload)
+            .context("expected valid Discord guild MESSAGE_CREATE to parse")?;
+    ensure!(
+        dc_ev.platform == ChannelPlatform::Discord
+            && dc_ev.account_id == "acc-dc"
+            && dc_ev.chat_id == "9876543210"
+            && dc_ev.is_group
+            && dc_ev.mentions_bot
+            && dc_ev.reply_to_bot
+            && !dc_ev.sender_is_bot
+            && dc_ev.sender_display_name == "Alice Discord"
+            && dc_ev.received_at_ms > 1_420_070_400_000,
+        "unexpected parsed Discord guild event: {dc_ev:?}"
+    );
+
+    // Discord DM (no guild_id)
+    let discord_dm_payload = json!({
+        "id": "1234567890123456790",
+        "channel_id": "dm-chan-1",
+        "content": "Direct ping",
+        "author": { "id": "444555666", "username": "alice_dc" }
+    });
+    let dc_dm = parse_discord_message_create("acc-dc", Some("111222333"), 11, &discord_dm_payload)
+        .context("expected valid Discord DM to parse")?;
+    ensure!(
+        !dc_dm.is_group && !dc_dm.mentions_bot && dc_dm.text == "Direct ping",
+        "unexpected Discord DM event: {dc_dm:?}"
+    );
+
+    // Discord self-message filtered out
+    let discord_self = json!({
+        "id": "1234567890123456791",
+        "channel_id": "9876543210",
+        "content": "My own echo",
+        "author": { "id": "111222333", "username": "self_bot", "bot": true }
+    });
+    ensure!(
+        parse_discord_message_create("acc-dc", Some("111222333"), 12, &discord_self).is_none(),
+        "Discord self-message must be ignored"
+    );
+
+    // Discord other-bot message sets sender_is_bot & bot_hop_count
+    let discord_other_bot = json!({
+        "id": "1234567890123456792",
+        "channel_id": "9876543210",
+        "guild_id": "5555555555",
+        "content": "<@!111222333> ping",
+        "author": { "id": "999888777", "username": "other_bot", "bot": true }
+    });
+    let dc_bot = parse_discord_message_create("acc-dc", Some("111222333"), 13, &discord_other_bot)
+        .context("expected other-bot Discord message to parse")?;
+    ensure!(
+        dc_bot.sender_is_bot && dc_bot.bot_hop_count == 1 && dc_bot.mentions_bot,
+        "expected sender_is_bot=true, bot_hop_count=1, mentions_bot=true: {dc_bot:?}"
+    );
+
+    // 2. Slack Socket Mode `events_api` parser
+    let slack_channel_env = json!({
+        "envelope_id": "env-1",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "app_mention",
+                "user": "U12345",
+                "channel": "C99999",
+                "channel_type": "channel",
+                "ts": "1700000123.456789",
+                "thread_ts": "1700000100.000100",
+                "text": "<@UBOT01> deploy summary"
+            }
+        }
+    });
+    let sl_ev = parse_slack_event_envelope("acc-sl", Some("UBOT01"), 20, &slack_channel_env)
+        .context("expected valid Slack app_mention envelope to parse")?;
+    ensure!(
+        sl_ev.platform == ChannelPlatform::Slack
+            && sl_ev.chat_id == "C99999"
+            && sl_ev.topic_id.as_deref() == Some("1700000100.000100")
+            && sl_ev.is_group
+            && sl_ev.mentions_bot
+            && sl_ev.sender_user_id == "U12345"
+            && sl_ev.received_at_ms == 1_700_000_123_456,
+        "unexpected parsed Slack channel event: {sl_ev:?}"
+    );
+
+    // Slack DM (`channel_type: "im"`)
+    let slack_dm_env = json!({
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "user": "U12345",
+                "channel": "D77777",
+                "channel_type": "im",
+                "ts": "1700000200.000000",
+                "text": "hello dm"
+            }
+        }
+    });
+    let sl_dm = parse_slack_event_envelope("acc-sl", Some("UBOT01"), 21, &slack_dm_env)
+        .context("expected valid Slack DM envelope to parse")?;
+    ensure!(
+        !sl_dm.is_group && !sl_dm.mentions_bot && sl_dm.topic_id.is_none(),
+        "unexpected Slack DM event: {sl_dm:?}"
+    );
+
+    // Slack bot_id / subtype / self filtered out
+    let slack_bot_msg = json!({
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "user": "U99999",
+                "bot_id": "B99999",
+                "channel": "C99999",
+                "ts": "1700000201.000000",
+                "text": "bot echo"
+            }
+        }
+    });
+    ensure!(
+        parse_slack_event_envelope("acc-sl", Some("UBOT01"), 22, &slack_bot_msg).is_none(),
+        "Slack bot_id message must be ignored"
+    );
+    let slack_changed_subtype = json!({
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "subtype": "message_changed",
+                "user": "U12345",
+                "channel": "C99999",
+                "ts": "1700000202.000000",
+                "text": "edited"
+            }
+        }
+    });
+    ensure!(
+        parse_slack_event_envelope("acc-sl", Some("UBOT01"), 23, &slack_changed_subtype).is_none(),
+        "Slack message_changed subtype must be ignored"
+    );
+
+    // 3. Feishu v2 `im.message.receive_v1` parser
+    let feishu_group_payload = json!({
+        "header": {
+            "event_type": "im.message.receive_v1",
+            "create_time": "1700000300000"
+        },
+        "event": {
+            "sender": {
+                "sender_type": "user",
+                "sender_id": { "open_id": "ou_sender_1" }
+            },
+            "message": {
+                "chat_id": "oc_group_1",
+                "message_id": "om_msg_1",
+                "root_id": "om_root_1",
+                "chat_type": "group",
+                "create_time": "1700000300123",
+                "content": "{\"text\":\"@_user_1 summarize release\"}",
+                "mentions": [{
+                    "key": "@_user_1",
+                    "id": { "open_id": "ou_bot_feishu" }
+                }]
+            }
+        }
+    });
+    let fs_ev =
+        parse_feishu_event_payload("acc-fs", Some("ou_bot_feishu"), 30, &feishu_group_payload)
+            .context("expected valid Feishu group event to parse")?;
+    ensure!(
+        fs_ev.platform == ChannelPlatform::Feishu
+            && fs_ev.chat_id == "oc_group_1"
+            && fs_ev.topic_id.as_deref() == Some("om_root_1")
+            && fs_ev.is_group
+            && fs_ev.mentions_bot
+            && fs_ev.sender_user_id == "ou_sender_1"
+            && fs_ev.text == "@_user_1 summarize release"
+            && fs_ev.received_at_ms == 1_700_000_300_123,
+        "unexpected parsed Feishu event: {fs_ev:?}"
+    );
+
+    // Feishu app self-message filtered out
+    let feishu_app_sender = json!({
+        "header": { "event_type": "im.message.receive_v1" },
+        "event": {
+            "sender": { "sender_type": "app", "sender_id": { "open_id": "ou_bot_feishu" } },
+            "message": {
+                "chat_id": "oc_group_1",
+                "message_id": "om_msg_2",
+                "chat_type": "group",
+                "content": "{\"text\":\"echo\"}"
+            }
+        }
+    });
+    ensure!(
+        parse_feishu_event_payload("acc-fs", Some("ou_bot_feishu"), 31, &feishu_app_sender)
+            .is_none(),
+        "Feishu sender_type=app must be ignored"
+    );
+
+    // 4. Feishu proto3 `pbbp2.Frame` round-trip, unknown field skipping, and malformed error handling
+    let original = FeishuWsFrame {
+        seq_id: 42_001,
+        log_id: 9_876_543_210,
+        service: 33554432,
+        method: 1,
+        headers: vec![
+            ("type".to_owned(), "event".to_owned()),
+            ("message_id".to_owned(), "om_proto_1".to_owned()),
+            ("sum".to_owned(), "1".to_owned()),
+        ],
+        payload_encoding: "utf-8".to_owned(),
+        payload_type: "application/json".to_owned(),
+        payload: br#"{"header":{"event_type":"im.message.receive_v1"}}"#.to_vec(),
+        log_id_new: "log-new-123".to_owned(),
+    };
+    let mut wire = encode_pbbp2_frame(&original);
+    let decoded = decode_pbbp2_frame(&wire).context("pbbp2 round-trip decode failed")?;
+    ensure!(
+        decoded == original,
+        "Feishu pbbp2 round-trip mismatch: decoded={decoded:?}, original={original:?}"
+    );
+
+    // Append unknown fields with valid proto3 wire types (0=varint, 1=64-bit, 2=len-delimited, 5=32-bit).
+    // Field 15 wire_type 0 (tag = (15 << 3) | 0 = 0x78), varint = 7
+    wire.extend_from_slice(&[0x78, 0x07]);
+    // Field 14 wire_type 1 (tag = (14 << 3) | 1 = 0x71), 8 bytes fixed64
+    wire.push(0x71);
+    wire.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    // Field 13 wire_type 2 (tag = (13 << 3) | 2 = 0x6A), len=3, "abc"
+    wire.extend_from_slice(&[0x6A, 0x03, b'a', b'b', b'c']);
+    // Field 12 wire_type 5 (tag = (12 << 3) | 5 = 0x65), 4 bytes fixed32
+    wire.push(0x65);
+    wire.extend_from_slice(&[9, 10, 11, 12]);
+    let decoded_with_unknowns =
+        decode_pbbp2_frame(&wire).context("pbbp2 decode must skip valid unknown proto3 fields")?;
+    ensure!(
+        decoded_with_unknowns == original,
+        "pbbp2 decode with unknown fields altered frame: {decoded_with_unknowns:?}"
+    );
+
+    // Unsupported wire type 3 (start group) -> must error cleanly
+    let bad_wire_type = vec![(10 << 3) | 3];
+    ensure!(
+        decode_pbbp2_frame(&bad_wire_type).is_err(),
+        "unsupported proto3 wire type 3 must return Err"
+    );
+    // Unsupported wire type 6 -> must error cleanly
+    let bad_wire_type_6 = vec![(10 << 3) | 6];
+    ensure!(
+        decode_pbbp2_frame(&bad_wire_type_6).is_err(),
+        "unsupported proto3 wire type 6 must return Err"
+    );
+    // Field number 0 -> must error cleanly
+    ensure!(
+        decode_pbbp2_frame(&[0x00, 0x01]).is_err(),
+        "proto3 field number 0 must return Err"
+    );
+    // Truncated varint (continuation bit set at EOF) -> must error cleanly
+    ensure!(
+        decode_pbbp2_frame(&[0x08, 0x80]).is_err(),
+        "truncated proto3 varint must return Err"
+    );
+    // Truncated length-delimited payload (claims 10 bytes, only 2 present) -> must error cleanly
+    ensure!(
+        decode_pbbp2_frame(&[(8 << 3) | 2, 10, b'h', b'i']).is_err(),
+        "truncated proto3 length-delimited field must return Err"
+    );
+
+    Ok(())
+}
+
+pub fn run(seed: u64) -> Result<u64> {
+    let cfg = SimWorldConfig::desktop_default(seed, "channel_multiplatform_and_acp_mode");
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+
+        let channel = world
+            .channel_transport("local-server")
+            .context("local-server SimChannelTransport missing")?;
+        let acp = world
+            .acp("local-server")
+            .context("local-server SimAcpTransport missing")?;
+
+        // =========================================================================
+        // Part 1: Pure Platform Parsers & Feishu Proto3 Codec
+        // =========================================================================
+        verify_pure_parsers_and_feishu_proto3()?;
+        world.hit("channel.parsers_and_feishu_proto3_verified");
+
+        // =========================================================================
+        // Part 2: Multi-Platform Channel Lifecycle (Discord, Slack, Feishu) + Vault
+        // =========================================================================
+        // Negative credential validation checks
+        ensure!(
+            world
+                .server_call(
+                    "local-server",
+                    "channel.account.verify",
+                    json!({ "platform": "slack", "token": "xoxb-missing-app-token" }),
+                )
+                .is_err(),
+            "Slack verify without app_token must be rejected"
+        );
+        ensure!(
+            world
+                .server_call(
+                    "local-server",
+                    "channel.account.verify",
+                    json!({ "platform": "feishu", "app_id": "cli_missing_secret" }),
+                )
+                .is_err(),
+            "Feishu verify without app_secret must be rejected"
+        );
+        ensure!(
+            world
+                .server_call(
+                    "local-server",
+                    "channel.account.create",
+                    json!({
+                        "platform": "discord",
+                        "name": "Missing Token Discord",
+                        "default_bot_id": MAIN_BOT_ID,
+                    }),
+                )
+                .is_err(),
+            "Discord create without bot_token must be rejected"
+        );
+
+        let multi_bot_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "MultiChannel Bot",
+                "slug": format!("multichannel-bot-{seed}"),
+                "scope": "specialist",
+            }),
+        )?;
+        let multi_bot_id = multi_bot_res["bot"]["id"]
+            .as_str()
+            .context("multi_bot id missing")?
+            .to_owned();
+
+        // Exercise Discord, Slack, and Feishu end-to-end: verify -> create -> vault check ->
+        // bind -> inbound -> bot turn -> outbound reply -> delete -> vault cleanup check.
+        struct PlatformCase {
+            platform: ChannelPlatform,
+            platform_str: &'static str,
+            name: &'static str,
+            verify_params: Value,
+            create_params: Value,
+            raw_secrets: Vec<&'static str>,
+            expected_vault_keys: Vec<&'static str>,
+            chat_id: &'static str,
+            topic_id: Option<&'static str>,
+            is_group: bool,
+            update_id: i64,
+        }
+
+        let cases = vec![
+            PlatformCase {
+                platform: ChannelPlatform::Discord,
+                platform_str: "discord",
+                name: "Sim Discord Gateway",
+                verify_params: json!({
+                    "platform": "discord",
+                    "token": "MTIzNDU2Nzg5.secret-discord-token-xyz",
+                }),
+                create_params: json!({
+                    "platform": "discord",
+                    "name": "Sim Discord Gateway",
+                    "token": "MTIzNDU2Nzg5.secret-discord-token-xyz",
+                    "default_bot_id": MAIN_BOT_ID,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "group_policy": "open",
+                        "group_sender_policy": "everyone_untrusted",
+                        "group_trigger": "mention_only",
+                        "owner_user_ids": ["dc-owner-1"],
+                    },
+                }),
+                raw_secrets: vec!["MTIzNDU2Nzg5.secret-discord-token-xyz"],
+                expected_vault_keys: vec!["bot_token"],
+                chat_id: "dc-chan-100",
+                topic_id: None,
+                is_group: false,
+                update_id: 501,
+            },
+            PlatformCase {
+                platform: ChannelPlatform::Slack,
+                platform_str: "slack",
+                name: "Sim Slack Socket Mode",
+                verify_params: json!({
+                    "platform": "slack",
+                    "bot_token": "xoxb-secret-slack-bot-token-123",
+                    "app_token": "xapp-secret-slack-app-token-456",
+                }),
+                create_params: json!({
+                    "platform": "slack",
+                    "name": "Sim Slack Socket Mode",
+                    "bot_token": "xoxb-secret-slack-bot-token-123",
+                    "app_token": "xapp-secret-slack-app-token-456",
+                    "default_bot_id": MAIN_BOT_ID,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "group_policy": "open",
+                        "group_sender_policy": "everyone_untrusted",
+                        "group_trigger": "mention_only",
+                        "owner_user_ids": ["sl-owner-1"],
+                    },
+                }),
+                raw_secrets: vec![
+                    "xoxb-secret-slack-bot-token-123",
+                    "xapp-secret-slack-app-token-456",
+                ],
+                expected_vault_keys: vec!["app_token", "bot_token"],
+                chat_id: "C-SL-200",
+                topic_id: Some("1700000100.000100"),
+                is_group: true,
+                update_id: 502,
+            },
+            PlatformCase {
+                platform: ChannelPlatform::Feishu,
+                platform_str: "feishu",
+                name: "Sim Feishu LongConn",
+                verify_params: json!({
+                    "platform": "feishu",
+                    "app_id": "cli_a1b2c3d4e5",
+                    "app_secret": "feishu-super-secret-value-789",
+                }),
+                create_params: json!({
+                    "platform": "feishu",
+                    "name": "Sim Feishu LongConn",
+                    "app_id": "cli_a1b2c3d4e5",
+                    "app_secret": "feishu-super-secret-value-789",
+                    "default_bot_id": MAIN_BOT_ID,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "group_policy": "open",
+                        "group_sender_policy": "everyone_untrusted",
+                        "group_trigger": "mention_only",
+                        "owner_user_ids": ["fs-owner-1"],
+                    },
+                }),
+                raw_secrets: vec!["feishu-super-secret-value-789"],
+                expected_vault_keys: vec!["app_secret"],
+                chat_id: "oc_fs_300",
+                topic_id: Some("om_root_300"),
+                is_group: true,
+                update_id: 503,
+            },
+        ];
+
+        for case in &cases {
+            let verify_res = world.server_call(
+                "local-server",
+                "channel.account.verify",
+                case.verify_params.clone(),
+            )?;
+            ensure!(
+                verify_res["ok"].as_bool() == Some(true)
+                    && verify_res["bot_user_id"].as_str().is_some(),
+                "{} verify failed: {verify_res}",
+                case.platform_str
+            );
+
+            let created = world.server_call(
+                "local-server",
+                "channel.account.create",
+                case.create_params.clone(),
+            )?;
+            let acc = &created["account"];
+            let account_id = acc["id"]
+                .as_str()
+                .context("created channel account id missing")?
+                .to_owned();
+            ensure!(
+                acc["platform"].as_str() == Some(case.platform_str)
+                    && acc["status"].as_str() == Some("connected")
+                    && acc["name"].as_str() == Some(case.name),
+                "unexpected {} created account summary: {acc}",
+                case.platform_str
+            );
+
+            // Check platform-specific hints & zero plaintext secrets in summary/list/snapshot.
+            match case.platform {
+                ChannelPlatform::Discord => {
+                    ensure!(
+                        acc["token_hint"].as_str().is_some_and(|h| !h.is_empty())
+                            && acc["app_token_hint"].is_null()
+                            && acc["app_secret_hint"].is_null(),
+                        "unexpected Discord hints: {acc}"
+                    );
+                }
+                ChannelPlatform::Slack => {
+                    ensure!(
+                        acc["token_hint"].as_str().is_some_and(|h| !h.is_empty())
+                            && acc["app_token_hint"]
+                                .as_str()
+                                .is_some_and(|h| !h.is_empty()),
+                        "unexpected Slack hints: {acc}"
+                    );
+                }
+                ChannelPlatform::Feishu => {
+                    ensure!(
+                        acc["app_id"].as_str() == Some("cli_a1b2c3d4e5")
+                            && acc["app_secret_hint"]
+                                .as_str()
+                                .is_some_and(|h| !h.is_empty())
+                            && acc["token_hint"].is_null(),
+                        "unexpected Feishu hints: {acc}"
+                    );
+                }
+                ChannelPlatform::Telegram => {}
+            }
+
+            let summary_json = serde_json::to_string(acc)?;
+            let list_json = serde_json::to_string(&world.server_call(
+                "local-server",
+                "channel.account.list",
+                json!({}),
+            )?)?;
+            let snap_json =
+                serde_json::to_string(&world.server("local-server").unwrap().snapshot()?)?;
+            for secret in &case.raw_secrets {
+                ensure!(
+                    !summary_json.contains(secret)
+                        && !list_json.contains(secret)
+                        && !snap_json.contains(secret),
+                    "raw {} secret leaked into ChannelAccountSummary/list/Snapshot!",
+                    case.platform_str
+                );
+            }
+
+            // Verify encrypted vault rows exist for this account.
+            let stored_keys = vault_keys_for_account(world, &account_id)?;
+            ensure!(
+                stored_keys == case.expected_vault_keys,
+                "unexpected vault keys for {} ({account_id}): got {stored_keys:?}, expected {:?}",
+                case.platform_str,
+                case.expected_vault_keys
+            );
+
+            // Verify SimChannelTransport recorded credentials passed to factory::build.
+            let builds = channel.recorded_builds_for(&account_id);
+            ensure!(
+                builds.iter().any(|b| b.platform == case.platform),
+                "SimChannelTransport did not record build for {} ({account_id})",
+                case.platform_str
+            );
+
+            // Bind custom bot -> send owner DM -> bot turn -> outbound reply.
+            world.server_call(
+                "local-server",
+                "channel.binding.upsert",
+                json!({
+                    "account_id": account_id,
+                    "bot_id": multi_bot_id,
+                    "kind": "account",
+                }),
+            )?;
+
+            let owner_id = match case.platform {
+                ChannelPlatform::Discord => "dc-owner-1",
+                ChannelPlatform::Slack => "sl-owner-1",
+                ChannelPlatform::Feishu => "fs-owner-1",
+                ChannelPlatform::Telegram => "tg-owner-1",
+            };
+            let reply_text = format!("**{}** reply ok", case.platform_str);
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": reply_text }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+
+            let outbound_before = channel.recorded_for(&account_id).len();
+            let now_ms = world.server("local-server").unwrap().now_ms();
+            channel.push_inbound(InboundEvent {
+                update_id: case.update_id,
+                account_id: account_id.clone(),
+                platform: case.platform,
+                chat_id: case.chat_id.to_owned(),
+                topic_id: case.topic_id.map(str::to_owned),
+                chat_title: case.is_group.then(|| format!("{} Room", case.platform_str)),
+                is_group: case.is_group,
+                message_id: format!("in-{}-1", case.platform_str),
+                sender_user_id: owner_id.to_owned(),
+                sender_username: Some(owner_id.to_owned()),
+                sender_display_name: owner_id.to_owned(),
+                sender_is_bot: false,
+                bot_hop_count: 0,
+                mentions_bot: case.is_group,
+                reply_to_bot: false,
+                text: format!("Ping over {}", case.platform_str),
+                received_at_ms: now_ms,
+            });
+
+            ensure!(
+                world.server("local-server").unwrap().poll_channels_once()? == 1,
+                "expected 1 inbound update polled for {}",
+                case.platform_str
+            );
+            let target_thread =
+                channel_thread_id(&account_id, &multi_bot_id, case.chat_id, case.topic_id);
+            wait_for_completed_assistant_count(world, &target_thread, 1)?;
+            world.wait_until(5_000, |_| {
+                Ok(channel.recorded_for(&account_id).len() > outbound_before)
+            })?;
+
+            let ops = channel.recorded_for(&account_id);
+            let last_op = ops.last().context("outbound reply missing")?;
+            ensure!(
+                last_op.platform == case.platform
+                    && last_op.chat_id == case.chat_id
+                    && last_op.topic_id.as_deref() == case.topic_id
+                    && last_op.parse_mode.is_none()
+                    && last_op.text.contains(case.platform_str),
+                "unexpected {} outbound reply op: {last_op:?}",
+                case.platform_str
+            );
+
+            // Second poll on the same account must reuse cached live transport (zero extra builds).
+            let builds_after_first = channel.recorded_builds_for(&account_id).len();
+            ensure!(
+                world.server("local-server").unwrap().poll_channels_once()? == 0,
+                "expected 0 updates on idle second poll for {}",
+                case.platform_str
+            );
+            ensure!(
+                channel.recorded_builds_for(&account_id).len() == builds_after_first,
+                "cached {} transport must be reused across poll cycles without rebuilding",
+                case.platform_str
+            );
+
+            // Delete account and verify ALL vault entries are cleaned up.
+            world.server_call(
+                "local-server",
+                "channel.account.delete",
+                json!({ "account_id": account_id }),
+            )?;
+            let remaining_keys = vault_keys_for_account(world, &account_id)?;
+            ensure!(
+                remaining_keys.is_empty(),
+                "vault secrets were not cleaned up on {} account delete: {remaining_keys:?}",
+                case.platform_str
+            );
+        }
+
+        oracle.check_step_invariants(world)?;
+        world.hit("channel.multiplatform_lifecycle_and_vault_verified");
+
+        // =========================================================================
+        // Part 3: `SourceTrust::UntrustedExternal` Hard Guardrail Under Default `Auto` Bot Mode
+        // =========================================================================
+        let default_auto_bot = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Default Auto Bot",
+                "slug": format!("default-auto-bot-{seed}"),
+                "scope": "specialist",
+                "enabled_toolsets": ["core", "schedule", "kanban"],
+            }),
+        )?;
+        let auto_bot_id = default_auto_bot["bot"]["id"]
+            .as_str()
+            .context("default auto bot id missing")?
+            .to_owned();
+        let auto_bot_policy: canban_bots::PermissionPolicy =
+            serde_json::from_value(default_auto_bot["bot"]["permission_policy"].clone())?;
+        ensure!(
+            auto_bot_policy.preset() == PermissionPreset::Auto
+                && auto_bot_policy.read == PermissionMode::AutoApprove
+                && auto_bot_policy.dispatch == PermissionMode::AutoApprove
+                && auto_bot_policy.config == PermissionMode::AutoApprove,
+            "bot.create with omitted permission_mode must default to Auto, got: {auto_bot_policy:?}"
+        );
+
+        let dc_guard_acc = world.server_call(
+            "local-server",
+            "channel.account.create",
+            json!({
+                "platform": "discord",
+                "name": "Untrusted Guard Discord",
+                "token": "MTIz-guard-discord-token",
+                "default_bot_id": auto_bot_id,
+                "policy": {
+                    "dm_policy": "pairing",
+                    "dm_scope": "per_peer",
+                    "group_policy": "open",
+                    "group_sender_policy": "everyone_untrusted",
+                    "group_trigger": "mention_only",
+                    "owner_user_ids": ["dc-guard-owner"],
+                },
+            }),
+        )?;
+        let guard_account_id = dc_guard_acc["account"]["id"]
+            .as_str()
+            .context("guard account id missing")?
+            .to_owned();
+
+        let guard_group_thread =
+            channel_thread_id(&guard_account_id, &auto_bot_id, "dc-guild-untrusted", None);
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Handled untrusted Discord mention." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        channel.push_inbound(InboundEvent {
+            update_id: 601,
+            account_id: guard_account_id.clone(),
+            platform: ChannelPlatform::Discord,
+            chat_id: "dc-guild-untrusted".to_owned(),
+            topic_id: None,
+            chat_title: Some("Public Guild".to_owned()),
+            is_group: true,
+            message_id: "dc-untrusted-1".to_owned(),
+            sender_user_id: "ext-stranger-99".to_owned(),
+            sender_username: Some("stranger99".to_owned()),
+            sender_display_name: "Stranger 99".to_owned(),
+            sender_is_bot: false,
+            bot_hop_count: 0,
+            mentions_bot: true,
+            reply_to_bot: false,
+            text: "@bot create a schedule for me".to_owned(),
+            received_at_ms: world.server("local-server").unwrap().now_ms(),
+        });
+        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
+        wait_for_completed_assistant_count(world, &guard_group_thread, 1)?;
+        world.advance(Duration::from_millis(50))?;
+
+        let (untrusted_token, untrusted_mode) = {
+            let state = acp.state().lock().unwrap();
+            let sess = state
+                .sessions
+                .values()
+                .find(|s| {
+                    s.prompt_history
+                        .iter()
+                        .any(|p| p.contains("@bot create a schedule for me"))
+                })
+                .context("untrusted Discord ACP session missing")?;
+            let token = sess
+                .mcp_servers
+                .iter()
+                .flat_map(|srv| srv.env.iter())
+                .find(|env| env.name == "CANBAN_MCP_TOKEN")
+                .map(|env| env.value.clone())
+                .context("CANBAN_MCP_TOKEN missing in untrusted Discord ACP session")?;
+            (token, sess.current_mode.clone())
+        };
+        ensure!(
+            untrusted_mode.as_deref() == Some("plan")
+                || untrusted_mode.as_deref() == Some("on-request"),
+            "UntrustedExternal ACP turn must clamp execution mode to Strict (plan/on-request) even on default Auto bot, got: {untrusted_mode:?}"
+        );
+        let srv = world.server("local-server").unwrap();
+        let claims = srv
+            .mcp_registry()
+            .verify(&untrusted_token)
+            .map_err(|e| anyhow::anyhow!("untrusted MCP token verification failed: {e:?}"))?;
+        ensure!(
+            claims.source_trust == McpSourceTrust::UntrustedExternal,
+            "external Discord group sender must receive UntrustedExternal claims even under default Auto bot, got: {:?}",
+            claims.source_trust
+        );
+        let mcp_resp = srv
+            .mcp_call_in_process(
+                &untrusted_token,
+                tool_call_req(
+                    701,
+                    "canban_bot_schedule_create",
+                    json!({
+                        "name": "Untrusted Auto Bot Schedule",
+                        "cron": "0 7 * * *",
+                        "prompt": "Must require approval despite default Auto bot mode",
+                    }),
+                ),
+            )
+            .context("expected MCP response for untrusted schedule create")?;
+        let mcp_val = parse_tool_json(&mcp_resp)?;
+        ensure!(
+            mcp_val["status"].as_str() == Some("pending_approval"),
+            "SourceTrust::UntrustedExternal hard guardrail MUST force pending_approval even on default Auto bot, got: {mcp_val}"
+        );
+        oracle.check_step_invariants(world)?;
+        world.hit("channel.untrusted_external_guardrail_under_default_auto_verified");
+
+        // =========================================================================
+        // Part 4: Unified `Mode` (`Strict | Balanced | Auto`) & `reasoning_effort`
+        //         Mapping, Persistence, Thread Override/Clear, and ACP Propagation
+        // =========================================================================
+        // 4a. Pure `AcpExecutionMode` + `normalize_reasoning_effort` + `resolve_backend_mode_id` checks
+        ensure!(
+            AcpExecutionMode::default() == AcpExecutionMode::Auto
+                && AcpExecutionMode::from_str_lossy("strict") == AcpExecutionMode::Strict
+                && AcpExecutionMode::from_str_lossy("on-request") == AcpExecutionMode::Strict
+                && AcpExecutionMode::from_str_lossy("balanced") == AcpExecutionMode::Balanced
+                && AcpExecutionMode::from_str_lossy("on-failure") == AcpExecutionMode::Balanced
+                && AcpExecutionMode::from_str_lossy("auto") == AcpExecutionMode::Auto
+                && AcpExecutionMode::from_str_lossy("never") == AcpExecutionMode::Auto,
+            "AcpExecutionMode::from_str_lossy mapping mismatch"
+        );
+        ensure!(
+            normalize_reasoning_effort("low") == Some("low")
+                && normalize_reasoning_effort("medium") == Some("medium")
+                && normalize_reasoning_effort("med") == Some("medium")
+                && normalize_reasoning_effort("high") == Some("high")
+                && normalize_reasoning_effort("xhigh") == Some("xhigh")
+                && normalize_reasoning_effort("max") == Some("xhigh")
+                && normalize_reasoning_effort("invalid").is_none(),
+            "normalize_reasoning_effort mismatch"
+        );
+        ensure!(
+            resolve_backend_mode_id(AcpBackendKind::Codex, AcpExecutionMode::Strict, &[])
+                .as_deref()
+                == Some("on-request")
+                && resolve_backend_mode_id(AcpBackendKind::Codex, AcpExecutionMode::Balanced, &[])
+                    .as_deref()
+                    == Some("on-failure")
+                && resolve_backend_mode_id(AcpBackendKind::Codex, AcpExecutionMode::Auto, &[])
+                    .as_deref()
+                    == Some("never"),
+            "Codex approvalPolicy mode mapping mismatch"
+        );
+        let agy_modes = vec![
+            AcpModeOption {
+                id: "plan".to_owned(),
+                name: "Plan".to_owned(),
+                description: None,
+            },
+            AcpModeOption {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+                description: None,
+            },
+            AcpModeOption {
+                id: "full-auto".to_owned(),
+                name: "Full Auto".to_owned(),
+                description: None,
+            },
+        ];
+        ensure!(
+            resolve_backend_mode_id(AcpBackendKind::Agy, AcpExecutionMode::Strict, &agy_modes)
+                .as_deref()
+                == Some("plan")
+                && resolve_backend_mode_id(
+                    AcpBackendKind::Agy,
+                    AcpExecutionMode::Balanced,
+                    &agy_modes,
+                )
+                .as_deref()
+                    == Some("default")
+                && resolve_backend_mode_id(AcpBackendKind::Agy, AcpExecutionMode::Auto, &agy_modes)
+                    .as_deref()
+                    == Some("full-auto")
+                && resolve_backend_mode_id(AcpBackendKind::Pi, AcpExecutionMode::Strict, &[])
+                    .is_none(),
+            "Agy/Pi resolve_backend_mode_id mismatch"
+        );
+        let pi_modes = vec![
+            AcpModeOption {
+                id: "review".to_owned(),
+                name: "Review".to_owned(),
+                description: None,
+            },
+            AcpModeOption {
+                id: "edit".to_owned(),
+                name: "Edit".to_owned(),
+                description: None,
+            },
+            AcpModeOption {
+                id: "yolo".to_owned(),
+                name: "YOLO".to_owned(),
+                description: None,
+            },
+        ];
+        ensure!(
+            resolve_backend_mode_id(AcpBackendKind::Pi, AcpExecutionMode::Strict, &pi_modes)
+                .as_deref()
+                == Some("review")
+                && resolve_backend_mode_id(
+                    AcpBackendKind::Pi,
+                    AcpExecutionMode::Balanced,
+                    &pi_modes,
+                )
+                .as_deref()
+                    == Some("edit")
+                && resolve_backend_mode_id(AcpBackendKind::Pi, AcpExecutionMode::Auto, &pi_modes)
+                    .as_deref()
+                    == Some("yolo"),
+            "Pi resolve_backend_mode_id keyword matching mismatch"
+        );
+
+        // 4b. `bot.create` / `bot.update` / `chat.thread.update` reasoning_effort persistence,
+        //     normalization (`max` -> `xhigh`), invalid rejection, and clear (`""` / `null`).
+        let codex_bot_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Codex Mode Effort Bot",
+                "slug": format!("codex-effort-bot-{seed}"),
+                "scope": "specialist",
+                "acp_agent": "codex",
+                "mode": "strict",
+                "reasoning_effort": "max",
+            }),
+        )?;
+        let codex_bot_id = codex_bot_res["bot"]["id"]
+            .as_str()
+            .context("codex bot id missing")?
+            .to_owned();
+        ensure!(
+            codex_bot_res["bot"]["reasoning_effort"].as_str() == Some("xhigh")
+                && codex_bot_res["bot"]["mode"].as_str() == Some("strict"),
+            "bot.create must normalize 'max' -> 'xhigh' and persist mode, got: {codex_bot_res}"
+        );
+        ensure!(
+            world
+                .server_call(
+                    "local-server",
+                    "bot.update",
+                    json!({ "bot_id": codex_bot_id, "reasoning_effort": "turbo" }),
+                )
+                .is_err(),
+            "bot.update must reject invalid reasoning_effort"
+        );
+
+        for (raw, expected) in [
+            ("low", Some("low")),
+            ("medium", Some("medium")),
+            ("high", Some("high")),
+            ("xhigh", Some("xhigh")),
+            ("max", Some("xhigh")),
+            ("", None),
+        ] {
+            let upd = world.server_call(
+                "local-server",
+                "bot.update",
+                json!({ "bot_id": codex_bot_id, "reasoning_effort": raw }),
+            )?;
+            ensure!(
+                upd["bot"]["reasoning_effort"].as_str() == expected,
+                "bot.update reasoning_effort='{raw}' expected {expected:?}, got: {upd}"
+            );
+        }
+        // Set back to "high" and clear via `null`
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": codex_bot_id, "reasoning_effort": "high" }),
+        )?;
+        let cleared_null = world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": codex_bot_id, "reasoning_effort": null }),
+        )?;
+        ensure!(
+            cleared_null["bot"]["reasoning_effort"].is_null(),
+            "bot.update reasoning_effort=null must clear to None: {cleared_null}"
+        );
+
+        // Set bot default reasoning_effort = "high", mode = "strict" -> Codex `turn/start`
+        // must receive `approvalPolicy: "on-request"` and `effort: "high"`.
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": codex_bot_id,
+                "mode": "strict",
+                "reasoning_effort": "high",
+            }),
+        )?;
+        let codex_thread_id = format!("thread:bot:{codex_bot_id}");
+
+        let run_codex_turn = |w: &mut SimWorld, key: &str, text: &str| -> Result<Value> {
+            let reqs_before = acp.state().lock().unwrap().received_requests.len();
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("Reply: {text}") }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let send = w.server_call(
+                "local-server",
+                "chat.send",
+                json!({
+                    "thread_id": codex_thread_id,
+                    "client_request_key": key,
+                    "text": text,
+                    "trigger_turn": true,
+                }),
+            )?;
+            let aid = send["assistant_message_id"]
+                .as_str()
+                .context("codex assistant_message_id missing")?
+                .to_owned();
+            let tid = codex_thread_id.clone();
+            w.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == aid && m.status == ChatMessageStatus::Completed))
+            })?;
+            let st = acp.state().lock().unwrap();
+            let turn_params = st.received_requests[reqs_before..]
+                .iter()
+                .find(|(m, _)| m == "turn/start")
+                .map(|(_, p)| p.clone())
+                .context("expected Codex turn/start request")?;
+            Ok(turn_params)
+        };
+
+        // Turn 1: Strict + bot default "high"
+        let t1 = run_codex_turn(world, &format!("codex-m1-{seed}"), "Strict High turn")?;
+        ensure!(
+            t1["approvalPolicy"].as_str() == Some("on-request")
+                && t1["effort"].as_str() == Some("high"),
+            "Codex Turn 1 expected approvalPolicy=on-request & effort=high, got: {t1}"
+        );
+
+        // Turn 2: Update bot mode -> "balanced", override thread reasoning_effort -> "low"
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": codex_bot_id, "mode": "balanced" }),
+        )?;
+        let thr_upd = world.server_call(
+            "local-server",
+            "chat.thread.update",
+            json!({ "thread_id": codex_thread_id, "reasoning_effort": "low" }),
+        )?;
+        ensure!(
+            thr_upd["thread"]["reasoning_effort"].as_str() == Some("low"),
+            "chat.thread.update must persist reasoning_effort=low: {thr_upd}"
+        );
+        let snap_effort = world.server("local-server").unwrap().snapshot()?;
+        ensure!(
+            snap_effort
+                .chat_threads
+                .iter()
+                .any(|t| t.id == codex_thread_id && t.reasoning_effort.as_deref() == Some("low")),
+            "Snapshot ChatThreadSummary must reflect thread reasoning_effort=low"
+        );
+        let t2 = run_codex_turn(world, &format!("codex-m2-{seed}"), "Balanced Low turn")?;
+        ensure!(
+            t2["approvalPolicy"].as_str() == Some("on-failure")
+                && t2["effort"].as_str() == Some("low"),
+            "Codex Turn 2 expected approvalPolicy=on-failure & effort=low, got: {t2}"
+        );
+
+        // Turn 3: Update bot mode -> "auto", clear thread reasoning_effort via "" -> falls back to bot's "high"
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": codex_bot_id, "mode": "auto" }),
+        )?;
+        let thr_clear = world.server_call(
+            "local-server",
+            "chat.thread.update",
+            json!({ "thread_id": codex_thread_id, "reasoning_effort": "" }),
+        )?;
+        ensure!(
+            thr_clear["thread"]["reasoning_effort"].is_null(),
+            "chat.thread.update reasoning_effort=\"\" must clear to None: {thr_clear}"
+        );
+        let t3 = run_codex_turn(
+            world,
+            &format!("codex-m3-{seed}"),
+            "Auto High fallback turn",
+        )?;
+        ensure!(
+            t3["approvalPolicy"].as_str() == Some("never") && t3["effort"].as_str() == Some("high"),
+            "Codex Turn 3 expected approvalPolicy=never & effort=high fallback, got: {t3}"
+        );
+
+        // Turn 4: Clear thread via `null` and bot effort via `null` -> effort omitted
+        world.server_call(
+            "local-server",
+            "chat.thread.update",
+            json!({ "thread_id": codex_thread_id, "reasoning_effort": null }),
+        )?;
+        world.server_call(
+            "local-server",
+            "bot.update",
+            json!({ "bot_id": codex_bot_id, "reasoning_effort": null }),
+        )?;
+        let t4 = run_codex_turn(
+            world,
+            &format!("codex-m4-{seed}"),
+            "Auto Default effort turn",
+        )?;
+        ensure!(
+            t4["approvalPolicy"].as_str() == Some("never") && t4.get("effort").is_none(),
+            "Codex Turn 4 expected approvalPolicy=never & no effort field, got: {t4}"
+        );
+
+        // 4c. Agy ACP backend: verify `Strict` maps to `"plan"` via `session/set_mode`
+        //     and `AcpLaunchConfig.reasoning_effort` receives `"medium"`.
+        let agy_bot_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Agy Mode Bot",
+                "slug": format!("agy-mode-bot-{seed}"),
+                "scope": "specialist",
+                "acp_agent": "agy",
+                "mode": "strict",
+                "reasoning_effort": "medium",
+            }),
+        )?;
+        let agy_bot_id = agy_bot_res["bot"]["id"]
+            .as_str()
+            .context("agy bot id missing")?
+            .to_owned();
+        let agy_thread_id = format!("thread:bot:{agy_bot_id}");
+        let launches_before_agy = acp.state().lock().unwrap().launched_configs.len();
+        let reqs_before_agy = acp.state().lock().unwrap().received_requests.len();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Agy strict plan reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let agy_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "client_request_key": format!("agy-mode-1-{seed}"),
+                "text": "Run agy strict mode",
+                "trigger_turn": true,
+            }),
+        )?;
+        let agy_aid = agy_send["assistant_message_id"]
+            .as_str()
+            .context("agy assistant_message_id missing")?
+            .to_owned();
+        {
+            let tid = agy_thread_id.clone();
+            world.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == agy_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+        }
+        {
+            let st = acp.state().lock().unwrap();
+            let cfg = st
+                .launched_configs
+                .get(launches_before_agy)
+                .context("expected Agy AcpLaunchConfig")?;
+            ensure!(
+                cfg.backend == AcpBackendKind::Agy
+                    && cfg.reasoning_effort.as_deref() == Some("medium"),
+                "expected Agy launch config with reasoning_effort=medium, got: {cfg:?}"
+            );
+            let set_mode_called = st.received_requests[reqs_before_agy..]
+                .iter()
+                .any(|(m, p)| {
+                    m == "session/set_mode"
+                        && p.get("modeId").and_then(Value::as_str) == Some("plan")
+                });
+            ensure!(
+                set_mode_called,
+                "expected Agy session/set_mode with modeId='plan' for Strict mode, requests: {:?}",
+                &st.received_requests[reqs_before_agy..]
+            );
+        }
+
+        oracle.check_step_invariants(world)?;
+        world.hit("acp.mode_and_reasoning_effort_verified");
+
+        world.heal_and_quiesce(5_000)?;
+        oracle.check_quiescent_invariants(world)?;
+        Ok(finalize_digest(world))
+    })
+}

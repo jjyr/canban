@@ -1239,6 +1239,9 @@ async fn run_sim_codex_app_server_agent(
                     if let Some(rec) = st.sessions.get_mut(&thread_id) {
                         rec.prompt_history.push(prompt_text);
                         rec.image_blocks.extend(prompt_images);
+                        if let Some(policy) = params.get("approvalPolicy").and_then(Value::as_str) {
+                            rec.current_mode = Some(policy.to_owned());
+                        }
                         rec.cancelled = false;
                         rec.last_active_ms = clock.now_ms();
                     }

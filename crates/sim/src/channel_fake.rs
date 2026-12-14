@@ -1,16 +1,18 @@
 //! Deterministic fake [`ChannelTransport`] & [`ChannelTransportFactory`] for DST scenarios
 //! and swarm chaos.
 //!
-//! Models faithful Telegram Bot API semantics without any real network I/O:
-//! - Per-account inbound update queues with faithful `getUpdates?offset=` semantics
+//! Models faithful multi-platform channel semantics (`Telegram`, `Discord`, `Slack`, `Feishu`)
+//! without any real network I/O:
+//! - Per-account inbound update queues with faithful `offset` semantics
 //!   (discards updates `< offset`, retains updates `>= offset` until confirmed by a higher offset).
-//! - Server-side **4,096 UTF-16 code-unit** limit enforcement (`400 MESSAGE_TOO_LONG`).
+//! - Platform-specific credential validation and build recording (without exposing raw secrets).
+//! - Telegram server-side **4,096 UTF-16 code-unit** limit enforcement (`400 MESSAGE_TOO_LONG`).
 //! - Scripted fault queues (`400 can't parse entities`, `429 Retry-After`, `502`, `401`)
 //!   with faithful plain-text fallback on `EntityParseError` when `parse_mode` is set.
 //! - Deterministic recording of every outbound `send_message` / `edit_message` operation.
 
-use anyhow::Result;
-use canban_app_server::ChannelTransportFactory;
+use anyhow::{Context, Result, ensure};
+use canban_app_server::{ChannelTransportCredentials, ChannelTransportFactory};
 use canban_bot_connector::{
     ChannelBotIdentity, ChannelTransport, ChannelTransportError, InboundEvent, OutboundEdit,
     OutboundMessageReceipt, OutboundSend, TELEGRAM_MAX_UTF16_UNITS, utf16_len,
@@ -19,10 +21,22 @@ use canban_bots::ChannelPlatform;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+/// Deterministic record of a [`ChannelTransportFactory::build`] invocation (secrets redacted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedChannelBuild {
+    pub account_id: String,
+    pub platform: ChannelPlatform,
+    pub has_bot_token: bool,
+    pub app_id: Option<String>,
+    pub has_app_token: bool,
+    pub has_app_secret: bool,
+}
+
 /// Deterministic record of a single outbound channel message send or edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedChannelOp {
     pub account_id: String,
+    pub platform: ChannelPlatform,
     pub message_id: String,
     pub chat_id: String,
     pub topic_id: Option<String>,
@@ -38,6 +52,7 @@ struct SimChannelState {
     inbound: BTreeMap<String, VecDeque<InboundEvent>>,
     next_update_id: i64,
     next_message_id: u64,
+    builds: Vec<RecordedChannelBuild>,
     recorded: Vec<RecordedChannelOp>,
     typing_calls: Vec<(String, String, Option<String>)>,
     identities: BTreeMap<String, ChannelBotIdentity>,
@@ -55,6 +70,7 @@ impl Default for SimChannelState {
             inbound: BTreeMap::new(),
             next_update_id: 1,
             next_message_id: 1,
+            builds: Vec::new(),
             recorded: Vec::new(),
             typing_calls: Vec::new(),
             identities: BTreeMap::new(),
@@ -152,6 +168,23 @@ impl SimChannelTransport {
         self.state.lock().unwrap().global_send_faults.push_back(err);
     }
 
+    /// Returns a snapshot of all recorded transport build calls in deterministic order.
+    pub fn recorded_builds(&self) -> Vec<RecordedChannelBuild> {
+        self.state.lock().unwrap().builds.clone()
+    }
+
+    /// Returns recorded transport build calls for `account_id` in deterministic order.
+    pub fn recorded_builds_for(&self, account_id: &str) -> Vec<RecordedChannelBuild> {
+        self.state
+            .lock()
+            .unwrap()
+            .builds
+            .iter()
+            .filter(|b| b.account_id == account_id)
+            .cloned()
+            .collect()
+    }
+
     /// Returns a snapshot of all recorded outbound send/edit ops in deterministic order.
     pub fn recorded(&self) -> Vec<RecordedChannelOp> {
         self.state.lock().unwrap().recorded.clone()
@@ -165,6 +198,18 @@ impl SimChannelTransport {
             .recorded
             .iter()
             .filter(|op| op.account_id == account_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns recorded outbound send/edit ops for `platform` in deterministic order.
+    pub fn recorded_for_platform(&self, platform: ChannelPlatform) -> Vec<RecordedChannelOp> {
+        self.state
+            .lock()
+            .unwrap()
+            .recorded
+            .iter()
+            .filter(|op| op.platform == platform)
             .cloned()
             .collect()
     }
@@ -199,14 +244,61 @@ impl ChannelTransportFactory for SimChannelTransport {
     fn build(
         &self,
         account_id: &str,
-        _platform: ChannelPlatform,
-        token: &str,
+        platform: ChannelPlatform,
+        credentials: ChannelTransportCredentials<'_>,
         bot_user_id: Option<&str>,
         bot_username: Option<&str>,
     ) -> Result<Arc<dyn ChannelTransport>> {
+        let has_bot_token = !credentials.bot_token.trim().is_empty();
+        let app_id = credentials
+            .app_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let has_app_token = credentials
+            .app_token
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_app_secret = credentials
+            .app_secret
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+        match platform {
+            ChannelPlatform::Telegram => {
+                ensure!(has_bot_token, "Telegram bot token is required");
+            }
+            ChannelPlatform::Discord => {
+                ensure!(has_bot_token, "Discord bot token is required");
+            }
+            ChannelPlatform::Slack => {
+                ensure!(has_bot_token, "Slack bot token (xoxb-...) is required");
+                ensure!(has_app_token, "Slack app token (xapp-...) is required");
+            }
+            ChannelPlatform::Feishu => {
+                let _ = app_id.as_deref().context("Feishu app_id is required")?;
+                ensure!(has_app_secret, "Feishu app_secret is required");
+            }
+        }
+
+        self.state
+            .lock()
+            .unwrap()
+            .builds
+            .push(RecordedChannelBuild {
+                account_id: account_id.to_owned(),
+                platform,
+                has_bot_token,
+                app_id: app_id.clone(),
+                has_app_token,
+                has_app_secret,
+            });
+
         Ok(Arc::new(SimAccountChannelTransport {
             account_id: account_id.to_owned(),
-            token: token.to_owned(),
+            platform,
+            token: credentials.bot_token.to_owned(),
+            app_id,
             bot_user_id: bot_user_id.map(str::to_owned),
             bot_username: bot_username.map(str::to_owned),
             state: Arc::clone(&self.state),
@@ -216,13 +308,24 @@ impl ChannelTransportFactory for SimChannelTransport {
 
 struct SimAccountChannelTransport {
     account_id: String,
+    platform: ChannelPlatform,
     token: String,
+    app_id: Option<String>,
     bot_user_id: Option<String>,
     bot_username: Option<String>,
     state: Arc<Mutex<SimChannelState>>,
 }
 
 impl SimAccountChannelTransport {
+    fn platform_prefix(&self) -> &'static str {
+        match self.platform {
+            ChannelPlatform::Telegram => "tg",
+            ChannelPlatform::Discord => "dc",
+            ChannelPlatform::Slack => "sl",
+            ChannelPlatform::Feishu => "fs",
+        }
+    }
+
     fn pop_send_fault(
         state: &mut SimChannelState,
         account_id: &str,
@@ -244,22 +347,41 @@ impl ChannelTransport for SimAccountChannelTransport {
         if let Some(identity) = guard
             .identities
             .get(&self.account_id)
-            .or_else(|| guard.identities.get(&self.token))
+            .or_else(|| {
+                (!self.token.is_empty())
+                    .then(|| guard.identities.get(&self.token))
+                    .flatten()
+            })
+            .or_else(|| {
+                self.app_id
+                    .as_deref()
+                    .and_then(|aid| guard.identities.get(aid))
+            })
         {
             return Ok(identity.clone());
         }
+        let prefix = self.platform_prefix();
         let user_id = self
             .bot_user_id
             .clone()
-            .unwrap_or_else(|| format!("tg-bot-{}", self.account_id));
+            .unwrap_or_else(|| format!("{prefix}-bot-{}", self.account_id));
+        let (default_username, default_display) = match self.platform {
+            ChannelPlatform::Telegram => ("canban_sim_bot", "Canban Sim Bot"),
+            ChannelPlatform::Discord => ("canban_discord_bot", "Canban Discord Bot"),
+            ChannelPlatform::Slack => ("canban_slack_bot", "Canban Slack Bot"),
+            ChannelPlatform::Feishu => (
+                self.app_id.as_deref().unwrap_or("canban_feishu_bot"),
+                "Canban Feishu Bot",
+            ),
+        };
         let username = self
             .bot_username
             .clone()
-            .or_else(|| Some("canban_sim_bot".to_owned()));
+            .or_else(|| Some(default_username.to_owned()));
         Ok(ChannelBotIdentity {
             user_id,
             username,
-            display_name: "Canban Sim Bot".to_owned(),
+            display_name: default_display.to_owned(),
         })
     }
 
@@ -286,7 +408,7 @@ impl ChannelTransport for SimAccountChannelTransport {
 
     fn send_message(&self, req: &OutboundSend) -> Result<OutboundMessageReceipt> {
         let units = utf16_len(&req.text);
-        if units > TELEGRAM_MAX_UTF16_UNITS {
+        if self.platform == ChannelPlatform::Telegram && units > TELEGRAM_MAX_UTF16_UNITS {
             return Err(
                 ChannelTransportError::MessageTooLong("400 MESSAGE_TOO_LONG".to_owned()).into(),
             );
@@ -310,10 +432,11 @@ impl ChannelTransport for SimAccountChannelTransport {
 
         let msg_num = guard.next_message_id;
         guard.next_message_id = msg_num.saturating_add(1);
-        let message_id = format!("tg-msg-{msg_num}");
+        let message_id = format!("{}-msg-{msg_num}", self.platform_prefix());
 
         guard.recorded.push(RecordedChannelOp {
             account_id: self.account_id.clone(),
+            platform: self.platform,
             message_id: message_id.clone(),
             chat_id: req.chat_id.clone(),
             topic_id: req.topic_id.clone(),
@@ -334,7 +457,7 @@ impl ChannelTransport for SimAccountChannelTransport {
 
     fn edit_message(&self, req: &OutboundEdit) -> Result<OutboundMessageReceipt> {
         let units = utf16_len(&req.text);
-        if units > TELEGRAM_MAX_UTF16_UNITS {
+        if self.platform == ChannelPlatform::Telegram && units > TELEGRAM_MAX_UTF16_UNITS {
             return Err(
                 ChannelTransportError::MessageTooLong("400 MESSAGE_TOO_LONG".to_owned()).into(),
             );
@@ -357,6 +480,7 @@ impl ChannelTransport for SimAccountChannelTransport {
 
         guard.recorded.push(RecordedChannelOp {
             account_id: self.account_id.clone(),
+            platform: self.platform,
             message_id: req.message_id.clone(),
             chat_id: req.chat_id.clone(),
             topic_id: None,
