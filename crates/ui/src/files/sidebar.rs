@@ -1219,11 +1219,10 @@ fn workbench_board(
                 let on_back: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
                     let pane = ui.focused_pane();
                     if pane.page.get_untracked() == "chats" {
-                        if drilled_chat_card.get_untracked().is_some() {
+                        batch(move || {
                             drilled_chat_card.set(None);
-                        } else {
                             chat_list_override.set(true);
-                        }
+                        });
                     } else {
                         pane.card.set(String::new());
                     }
@@ -1249,8 +1248,10 @@ fn workbench_board(
                     });
                     pane.ensure_card_timeline(cid_timeline);
                 });
-                return crate::card::embedded_task_panel(ui, cid, Some(on_back), on_expand)
-                    .into_element();
+                return untracked(|| {
+                    crate::card::embedded_task_panel(ui, cid, Some(on_back), on_expand)
+                        .into_element()
+                });
             }
             if on_chats.get() {
                 let on_select_task: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |cid| {
@@ -2165,32 +2166,33 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
 }
 
 fn workbench_files(ui: Ui) -> impl IntoElement {
-    let ctx = computed(move || resolve_workbench_project(ui));
+    let resolved_target = computed(move || {
+        let pid = match resolve_workbench_project(ui) {
+            WorkbenchProjectContext::Unselected => return None,
+            WorkbenchProjectContext::Locked { project_id, .. }
+            | WorkbenchProjectContext::Selected { project_id, .. } => project_id,
+        };
+        let selected_wt = active_worktree_for_project(ui, &pid);
+        let project_filter = ui.snapshot.with(|s| {
+            s.projects.iter().find(|p| p.id == pid).map(|p| {
+                let dir = selected_wt
+                    .as_ref()
+                    .map(|wt| wt.worktree_path.clone())
+                    .unwrap_or_else(|| p.directory.clone());
+                (s.project_host(&p.id).to_owned(), dir)
+            })
+        });
+        Some((pid, project_filter))
+    });
 
     view()
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
         .flex_col()
-        .child(dynamic(move || match ctx.get() {
-            WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
-            c @ (WorkbenchProjectContext::Locked { .. }
-            | WorkbenchProjectContext::Selected { .. }) => {
-                let pid = match c {
-                    WorkbenchProjectContext::Locked { project_id, .. }
-                    | WorkbenchProjectContext::Selected { project_id, .. } => project_id,
-                    WorkbenchProjectContext::Unselected => unreachable!(),
-                };
-                let selected_wt = active_worktree_for_project(ui, &pid);
-                let project_filter = ui.snapshot.with_untracked(|s| {
-                    s.projects.iter().find(|p| p.id == pid).map(|p| {
-                        let dir = selected_wt
-                            .as_ref()
-                            .map(|wt| wt.worktree_path.clone())
-                            .unwrap_or_else(|| p.directory.clone());
-                        (s.project_host(&p.id).to_owned(), dir)
-                    })
-                });
+        .child(dynamic(move || match resolved_target.get() {
+            None => untracked(|| workbench_project_picker(ui).into_element()),
+            Some((_pid, project_filter)) => untracked(|| {
                 let filter_for_tabs = project_filter.clone();
                 let has_open_tabs = computed(move || {
                     let all_keys = ui.files.tabs.get();
@@ -2226,7 +2228,7 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
                     ))
                     .child(screen_scoped(ui, project_filter))
                     .into_element()
-            }
+            }),
         }))
 }
 
