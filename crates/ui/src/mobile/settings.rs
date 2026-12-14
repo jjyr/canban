@@ -172,9 +172,7 @@ fn current_theme_name(ui: Ui) -> String {
 }
 
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
-    #[cfg(target_arch = "wasm32")]
-    crate::backend_web::request_push_status();
-
+    #[cfg(not(target_arch = "wasm32"))]
     effect(move || {
         let loaded = ui
             .chats
@@ -184,8 +182,31 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             crate::chats::state::refresh_acp_runtimes(ui);
         }
     });
-    let hosts_memo = computed(move || mobile_hosts(ui));
 
+    #[cfg(target_arch = "wasm32")]
+    let hydrate_stage = signal(0_u8);
+    #[cfg(target_arch = "wasm32")]
+    let _hydrate_timers = stored(vec![
+        set_timeout(std::time::Duration::from_millis(16), move || {
+            let _ = hydrate_stage.try_set(1);
+        }),
+        set_timeout(std::time::Duration::from_millis(48), move || {
+            let _ = hydrate_stage.try_set(2);
+            crate::backend_web::request_push_status();
+            let loaded = ui
+                .chats
+                .acp_runtimes
+                .with_untracked(|s| s.loaded || s.loading);
+            if !loaded {
+                crate::chats::state::refresh_acp_runtimes(ui);
+            }
+        }),
+    ]);
+
+    let hosts_memo = computed(move || mobile_hosts(ui));
+    let theme_name_memo = computed(move || current_theme_name(ui));
+
+    #[cfg(not(target_arch = "wasm32"))]
     let sync_memo = computed(move || {
         let items = sync_items_for_ui(ui);
         let conflicts = items
@@ -219,391 +240,74 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         })
     });
 
-    scroll().size_full().bg(BACKGROUND).child(
-        view()
-            .w_full()
-            .pt_2()
-            .pb(px(tab_scroll_bottom_pad()))
-            .gap_6()
-            .child(dynamic(move || {
-                let hosts = hosts_memo.get();
-                let (total_sync, conflicts, failed) = sync_memo.get();
-                let theme_name = current_theme_name(ui);
+    let hosts_section = dynamic(move || -> AnyElement {
+        let hosts = hosts_memo.get();
 
-                #[allow(unused_mut)]
-                let mut host_rows: Vec<AnyElement> = hosts
-                    .into_iter()
-                    .map(|host| {
-                        let (conn_label, conn_tone) = host_connection_status(&host);
-                        let (_, badge_fg) = tone_colors(conn_tone);
-                        let hid = host.id.clone();
-                        let err_info = host_error_detail(&host);
-                        let err_is_danger = err_info.as_ref().is_some_and(|(_, d)| *d);
-                        let has_err = err_info.is_some();
-                        let project_count = host.project_count;
-                        let is_offline = host.is_offline();
-                        let live_offline = is_offline.then(|| {
-                            crate::hosts::live_offline_status_text(
-                                ui,
-                                host.connection.clone(),
-                                host.next_retry_at,
-                            )
-                        });
-                        let static_subtitle = if let Some((err, _)) = err_info {
-                            err
-                        } else {
-                            format!(
-                                "{conn_label} · {} project{}",
-                                project_count,
-                                if project_count == 1 { "" } else { "s" }
-                            )
-                        };
-                        let subtitle_el = if let Some(live_fn) = live_offline {
-                            text(move || {
-                                let status = live_fn();
-                                SharedString::from(format!(
-                                    "{status} · {} project{}",
-                                    project_count,
-                                    if project_count == 1 { "" } else { "s" }
-                                ))
-                            })
-                            .text_size(px(13.))
-                            .text_color(if err_is_danger {
-                                DANGER
-                            } else if has_err {
-                                ATTENTION
-                            } else {
-                                MUTED
-                            })
-                            .tabular_nums()
-                            .truncate()
-                            .into_element()
-                        } else {
-                            text(static_subtitle)
-                                .text_size(px(13.))
-                                .text_color(if err_is_danger {
-                                    DANGER
-                                } else if has_err {
-                                    ATTENTION
-                                } else {
-                                    MUTED
-                                })
-                                .truncate()
-                                .into_element()
-                        };
-
-                        press_target()
-                            .w_full()
-                            .min_h(px(58.))
-                            .px_4()
-                            .py_2p5()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .cursor_pointer()
-                            .active(|s| s.opacity(0.72))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(
-                                        icon_tinted(Icon::Server, badge_fg)
-                                            .w(px(18.))
-                                            .h(px(18.))
-                                            .flex_shrink_0(),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .gap_0p5()
-                                            .child(
-                                                text(host.name)
-                                                    .text_size(px(16.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(TEXT)
-                                                    .truncate(),
-                                            )
-                                            .child(subtitle_el),
-                                    ),
-                            )
-                            .child(disclosure_chevron())
-                            .on_press(move |_: &()| {
-                                trigger_haptic(Haptic::Selection);
-                                state.push_host_detail(hid.clone());
-                            })
-                            .into_element()
-                    })
-                    .collect();
-
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let has_any_host = !host_rows.is_empty();
-                    host_rows.push(
-                        press_target()
-                            .w_full()
-                            .min_h(px(50.))
-                            .px_4()
-                            .py_2p5()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .cursor_pointer()
-                            .active(|s| s.opacity(0.72))
-                            .child(icon_tinted(Icon::Plus, ACCENT).w(px(18.)).h(px(18.)))
-                            .child(
-                                text("Pair Machine")
-                                    .text_size(px(15.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ACCENT),
-                            )
-                            .on_press(move |_: &()| {
-                                trigger_haptic(Haptic::Selection);
-                                state.open_pairing(None);
-                            })
-                            .into_element(),
-                    );
-                    if has_any_host {
-                        let disc_count = state.discovered_hosts.with(|h| h.len());
-                        let disc_badge = if disc_count > 0 {
-                            Some(status(format!("{disc_count} found"), Tone::Info))
-                        } else {
-                            None
-                        };
-                        host_rows.push(
-                            press_target()
-                                .w_full()
-                                .min_h(px(50.))
-                                .px_4()
-                                .py_2p5()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .cursor_pointer()
-                                .active(|s| s.opacity(0.72))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_3()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .child(
-                                            icon_tinted(Icon::Refresh, ACCENT)
-                                                .w(px(17.))
-                                                .h(px(17.)),
-                                        )
-                                        .child(
-                                            text("Discover on Tailnet")
-                                                .text_size(px(15.5))
-                                                .text_color(TEXT)
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .flex_shrink_0()
-                                        .children(disc_badge)
-                                        .child(disclosure_chevron()),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    state.open_sheet(MobileSheet::DiscoverHosts);
-                                    super::pairing::run_tailnet_discovery(ui, state, None, false);
-                                })
-                                .into_element(),
-                        );
-                    }
-                }
-
-                let hosts_section = (!host_rows.is_empty()).then(|| {
-                    view()
-                        .w_full()
-                        .child(view().px_4().child(section_header("HOSTS", None)))
-                        .child(hairline_list_inset(host_rows, 44.0))
+        #[allow(unused_mut)]
+        let mut host_rows: Vec<AnyElement> = hosts
+            .into_iter()
+            .map(|host| {
+                let (conn_label, conn_tone) = host_connection_status(&host);
+                let (_, badge_fg) = tone_colors(conn_tone);
+                let hid = host.id.clone();
+                let err_info = host_error_detail(&host);
+                let err_is_danger = err_info.as_ref().is_some_and(|(_, d)| *d);
+                let has_err = err_info.is_some();
+                let project_count = host.project_count;
+                let is_offline = host.is_offline();
+                let live_offline = is_offline.then(|| {
+                    crate::hosts::live_offline_status_text(
+                        ui,
+                        host.connection.clone(),
+                        host.next_retry_at,
+                    )
                 });
-
-                let theme_row = press_target()
-                    .w_full()
-                    .min_h(px(50.))
-                    .px_4()
-                    .py_2p5()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .active(|s| s.opacity(0.72))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(icon_tinted(Icon::Theme, ACCENT).w(px(17.)).h(px(17.)))
-                            .child(text("Theme").text_size(px(15.5)).text_color(TEXT)),
+                let static_subtitle = if let Some((err, _)) = err_info {
+                    err
+                } else {
+                    format!(
+                        "{conn_label} · {} project{}",
+                        project_count,
+                        if project_count == 1 { "" } else { "s" }
                     )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(mobile_footnote(theme_name))
-                            .child(disclosure_chevron()),
-                    )
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        state.open_sheet(MobileSheet::ThemePicker);
+                };
+                let subtitle_el = if let Some(live_fn) = live_offline {
+                    text(move || {
+                        let status = live_fn();
+                        SharedString::from(format!(
+                            "{status} · {} project{}",
+                            project_count,
+                            if project_count == 1 { "" } else { "s" }
+                        ))
                     })
-                    .into_element();
-
-                let acp_runtimes_section = {
-                    let rt_state = ui.chats.acp_runtimes.get();
-                    let entries = if rt_state.runtimes.is_empty() {
-                        crate::chats::state::AcpRuntimesState::fallback_preview().runtimes
+                    .text_size(px(13.))
+                    .text_color(if err_is_danger {
+                        DANGER
+                    } else if has_err {
+                        ATTENTION
                     } else {
-                        rt_state.runtimes
-                    };
-                    let refresh_btn = press_target()
-                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                        .min_h(px(44.))
-                        .min_w(px(44.))
-                        .px_2p5()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.65).scale(0.96))
-                        .child(
-                            text("Refresh")
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ACCENT),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            crate::chats::state::refresh_acp_runtimes(ui);
+                        MUTED
+                    })
+                    .tabular_nums()
+                    .truncate()
+                    .into_element()
+                } else {
+                    text(static_subtitle)
+                        .text_size(px(13.))
+                        .text_color(if err_is_danger {
+                            DANGER
+                        } else if has_err {
+                            ATTENTION
+                        } else {
+                            MUTED
                         })
-                        .into_element();
-                    let rt_rows: Vec<AnyElement> = entries
-                        .into_iter()
-                        .map(|rt| {
-                            let rid = rt.id.clone();
-                            let icon_kind = crate::runtimes::agent_icon(&rt.id);
-                            let title = if rt.name.trim().is_empty() {
-                                rt.id.clone()
-                            } else {
-                                rt.name.clone()
-                            };
-                            let base_subtitle = rt
-                                .path
-                                .as_deref()
-                                .filter(|p| !p.is_empty())
-                                .unwrap_or(&rt.binary)
-                                .to_owned();
-                            let mut meta_parts = Vec::new();
-                            if let Some(caps) = &rt.capabilities {
-                                if !caps.models.is_empty() {
-                                    meta_parts.push(format!("{} models", caps.models.len()));
-                                }
-                                if !caps.modes.is_empty() {
-                                    meta_parts.push(format!("{} modes", caps.modes.len()));
-                                }
-                                if caps.supports_image {
-                                    meta_parts.push("images".to_owned());
-                                }
-                            }
-                            let subtitle = if meta_parts.is_empty() {
-                                base_subtitle
-                            } else {
-                                format!("{base_subtitle} · {}", meta_parts.join(" · "))
-                            };
-                            let mut trailing =
-                                view().flex_row().items_center().gap_1p5().flex_shrink_0();
-                            trailing = trailing.child(status(
-                                if rt.installed { "Installed" } else { "Missing" },
-                                if rt.installed {
-                                    Tone::Success
-                                } else {
-                                    Tone::Neutral
-                                },
-                            ));
-                            if rt.is_default {
-                                trailing = trailing.child(status("Default", Tone::Info));
-                            } else {
-                                trailing = trailing.child(mobile_inline_button(
-                                    "Set Default",
-                                    Variant::Secondary,
-                                    move |_| {
-                                        trigger_haptic(Haptic::Selection);
-                                        crate::chats::state::set_default_acp_runtime(
-                                            ui,
-                                            rid.clone(),
-                                        );
-                                    },
-                                ));
-                            }
-                            view()
-                                .w_full()
-                                .min_h(px(54.))
-                                .px_4()
-                                .py_2p5()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2p5()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .child(
-                                            icon_tinted(
-                                                icon_kind,
-                                                if rt.installed { TEXT } else { MUTED },
-                                            )
-                                            .w(px(17.))
-                                            .h(px(17.))
-                                            .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .gap_0p5()
-                                                .child(mobile_title(title).truncate())
-                                                .child(
-                                                    mobile_footnote(subtitle)
-                                                        .font_family(MONO_FONT)
-                                                        .truncate(),
-                                                ),
-                                        ),
-                                )
-                                .child(trailing)
-                                .into_element()
-                        })
-                        .collect();
-                    view()
-                        .w_full()
-                        .child(
-                            view()
-                                .px_4()
-                                .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
-                        )
-                        .child(hairline_list_inset(rt_rows, 44.0))
+                        .truncate()
+                        .into_element()
                 };
 
-                let schedule_count = schedule_count_memo.get();
-                let schedules_row = press_target()
+                press_target()
                     .w_full()
-                    .min_h(px(50.))
+                    .min_h(px(58.))
                     .px_4()
                     .py_2p5()
                     .flex_row()
@@ -619,303 +323,72 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .gap_3()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(icon_tinted(Icon::Clock, ACCENT).w(px(17.)).h(px(17.)))
                             .child(
-                                text("Schedules")
-                                    .text_size(px(15.5))
-                                    .text_color(TEXT)
-                                    .truncate(),
+                                icon_tinted(Icon::Server, badge_fg)
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap_0p5()
+                                    .child(
+                                        text(host.name)
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(TEXT)
+                                            .truncate(),
+                                    )
+                                    .child(subtitle_el),
                             ),
                     )
+                    .child(disclosure_chevron())
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        state.push_host_detail(hid.clone());
+                    })
+                    .into_element()
+            })
+            .collect();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let has_any_host = !host_rows.is_empty();
+            host_rows.push(
+                press_target()
+                    .w_full()
+                    .min_h(px(50.))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.72))
+                    .child(icon_tinted(Icon::Plus, ACCENT).w(px(18.)).h(px(18.)))
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .children(
-                                (schedule_count > 0)
-                                    .then(|| mobile_footnote(schedule_count.to_string())),
-                            )
-                            .child(disclosure_chevron()),
+                        text("Pair Machine")
+                            .text_size(px(15.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ACCENT),
                     )
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
-                        state.push_schedules();
+                        state.open_pairing(None);
                     })
-                    .into_element();
-
-                let (ch_connected, ch_total, ch_pending) = channels_summary_memo.get();
-                let ch_count_label = if ch_total > 0 {
-                    Some(format!("{ch_connected}/{ch_total}"))
+                    .into_element(),
+            );
+            if has_any_host {
+                let disc_count = state.discovered_hosts.with(|h| h.len());
+                let disc_badge = if disc_count > 0 {
+                    Some(status(format!("{disc_count} found"), Tone::Info))
                 } else {
                     None
                 };
-                let channels_row = press_target()
-                    .w_full()
-                    .min_h(px(50.))
-                    .px_4()
-                    .py_2p5()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .cursor_pointer()
-                    .active(|s| s.opacity(0.72))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(icon_tinted(Icon::Inbox, ACCENT).w(px(17.)).h(px(17.)))
-                            .child(
-                                text("Channels")
-                                    .text_size(px(15.5))
-                                    .text_color(TEXT)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .children((ch_pending > 0).then(|| {
-                                view()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(ACCENT_FILL)
-                                    .child(
-                                        text(ch_pending.to_string())
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ON_ACCENT)
-                                            .tabular_nums(),
-                                    )
-                            }))
-                            .children(ch_count_label.map(|lbl| mobile_footnote(lbl).tabular_nums()))
-                            .child(disclosure_chevron()),
-                    )
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        state.push_channels();
-                    })
-                    .into_element();
-
-                let pref_rows: Vec<AnyElement> =
-                    vec![theme_row.into_element(), schedules_row, channels_row];
-                let prefs_section = view()
-                    .w_full()
-                    .child(view().px_4().child(section_header("PREFERENCES", None)))
-                    .child(hairline_list_inset(pref_rows, 44.0));
-
-                #[cfg(target_arch = "wasm32")]
-                let account_section: Option<View> = {
-                    let sign_out_row = press_target()
-                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                        .w_full()
-                        .min_h(px(50.))
-                        .px_4()
-                        .py_2p5()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.72).scale(0.99))
-                        .child(
-                            text("Sign Out")
-                                .text_size(px(15.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(DANGER),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            ui.spawn(async move {
-                                let _ = crate::backend_web::auth_logout().await;
-                            });
-                        });
-                    Some(
-                        view()
-                            .w_full()
-                            .child(view().px_4().child(section_header("ACCOUNT", None)))
-                            .child(hairline_divider())
-                            .child(sign_out_row)
-                            .child(hairline_divider()),
-                    )
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                let account_section: Option<View> = None;
-
-                #[cfg(target_arch = "wasm32")]
-                let notifications_section = {
-                    let push = crate::backend_web::push_status();
-                    let push_busy = crate::backend_web::push_busy();
-                    let push_err = crate::backend_web::push_error();
-                    let push_test = crate::backend_web::push_test_status();
-
-                    let is_denied = push.permission.eq_ignore_ascii_case("denied");
-                    let is_enabled = push.supported
-                        && push.subscribed
-                        && push.permission.eq_ignore_ascii_case("granted");
-                    let can_toggle = push.supported && !is_denied;
-
-                    let (status_label, status_tone) = if !push.supported {
-                        ("Unavailable", Tone::Neutral)
-                    } else if is_denied {
-                        ("Denied", Tone::Danger)
-                    } else if is_enabled {
-                        ("Enabled", Tone::Success)
-                    } else {
-                        ("Off", Tone::Neutral)
-                    };
-                    let (_, status_fg) = tone_colors(status_tone);
-
-                    let mut status_trailing =
-                        view().flex_row().items_center().gap_2().flex_shrink_0();
-                    status_trailing = status_trailing.child(status(status_label, status_tone));
-                    if can_toggle {
-                        status_trailing = status_trailing.child(
-                            mobile_inline_button(
-                                if is_enabled { "Disable" } else { "Enable" },
-                                if is_enabled {
-                                    Variant::Secondary
-                                } else {
-                                    Variant::Primary
-                                },
-                                move |_| {
-                                    trigger_haptic(Haptic::Selection);
-                                    if is_enabled {
-                                        crate::backend_web::disable_web_push();
-                                    } else {
-                                        crate::backend_web::enable_web_push();
-                                    }
-                                },
-                            )
-                            .disabled(move || push_busy),
-                        );
-                    }
-
-                    let mut notif_rows: Vec<AnyElement> = vec![
-                        view()
-                            .w_full()
-                            .min_h(px(50.))
-                            .px_4()
-                            .py_2p5()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(
-                                        icon_tinted(Icon::Inbox, status_fg)
-                                            .w(px(17.))
-                                            .h(px(17.))
-                                            .flex_shrink_0(),
-                                    )
-                                    .child(
-                                        text("Push Notifications")
-                                            .text_size(px(15.5))
-                                            .text_color(TEXT)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(status_trailing)
-                            .into_element(),
-                    ];
-
-                    if is_enabled {
-                        let mut test_trailing =
-                            view().flex_row().items_center().gap_2().flex_shrink_0();
-                        if !push_test.is_empty() {
-                            test_trailing = test_trailing.child(status(push_test, Tone::Success));
-                        }
-                        test_trailing = test_trailing.child(
-                            mobile_inline_button("Send Test", Variant::Secondary, move |_| {
-                                trigger_haptic(Haptic::Selection);
-                                crate::backend_web::send_test_web_push();
-                            })
-                            .disabled(move || push_busy),
-                        );
-                        notif_rows.push(
-                            view()
-                                .w_full()
-                                .min_h(px(50.))
-                                .px_4()
-                                .py_2p5()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    text("Test Notification")
-                                        .text_size(px(15.5))
-                                        .text_color(TEXT)
-                                        .truncate(),
-                                )
-                                .child(test_trailing)
-                                .into_element(),
-                        );
-                    }
-
-                    if !push_err.is_empty() {
-                        notif_rows.push(
-                            view()
-                                .w_full()
-                                .min_h(px(40.))
-                                .px_4()
-                                .py_2()
-                                .flex_row()
-                                .items_center()
-                                .child(
-                                    text(push_err)
-                                        .text_size(px(13.))
-                                        .text_color(DANGER)
-                                        .w_full()
-                                        .min_w(px(0.)),
-                                )
-                                .into_element(),
-                        );
-                    }
-
-                    Some(
-                        view()
-                            .w_full()
-                            .child(view().px_4().child(section_header("NOTIFICATIONS", None)))
-                            .child(hairline_list_inset(notif_rows, 44.0)),
-                    )
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                let notifications_section: Option<View> = None;
-
-                #[cfg(not(target_arch = "wasm32"))]
-                let sync_section: Option<View> = {
-                    let sync_tone = if conflicts > 0 || failed > 0 {
-                        Tone::Attention
-                    } else if total_sync > 0 {
-                        Tone::Info
-                    } else {
-                        Tone::Success
-                    };
-                    let (_, sync_fg) = tone_colors(sync_tone);
-                    let sync_badge_text = if conflicts > 0 {
-                        format!("{total_sync} · {conflicts} issue")
-                    } else if total_sync > 0 {
-                        format!("{total_sync} queued")
-                    } else {
-                        "Synced".to_owned()
-                    };
-
-                    let sync_row = press_target()
+                host_rows.push(
+                    press_target()
                         .w_full()
                         .min_h(px(50.))
                         .px_4()
@@ -933,9 +406,9 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .gap_3()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .child(icon_tinted(Icon::Refresh, sync_fg).w(px(17.)).h(px(17.)))
+                                .child(icon_tinted(Icon::Refresh, ACCENT).w(px(17.)).h(px(17.)))
                                 .child(
-                                    text("Offline Sync Queue")
+                                    text("Discover on Tailnet")
                                         .text_size(px(15.5))
                                         .text_color(TEXT)
                                         .truncate(),
@@ -947,39 +420,582 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .items_center()
                                 .gap_2()
                                 .flex_shrink_0()
-                                .child(status(sync_badge_text, sync_tone))
+                                .children(disc_badge)
                                 .child(disclosure_chevron()),
                         )
                         .on_press(move |_: &()| {
                             trigger_haptic(Haptic::Selection);
-                            state.open_sheet(MobileSheet::SyncConflicts);
+                            state.open_sheet(MobileSheet::DiscoverHosts);
+                            super::pairing::run_tailnet_discovery(ui, state, None, false);
                         })
-                        .into_element();
+                        .into_element(),
+                );
+            }
+        }
 
-                    Some(
-                        view()
-                            .w_full()
-                            .child(view().px_4().child(section_header("SYNC", None)))
-                            .child(hairline_list(vec![sync_row])),
+        if host_rows.is_empty() {
+            return view().hidden().into_element();
+        }
+        view()
+            .w_full()
+            .child(view().px_4().child(section_header("HOSTS", None)))
+            .child(hairline_list_inset(host_rows, 44.0))
+            .into_element()
+    });
+
+    let acp_runtimes_section = move || {
+        dynamic(move || {
+            let rt_state = ui.chats.acp_runtimes.get();
+            let entries = if rt_state.runtimes.is_empty() {
+                crate::chats::state::AcpRuntimesState::fallback_preview().runtimes
+            } else {
+                rt_state.runtimes
+            };
+            let refresh_btn = press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .min_h(px(44.))
+                .min_w(px(44.))
+                .px_2p5()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.65).scale(0.96))
+                .child(
+                    text("Refresh")
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ACCENT),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    crate::chats::state::refresh_acp_runtimes(ui);
+                })
+                .into_element();
+            let rt_rows: Vec<AnyElement> = entries
+                .into_iter()
+                .map(|rt| {
+                    let rid = rt.id.clone();
+                    let icon_kind = crate::runtimes::agent_icon(&rt.id);
+                    let title = if rt.name.trim().is_empty() {
+                        rt.id.clone()
+                    } else {
+                        rt.name.clone()
+                    };
+                    let base_subtitle = rt
+                        .path
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(&rt.binary)
+                        .to_owned();
+                    let mut meta_parts = Vec::new();
+                    if let Some(caps) = &rt.capabilities {
+                        if !caps.models.is_empty() {
+                            meta_parts.push(format!("{} models", caps.models.len()));
+                        }
+                        if !caps.modes.is_empty() {
+                            meta_parts.push(format!("{} modes", caps.modes.len()));
+                        }
+                        if caps.supports_image {
+                            meta_parts.push("images".to_owned());
+                        }
+                    }
+                    let subtitle = if meta_parts.is_empty() {
+                        base_subtitle
+                    } else {
+                        format!("{base_subtitle} · {}", meta_parts.join(" · "))
+                    };
+                    let mut trailing = view().flex_row().items_center().gap_1p5().flex_shrink_0();
+                    trailing = trailing.child(status(
+                        if rt.installed { "Installed" } else { "Missing" },
+                        if rt.installed {
+                            Tone::Success
+                        } else {
+                            Tone::Neutral
+                        },
+                    ));
+                    if rt.is_default {
+                        trailing = trailing.child(status("Default", Tone::Info));
+                    } else {
+                        trailing = trailing.child(mobile_inline_button(
+                            "Set Default",
+                            Variant::Secondary,
+                            move |_| {
+                                trigger_haptic(Haptic::Selection);
+                                crate::chats::state::set_default_acp_runtime(ui, rid.clone());
+                            },
+                        ));
+                    }
+                    view()
+                        .w_full()
+                        .min_h(px(54.))
+                        .px_4()
+                        .py_2p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2p5()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    icon_tinted(icon_kind, if rt.installed { TEXT } else { MUTED })
+                                        .w(px(17.))
+                                        .h(px(17.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .gap_0p5()
+                                        .child(mobile_title(title).truncate())
+                                        .child(
+                                            mobile_footnote(subtitle)
+                                                .font_family(MONO_FONT)
+                                                .truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(trailing)
+                        .into_element()
+                })
+                .collect();
+            view()
+                .w_full()
+                .child(
+                    view()
+                        .px_4()
+                        .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
+                )
+                .child(hairline_list_inset(rt_rows, 44.0))
+        })
+    };
+
+    let prefs_section = dynamic(move || {
+        let theme_name = theme_name_memo.get();
+        let theme_row = press_target()
+            .w_full()
+            .min_h(px(50.))
+            .px_4()
+            .py_2p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .active(|s| s.opacity(0.72))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(icon_tinted(Icon::Theme, ACCENT).w(px(17.)).h(px(17.)))
+                    .child(text("Theme").text_size(px(15.5)).text_color(TEXT)),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(mobile_footnote(theme_name))
+                    .child(disclosure_chevron()),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.open_sheet(MobileSheet::ThemePicker);
+            })
+            .into_element();
+
+        let schedule_count = schedule_count_memo.get();
+        let schedules_row = press_target()
+            .w_full()
+            .min_h(px(50.))
+            .px_4()
+            .py_2p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.72))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(icon_tinted(Icon::Clock, ACCENT).w(px(17.)).h(px(17.)))
+                    .child(
+                        text("Schedules")
+                            .text_size(px(15.5))
+                            .text_color(TEXT)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .children(
+                        (schedule_count > 0).then(|| mobile_footnote(schedule_count.to_string())),
                     )
-                };
-                #[cfg(target_arch = "wasm32")]
-                let sync_section: Option<View> = {
-                    let _ = (total_sync, conflicts, failed);
-                    None
-                };
+                    .child(disclosure_chevron()),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.push_schedules();
+            })
+            .into_element();
 
+        let (ch_connected, ch_total, ch_pending) = channels_summary_memo.get();
+        let ch_count_label = if ch_total > 0 {
+            Some(format!("{ch_connected}/{ch_total}"))
+        } else {
+            None
+        };
+        let channels_row = press_target()
+            .w_full()
+            .min_h(px(50.))
+            .px_4()
+            .py_2p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.72))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(icon_tinted(Icon::Inbox, ACCENT).w(px(17.)).h(px(17.)))
+                    .child(
+                        text("Channels")
+                            .text_size(px(15.5))
+                            .text_color(TEXT)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .children((ch_pending > 0).then(|| {
+                        view()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(ACCENT_FILL)
+                            .child(
+                                text(ch_pending.to_string())
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ON_ACCENT)
+                                    .tabular_nums(),
+                            )
+                    }))
+                    .children(ch_count_label.map(|lbl| mobile_footnote(lbl).tabular_nums()))
+                    .child(disclosure_chevron()),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.push_channels();
+            })
+            .into_element();
+
+        let pref_rows: Vec<AnyElement> =
+            vec![theme_row.into_element(), schedules_row, channels_row];
+        view()
+            .w_full()
+            .child(view().px_4().child(section_header("PREFERENCES", None)))
+            .child(hairline_list_inset(pref_rows, 44.0))
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let notifications_and_account = move || {
+        let notifications_section = dynamic(move || {
+            let push = crate::backend_web::push_status();
+            let push_busy = crate::backend_web::push_busy();
+            let push_err = crate::backend_web::push_error();
+            let push_test = crate::backend_web::push_test_status();
+
+            let is_denied = push.permission.eq_ignore_ascii_case("denied");
+            let is_enabled = push.supported
+                && push.subscribed
+                && push.permission.eq_ignore_ascii_case("granted");
+            let can_toggle = push.supported && !is_denied;
+
+            let (status_label, status_tone) = if !push.supported {
+                ("Unavailable", Tone::Neutral)
+            } else if is_denied {
+                ("Denied", Tone::Danger)
+            } else if is_enabled {
+                ("Enabled", Tone::Success)
+            } else {
+                ("Off", Tone::Neutral)
+            };
+            let (_, status_fg) = tone_colors(status_tone);
+
+            let mut status_trailing = view().flex_row().items_center().gap_2().flex_shrink_0();
+            status_trailing = status_trailing.child(status(status_label, status_tone));
+            if can_toggle {
+                status_trailing = status_trailing.child(
+                    mobile_inline_button(
+                        if is_enabled { "Disable" } else { "Enable" },
+                        if is_enabled {
+                            Variant::Secondary
+                        } else {
+                            Variant::Primary
+                        },
+                        move |_| {
+                            trigger_haptic(Haptic::Selection);
+                            if is_enabled {
+                                crate::backend_web::disable_web_push();
+                            } else {
+                                crate::backend_web::enable_web_push();
+                            }
+                        },
+                    )
+                    .disabled(move || push_busy),
+                );
+            }
+
+            let mut notif_rows: Vec<AnyElement> = vec![
                 view()
                     .w_full()
-                    .gap_6()
-                    .children(hosts_section)
-                    .child(acp_runtimes_section)
-                    .child(prefs_section)
-                    .children(notifications_section)
-                    .children(sync_section)
-                    .children(account_section)
-                    .into_element()
-            })),
+                    .min_h(px(50.))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                icon_tinted(Icon::Inbox, status_fg)
+                                    .w(px(17.))
+                                    .h(px(17.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text("Push Notifications")
+                                    .text_size(px(15.5))
+                                    .text_color(TEXT)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(status_trailing)
+                    .into_element(),
+            ];
+
+            if is_enabled {
+                let mut test_trailing = view().flex_row().items_center().gap_2().flex_shrink_0();
+                if !push_test.is_empty() {
+                    test_trailing = test_trailing.child(status(push_test, Tone::Success));
+                }
+                test_trailing = test_trailing.child(
+                    mobile_inline_button("Send Test", Variant::Secondary, move |_| {
+                        trigger_haptic(Haptic::Selection);
+                        crate::backend_web::send_test_web_push();
+                    })
+                    .disabled(move || push_busy),
+                );
+                notif_rows.push(
+                    view()
+                        .w_full()
+                        .min_h(px(50.))
+                        .px_4()
+                        .py_2p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            text("Test Notification")
+                                .text_size(px(15.5))
+                                .text_color(TEXT)
+                                .truncate(),
+                        )
+                        .child(test_trailing)
+                        .into_element(),
+                );
+            }
+
+            if !push_err.is_empty() {
+                notif_rows.push(
+                    view()
+                        .w_full()
+                        .min_h(px(40.))
+                        .px_4()
+                        .py_2()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(push_err)
+                                .text_size(px(13.))
+                                .text_color(DANGER)
+                                .w_full()
+                                .min_w(px(0.)),
+                        )
+                        .into_element(),
+                );
+            }
+
+            view()
+                .w_full()
+                .child(view().px_4().child(section_header("NOTIFICATIONS", None)))
+                .child(hairline_list_inset(notif_rows, 44.0))
+        });
+
+        let sign_out_row = press_target()
+            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+            .w_full()
+            .min_h(px(50.))
+            .px_4()
+            .py_2p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.72).scale(0.99))
+            .child(
+                text("Sign Out")
+                    .text_size(px(15.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(DANGER),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                ui.spawn(async move {
+                    let _ = crate::backend_web::auth_logout().await;
+                });
+            });
+
+        let account_section = view()
+            .w_full()
+            .child(view().px_4().child(section_header("ACCOUNT", None)))
+            .child(hairline_divider())
+            .child(sign_out_row)
+            .child(hairline_divider());
+
+        view()
+            .w_full()
+            .gap_6()
+            .child(notifications_section)
+            .child(account_section)
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let sync_section = dynamic(move || {
+        let (total_sync, conflicts, failed) = sync_memo.get();
+        let sync_tone = if conflicts > 0 || failed > 0 {
+            Tone::Attention
+        } else if total_sync > 0 {
+            Tone::Info
+        } else {
+            Tone::Success
+        };
+        let (_, sync_fg) = tone_colors(sync_tone);
+        let sync_badge_text = if conflicts > 0 {
+            format!("{total_sync} · {conflicts} issue")
+        } else if total_sync > 0 {
+            format!("{total_sync} queued")
+        } else {
+            "Synced".to_owned()
+        };
+
+        let sync_row = press_target()
+            .w_full()
+            .min_h(px(50.))
+            .px_4()
+            .py_2p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.72))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(icon_tinted(Icon::Refresh, sync_fg).w(px(17.)).h(px(17.)))
+                    .child(
+                        text("Offline Sync Queue")
+                            .text_size(px(15.5))
+                            .text_color(TEXT)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(status(sync_badge_text, sync_tone))
+                    .child(disclosure_chevron()),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.open_sheet(MobileSheet::SyncConflicts);
+            })
+            .into_element();
+
+        view()
+            .w_full()
+            .child(view().px_4().child(section_header("SYNC", None)))
+            .child(hairline_list(vec![sync_row]))
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let body = view()
+        .w_full()
+        .gap_6()
+        .child(hosts_section)
+        .child(when(move || hydrate_stage.get() >= 1, acp_runtimes_section))
+        .child(prefs_section)
+        .child(when(
+            move || hydrate_stage.get() >= 2,
+            notifications_and_account,
+        ));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let body = view()
+        .w_full()
+        .gap_6()
+        .child(hosts_section)
+        .child(acp_runtimes_section())
+        .child(prefs_section)
+        .child(sync_section);
+
+    scroll().size_full().bg(BACKGROUND).child(
+        view()
+            .w_full()
+            .pt_2()
+            .pb(px(tab_scroll_bottom_pad()))
+            .gap_6()
+            .child(body),
     )
 }
 

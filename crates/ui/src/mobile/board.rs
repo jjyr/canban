@@ -558,9 +558,9 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .unwrap_or(0)
     });
 
-    let stage_cards_map = computed(move || {
+    let stage_raw_cards_map = computed(move || {
         let hm = header_model.get();
-        let mut by_stage: BTreeMap<String, Vec<CardTileModel>> = BTreeMap::new();
+        let mut by_stage: BTreeMap<String, Vec<Card>> = BTreeMap::new();
         if hm.project_id.is_empty() {
             return by_stage;
         }
@@ -583,11 +583,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             list
         });
         for card in cards {
-            let model = CardTileModel::build(ui, card);
-            by_stage
-                .entry(model.card.stage.clone())
-                .or_default()
-                .push(model);
+            by_stage.entry(card.stage.clone()).or_default().push(card);
         }
         by_stage
     });
@@ -689,6 +685,28 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let board_root_visible =
         computed(move || is_board_tab.get() && state.stack.with(Vec::is_empty));
 
+    #[cfg(target_arch = "wasm32")]
+    let pager_ready = signal(false);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let pager_timer_started = stored(false);
+        let pager_mount_timer = stored(None);
+        effect(move || {
+            if !pager_ready.get_untracked()
+                && board_root_visible.get()
+                && !pager_timer_started.get()
+            {
+                pager_timer_started.replace(true);
+                pager_mount_timer.replace(Some(set_timeout(
+                    std::time::Duration::from_millis(16),
+                    move || {
+                        let _ = pager_ready.try_set(true);
+                    },
+                )));
+            }
+        });
+    }
+
     let pager = view()
         .flex_1()
         .w_full()
@@ -699,6 +717,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             }
         })
         .child(dynamic(move || {
+            #[cfg(target_arch = "wasm32")]
+            if !pager_ready.get() {
+                return view().size_full().into_element();
+            }
             let structure = stage_structure.get();
             if structure.project_id.is_empty() || structure.stages.is_empty() {
                 return view()
@@ -730,9 +752,12 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     let scroll_ref = element_ref();
                     let refreshing = signal(false);
                     let saved_scroll_y = stored(0.0_f32);
+                    #[cfg(target_arch = "wasm32")]
+                    let stage_mounted = signal(false);
+                    #[cfg(not(target_arch = "wasm32"))]
                     let stage_mounted = signal(active_stage_idx.get_untracked() == stage_idx);
                     #[cfg(target_arch = "wasm32")]
-                    let visible_limit = signal(4_usize);
+                    let visible_limit = signal(2_usize);
                     #[cfg(target_arch = "wasm32")]
                     let hydration_started = stored(false);
                     #[cfg(target_arch = "wasm32")]
@@ -752,7 +777,32 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     let sid_lookup = stage_id.clone();
                     let all_stages = structure.stages.clone();
                     let stage_models = computed(move || {
-                        stage_cards_map.with(|m| m.get(&sid_lookup).cloned().unwrap_or_default())
+                        if !stage_mounted.get() {
+                            return Vec::new();
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        let limit = visible_limit.get();
+                        let cards: Vec<Card> = stage_raw_cards_map.with(|m| {
+                            let Some(list) = m.get(&sid_lookup) else {
+                                return Vec::new();
+                            };
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                if list.len() > limit {
+                                    list[..limit].to_vec()
+                                } else {
+                                    list.clone()
+                                }
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                list.clone()
+                            }
+                        });
+                        cards
+                            .into_iter()
+                            .map(|card| CardTileModel::build(ui, card))
+                            .collect()
                     });
                     let stage_list = pull_refresh_scroll(
                         scroll()
@@ -802,27 +852,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         },
                                     ))
                                     .child(each(
-                                        move || {
-                                            if stage_mounted.get() {
-                                                #[cfg(target_arch = "wasm32")]
-                                                {
-                                                    let limit = visible_limit.get();
-                                                    stage_models.with(|list| {
-                                                        if list.len() > limit {
-                                                            list[..limit].to_vec()
-                                                        } else {
-                                                            list.clone()
-                                                        }
-                                                    })
-                                                }
-                                                #[cfg(not(target_arch = "wasm32"))]
-                                                {
-                                                    stage_models.get()
-                                                }
-                                            } else {
-                                                Vec::new()
-                                            }
-                                        },
+                                        move || stage_models.get(),
                                         |m: &CardTileModel| m.card.id.clone(),
                                         move |model_sig, idx_sig| {
                                             let stages = all_stages.clone();
@@ -891,31 +921,35 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     restoring_scroll,
                 )) = stage_hooks.get(cur_idx)
                 {
-                    if !stage_mounted.get_untracked() {
-                        stage_mounted.set(true);
-                    }
                     if !hydration_started.get() {
                         hydration_started.replace(true);
-                        let scheduled = [
-                            (80_u64, 6_usize),
-                            (160_u64, 9_usize),
-                            (240_u64, 12_usize),
-                            (320_u64, 16_usize),
-                            (420_u64, usize::MAX),
-                        ]
-                        .into_iter()
-                        .map(|(delay_ms, target)| {
-                            set_timeout(std::time::Duration::from_millis(delay_ms), move || {
-                                if let Some(n) = visible_limit.try_get()
-                                    && n < target
-                                {
-                                    let _ = visible_limit.try_set(target);
+                        let mount_timer =
+                            set_timeout(std::time::Duration::from_millis(16), move || {
+                                if let Some(false) = stage_mounted.try_get() {
+                                    let _ = stage_mounted.try_set(true);
                                 }
-                            })
-                        });
+                            });
+                        let scheduled =
+                            [(48_u64, 5_usize), (96_u64, 10_usize), (156_u64, usize::MAX)]
+                                .into_iter()
+                                .map(|(delay_ms, target)| {
+                                    set_timeout(
+                                        std::time::Duration::from_millis(delay_ms),
+                                        move || {
+                                            if let Some(n) = visible_limit.try_get()
+                                                && n < target
+                                            {
+                                                let _ = visible_limit.try_set(target);
+                                            }
+                                        },
+                                    )
+                                });
                         let mut timers = hydration_timers.replace(Vec::new());
+                        timers.push(mount_timer);
                         timers.extend(scheduled);
                         hydration_timers.replace(timers);
+                    } else if !stage_mounted.get_untracked() {
+                        stage_mounted.set(true);
                     }
                     if prev_idx != Some(cur_idx) {
                         let y = saved_scroll_y.get();

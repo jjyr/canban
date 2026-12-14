@@ -487,7 +487,11 @@ struct RootNavModel {
 fn build_root_nav_model(ui: Ui, state: MobileState) -> RootNavModel {
     let tab = state.tab.get();
     let selected_pid = ui.project.get();
-    let hosts = mobile_hosts(ui);
+    let hosts = if chrome::is_mobile_os() {
+        mobile_hosts(ui)
+    } else {
+        Vec::new()
+    };
 
     ui.snapshot.with(|s| {
         let active_proj = s
@@ -1093,6 +1097,7 @@ fn ws_reconnect_banner() -> impl IntoElement {
 
 /// Reusable production mobile shell rendered by [`CanbanMobile`] and Gallery phone scenes.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
+    #[cfg(not(target_arch = "wasm32"))]
     let show_onboarding = computed(move || {
         state.force_onboarding.get()
             || (mobile_hosts(ui).is_empty() && ui.snapshot.with(|s| s.projects.is_empty()))
@@ -1212,20 +1217,23 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         }
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let shell_child: AnyElement = dynamic(move || {
+        if show_onboarding.get() {
+            return pairing::onboarding_screen(ui, state).into_element();
+        }
+        main_shell.clone().into_element()
+    })
+    .into_element();
+    #[cfg(target_arch = "wasm32")]
+    let shell_child: AnyElement = main_shell.into_element();
+
     view()
         .size_full()
         .relative()
         .overflow_hidden()
         .bg(BACKGROUND)
-        .child(dynamic(move || {
-            #[cfg(not(target_arch = "wasm32"))]
-            if show_onboarding.get() {
-                return pairing::onboarding_screen(ui, state).into_element();
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = &show_onboarding;
-            main_shell.clone().into_element()
-        }))
+        .child(shell_child)
         .child(dynamic(move || {
             if let Some(active) = state.sheet.get() {
                 render_sheet_modal(ui, state, active)
