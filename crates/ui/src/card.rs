@@ -1,11 +1,7 @@
-//! Compact Card reader: two-row header, scrolling context/conversation, fixed composer.
+//! Compact Card reader: two-row header, scrolling context and activity timeline.
 pub(crate) mod attachments;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod changes;
-#[cfg(not(target_arch = "wasm32"))]
-mod chat;
-#[cfg(not(target_arch = "wasm32"))]
-mod composer;
 #[cfg(not(target_arch = "wasm32"))]
 mod details;
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,11 +37,7 @@ pub(super) struct Reading {
     content: ElementRef,
     follow: Signal<bool>,
     unread: Signal<usize>,
-    composer: ElementRef,
-    composer_height: Signal<f32>,
-    editor: Stored<Option<canban_ui_kit::markdown::MarkdownInput>>,
     reader: crate::reminders::Reader,
-    #[allow(dead_code)]
     revealed_request: Stored<String>,
     jump_ready: Signal<bool>,
 }
@@ -116,9 +108,6 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         content: element_ref(),
         follow: signal(false),
         unread: signal(0),
-        composer: element_ref(),
-        composer_height: signal(180.),
-        editor: stored(None),
         reader: crate::reminders::Reader::new(saved.y.0),
         revealed_request: stored(String::new()),
         jump_ready: signal(false),
@@ -157,13 +146,6 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         let _ = ui.native_modal.get();
         let active_destination = matches!(page.as_str(), "card" | "review")
             && untracked(|| ui.card_id()) == ui.card.get_untracked();
-        if !matches!(page.as_str(), "card" | "review") {
-            reading.editor.with(|ed| {
-                if let Some(editor) = ed {
-                    editor.blur();
-                }
-            });
-        }
         if active_destination {
             reading.reader.check(ui);
         }
@@ -304,27 +286,9 @@ pub fn screen(ui: Ui) -> impl IntoElement {
     });
     let reader_column = {
         view()
-            .on_layout(move |b: &Bounds<Points>| {
-                reading
-                    .composer_height
-                    .set((b.size.height.0 / 3. - 72.).clamp(72., 200.))
-            })
             .on_touch(move |event: &TouchEvent| {
-                if event.phase == TouchPhase::Start {
-                    if ui.files.sidebar_focused.get_untracked() {
-                        ui.files.sidebar_focused.set(false);
-                    }
-                    if let Some(root) = reading.composer.node()
-                        && event
-                            .points
-                            .iter()
-                            .any(|p| p.changed && !p.path.contains(&root))
-                        && let Some(editor) = reading.editor.get()
-                        && !editor.held.get_untracked()
-                        && (editor.active.get_untracked() || editor.focused.get_untracked())
-                    {
-                        editor.blur();
-                    }
+                if event.phase == TouchPhase::Start && ui.files.sidebar_focused.get_untracked() {
+                    ui.files.sidebar_focused.set(false);
                 }
             })
             .flex_1()
@@ -408,7 +372,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                                 .child(crate::components::git_workspace::panel(ui))
                                         },
                                     ))
-                                    .child(chat::render(ui, reading)),
+                                    .child(timeline::render(ui, reading)),
                             ),
                     )
                     .child(when(
@@ -428,8 +392,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                             .self_center()
                         },
                     ))
-                    .child(workflow::render(ui))
-                    .child(composer::render(ui, draft, reading)),
+                    .child(workflow::render(ui)),
             )
     };
 
@@ -605,6 +568,24 @@ fn review_draft_banner(ui: Ui) -> impl IntoElement {
             .child(muted(m.files_summary).text_size(px(11.5)))
             .into_element()
     })
+}
+
+/// Open this Card's conversation thread in Chats, resolving any host-qualified
+/// thread ID from the current snapshot before falling back to `thread:card:<id>`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_conversation(ui: Ui, card_id: &str) {
+    let expected = canban_types::resource_thread_id("card", card_id);
+    let thread_id = ui.snapshot.with_untracked(|s| {
+        s.chat_threads
+            .iter()
+            .find(|t| {
+                t.id == expected
+                    || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id)
+            })
+            .map(|t| t.id.clone())
+            .unwrap_or(expected)
+    });
+    crate::chats::state::open_thread(ui.focused_pane(), thread_id);
 }
 
 /// Task previews, comments and references share one product reader.

@@ -16,6 +16,4 @@ pub use state::{
     send_message, set_action_card_status, update_conversation, visible_chats_unread_count,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use view::render_subagent_group;
-#[cfg(not(target_arch = "wasm32"))]
 pub use view::{chrome_bar, screen};

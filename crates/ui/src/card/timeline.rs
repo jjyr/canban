@@ -399,7 +399,14 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
         ))
         .child(when(
             move || !rows.with(Vec::is_empty),
-            move || muted("Activity"),
+            move || {
+                view()
+                    .w_full()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .child(muted("Activity"))
+            },
         ))
         .child(when(
             move || timeline_state.with(|st| st.has_more_before),

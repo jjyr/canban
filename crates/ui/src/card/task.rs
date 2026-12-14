@@ -68,16 +68,24 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             view()
                 .flex_row()
                 .items_center()
+                .gap_2()
                 .child(muted("Description"))
                 .child(view().flex_1())
+                .child(compact_action(
+                    "Open Conversation →",
+                    Variant::Secondary,
+                    move |_| {
+                        let cid = ui.card_id();
+                        if !cid.is_empty() {
+                            super::open_conversation(ui, &cid);
+                        }
+                    },
+                ))
                 .child(
                     compact_action(
                         if github { "Edit local context" } else { "Edit" },
                         Variant::Quiet,
                         move |_| {
-                            if let Some(editor) = reading.editor.get() {
-                                editor.blur();
-                            }
                             draft.update(|d| d.editing = true);
                             reading.top();
                         },
@@ -209,9 +217,6 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             .focus(|s| s.border_1().border_color(ACCENT))
                             .child(muted("No description yet · Click to add context"))
                             .on_press(move |_: &()| {
-                                if let Some(editor) = reading.editor.get() {
-                                    editor.blur();
-                                }
                                 draft.update(|d| d.editing = true);
                                 reading.top();
                             })
