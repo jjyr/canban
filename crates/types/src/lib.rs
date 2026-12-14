@@ -163,7 +163,7 @@ fn clean_option_str(val: &Option<String>) -> Option<String> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Profile {
+pub struct RuntimeConfig {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -190,7 +190,7 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_instruction: Option<String>,
 }
-impl Default for Profile {
+impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             id: String::new(),
@@ -209,7 +209,7 @@ impl Default for Profile {
         }
     }
 }
-impl Profile {
+impl RuntimeConfig {
     pub fn is_identity(&self) -> bool {
         self.identity
             || !self.role_instruction.trim().is_empty()
@@ -379,11 +379,12 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_acp_agent: Option<String>,
     pub default_agent: String,
-    pub profiles: Vec<Profile>,
+    #[serde(default, alias = "profiles")]
+    pub runtimes: Vec<RuntimeConfig>,
 }
 impl Default for Config {
     fn default() -> Self {
-        let profile = |id: &str, preset: &str, identity: bool, role: &str| Profile {
+        let runtime = |id: &str, preset: &str, identity: bool, role: &str| RuntimeConfig {
             id: id.into(),
             identity,
             preset: Some(preset.into()),
@@ -401,10 +402,10 @@ impl Default for Config {
             onboarded: false,
             default_acp_agent: None,
             default_agent: "developer".into(),
-            profiles: vec![
-                profile("codex", "codex", false, ""),
-                profile("claude", "claude", false, ""),
-                profile(
+            runtimes: vec![
+                runtime("codex", "codex", false, ""),
+                runtime("claude", "claude", false, ""),
+                runtime(
                     "developer",
                     "codex",
                     true,
@@ -414,7 +415,7 @@ impl Default for Config {
                     ))
                     .trim_end(),
                 ),
-                profile(
+                runtime(
                     "reviewer",
                     "codex",
                     true,
@@ -424,7 +425,7 @@ impl Default for Config {
                     ))
                     .trim_end(),
                 ),
-                profile(
+                runtime(
                     "planner",
                     "codex",
                     true,
@@ -434,7 +435,7 @@ impl Default for Config {
                     ))
                     .trim_end(),
                 ),
-                profile(
+                runtime(
                     "merger",
                     "codex",
                     true,
@@ -851,7 +852,7 @@ pub struct QueuedAssignment {
     #[serde(default)]
     pub trigger: ExecutionTrigger,
     #[serde(default)]
-    pub profile: Profile,
+    pub profile: RuntimeConfig,
     #[serde(default)]
     pub instruction: String,
     #[serde(default)]
@@ -878,7 +879,7 @@ pub struct AgentRun {
     #[serde(default)]
     pub stage: String,
     #[serde(default)]
-    pub profile: Profile,
+    pub profile: RuntimeConfig,
     #[serde(default)]
     pub instruction: String,
     #[serde(default)]
@@ -2592,7 +2593,7 @@ mod tests {
         assert!(is_orchestrator_model_id("gemini-pro-orchestrator"));
         assert!(!is_orchestrator_model_id("gemini-4-neon"));
 
-        let prof = Profile {
+        let prof = RuntimeConfig {
             id: "developer".into(),
             identity: true,
             preset: Some("agy".into()),

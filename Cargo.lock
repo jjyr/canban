@@ -612,8 +612,8 @@ dependencies = [
  "canban-mcp",
  "canban-notifications",
  "canban-profiler",
- "canban-profiles",
  "canban-pty",
+ "canban-runtimes",
  "canban-scheduler",
  "canban-storage",
  "canban-sync",
@@ -800,18 +800,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "canban-profiles"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "canban-exec",
- "canban-types",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "canban-pty"
 version = "0.1.0"
 dependencies = [
@@ -824,11 +812,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "canban-runtimes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "canban-exec",
+ "canban-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "canban-scheduler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "canban-profiles",
+ "canban-runtimes",
  "canban-types",
  "tempfile",
 ]
@@ -981,7 +981,7 @@ dependencies = [
  "canban-github",
  "canban-notifications",
  "canban-profiler",
- "canban-profiles",
+ "canban-runtimes",
  "canban-scheduler",
  "canban-terminal",
  "canban-themes",

@@ -1,10 +1,10 @@
-//! Additive ACP backend configuration and profile resolution helpers.
+//! Additive ACP backend configuration and runtime resolution helpers.
 //!
-//! Maps supported built-in presets (`agy`, `codex`, `pi`) and user profiles to
+//! Maps supported built-in presets (`agy`, `codex`, `pi`) and user runtimes to
 //! their deterministic ACP stdio backend kind, executable, and default arguments.
 
-use crate::catalog::catalog_entry_for_profile;
-use canban_types::Profile;
+use crate::catalog::catalog_entry_for_runtime;
+use canban_types::RuntimeConfig;
 use serde::{Deserialize, Serialize};
 
 /// Supported Agent Client Protocol (ACP) stdio backends.
@@ -74,30 +74,30 @@ pub fn acp_backend_for_catalog_id(id: &str) -> Option<AcpBackendKind> {
     AcpBackendKind::parse(id)
 }
 
-/// Resolve the ACP backend kind for a [`Profile`] from its preset, catalog entry,
-/// profile ID, or configured command binary.
-pub fn acp_backend_for_profile(profile: &Profile) -> Option<AcpBackendKind> {
-    if let Some(preset) = profile.preset.as_deref()
+/// Resolve the ACP backend kind for a [`RuntimeConfig`] from its preset, catalog entry,
+/// runtime ID, or configured command binary.
+pub fn acp_backend_for_runtime(runtime: &RuntimeConfig) -> Option<AcpBackendKind> {
+    if let Some(preset) = runtime.preset.as_deref()
         && let Some(kind) = AcpBackendKind::parse(preset)
     {
         return Some(kind);
     }
-    if let Some(entry) = catalog_entry_for_profile(profile)
+    if let Some(entry) = catalog_entry_for_runtime(runtime)
         && let Some(kind) = entry.acp_backend
     {
         return Some(kind);
     }
-    if !profile.is_identity()
-        && let Some(kind) = AcpBackendKind::parse(&profile.id)
+    if !runtime.is_identity()
+        && let Some(kind) = AcpBackendKind::parse(&runtime.id)
     {
         return Some(kind);
     }
-    AcpBackendKind::parse(&profile.command_name())
+    AcpBackendKind::parse(&runtime.command_name())
 }
 
-/// Resolved ACP launch configuration derived from a [`Profile`].
+/// Resolved ACP launch configuration derived from a [`RuntimeConfig`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AcpProfileConfig {
+pub struct AcpRuntimeConfig {
     pub backend: AcpBackendKind,
     pub binary: String,
     pub args: Vec<String>,
@@ -109,15 +109,15 @@ pub struct AcpProfileConfig {
     pub role_instruction: String,
 }
 
-/// Resolve an [`AcpProfileConfig`] for `profile` when it maps to a supported ACP backend.
-pub fn resolve_acp_profile_config(profile: &Profile) -> Option<AcpProfileConfig> {
-    let backend = acp_backend_for_profile(profile)?;
-    Some(AcpProfileConfig {
+/// Resolve an [`AcpRuntimeConfig`] for `runtime` when it maps to a supported ACP backend.
+pub fn resolve_acp_runtime_config(runtime: &RuntimeConfig) -> Option<AcpRuntimeConfig> {
+    let backend = acp_backend_for_runtime(runtime)?;
+    Some(AcpRuntimeConfig {
         backend,
         binary: acp_binary_for_backend(backend).to_owned(),
         args: acp_args_for_backend(backend),
-        model: profile.model.clone(),
-        effort: profile.effort.clone(),
-        role_instruction: profile.role_instruction.clone(),
+        model: runtime.model.clone(),
+        effort: runtime.effort.clone(),
+        role_instruction: runtime.role_instruction.clone(),
     })
 }

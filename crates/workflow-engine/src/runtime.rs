@@ -1808,7 +1808,7 @@ pub fn rework_conflict_at(
         .filter(|p| !p.trim().is_empty())
         .or_else(|| {
             config
-                .profiles
+                .runtimes
                 .iter()
                 .any(|p| p.id == "merger" && p.enabled)
                 .then(|| "merger".to_owned())
@@ -1819,7 +1819,7 @@ pub fn rework_conflict_at(
                     .steps
                     .get(to)
                     .and_then(|step| step.agent_fallback_profile())
-                    .filter(|p| config.profiles.iter().any(|x| x.id == *p && x.enabled))
+                    .filter(|p| config.runtimes.iter().any(|x| x.id == *p && x.enabled))
                     .map(str::to_owned)
             })
         });

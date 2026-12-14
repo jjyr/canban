@@ -7,7 +7,7 @@
 //! `maki`, `muse`), plus helper construction for dynamic Herdr templates.
 
 use crate::acp::AcpBackendKind;
-use canban_types::{ExitAction, ORCHESTRATOR_MODEL_ID, Profile, is_orchestrator_model_id};
+use canban_types::{ExitAction, ORCHESTRATOR_MODEL_ID, RuntimeConfig, is_orchestrator_model_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -385,8 +385,8 @@ pub struct CatalogEntry {
 }
 
 impl CatalogEntry {
-    pub fn to_preset_profile(&self) -> Profile {
-        Profile {
+    pub fn to_preset_runtime(&self) -> RuntimeConfig {
+        RuntimeConfig {
             id: self.id.clone(),
             name: Some(self.display_name.clone()),
             enabled: true,
@@ -987,9 +987,9 @@ pub fn display_name(id_or_binary: &str) -> Option<&'static str> {
     }
 }
 
-/// Build a Profile backed by a Herdr runtime template (`terminal.run` accepts template name in `argv[0]`).
-pub fn herdr_template_profile(template_name: &str) -> Profile {
-    Profile {
+/// Build a [`RuntimeConfig`] backed by a Herdr runtime template (`terminal.run` accepts template name in `argv[0]`).
+pub fn herdr_template_runtime(template_name: &str) -> RuntimeConfig {
+    RuntimeConfig {
         id: format!("herdr-{template_name}"),
         name: Some(format!("Herdr · {template_name}")),
         enabled: true,
@@ -1007,21 +1007,21 @@ pub fn herdr_template_profile(template_name: &str) -> Profile {
 }
 
 /// Look up catalog metadata (`model_args`, `effort_args`, `supported_efforts`, `default_models`)
-/// for a profile's preset or launch binary.
-pub fn catalog_entry_for_profile(profile: &Profile) -> Option<CatalogEntry> {
+/// for a runtime's preset or launch binary.
+pub fn catalog_entry_for_runtime(runtime: &RuntimeConfig) -> Option<CatalogEntry> {
     let list = builtin_catalog();
-    if let Some(preset) = profile.preset.as_deref() {
+    if let Some(preset) = runtime.preset.as_deref() {
         let key = preset.strip_prefix("herdr:").unwrap_or(preset);
         if let Some(hit) = list.iter().find(|e| e.id == key || e.binary == key) {
             return Some(hit.clone());
         }
     }
-    if !profile.is_identity()
-        && let Some(hit) = list.iter().find(|e| e.id == profile.id)
+    if !runtime.is_identity()
+        && let Some(hit) = list.iter().find(|e| e.id == runtime.id)
     {
         return Some(hit.clone());
     }
-    let bin = profile.command_name();
+    let bin = runtime.command_name();
     list.into_iter().find(|e| e.binary == bin || e.id == bin)
 }
 

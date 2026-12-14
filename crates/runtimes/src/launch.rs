@@ -2,11 +2,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
-use canban_types::Profile;
+use canban_types::RuntimeConfig;
 
 /// A rendered command and explicit per-invocation environment overrides.
 pub struct LaunchRequest<'a> {
-    pub profile: Option<&'a Profile>,
+    pub profile: Option<&'a RuntimeConfig>,
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: String,
@@ -36,15 +36,15 @@ pub fn prepare_launch(request: LaunchRequest<'_>) -> Result<LaunchSpec> {
 mod tests {
     use super::*;
 
-    fn profile(preset: Option<&str>) -> Profile {
-        Profile {
+    fn profile(preset: Option<&str>) -> RuntimeConfig {
+        RuntimeConfig {
             id: "developer".into(),
             preset: preset.map(str::to_owned),
-            ..Profile::default()
+            ..RuntimeConfig::default()
         }
     }
 
-    fn request<'a>(profile: Option<&'a Profile>, argv: &[&str]) -> LaunchRequest<'a> {
+    fn request<'a>(profile: Option<&'a RuntimeConfig>, argv: &[&str]) -> LaunchRequest<'a> {
         LaunchRequest {
             profile,
             argv: argv.iter().map(|s| (*s).into()).collect(),

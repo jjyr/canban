@@ -1,10 +1,10 @@
 [package]
-name = "canban-profiles"
+name = "canban-runtimes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Agent profile presets, mention resolution, and CLI launch preparation for Canban."
+description = "Runtime engine catalog, model/effort capabilities, and process launch abstraction for Canban."
 homepage.workspace = true
 repository.workspace = true
 keywords.workspace = true

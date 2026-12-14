@@ -43,7 +43,7 @@ nsh-core.workspace = true
 nsh-base.workspace = true
 canban-exec = { workspace = true, optional = true }
 canban-types.workspace = true
-canban-profiles = { workspace = true, default-features = false }
+canban-runtimes = { workspace = true, default-features = false }
 canban-scheduler = { workspace = true, optional = true }
 canban-notifications.workspace = true
 canban-terminal = { workspace = true, default-features = false, optional = true }

@@ -137,7 +137,7 @@ fn sound_items_cover_permissions_gates_backlog_replies_failures_and_merges() {
         "c:codex",
         json!({
             "project_id":"p","card_id":"c","number":1,"stage":"develop","trigger":"stage_entry",
-            "profile":Config::default().profiles[0],"instruction":"Dev","state":"running",
+            "profile":Config::default().runtimes[0],"instruction":"Dev","state":"running",
             "terminal":"t1","cwd":"/tmp","input_path":"in","connection_state":"connected",
             "observed":{"state":"live","status":{"state":"blocked","kind":"permission","title":"Run cmd","msg":"ls"}},
             "lifecycle":{"observed_at":canban_types::now(),"waiting":{"id":"w1","kind":"permission","title":"Run cmd","message":"ls","since":1}},
@@ -177,7 +177,7 @@ fn sound_items_cover_permissions_gates_backlog_replies_failures_and_merges() {
         "c:reviewer",
         json!({
             "project_id":"p","card_id":"c","number":1,"stage":"review","trigger":"stage_entry",
-            "profile":Config::default().profiles[0],"instruction":"Rev","state":"completed","updated_at":2
+            "profile":Config::default().runtimes[0],"instruction":"Rev","state":"completed","updated_at":2
         }),
     ));
     push_event(
@@ -308,7 +308,7 @@ fn unfinished_idle_turns_and_ephemeral_cli_agents_keep_visual_reminders_silent_w
         "c:codex",
         json!({
             "project_id":"p","card_id":"c","number":1,"stage":"develop","trigger":"interactive",
-            "profile":Config::default().profiles[0],"instruction":"Chat","state":"running",
+            "profile":Config::default().runtimes[0],"instruction":"Chat","state":"running",
             "terminal":"t-int","cwd":"/tmp","input_path":"in","connection_state":"connected",
             "observed":{"state":"live","turn":1,"status":{"state":"idle"}},
             "lifecycle":{"observed_at":canban_types::now(),"idle_since":10},
@@ -624,7 +624,7 @@ fn checking_connection_state_does_not_emit_transient_recovery_reminder() {
         "c:codex",
         json!({
             "project_id":"p","card_id":"c","number":1,"stage":"develop","trigger":"interactive",
-            "profile":Config::default().profiles[0],"instruction":"Chat","state":"blocked",
+            "profile":Config::default().runtimes[0],"instruction":"Chat","state":"blocked",
             "terminal":"t-gate","cwd":"/tmp","input_path":"in","connection_state":"checking",
             "observed":{"state":"live","turn":1,"status":{"state":"done"}},
             "lifecycle":{"observed_at":null,"idle_since":null},

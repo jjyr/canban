@@ -1,37 +1,37 @@
 pub mod timers;
 use anyhow::Result;
 use canban_types::{
-    AgentRun, Config, ExecutionTrigger, Lifecycle, Profile, Project, TerminalEntry, now,
+    AgentRun, Config, ExecutionTrigger, Lifecycle, Project, RuntimeConfig, TerminalEntry, now,
 };
-/// Resolve an explicit profile ID, otherwise the global default.
-pub fn select(config: &Config, explicit: Option<&str>) -> Result<Profile> {
+/// Resolve an explicit runtime ID, otherwise the global default.
+pub fn select(config: &Config, explicit: Option<&str>) -> Result<RuntimeConfig> {
     select_in_project(config, None, explicit)
 }
-/// Resolve a profile ID in an optional Project context (checking `enabled` and `agent_overrides`).
+/// Resolve a runtime ID in an optional Project context (checking `enabled` and `agent_overrides`).
 pub fn select_in_project(
     config: &Config,
     project: Option<&Project>,
     explicit: Option<&str>,
-) -> Result<Profile> {
+) -> Result<RuntimeConfig> {
     let id = explicit.unwrap_or(&config.default_agent);
     let profile = config
-        .profiles
+        .runtimes
         .iter()
         .find(|p| p.id == id)
         .ok_or_else(|| anyhow::anyhow!("Unknown agent @{id}"))?;
     if !profile.enabled {
         anyhow::bail!("Agent @{id} is disabled; enable it in Settings before dispatching");
     }
-    Ok(canban_profiles::apply_project_override(
+    Ok(canban_runtimes::apply_project_override(
         config, project, profile,
     ))
 }
-/// Mentions select their profile; automatic stages use their reference or default.
+/// Mentions select their runtime; automatic stages use their reference or default.
 pub fn select_for_stage(
     config: &Config,
     stage_profile: Option<&str>,
     explicit: Option<&str>,
-) -> Result<Profile> {
+) -> Result<RuntimeConfig> {
     select_for_stage_in_project(config, None, stage_profile, explicit)
 }
 pub fn select_for_stage_in_project(
@@ -39,7 +39,7 @@ pub fn select_for_stage_in_project(
     project: Option<&Project>,
     stage_profile: Option<&str>,
     explicit: Option<&str>,
-) -> Result<Profile> {
+) -> Result<RuntimeConfig> {
     select_in_project(config, project, explicit.or(stage_profile))
 }
 /// Resolve an `Agent` workflow step using mutually exclusive `override` or `default_agent`
@@ -51,13 +51,13 @@ pub fn select_for_agent_step(
     card_assignee: Option<&str>,
     default_agent: Option<&str>,
     override_agent: Option<&str>,
-) -> Result<Profile> {
+) -> Result<RuntimeConfig> {
     if let Some(forced) = override_agent.map(str::trim).filter(|s| !s.is_empty()) {
         return select_in_project(config, project, Some(forced));
     }
     if let Some(assignee) = card_assignee.map(str::trim).filter(|s| !s.is_empty())
         && config
-            .profiles
+            .runtimes
             .iter()
             .any(|p| p.id == assignee && p.enabled)
     {
@@ -73,7 +73,7 @@ pub fn agent_run(
     number: u32,
     stage: &str,
     trigger: impl Into<ExecutionTrigger>,
-    profile: Profile,
+    profile: RuntimeConfig,
     instruction: String,
     on_completed: Option<String>,
 ) -> AgentRun {
@@ -98,7 +98,7 @@ pub fn agent_run_at(
     number: u32,
     stage: &str,
     trigger: impl Into<ExecutionTrigger>,
-    profile: Profile,
+    profile: RuntimeConfig,
     instruction: String,
     on_completed: Option<String>,
     now_ms: u64,
@@ -498,7 +498,7 @@ mod tests {
 
         let mut disabled = config.clone();
         disabled
-            .profiles
+            .runtimes
             .iter_mut()
             .find(|p| p.id == "claude")
             .unwrap()
@@ -506,7 +506,7 @@ mod tests {
         assert!(select_for_stage(&disabled, None, Some("claude")).is_err());
 
         let dir = tempfile::tempdir().unwrap();
-        let resolved = canban_profiles::resolve(config, dir.path()).unwrap();
+        let resolved = canban_runtimes::resolve(config, dir.path()).unwrap();
         let mut proj = Project {
             github: None,
             detected_github: None,

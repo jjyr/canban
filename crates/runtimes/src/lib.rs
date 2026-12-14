@@ -1,8 +1,8 @@
 //! Resolve editable presets and prepare provider-adapted process launches.
 pub mod acp;
 pub use acp::{
-    AcpBackendKind, AcpProfileConfig, acp_args_for_backend, acp_backend_for_catalog_id,
-    acp_backend_for_profile, acp_binary_for_backend, resolve_acp_profile_config,
+    AcpBackendKind, AcpRuntimeConfig, acp_args_for_backend, acp_backend_for_catalog_id,
+    acp_backend_for_runtime, acp_binary_for_backend, resolve_acp_runtime_config,
 };
 #[cfg(feature = "local-exec")]
 mod adapters;
@@ -16,14 +16,14 @@ pub mod catalog;
 pub use catalog::{
     AGY_DEFAULT_PLANNER_MODEL, AGY_DEFAULT_WORKER_MODEL, AGY_ORCHESTRATOR_CLI_MODEL, CatalogEntry,
     ModelOption, agy_orchestrator_planner_models, agy_orchestrator_worker_models, builtin_catalog,
-    catalog_entry_for_profile, collapse_agy_models, default_agy_effort_for_model, display_name,
-    herdr_template_profile, identify_agent_process, identify_herdr_agent, known_agy_models,
+    catalog_entry_for_runtime, collapse_agy_models, default_agy_effort_for_model, display_name,
+    herdr_template_runtime, identify_agent_process, identify_herdr_agent, known_agy_models,
     model_supported_efforts, resolve_agy_orchestrator_role_label, split_agy_effort_suffix,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use canban_types::{
-    Config, ExitAction, ORCHESTRATOR_MODEL_ID, OrchestratorConfig, Profile, Project,
+    Config, ExitAction, ORCHESTRATOR_MODEL_ID, OrchestratorConfig, Project, RuntimeConfig,
     legacy_agy_orchestrator_preset,
 };
 use serde_json::{Value, json};
@@ -32,16 +32,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn presets(home: &Path) -> Result<BTreeMap<String, Profile>> {
+pub fn presets(home: &Path) -> Result<BTreeMap<String, RuntimeConfig>> {
     let mut presets = BTreeMap::new();
     for entry in builtin_catalog() {
-        presets.insert(entry.id.clone(), entry.to_preset_profile());
+        presets.insert(entry.id.clone(), entry.to_preset_runtime());
     }
     for data in [
         include_str!("../presets/codex.json"),
         include_str!("../presets/claude.json"),
     ] {
-        let p: Profile = serde_json::from_str(data)?;
+        let p: RuntimeConfig = serde_json::from_str(data)?;
         presets.insert(p.id.clone(), p);
     }
     let dir = home.join("config/presets");
@@ -56,7 +56,7 @@ pub fn presets(home: &Path) -> Result<BTreeMap<String, Profile>> {
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
-            let mut p: Profile = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut p: RuntimeConfig = serde_json::from_slice(&std::fs::read(&path)?)?;
             let name = path
                 .file_stem()
                 .and_then(|x| x.to_str())
@@ -192,7 +192,7 @@ fn sync_inherited_resume_binary(
     Some(resume)
 }
 
-fn canonicalize_agy_orchestrator(profile: &mut Profile, clear_if_unset: bool) {
+fn canonicalize_agy_orchestrator(profile: &mut RuntimeConfig, clear_if_unset: bool) {
     profile.orchestrator = profile
         .orchestrator
         .take()
@@ -249,7 +249,7 @@ pub fn resolve_with_runner(
 
 fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
     let presets = presets(home)?;
-    let mut snapshot_profiles = config.profiles.clone();
+    let mut snapshot_profiles = config.runtimes.clone();
     for p in &mut snapshot_profiles {
         p.model = p
             .model
@@ -263,7 +263,7 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
             .filter(|s| !s.is_empty());
         canonicalize_agy_orchestrator(p, !p.is_identity());
     }
-    for profile in &mut config.profiles {
+    for profile in &mut config.runtimes {
         profile.model = profile
             .model
             .take()
@@ -275,7 +275,7 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         canonicalize_agy_orchestrator(profile, false);
-        let mut resolved_peer: Option<&Profile> = None;
+        let mut resolved_peer: Option<&RuntimeConfig> = None;
         if let Some(name) = &profile.preset {
             let peer_agent = snapshot_profiles
                 .iter()
@@ -328,7 +328,9 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
                         .map(str::to_owned)
                         .or_else(|| preset.model.clone());
                 }
-                if profile.effort.is_none() && !peer_agent.is_some_and(Profile::is_orchestrator) {
+                if profile.effort.is_none()
+                    && !peer_agent.is_some_and(RuntimeConfig::is_orchestrator)
+                {
                     profile.effort = peer_agent
                         .and_then(|p| p.effort.as_deref().map(str::trim))
                         .filter(|s| !s.is_empty())
@@ -395,7 +397,7 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
         canonicalize_agy_orchestrator(profile, true);
         if profile.is_orchestrator() {
             profile.effort = None;
-            if let Some(peer_orch) = resolved_peer.and_then(Profile::effective_orchestrator) {
+            if let Some(peer_orch) = resolved_peer.and_then(RuntimeConfig::effective_orchestrator) {
                 profile.orchestrator = match profile.orchestrator.take() {
                     Some(child) => child.merge_fallback(&peer_orch).into_non_empty(),
                     None => peer_orch.into_non_empty(),
@@ -419,11 +421,15 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
     Ok(config)
 }
 
-/// Resolve an execution engine profile by ID from configured non-identity profiles,
+/// Resolve an execution engine runtime by ID from configured non-identity runtimes,
 /// built-in presets, or `herdr:<template>`.
-pub fn resolve_engine(config: &Config, engine_id: &str, home: Option<&Path>) -> Result<Profile> {
+pub fn resolve_engine(
+    config: &Config,
+    engine_id: &str,
+    home: Option<&Path>,
+) -> Result<RuntimeConfig> {
     if let Some(peer) = config
-        .profiles
+        .runtimes
         .iter()
         .find(|p| p.id == engine_id && !p.is_identity())
     {
@@ -431,13 +437,13 @@ pub fn resolve_engine(config: &Config, engine_id: &str, home: Option<&Path>) -> 
         if let Some(preset_name) = resolved.preset.as_deref() {
             if let Some(tpl) = preset_name.strip_prefix("herdr:") {
                 ensure!(!tpl.trim().is_empty(), "Empty Herdr template");
-                let p = herdr_template_profile(tpl);
+                let p = herdr_template_runtime(tpl);
                 if resolved.argv.is_none() {
                     resolved.argv = p.argv;
                 }
             } else if let Some(entry) = builtin_catalog().into_iter().find(|e| e.id == preset_name)
             {
-                let p = entry.to_preset_profile();
+                let p = entry.to_preset_runtime();
                 let def_bin = p.argv.as_ref().and_then(|a| a.first()).map(String::as_str);
                 if resolved.argv.is_none() {
                     resolved.argv = p.argv.clone();
@@ -482,10 +488,10 @@ pub fn resolve_engine(config: &Config, engine_id: &str, home: Option<&Path>) -> 
     }
     if let Some(tpl) = engine_id.strip_prefix("herdr:") {
         ensure!(!tpl.trim().is_empty(), "Empty Herdr template");
-        return Ok(herdr_template_profile(tpl));
+        return Ok(herdr_template_runtime(tpl));
     }
     if let Some(entry) = builtin_catalog().into_iter().find(|e| e.id == engine_id) {
-        return Ok(entry.to_preset_profile());
+        return Ok(entry.to_preset_runtime());
     }
     if let Some(home) = home
         && let Ok(map) = presets(home)
@@ -501,8 +507,8 @@ pub fn resolve_engine(config: &Config, engine_id: &str, home: Option<&Path>) -> 
 pub fn apply_project_override(
     config: &Config,
     project: Option<&Project>,
-    profile: &Profile,
-) -> Profile {
+    profile: &RuntimeConfig,
+) -> RuntimeConfig {
     if !profile.is_identity() {
         return profile.clone();
     }
@@ -522,7 +528,7 @@ pub fn apply_project_override(
     if let Some(target) = ov.agent.as_deref() {
         // Only apply an override if the target backend isn't explicitly disabled in global config.
         if config
-            .profiles
+            .runtimes
             .iter()
             .any(|p| p.id == target && !p.is_identity() && !p.enabled)
         {
@@ -686,9 +692,14 @@ pub fn migrate(value: &mut Value) -> Result<bool> {
     {
         changed = true;
     }
-    let profiles = value["profiles"]
+    let key = if value.get("runtimes").is_some() {
+        "runtimes"
+    } else {
+        "profiles"
+    };
+    let profiles = value[key]
         .as_array_mut()
-        .context("profiles must be an array")?;
+        .context("runtimes must be an array")?;
     for p in profiles {
         ensure!(p.is_object(), "Profile must be an object");
         if let Some((old_role, new_role)) = match p["id"].as_str() {
@@ -801,9 +812,14 @@ pub fn migrate(value: &mut Value) -> Result<bool> {
     // (`developer`, `reviewer`, `planner`) so `@merger` appears automatically in Agent settings,
     // Project Agent overrides, and Queue Merge conflict resolution without losing the user's
     // configured engine.
-    let profiles = value["profiles"]
+    let key = if value.get("runtimes").is_some() {
+        "runtimes"
+    } else {
+        "profiles"
+    };
+    let profiles = value[key]
         .as_array_mut()
-        .context("profiles must be an array")?;
+        .context("runtimes must be an array")?;
     let has_merger = profiles.iter().any(|p| p["id"].as_str() == Some("merger"));
     let has_legacy_builtin_roles = ["developer", "reviewer", "planner"]
         .iter()
@@ -879,7 +895,7 @@ fn push_trusted_dir(dirs: &mut Vec<String>, candidate: &str) {
 
 /// Expand arguments as individual values; never interpret a shell command.
 pub fn command(
-    profile: &Profile,
+    profile: &RuntimeConfig,
     session: Option<&str>,
     fresh: bool,
     vars: &[(&str, &str)],
@@ -942,7 +958,7 @@ pub fn command(
         .is_some_and(|s| s.starts_with("herdr:"));
     let uses_model_placeholder = base_args.iter().any(|a| a.contains("{model}"));
     let uses_effort_placeholder = base_args.iter().any(|a| a.contains("{effort}"));
-    let catalog_meta = catalog_entry_for_profile(profile);
+    let catalog_meta = catalog_entry_for_runtime(profile);
     let known_agy = catalog_meta
         .as_ref()
         .filter(|m| m.id == "agy")
@@ -1116,7 +1132,7 @@ fn strip_prompt_args(raw: &[String]) -> Vec<String> {
 
 /// Expand an interactive CLI Agent command with no initial prompt and no Resume binding.
 pub fn interactive_command(
-    profile: &Profile,
+    profile: &RuntimeConfig,
     session: Option<&str>,
     vars: &[(&str, &str)],
 ) -> Result<Vec<String>> {
@@ -1133,15 +1149,15 @@ mod tests {
     fn overrides_replace_whole_commands_and_presets_do_not_install_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = Config::default();
-        c.profiles[2].argv = Some(vec!["own-codex-wrapper".into(), "{prompt}".into()]);
-        c.profiles[2].resume_argv = Some(vec![]);
-        c.profiles[2].exit = Some(ExitAction::Manual);
+        c.runtimes[2].argv = Some(vec!["own-codex-wrapper".into(), "{prompt}".into()]);
+        c.runtimes[2].resume_argv = Some(vec![]);
+        c.runtimes[2].exit = Some(ExitAction::Manual);
         let c = resolve(c, dir.path()).unwrap();
-        assert_eq!(c.profiles[2].command()[0], "own-codex-wrapper");
-        assert!(command(&c.profiles[2], Some("thread"), false, &[]).is_err());
-        assert_eq!(c.profiles[2].exit, Some(ExitAction::Manual));
+        assert_eq!(c.runtimes[2].command()[0], "own-codex-wrapper");
+        assert!(command(&c.runtimes[2], Some("thread"), false, &[]).is_err());
+        assert_eq!(c.runtimes[2].exit, Some(ExitAction::Manual));
         let argv = command(
-            &c.profiles[0],
+            &c.runtimes[0],
             Some("exact-thread"),
             false,
             &[("prompt", "task"), ("home", "/tmp/home")],
@@ -1174,7 +1190,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("config/presets")).unwrap();
         std::fs::write(dir.path().join("config/presets/local.json"),r#"{"id":"local","argv":["my-agent","{prompt}"],"resume_argv":["my-agent","resume","{session_id}","{prompt}"]}"#).unwrap();
         let c = Config {
-            profiles: vec![Profile {
+            runtimes: vec![RuntimeConfig {
                 id: "custom".into(),
                 preset: Some("local".into()),
                 ..Default::default()
@@ -1182,7 +1198,7 @@ mod tests {
             ..Default::default()
         };
         let c = resolve(c, dir.path()).unwrap();
-        assert_eq!(c.profiles[0].command()[0], "my-agent");
+        assert_eq!(c.runtimes[0].command()[0], "my-agent");
     }
     #[test]
     fn migration_preserves_codex_profile_option_and_prompt_tokens_are_literal() {
@@ -1192,7 +1208,7 @@ mod tests {
             value["profiles"][0]["argv"],
             json!(["codex", "-p", "custom", "{prompt}"])
         );
-        let profile: Profile = serde_json::from_value(value["profiles"][0].clone()).unwrap();
+        let profile: RuntimeConfig = serde_json::from_value(value["profiles"][0].clone()).unwrap();
         let args = command(
             &profile,
             None,
@@ -1227,26 +1243,26 @@ mod tests {
         );
 
         let mut c = Config::default();
-        c.profiles.push(Profile {
+        c.runtimes.push(RuntimeConfig {
             id: "qa".into(),
             identity: true,
             preset: Some("agy".into()),
             role_instruction: "Verify edge cases.".into(),
             ..Default::default()
         });
-        c.profiles.push(Profile {
+        c.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             ..Default::default()
         });
-        c.profiles.push(Profile {
+        c.runtimes.push(RuntimeConfig {
             id: "gemini".into(),
             preset: Some("gemini".into()),
             enabled: false,
             ..Default::default()
         });
         let c = resolve(c, dir.path()).unwrap();
-        let qa = c.profiles.iter().find(|p| p.id == "qa").unwrap();
+        let qa = c.runtimes.iter().find(|p| p.id == "qa").unwrap();
         assert_eq!(qa.command()[0], "agy");
         assert!(qa.is_identity());
 
@@ -1273,13 +1289,13 @@ mod tests {
             target_branch: None,
             created_at: 0,
         };
-        let dev = c.profiles.iter().find(|p| p.id == "developer").unwrap();
+        let dev = c.runtimes.iter().find(|p| p.id == "developer").unwrap();
         let overridden = apply_project_override(&c, Some(&proj), dev);
         assert_eq!(overridden.id, "developer");
         assert_eq!(overridden.role_instruction, dev.role_instruction);
         assert_eq!(overridden.command()[0], "agy");
 
-        let rev = c.profiles.iter().find(|p| p.id == "reviewer").unwrap();
+        let rev = c.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
         let disabled_ignored = apply_project_override(&c, Some(&proj), rev);
         assert_eq!(disabled_ignored.command()[0], "codex");
 
@@ -1301,14 +1317,14 @@ mod tests {
         std::fs::create_dir_all(&worktree_dir).unwrap();
 
         let mut cfg = Config::default();
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             model: Some("gemini-4-carbon".into()),
             effort: Some("high".into()),
             ..Default::default()
         });
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy-dev".into(),
             identity: true,
             preset: Some("agy".into()),
@@ -1316,7 +1332,7 @@ mod tests {
             ..Default::default()
         });
         let cfg = resolve(cfg, dir.path()).unwrap();
-        let agy_dev = cfg.profiles.iter().find(|p| p.id == "agy-dev").unwrap();
+        let agy_dev = cfg.runtimes.iter().find(|p| p.id == "agy-dev").unwrap();
         // Identity inherits model & effort from @agy when not explicitly set on the identity
         assert_eq!(agy_dev.model.as_deref(), Some("gemini-4-carbon"));
         assert_eq!(agy_dev.effort.as_deref(), Some("high"));
@@ -1444,19 +1460,19 @@ mod tests {
         // `gemini-pro-orchestrator` (canonicalized to `"orchestrator"`) or when `xhigh` is paired
         // with `gemini-4-carbon`.
         let mut cfg = Config::default();
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             model: Some("gemini-4-carbon".into()),
             effort: Some("medium".into()),
             ..Default::default()
         });
-        if let Some(merger) = cfg.profiles.iter_mut().find(|p| p.id == "merger") {
+        if let Some(merger) = cfg.runtimes.iter_mut().find(|p| p.id == "merger") {
             merger.preset = Some("agy".into());
             merger.model = Some("gemini-pro-orchestrator".into());
         }
         let cfg = resolve(cfg, dir.path()).unwrap();
-        let merger = cfg.profiles.iter().find(|p| p.id == "merger").unwrap();
+        let merger = cfg.runtimes.iter().find(|p| p.id == "merger").unwrap();
         assert_eq!(merger.model.as_deref(), Some("orchestrator"));
         assert_eq!(merger.effort, None);
         assert_eq!(
@@ -1526,7 +1542,7 @@ mod tests {
         assert!(!suffixed_argv.iter().any(|a| a == "--effort"));
 
         // Claude Haiku also omits `--effort` even when global `@claude` sets an effort.
-        let claude = cfg.profiles.iter().find(|p| p.id == "claude").unwrap();
+        let claude = cfg.runtimes.iter().find(|p| p.id == "claude").unwrap();
         let mut claude_haiku = claude.clone();
         claude_haiku.model = Some("haiku".into());
         claude_haiku.effort = Some("high".into());
@@ -1545,7 +1561,7 @@ mod tests {
     fn agy_orchestrator_inheritance_overrides_migration_and_command_rendering() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             model: Some("orchestrator".into()),
@@ -1580,26 +1596,26 @@ mod tests {
             ),
             ("merger", Some("gemini-4-carbon"), None),
         ] {
-            let p = cfg.profiles.iter_mut().find(|p| p.id == id).unwrap();
+            let p = cfg.runtimes.iter_mut().find(|p| p.id == id).unwrap();
             p.preset = Some("agy".into());
             p.model = model.map(str::to_owned);
             p.orchestrator = orch;
         }
         let cfg = resolve(cfg, dir.path()).unwrap();
 
-        let dev = cfg.profiles.iter().find(|p| p.id == "developer").unwrap();
+        let dev = cfg.runtimes.iter().find(|p| p.id == "developer").unwrap();
         assert_eq!(dev.model.as_deref(), Some("orchestrator"));
         assert_eq!(dev.effort, None);
         assert_eq!(
             dev.orchestrator,
-            cfg.profiles
+            cfg.runtimes
                 .iter()
                 .find(|p| p.id == "agy")
                 .unwrap()
                 .orchestrator
         );
 
-        let planner = cfg.profiles.iter().find(|p| p.id == "planner").unwrap();
+        let planner = cfg.runtimes.iter().find(|p| p.id == "planner").unwrap();
         assert_eq!(
             planner.orchestrator,
             Some(OrchestratorConfig {
@@ -1610,7 +1626,7 @@ mod tests {
             })
         );
 
-        let rev = cfg.profiles.iter().find(|p| p.id == "reviewer").unwrap();
+        let rev = cfg.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
         assert_eq!(
             rev.orchestrator,
             Some(OrchestratorConfig {
@@ -1621,7 +1637,7 @@ mod tests {
             })
         );
 
-        let merger = cfg.profiles.iter().find(|p| p.id == "merger").unwrap();
+        let merger = cfg.runtimes.iter().find(|p| p.id == "merger").unwrap();
         assert_eq!(merger.model.as_deref(), Some("gemini-4-carbon"));
         assert_eq!(merger.orchestrator, None);
 
@@ -1683,7 +1699,7 @@ mod tests {
         assert!(!rev_interactive.iter().any(|a| a == "-i" || a == "--effort"));
 
         // Effort-only selection uses AGY_DEFAULT_PLANNER_MODEL / AGY_DEFAULT_WORKER_MODEL.
-        let effort_only = Profile {
+        let effort_only = RuntimeConfig {
             id: "agy-effort-only".into(),
             preset: Some("agy".into()),
             model: Some("orchestrator".into()),
@@ -1832,18 +1848,18 @@ mod tests {
     fn codex_and_claude_model_and_effort_flags_expand_in_start_and_resume() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
-        cfg.profiles[0].model = Some("gpt-6.1-sol".into());
-        cfg.profiles[0].effort = Some("xhigh".into());
-        cfg.profiles[1].model = Some("opus".into());
-        cfg.profiles[1].effort = Some("max".into());
+        cfg.runtimes[0].model = Some("gpt-6.1-sol".into());
+        cfg.runtimes[0].effort = Some("xhigh".into());
+        cfg.runtimes[1].model = Some("opus".into());
+        cfg.runtimes[1].effort = Some("max".into());
         // Override @developer explicitly while @reviewer inherits from @codex
-        cfg.profiles[2].model = Some("gpt-5.4".into());
-        cfg.profiles[2].effort = Some("medium".into());
+        cfg.runtimes[2].model = Some("gpt-5.4".into());
+        cfg.runtimes[2].effort = Some("medium".into());
 
         let cfg = resolve(cfg, dir.path()).unwrap();
-        let dev = cfg.profiles.iter().find(|p| p.id == "developer").unwrap();
-        let rev = cfg.profiles.iter().find(|p| p.id == "reviewer").unwrap();
-        let claude = cfg.profiles.iter().find(|p| p.id == "claude").unwrap();
+        let dev = cfg.runtimes.iter().find(|p| p.id == "developer").unwrap();
+        let rev = cfg.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
+        let claude = cfg.runtimes.iter().find(|p| p.id == "claude").unwrap();
         assert_eq!(dev.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(dev.effort.as_deref(), Some("medium"));
         assert_eq!(rev.model.as_deref(), Some("gpt-6.1-sol"));
@@ -1875,7 +1891,7 @@ mod tests {
 
         // Cross-provider project override replaces incompatible model/effort with target engine's
         let mut cfg_with_agy = cfg.clone();
-        cfg_with_agy.profiles.push(Profile {
+        cfg_with_agy.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             model: Some("gemini-4-carbon-high".into()),
@@ -1955,36 +1971,36 @@ mod tests {
     fn interactive_command_strips_prompt_flags_and_never_resumes() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             model: Some("gemini-4-carbon-high".into()),
             effort: Some("high".into()),
             ..Default::default()
         });
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "gemini".into(),
             preset: Some("gemini".into()),
             ..Default::default()
         });
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "opencode".into(),
             preset: Some("opencode".into()),
             ..Default::default()
         });
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "copilot".into(),
             preset: Some("copilot".into()),
             ..Default::default()
         });
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "tpl".into(),
             preset: Some("herdr:my-tpl".into()),
             ..Default::default()
         });
         let cfg = resolve(cfg, dir.path()).unwrap();
 
-        let dev = cfg.profiles.iter().find(|p| p.id == "developer").unwrap();
+        let dev = cfg.runtimes.iter().find(|p| p.id == "developer").unwrap();
         let codex_args = interactive_command(
             dev,
             Some("ignored-resume-id"),
@@ -1998,7 +2014,7 @@ mod tests {
                 .any(|a| a == "resume" || a.is_empty() || a.contains("{prompt}"))
         );
 
-        let claude = cfg.profiles.iter().find(|p| p.id == "claude").unwrap();
+        let claude = cfg.runtimes.iter().find(|p| p.id == "claude").unwrap();
         let claude_args = interactive_command(
             claude,
             Some("11111111-2222-3333-4444-555555555555"),
@@ -2014,7 +2030,7 @@ mod tests {
             ]
         );
 
-        let agy = cfg.profiles.iter().find(|p| p.id == "agy").unwrap();
+        let agy = cfg.runtimes.iter().find(|p| p.id == "agy").unwrap();
         let agy_args = interactive_command(
             agy,
             Some("conv-1"),
@@ -2043,7 +2059,7 @@ mod tests {
             ("opencode", "--prompt"),
             ("copilot", "-i"),
         ] {
-            let p = cfg.profiles.iter().find(|p| p.id == id).unwrap();
+            let p = cfg.runtimes.iter().find(|p| p.id == id).unwrap();
             let args = interactive_command(p, Some("sess-1"), &[("home", "/tmp/home")]).unwrap();
             assert!(!args.iter().any(|a| a == forbidden
                 || a == "--resume"
@@ -2051,7 +2067,7 @@ mod tests {
                 || a.contains("{prompt}")));
         }
 
-        let tpl = cfg.profiles.iter().find(|p| p.id == id_or("tpl")).unwrap();
+        let tpl = cfg.runtimes.iter().find(|p| p.id == id_or("tpl")).unwrap();
         let tpl_args = interactive_command(tpl, None, &[]).unwrap();
         assert_eq!(tpl_args, vec!["my-tpl"]);
     }
@@ -2083,7 +2099,7 @@ mod tests {
             legacy["profiles"][0]["role_instruction"].as_str(),
             Some(
                 Config::default()
-                    .profiles
+                    .runtimes
                     .iter()
                     .find(|p| p.id == "developer")
                     .unwrap()
@@ -2151,13 +2167,13 @@ mod tests {
             std::fs::create_dir_all(path).unwrap();
         }
         let mut cfg = Config::default();
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             ..Default::default()
         });
         let c = resolve(cfg, &home).unwrap();
-        let agy = c.profiles.iter().find(|p| p.id == "agy").unwrap();
+        let agy = c.runtimes.iter().find(|p| p.id == "agy").unwrap();
         let extra = format!(
             "{}\0{}\0{}",
             card1_wt.display(),
@@ -2245,7 +2261,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             argv: Some(vec![
@@ -2256,7 +2272,7 @@ mod tests {
             ]),
             ..Default::default()
         });
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy-dev".into(),
             identity: true,
             preset: Some("agy".into()),
@@ -2264,7 +2280,7 @@ mod tests {
             ..Default::default()
         });
         let resolved = resolve(cfg, dir.path()).unwrap();
-        let agy = resolved.profiles.iter().find(|p| p.id == "agy").unwrap();
+        let agy = resolved.runtimes.iter().find(|p| p.id == "agy").unwrap();
         assert_eq!(
             agy.command(),
             &["/bin/agy-modified", "--custom", "-i", "{prompt}"]
@@ -2276,7 +2292,7 @@ mod tests {
         );
 
         let agy_dev = resolved
-            .profiles
+            .runtimes
             .iter()
             .find(|p| p.id == "agy-dev")
             .unwrap();
@@ -2299,9 +2315,9 @@ mod machine_tests {
     fn profile_commands_remain_portable_until_execution_placement_is_known() {
         let home = tempfile::tempdir().unwrap();
         let mut config = Config::default();
-        config.profiles[0].argv = Some(vec!["sh".into(), "-l".into()]);
+        config.runtimes[0].argv = Some(vec!["sh".into(), "-l".into()]);
         let resolved = resolve(config, home.path()).unwrap();
-        assert_eq!(resolved.profiles[0].command()[0], "sh");
+        assert_eq!(resolved.runtimes[0].command()[0], "sh");
         assert!(Path::new(&executable("sh")).is_absolute());
     }
 

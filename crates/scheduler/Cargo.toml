@@ -12,7 +12,7 @@ categories.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-canban-profiles.workspace = true
+canban-runtimes.workspace = true
 canban-types.workspace = true
 
 [dev-dependencies]

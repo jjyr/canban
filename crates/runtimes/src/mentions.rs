@@ -1,4 +1,4 @@
-use canban_types::Profile;
+use canban_types::RuntimeConfig;
 
 fn strip_inline_code(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -21,9 +21,9 @@ fn strip_inline_code(line: &str) -> String {
     out
 }
 
-/// Scans prose for standalone enabled `@profile` tokens, ignoring fenced code blocks,
-/// inline backtick code spans, escaped `\@`, emails (`user@profile`), and `>` blockquotes.
-pub fn addressed(body: &str, profiles: &[Profile]) -> Vec<String> {
+/// Scans prose for standalone enabled `@slug` tokens, ignoring fenced code blocks,
+/// inline backtick code spans, escaped `\@`, emails (`user@slug`), and `>` blockquotes.
+pub fn addressed(body: &str, runtimes: &[RuntimeConfig]) -> Vec<String> {
     let mut ids = Vec::new();
     let mut fence: Option<char> = None;
     for raw_line in body.lines() {
@@ -66,7 +66,7 @@ pub fn addressed(body: &str, profiles: &[Profile]) -> Vec<String> {
                 .sum::<usize>();
             if valid_before && name_len > 0 {
                 let name = &rest[..name_len];
-                if profiles.iter().any(|p| p.enabled && p.id == name)
+                if runtimes.iter().any(|p| p.enabled && p.id == name)
                     && !ids.iter().any(|id| id == name)
                 {
                     ids.push(name.to_owned());
@@ -84,7 +84,7 @@ pub fn addressed(body: &str, profiles: &[Profile]) -> Vec<String> {
 }
 
 /// Remove leading standalone `@id` tokens when dismissing a recipient chip from prose.
-pub fn remove_address(body: &str, id: &str, profiles: &[Profile]) -> String {
+pub fn remove_address(body: &str, id: &str, runtimes: &[RuntimeConfig]) -> String {
     let mut rest = body;
     let mut kept_prefix = Vec::new();
     let mut removed_any = false;
@@ -99,7 +99,7 @@ pub fn remove_address(body: &str, id: &str, profiles: &[Profile]) -> String {
             break;
         };
         let clean = name.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
-        if !profiles.iter().any(|p| p.enabled && p.id == clean) {
+        if !runtimes.iter().any(|p| p.enabled && p.id == clean) {
             break;
         }
         if clean == id {
@@ -129,41 +129,41 @@ mod tests {
 
     #[test]
     fn prose_mentions_are_addressed_while_code_and_quotes_are_ignored() {
-        let mut profiles = Config::default().profiles;
-        if let Some(p) = profiles.iter_mut().find(|p| p.id == "planner") {
+        let mut runtimes = Config::default().runtimes;
+        if let Some(p) = runtimes.iter_mut().find(|p| p.id == "planner") {
             p.enabled = false;
         }
         assert_eq!(
-            addressed("@codex @claude explain this", &profiles),
+            addressed("@codex @claude explain this", &runtimes),
             vec!["codex", "claude"]
         );
         assert_eq!(
-            addressed("Please ask @claude, and let (@codex) review.", &profiles),
+            addressed("Please ask @claude, and let (@codex) review.", &runtimes),
             vec!["claude", "codex"]
         );
-        assert!(addressed("Disabled @planner ignored", &profiles).is_empty());
-        assert!(addressed("> @claude quoted", &profiles).is_empty());
-        assert!(addressed("Use `@claude` inline or email user@codex", &profiles).is_empty());
-        assert!(addressed("```md\n@claude in fence\n```", &profiles).is_empty());
-        assert!(addressed("\\@claude escaped", &profiles).is_empty());
+        assert!(addressed("Disabled @planner ignored", &runtimes).is_empty());
+        assert!(addressed("> @claude quoted", &runtimes).is_empty());
+        assert!(addressed("Use `@claude` inline or email user@codex", &runtimes).is_empty());
+        assert!(addressed("```md\n@claude in fence\n```", &runtimes).is_empty());
+        assert!(addressed("\\@claude escaped", &runtimes).is_empty());
         assert_eq!(
             remove_address(
                 "  @codex  @codex\n@claude  explain\n  details",
                 "claude",
-                &profiles
+                &runtimes
             ),
             "@codex explain\n  details"
         );
         assert_eq!(
-            remove_address("@codex\n  question", "codex", &profiles),
+            remove_address("@codex\n  question", "codex", &runtimes),
             "question"
         );
         assert_eq!(
-            remove_address("@codex @claude explain this", "claude", &profiles),
+            remove_address("@codex @claude explain this", "claude", &runtimes),
             "@codex explain this"
         );
         assert_eq!(
-            remove_address("Please ask @claude to check", "claude", &profiles),
+            remove_address("Please ask @claude to check", "claude", &runtimes),
             "Please ask @claude to check"
         );
     }
