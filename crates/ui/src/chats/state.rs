@@ -24,6 +24,10 @@ pub struct AcpChoiceOption {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default, alias = "supportedEfforts")]
+    pub supported_efforts: Vec<String>,
+    #[serde(default, alias = "effortLabels")]
+    pub effort_labels: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,8 @@ pub struct AcpRuntimeEntry {
     #[serde(default)]
     pub is_default: bool,
     #[serde(default)]
+    pub supports_orchestrator: bool,
+    #[serde(default)]
     pub capabilities: Option<AcpRuntimeCapabilities>,
 }
 
@@ -80,15 +86,24 @@ impl AcpRuntimesState {
                     installed: true,
                     path: Some("/usr/local/bin/agy".to_owned()),
                     is_default: true,
+                    supports_orchestrator: true,
                     capabilities: Some(AcpRuntimeCapabilities {
                         models: vec![
                             AcpChoiceOption {
                                 id: "gemini-2.5-pro".to_owned(),
                                 name: "Gemini 2.5 Pro".to_owned(),
+                                supported_efforts: vec![
+                                    "low".to_owned(),
+                                    "medium".to_owned(),
+                                    "high".to_owned(),
+                                ],
+                                effort_labels: BTreeMap::new(),
                             },
                             AcpChoiceOption {
                                 id: "claude-sonnet-4".to_owned(),
                                 name: "Claude Sonnet 4".to_owned(),
+                                supported_efforts: vec![],
+                                effort_labels: BTreeMap::new(),
                             },
                         ],
                         current_model_id: Some("gemini-2.5-pro".to_owned()),
@@ -96,10 +111,14 @@ impl AcpRuntimesState {
                             AcpChoiceOption {
                                 id: "code".to_owned(),
                                 name: "Code".to_owned(),
+                                supported_efforts: vec![],
+                                effort_labels: BTreeMap::new(),
                             },
                             AcpChoiceOption {
                                 id: "plan".to_owned(),
                                 name: "Plan".to_owned(),
+                                supported_efforts: vec![],
+                                effort_labels: BTreeMap::new(),
                             },
                         ],
                         current_mode_id: Some("code".to_owned()),
@@ -114,10 +133,18 @@ impl AcpRuntimesState {
                     installed: true,
                     path: Some("/usr/local/bin/codex".to_owned()),
                     is_default: false,
+                    supports_orchestrator: false,
                     capabilities: Some(AcpRuntimeCapabilities {
                         models: vec![AcpChoiceOption {
                             id: "gpt-5.4".to_owned(),
                             name: "GPT-5.4".to_owned(),
+                            supported_efforts: vec![
+                                "low".to_owned(),
+                                "medium".to_owned(),
+                                "high".to_owned(),
+                                "xhigh".to_owned(),
+                            ],
+                            effort_labels: BTreeMap::new(),
                         }],
                         current_model_id: Some("gpt-5.4".to_owned()),
                         modes: vec![],
@@ -133,6 +160,7 @@ impl AcpRuntimesState {
                     installed: false,
                     path: None,
                     is_default: false,
+                    supports_orchestrator: false,
                     capabilities: None,
                 },
             ],
@@ -778,6 +806,8 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
             out.push(AcpChoiceOption {
                 id: base.to_owned(),
                 name: clean_name,
+                supported_efforts: m.supported_efforts.clone(),
+                effort_labels: m.effort_labels.clone(),
             });
         } else {
             if !emitted.insert(id.to_owned()) {
@@ -786,6 +816,8 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
             out.push(AcpChoiceOption {
                 id: id.to_owned(),
                 name: m.name.trim().to_owned(),
+                supported_efforts: m.supported_efforts.clone(),
+                effort_labels: m.effort_labels.clone(),
             });
         }
     }
@@ -1536,6 +1568,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             acp_agent: None,
             acp_model: None,
             reasoning_effort: None,
+            orchestrator: None,
             archived: false,
             external_channel: None,
             created_at: now_ms,
@@ -1610,6 +1643,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                         acp_agent: th.acp_agent,
                         acp_model: th.acp_model,
                         reasoning_effort: th.reasoning_effort,
+                        orchestrator: th.orchestrator,
                         archived: th.archived,
                         external_channel: th.external_channel,
                         created_at: th.created_at,
@@ -3369,6 +3403,7 @@ pub fn create_new_bot(ui: Ui) {
                             acp_agent: th.acp_agent,
                             acp_model: th.acp_model,
                             reasoning_effort: th.reasoning_effort,
+                            orchestrator: th.orchestrator,
                             archived: th.archived,
                             external_channel: th.external_channel,
                             created_at: th.created_at,

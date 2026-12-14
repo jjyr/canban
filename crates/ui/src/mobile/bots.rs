@@ -1486,6 +1486,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                                     acp_agent: th.acp_agent,
                                     acp_model: th.acp_model,
                                     reasoning_effort: th.reasoning_effort,
+                                    orchestrator: th.orchestrator,
                                     pinned: th.pinned,
                                     last_message_at: th.last_message_at,
                                     last_sequence: th.last_sequence,
