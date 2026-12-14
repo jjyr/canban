@@ -72,6 +72,7 @@ pub struct AcpTurnRequest {
     pub workflow_step_key: Option<String>,
     pub workflow_visit: Option<u32>,
     pub card_id: Option<String>,
+    pub trigger_message_id: Option<String>,
 }
 
 fn resolve_effective_mode_id(
@@ -2333,9 +2334,35 @@ impl AppServer {
                         && prev.backend_kind == backend_kind.as_str()
                         && prev.cwd == cwd
                 });
+            let summary_messages = if req.force_new_context {
+                Vec::new()
+            } else {
+                let mut filtered: Vec<ChatMessage> =
+                    if let Some(trigger_id) = req.trigger_message_id.as_deref() {
+                        recent_messages
+                            .into_iter()
+                            .filter(|m| m.id != trigger_id)
+                            .collect()
+                    } else {
+                        recent_messages
+                    };
+                if req.trigger_message_id.is_none() {
+                    let prompt_trimmed = req.prompt_text.trim();
+                    if !prompt_trimmed.is_empty()
+                        && filtered.last().is_some_and(|m| {
+                            m.sender_kind == ChatSenderKind::User
+                                && m.preview_text(4000).as_deref().map(str::trim)
+                                    == Some(prompt_trimmed)
+                        })
+                    {
+                        filtered.pop();
+                    }
+                }
+                filtered
+            };
             let mut compacted = ContextCompactionBuilder::new(role_instruction)
                 .with_memory(memory)
-                .with_recent_messages(recent_messages)
+                .with_recent_messages(summary_messages)
                 .build();
             if req.card_id.is_none()
                 && req.workflow_run_id.is_none()

@@ -774,6 +774,7 @@ impl AppServer {
                         workflow_step_key: None,
                         workflow_visit: None,
                         card_id: dispatch.card_id,
+                        trigger_message_id: Some(dispatch.saved_msg.id.clone()),
                     })?
                 && let Some(obj) = res.as_object_mut()
             {

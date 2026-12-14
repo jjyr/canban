@@ -688,6 +688,7 @@ impl AppServer {
                     workflow_step_key: None,
                     workflow_visit: None,
                     card_id: None,
+                    trigger_message_id: Some(saved_msg.id.clone()),
                 })?;
             }
         }

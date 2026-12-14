@@ -875,6 +875,7 @@ impl AppServer {
                     workflow_step_key: None,
                     workflow_visit: None,
                     card_id: None,
+                    trigger_message_id: Some(saved_msg.id.clone()),
                 })
             {
                 let fail_now = self.now_ms();
@@ -986,6 +987,7 @@ impl AppServer {
                 workflow_step_key: None,
                 workflow_visit: None,
                 card_id: None,
+                trigger_message_id: Some(saved_msg.id.clone()),
             }) {
                 Ok(aid) => {
                     assistant_message_id = aid;
