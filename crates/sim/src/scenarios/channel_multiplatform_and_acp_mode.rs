@@ -10,24 +10,26 @@
 //! - `acp.mode_and_reasoning_effort_verified`
 
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use canban_acp::{
-    ACP_PROTOCOL_VERSION, AcpBackendKind, AcpExecutionMode, AcpLaunchConfig, AcpModeOption,
-    AcpModelOption, AcpStdioClient, AgentTransport, BoxFuture, JSONRPC_VERSION, StructuredSession,
-    normalize_reasoning_effort, resolve_backend_mode_id, resolve_backend_model_id,
-    split_model_effort_suffix,
+    ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpBackendKind, AcpExecutionMode, AcpLaunchConfig,
+    AcpModeOption, AcpModelOption, AcpStdioClient, AgentTransport, BoxFuture, JSONRPC_VERSION,
+    StructuredSession, normalize_capabilities_for_backend, normalize_reasoning_effort,
+    resolve_backend_mode_id, resolve_backend_model_id, split_model_effort_suffix,
+    supported_efforts_for_model,
 };
 use canban_bot_connector::{
     FeishuWsFrame, InboundEvent, channel_thread_id, decode_pbbp2_frame, encode_pbbp2_frame,
     parse_discord_message_create, parse_feishu_event_payload, parse_slack_event_envelope,
 };
 use canban_bots::{
-    ChannelPlatform, ChatMessage, ChatMessageStatus, ChatSenderKind, MAIN_BOT_ID, PermissionMode,
-    PermissionPreset,
+    ChannelPlatform, ChatMessage, ChatMessageStatus, ChatSenderKind, MAIN_BOT_ID,
+    OrchestratorConfig, PermissionMode, PermissionPreset,
 };
 use canban_mcp::{JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpSourceTrust};
 use serde_json::{Value, json};
@@ -403,16 +405,23 @@ fn verify_pure_parsers_and_feishu_proto3() -> Result<()> {
     Ok(())
 }
 
-/// Wire-level deterministic ACP transport advertising effort-suffixed `gemini-4-neon-*` variants
-/// and recording every `session/set_model` `modelId` received by the fake Agy agent.
+/// Wire-level deterministic ACP transport advertising effort-suffixed `gemini-4-neon-*`,
+/// `gemini-4-hydrogen-*`, `gemini-pro-orchestrator*`, and fixed-tier `gpt-oss-120b-medium`
+/// for `Agy` (and an unadvertised-effort `pi-default` model for `Pi`), while recording every
+/// `AcpLaunchConfig` and `session/set_model` `modelId` received by the fake agent.
 #[derive(Clone, Default)]
 struct AgyEffortVariantsTransport {
     set_model_calls: Arc<Mutex<Vec<String>>>,
+    launched_configs: Arc<Mutex<Vec<AcpLaunchConfig>>>,
 }
 
 impl AgyEffortVariantsTransport {
     fn set_model_calls(&self) -> Vec<String> {
         self.set_model_calls.lock().unwrap().clone()
+    }
+
+    fn launched_configs(&self) -> Vec<AcpLaunchConfig> {
+        self.launched_configs.lock().unwrap().clone()
     }
 }
 
@@ -423,11 +432,13 @@ impl AgentTransport for AgyEffortVariantsTransport {
 
     fn connect(
         &self,
-        _config: &AcpLaunchConfig,
+        config: &AcpLaunchConfig,
     ) -> BoxFuture<'_, Result<Arc<dyn StructuredSession>>> {
         let (client_rx, mut agent_tx) = tokio::io::duplex(4096);
         let (agent_rx, client_tx) = tokio::io::duplex(4096);
         let recorded = Arc::clone(&self.set_model_calls);
+        let backend = config.backend;
+        self.launched_configs.lock().unwrap().push(config.clone());
 
         tokio::spawn(async move {
             let mut reader = BufReader::new(agent_rx);
@@ -475,20 +486,36 @@ impl AgentTransport for AgyEffortVariantsTransport {
                     }
                     "session/new" => {
                         if let Some(req_id) = id {
+                            let models_payload = if backend == AcpBackendKind::Pi {
+                                json!({
+                                    "currentModelId": "pi-default",
+                                    "availableModels": [
+                                        { "modelId": "pi-default", "name": "Pi Default" }
+                                    ]
+                                })
+                            } else {
+                                json!({
+                                    "currentModelId": "gemini-4-neon-medium",
+                                    "availableModels": [
+                                        { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                                        { "modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)" },
+                                        { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                                        { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" },
+                                        { "modelId": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen (Medium)" },
+                                        { "modelId": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)" },
+                                        { "modelId": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (XHigh)" },
+                                        { "modelId": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator" },
+                                        { "modelId": "gemini-pro-orchestrator-neon", "name": "Gemini Pro Orchestrator (Neon)" },
+                                        { "modelId": "gpt-oss-120b-medium", "name": "GPT-OSS 120B (Medium)" }
+                                    ]
+                                })
+                            };
                             frames.push(json!({
                                 "jsonrpc": JSONRPC_VERSION,
                                 "id": req_id,
                                 "result": {
-                                    "sessionId": "sim-agy-effort-sess-1",
-                                    "models": {
-                                        "currentModelId": "gemini-4-neon-medium",
-                                        "availableModels": [
-                                            { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
-                                            { "modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)" },
-                                            { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
-                                            { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" }
-                                        ]
-                                    },
+                                    "sessionId": format!("sim-{}-effort-sess-1", backend.as_str()),
+                                    "models": models_payload,
                                     "modes": {
                                         "currentModeId": "default",
                                         "availableModes": [
@@ -1222,27 +1249,18 @@ pub fn run(seed: u64) -> Result<u64> {
                 && split_model_effort_suffix("gpt-5.4").is_none(),
             "split_model_effort_suffix mismatch"
         );
+        let mk_model_opt = |id: &str, name: &str| AcpModelOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: None,
+            supported_efforts: Vec::new(),
+            effort_labels: BTreeMap::new(),
+        };
         let agy_effort_models = vec![
-            AcpModelOption {
-                id: "gemini-4-neon-low".to_owned(),
-                name: "Gemini 4 Neon (Low)".to_owned(),
-                description: None,
-            },
-            AcpModelOption {
-                id: "gemini-4-neon-medium".to_owned(),
-                name: "Gemini 4 Neon (Medium)".to_owned(),
-                description: None,
-            },
-            AcpModelOption {
-                id: "gemini-4-neon-high".to_owned(),
-                name: "Gemini 4 Neon (High)".to_owned(),
-                description: None,
-            },
-            AcpModelOption {
-                id: "gemini-4-neon-xhigh".to_owned(),
-                name: "Gemini 4 Neon (XHigh)".to_owned(),
-                description: None,
-            },
+            mk_model_opt("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            mk_model_opt("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+            mk_model_opt("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            mk_model_opt("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
         ];
         ensure!(
             resolve_backend_model_id(
@@ -1279,11 +1297,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     == Some("gemini-4-neon-high"),
             "Agy resolve_backend_model_id mismatch"
         );
-        let codex_base_models = vec![AcpModelOption {
-            id: "gpt-5.4".to_owned(),
-            name: "GPT-5.4".to_owned(),
-            description: None,
-        }];
+        let codex_base_models = vec![mk_model_opt("gpt-5.4", "GPT-5.4")];
         ensure!(
             resolve_backend_model_id(
                 AcpBackendKind::Codex,
@@ -1302,6 +1316,190 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_deref()
                     == Some("gpt-5.4"),
             "Codex resolve_backend_model_id mismatch"
+        );
+
+        // 4a-ter. Pure `normalize_capabilities_for_backend` + `supported_efforts_for_model`
+        //         checks for Agy, Codex, and Pi.
+        let raw_agy_caps = AcpAgentCapabilities {
+            models: vec![
+                mk_model_opt("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+                mk_model_opt("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+                mk_model_opt("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                mk_model_opt("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+                mk_model_opt("gemini-pro-orchestrator", "Gemini Pro Orchestrator"),
+                mk_model_opt(
+                    "gemini-pro-orchestrator-neon",
+                    "Gemini Pro Orchestrator (Neon)",
+                ),
+                mk_model_opt(
+                    "gemini-pro-orchestrator-argon",
+                    "Gemini Pro Orchestrator (Argon)",
+                ),
+                mk_model_opt("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+            ],
+            current_model_id: Some("gemini-4-neon-high".to_owned()),
+            modes: agy_modes.clone(),
+            current_mode_id: Some("default".to_owned()),
+            supports_image: true,
+            supports_load: true,
+        };
+        let norm_agy = normalize_capabilities_for_backend(AcpBackendKind::Agy, &raw_agy_caps);
+        let neon_models: Vec<&AcpModelOption> = norm_agy
+            .models
+            .iter()
+            .filter(|m| m.id == "gemini-4-neon")
+            .collect();
+        ensure!(
+            neon_models.len() == 1,
+            "Agy normalization must collapse gemini-4-neon-* into ONE gemini-4-neon, got: {:?}",
+            norm_agy.models
+        );
+        let expected_neon_efforts: Vec<String> = ["low", "medium", "high", "xhigh"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let expected_neon_labels: BTreeMap<String, String> = [
+            ("low", "Gemini 4 Neon (Low)"),
+            ("medium", "Gemini 4 Neon (Medium)"),
+            ("high", "Gemini 4 Neon (High)"),
+            ("xhigh", "Gemini 4 Neon (XHigh)"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        ensure!(
+            neon_models[0].supported_efforts == expected_neon_efforts
+                && neon_models[0].effort_labels == expected_neon_labels,
+            "Agy gemini-4-neon supported_efforts/effort_labels mismatch: {:?}",
+            neon_models[0]
+        );
+        let orch_models: Vec<&AcpModelOption> = norm_agy
+            .models
+            .iter()
+            .filter(|m| m.id == "orchestrator")
+            .collect();
+        ensure!(
+            orch_models.len() == 1
+                && orch_models[0].supported_efforts.is_empty()
+                && !norm_agy
+                    .models
+                    .iter()
+                    .any(|m| m.id.contains("gemini-pro-orchestrator")),
+            "Agy normalization must collapse gemini-pro-orchestrator* into ONE orchestrator with empty supported_efforts: {:?}",
+            norm_agy.models
+        );
+        let gpt_oss = norm_agy
+            .models
+            .iter()
+            .find(|m| m.id == "gpt-oss-120b-medium")
+            .context("Agy normalization must keep standalone fixed-tier gpt-oss-120b-medium")?;
+        ensure!(
+            gpt_oss.supported_efforts.is_empty(),
+            "Agy fixed-tier gpt-oss-120b-medium must have empty supported_efforts, got: {gpt_oss:?}"
+        );
+        ensure!(
+            norm_agy.current_model_id.as_deref() == Some("gemini-4-neon"),
+            "Agy current_model_id must normalize to base model: {:?}",
+            norm_agy.current_model_id
+        );
+        ensure!(
+            supported_efforts_for_model(
+                AcpBackendKind::Agy,
+                Some("gemini-4-neon"),
+                &raw_agy_caps.models
+            ) == expected_neon_efforts
+                && supported_efforts_for_model(
+                    AcpBackendKind::Agy,
+                    Some("orchestrator"),
+                    &raw_agy_caps.models
+                )
+                .is_empty()
+                && supported_efforts_for_model(
+                    AcpBackendKind::Agy,
+                    Some("gpt-oss-120b-medium"),
+                    &raw_agy_caps.models
+                )
+                .is_empty(),
+            "Agy supported_efforts_for_model mismatch"
+        );
+
+        let raw_codex_caps = AcpAgentCapabilities {
+            models: vec![
+                mk_model_opt("gpt-5.4", "GPT-5.4"),
+                AcpModelOption {
+                    id: "o3-mini".to_owned(),
+                    name: "o3-mini".to_owned(),
+                    description: None,
+                    supported_efforts: vec!["high".to_owned(), "low".to_owned()],
+                    effort_labels: BTreeMap::new(),
+                },
+            ],
+            current_model_id: Some("gpt-5.4".to_owned()),
+            modes: vec![
+                AcpModeOption {
+                    id: "low".to_owned(),
+                    name: "Effort: low".to_owned(),
+                    description: None,
+                },
+                AcpModeOption {
+                    id: "high".to_owned(),
+                    name: "Effort: high".to_owned(),
+                    description: None,
+                },
+                AcpModeOption {
+                    id: "default".to_owned(),
+                    name: "Default".to_owned(),
+                    description: None,
+                },
+            ],
+            current_mode_id: Some("high".to_owned()),
+            supports_image: true,
+            supports_load: false,
+        };
+        let norm_codex = normalize_capabilities_for_backend(AcpBackendKind::Codex, &raw_codex_caps);
+        ensure!(
+            norm_codex.modes.len() == 1
+                && norm_codex.modes[0].id == "default"
+                && norm_codex.current_mode_id.is_none(),
+            "Codex normalization must strip fake effort modes and fake current_mode_id: {:?}",
+            norm_codex
+        );
+        let codex_gpt = norm_codex
+            .models
+            .iter()
+            .find(|m| m.id == "gpt-5.4")
+            .context("Codex normalized gpt-5.4 missing")?;
+        let codex_o3 = norm_codex
+            .models
+            .iter()
+            .find(|m| m.id == "o3-mini")
+            .context("Codex normalized o3-mini missing")?;
+        ensure!(
+            codex_gpt.supported_efforts == expected_neon_efforts
+                && codex_o3.supported_efforts == vec!["low".to_owned(), "high".to_owned()],
+            "Codex per-model supported_efforts mismatch: gpt={codex_gpt:?}, o3={codex_o3:?}"
+        );
+
+        let raw_pi_caps = AcpAgentCapabilities {
+            models: vec![mk_model_opt("pi-default", "Pi Default")],
+            current_model_id: Some("pi-default".to_owned()),
+            modes: pi_modes.clone(),
+            current_mode_id: Some("edit".to_owned()),
+            supports_image: false,
+            supports_load: false,
+        };
+        let norm_pi = normalize_capabilities_for_backend(AcpBackendKind::Pi, &raw_pi_caps);
+        ensure!(
+            norm_pi.models.len() == 1
+                && norm_pi.models[0].id == "pi-default"
+                && norm_pi.models[0].supported_efforts.is_empty()
+                && supported_efforts_for_model(
+                    AcpBackendKind::Pi,
+                    Some("pi-default"),
+                    &raw_pi_caps.models
+                )
+                .is_empty(),
+            "Pi normalization must return empty supported_efforts when unadvertised: {norm_pi:?}"
         );
 
         // 4b. `bot.create` / `bot.update` / `chat.thread.update` reasoning_effort persistence,
@@ -1682,6 +1880,491 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .any(|m| m == "gemini-4-neon-xhigh"),
             "expected warm Agy ACP session to receive session/set_model(\"gemini-4-neon-xhigh\"), got: {set_models_after_max:?}"
+        );
+
+        // 4e. End-to-end `acp.runtimes.list` normalization + `supports_orchestrator`
+        //     and per-model effort clamping (`gpt-oss-120b-medium` on Agy, `pi-default` on Pi).
+        // First run a Pi turn on `effort_transport` so `pi`'s unadvertised-effort capabilities
+        // are cached on the server alongside `agy` and `codex`.
+        let pi_bot_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Pi Effort Clamp Bot",
+                "slug": format!("pi-clamp-bot-{seed}"),
+                "scope": "specialist",
+                "acp_agent": "pi",
+                "model": "pi-default",
+                "mode": "balanced",
+                "reasoning_effort": "high",
+            }),
+        )?;
+        let pi_bot_id = pi_bot_res["bot"]["id"]
+            .as_str()
+            .context("pi bot id missing")?
+            .to_owned();
+        let pi_thread_id = format!("thread:bot:{pi_bot_id}");
+        let pi_send_1 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": pi_thread_id,
+                "client_request_key": format!("pi-clamp-1-{seed}"),
+                "text": "Populate Pi capabilities cache",
+                "trigger_turn": true,
+            }),
+        )?;
+        let pi_aid_1 = pi_send_1["assistant_message_id"]
+            .as_str()
+            .context("pi assistant_message_id missing")?
+            .to_owned();
+        {
+            let tid = pi_thread_id.clone();
+            world.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == pi_aid_1 && m.status == ChatMessageStatus::Completed))
+            })?;
+        }
+
+        // Verify `acp.runtimes.list` normalized capabilities & `supports_orchestrator`.
+        let runtimes_res = world.server_call("local-server", "acp.runtimes.list", json!({}))?;
+        let runtimes = runtimes_res["runtimes"]
+            .as_array()
+            .context("acp.runtimes.list missing runtimes array")?;
+        let find_runtime = |id: &str| -> Result<&Value> {
+            runtimes
+                .iter()
+                .find(|r| r["id"].as_str() == Some(id))
+                .with_context(|| format!("runtime '{id}' missing from acp.runtimes.list"))
+        };
+
+        let rt_agy = find_runtime("agy")?;
+        ensure!(
+            rt_agy["supports_orchestrator"].as_bool() == Some(true),
+            "acp.runtimes.list must set supports_orchestrator=true for agy: {rt_agy}"
+        );
+        let rt_agy_caps: AcpAgentCapabilities =
+            serde_json::from_value(rt_agy["capabilities"].clone())
+                .context("agy capabilities missing or malformed in acp.runtimes.list")?;
+        let rt_agy_neon: Vec<&AcpModelOption> = rt_agy_caps
+            .models
+            .iter()
+            .filter(|m| m.id == "gemini-4-neon")
+            .collect();
+        ensure!(
+            rt_agy_neon.len() == 1
+                && rt_agy_neon[0].supported_efforts == expected_neon_efforts
+                && rt_agy_neon[0].effort_labels == expected_neon_labels,
+            "acp.runtimes.list agy gemini-4-neon normalization mismatch: {:?}",
+            rt_agy_caps.models
+        );
+        let rt_agy_orch: Vec<&AcpModelOption> = rt_agy_caps
+            .models
+            .iter()
+            .filter(|m| m.id == "orchestrator")
+            .collect();
+        ensure!(
+            rt_agy_orch.len() == 1
+                && rt_agy_orch[0].supported_efforts.is_empty()
+                && !rt_agy_caps
+                    .models
+                    .iter()
+                    .any(|m| m.id.contains("gemini-pro-orchestrator")),
+            "acp.runtimes.list agy orchestrator collapse mismatch: {:?}",
+            rt_agy_caps.models
+        );
+        let rt_agy_oss = rt_agy_caps
+            .models
+            .iter()
+            .find(|m| m.id == "gpt-oss-120b-medium")
+            .context("acp.runtimes.list agy must keep fixed-tier gpt-oss-120b-medium")?;
+        ensure!(
+            rt_agy_oss.supported_efforts.is_empty(),
+            "acp.runtimes.list agy gpt-oss-120b-medium must have empty supported_efforts: {rt_agy_oss:?}"
+        );
+
+        let rt_codex = find_runtime("codex")?;
+        ensure!(
+            rt_codex["supports_orchestrator"].as_bool() == Some(false),
+            "acp.runtimes.list must set supports_orchestrator=false for codex: {rt_codex}"
+        );
+        if !rt_codex["capabilities"].is_null() {
+            let rt_codex_caps: AcpAgentCapabilities =
+                serde_json::from_value(rt_codex["capabilities"].clone())?;
+            ensure!(
+                !rt_codex_caps.modes.iter().any(|m| {
+                    matches!(m.id.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+                        || m.name.to_ascii_lowercase().starts_with("effort:")
+                }),
+                "acp.runtimes.list codex must not contain fake effort modes: {:?}",
+                rt_codex_caps.modes
+            );
+            for model in &rt_codex_caps.models {
+                ensure!(
+                    !model.supported_efforts.is_empty(),
+                    "acp.runtimes.list codex model must have supported_efforts populated: {model:?}"
+                );
+            }
+        }
+
+        let rt_pi = find_runtime("pi")?;
+        ensure!(
+            rt_pi["supports_orchestrator"].as_bool() == Some(false),
+            "acp.runtimes.list must set supports_orchestrator=false for pi: {rt_pi}"
+        );
+        let rt_pi_caps: AcpAgentCapabilities =
+            serde_json::from_value(rt_pi["capabilities"].clone())
+                .context("pi capabilities missing in acp.runtimes.list")?;
+        ensure!(
+            rt_pi_caps
+                .models
+                .iter()
+                .any(|m| m.id == "pi-default" && m.supported_efforts.is_empty()),
+            "acp.runtimes.list pi must return supported_efforts: [] when unadvertised: {:?}",
+            rt_pi_caps.models
+        );
+
+        // Per-model effort clamping: Agy fixed-tier `gpt-oss-120b-medium` with unsupported
+        // `reasoning_effort = "high"` must clamp effort to None and keep modelId = `gpt-oss-120b-medium`.
+        let agy_oss_bot_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Agy Fixed Tier Bot",
+                "slug": format!("agy-fixed-tier-bot-{seed}"),
+                "scope": "specialist",
+                "acp_agent": "agy",
+                "model": "gpt-oss-120b-medium",
+                "mode": "balanced",
+                "reasoning_effort": "high",
+            }),
+        )?;
+        let agy_oss_bot_id = agy_oss_bot_res["bot"]["id"]
+            .as_str()
+            .context("agy oss bot id missing")?
+            .to_owned();
+        let agy_oss_thread_id = format!("thread:bot:{agy_oss_bot_id}");
+        let launches_before_oss = effort_transport.launched_configs().len();
+        let set_models_before_oss = effort_transport.set_model_calls().len();
+        let send_oss = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": agy_oss_thread_id,
+                "client_request_key": format!("agy-oss-clamp-{seed}"),
+                "text": "Run fixed-tier gpt-oss-120b-medium with unsupported high effort",
+                "trigger_turn": true,
+            }),
+        )?;
+        let oss_aid = send_oss["assistant_message_id"]
+            .as_str()
+            .context("oss assistant_message_id missing")?
+            .to_owned();
+        {
+            let tid = agy_oss_thread_id.clone();
+            world.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == oss_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+        }
+        let oss_launches = effort_transport.launched_configs();
+        let oss_cfg = oss_launches
+            .get(launches_before_oss)
+            .context("expected Agy launch config for gpt-oss-120b-medium")?;
+        ensure!(
+            oss_cfg.reasoning_effort.is_none()
+                && oss_cfg.model.as_deref() == Some("gpt-oss-120b-medium"),
+            "unsupported effort on gpt-oss-120b-medium must be clamped to None, got: {oss_cfg:?}"
+        );
+        let oss_set_models = &effort_transport.set_model_calls()[set_models_before_oss..];
+        ensure!(
+            oss_set_models.iter().any(|m| m == "gpt-oss-120b-medium")
+                && !oss_set_models.iter().any(|m| m.ends_with("-high")),
+            "gpt-oss-120b-medium must not resolve to an unsupported effort suffix: {oss_set_models:?}"
+        );
+
+        // Per-model effort clamping on Pi: now that Pi's unadvertised-effort model is cached,
+        // a fresh Pi thread requesting `reasoning_effort = "xhigh"` must clamp effort to None.
+        let pi_thread_2_res = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "title": "Pi Clamped Effort Thread",
+                "bot_id": pi_bot_id,
+                "acp_agent": "pi",
+                "acp_model": "pi-default",
+                "reasoning_effort": "xhigh",
+            }),
+        )?;
+        let pi_thread_2_id = pi_thread_2_res["thread"]["id"]
+            .as_str()
+            .context("pi thread 2 id missing")?
+            .to_owned();
+        let launches_before_pi_2 = effort_transport.launched_configs().len();
+        let pi_send_2 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": pi_thread_2_id,
+                "client_request_key": format!("pi-clamp-2-{seed}"),
+                "text": "Verify Pi clamps unsupported xhigh effort",
+                "trigger_turn": true,
+            }),
+        )?;
+        let pi_aid_2 = pi_send_2["assistant_message_id"]
+            .as_str()
+            .context("pi aid 2 missing")?
+            .to_owned();
+        {
+            let tid = pi_thread_2_id.clone();
+            world.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == pi_aid_2 && m.status == ChatMessageStatus::Completed))
+            })?;
+        }
+        let pi_launches = effort_transport.launched_configs();
+        let pi_cfg_2 = pi_launches
+            .get(launches_before_pi_2)
+            .context("expected Pi launch config on second thread")?;
+        ensure!(
+            pi_cfg_2.backend == AcpBackendKind::Pi && pi_cfg_2.reasoning_effort.is_none(),
+            "Pi model with supported_efforts: [] must clamp reasoning_effort to None, got: {pi_cfg_2:?}"
+        );
+
+        // 4f. Agy `orchestrator` end-to-end: Bot persistence, Conversation inheritance,
+        //     `--settings.orchestrator.{planner,executor}` CLI args + wire model resolution,
+        //     `chat.thread.update` override -> warm session eviction & respawn, and clean
+        //     clearing when switching model away from `orchestrator`.
+        let initial_orch = OrchestratorConfig {
+            planner_model: Some("gemini-4-neon".to_owned()),
+            planner_effort: Some("xhigh".to_owned()),
+            worker_model: Some("gemini-4-hydrogen".to_owned()),
+            worker_effort: Some("high".to_owned()),
+        };
+        let orch_bot_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Agy Orchestrator Bot",
+                "slug": format!("agy-orch-bot-{seed}"),
+                "scope": "specialist",
+                "acp_agent": "agy",
+                "model": "orchestrator",
+                "mode": "balanced",
+                "orchestrator": initial_orch,
+            }),
+        )?;
+        let orch_bot_id = orch_bot_res["bot"]["id"]
+            .as_str()
+            .context("orch bot id missing")?
+            .to_owned();
+        let created_orch: Option<OrchestratorConfig> =
+            serde_json::from_value(orch_bot_res["bot"]["orchestrator"].clone())?;
+        ensure!(
+            created_orch.as_ref() == Some(&initial_orch),
+            "bot.create must persist orchestrator config, got: {created_orch:?}"
+        );
+
+        // Update Bot's orchestrator via `bot.update`
+        let updated_bot_orch = OrchestratorConfig {
+            planner_model: Some("gemini-4-neon".to_owned()),
+            planner_effort: Some("xhigh".to_owned()),
+            worker_model: Some("gemini-4-hydrogen".to_owned()),
+            worker_effort: Some("medium".to_owned()),
+        };
+        let orch_bot_upd = world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": orch_bot_id,
+                "orchestrator": updated_bot_orch,
+            }),
+        )?;
+        let persisted_bot_orch: Option<OrchestratorConfig> =
+            serde_json::from_value(orch_bot_upd["bot"]["orchestrator"].clone())?;
+        ensure!(
+            persisted_bot_orch.as_ref() == Some(&updated_bot_orch),
+            "bot.update must persist updated orchestrator config, got: {persisted_bot_orch:?}"
+        );
+        let snap_bot_orch = world.server("local-server").unwrap().snapshot()?;
+        ensure!(
+            snap_bot_orch
+                .bots
+                .iter()
+                .any(|b| b.id == orch_bot_id && b.orchestrator.as_ref() == Some(&updated_bot_orch)),
+            "Snapshot Bot must reflect updated orchestrator config"
+        );
+
+        // Turn 1: Conversation inherits Bot's orchestrator config
+        let orch_thread_id = format!("thread:bot:{orch_bot_id}");
+        let launches_before_orch_1 = effort_transport.launched_configs().len();
+        let set_models_before_orch_1 = effort_transport.set_model_calls().len();
+        let orch_send_1 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": orch_thread_id,
+                "client_request_key": format!("agy-orch-1-{seed}"),
+                "text": "Run orchestrator inheriting bot config",
+                "trigger_turn": true,
+            }),
+        )?;
+        let orch_aid_1 = orch_send_1["assistant_message_id"]
+            .as_str()
+            .context("orch aid 1 missing")?
+            .to_owned();
+        {
+            let tid = orch_thread_id.clone();
+            world.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == orch_aid_1 && m.status == ChatMessageStatus::Completed))
+            })?;
+        }
+        let orch_launches_1 = effort_transport.launched_configs();
+        ensure!(
+            orch_launches_1.len() == launches_before_orch_1 + 1,
+            "expected exactly 1 Agy launch for orchestrator Turn 1"
+        );
+        let orch_cfg_1 = &orch_launches_1[launches_before_orch_1];
+        ensure!(
+            orch_cfg_1.backend == AcpBackendKind::Agy
+                && orch_cfg_1.reasoning_effort.is_none()
+                && orch_cfg_1.model.as_deref() == Some("gemini-pro-orchestrator-neon")
+                && orch_cfg_1
+                    .extra_args
+                    .contains(&"--settings.orchestrator.planner=Gemini 4 Neon (XHigh)".to_owned())
+                && orch_cfg_1.extra_args.contains(
+                    &"--settings.orchestrator.executor=Gemini 4 Hydrogen (Medium)".to_owned()
+                ),
+            "Turn 1 Agy orchestrator launch config mismatch: {orch_cfg_1:?}"
+        );
+        let orch_set_models_1 = &effort_transport.set_model_calls()[set_models_before_orch_1..];
+        ensure!(
+            orch_set_models_1
+                .iter()
+                .any(|m| m == "gemini-pro-orchestrator-neon"),
+            "Turn 1 Agy orchestrator must resolve wire model to gemini-pro-orchestrator-neon, got: {orch_set_models_1:?}"
+        );
+
+        // Turn 2: `chat.thread.update` overrides `orchestrator` on the Conversation ->
+        // warm Agy session MUST be evicted and respawned with updated CLI args!
+        let thread_override_orch = OrchestratorConfig {
+            planner_model: Some("gemini-4-neon".to_owned()),
+            planner_effort: Some("low".to_owned()),
+            worker_model: Some("gemini-4-hydrogen".to_owned()),
+            worker_effort: Some("xhigh".to_owned()),
+        };
+        let orch_thr_upd = world.server_call(
+            "local-server",
+            "chat.thread.update",
+            json!({
+                "thread_id": orch_thread_id,
+                "orchestrator": thread_override_orch,
+            }),
+        )?;
+        let persisted_thr_orch: Option<OrchestratorConfig> =
+            serde_json::from_value(orch_thr_upd["thread"]["orchestrator"].clone())?;
+        ensure!(
+            persisted_thr_orch.as_ref() == Some(&thread_override_orch),
+            "chat.thread.update must persist orchestrator override, got: {persisted_thr_orch:?}"
+        );
+        let snap_thr_orch = world.server("local-server").unwrap().snapshot()?;
+        ensure!(
+            snap_thr_orch.chat_threads.iter().any(|t| {
+                t.id == orch_thread_id && t.orchestrator.as_ref() == Some(&thread_override_orch)
+            }),
+            "Snapshot ChatThreadSummary must reflect thread orchestrator override"
+        );
+
+        let launches_before_orch_2 = effort_transport.launched_configs().len();
+        let orch_send_2 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": orch_thread_id,
+                "client_request_key": format!("agy-orch-2-{seed}"),
+                "text": "Run orchestrator after thread override to trigger warm eviction",
+                "trigger_turn": true,
+            }),
+        )?;
+        let orch_aid_2 = orch_send_2["assistant_message_id"]
+            .as_str()
+            .context("orch aid 2 missing")?
+            .to_owned();
+        {
+            let tid = orch_thread_id.clone();
+            world.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == orch_aid_2 && m.status == ChatMessageStatus::Completed))
+            })?;
+        }
+        let orch_launches_2 = effort_transport.launched_configs();
+        ensure!(
+            orch_launches_2.len() == launches_before_orch_2 + 1,
+            "changing thread orchestrator MUST evict and respawn warm Agy session (before={launches_before_orch_2}, after={})",
+            orch_launches_2.len()
+        );
+        let orch_cfg_2 = &orch_launches_2[launches_before_orch_2];
+        ensure!(
+            orch_cfg_2.backend == AcpBackendKind::Agy
+                && orch_cfg_2.reasoning_effort.is_none()
+                && orch_cfg_2.model.as_deref() == Some("gemini-pro-orchestrator-neon")
+                && orch_cfg_2
+                    .extra_args
+                    .contains(&"--settings.orchestrator.planner=Gemini 4 Neon (Low)".to_owned())
+                && orch_cfg_2.extra_args.contains(
+                    &"--settings.orchestrator.executor=Gemini 4 Hydrogen (XHigh)".to_owned()
+                ),
+            "Turn 2 respawned Agy orchestrator launch config mismatch: {orch_cfg_2:?}"
+        );
+
+        // Switching model away from `orchestrator` clears `orchestrator` cleanly on both
+        // Conversation thread and Bot.
+        let thr_switch = world.server_call(
+            "local-server",
+            "chat.thread.update",
+            json!({
+                "thread_id": orch_thread_id,
+                "acp_model": "gemini-4-neon",
+            }),
+        )?;
+        ensure!(
+            thr_switch["thread"]["orchestrator"].is_null(),
+            "switching thread acp_model away from orchestrator must clear thread.orchestrator: {thr_switch}"
+        );
+        let bot_switch = world.server_call(
+            "local-server",
+            "bot.update",
+            json!({
+                "bot_id": orch_bot_id,
+                "model": "gemini-4-neon",
+            }),
+        )?;
+        ensure!(
+            bot_switch["bot"]["orchestrator"].is_null(),
+            "switching bot model away from orchestrator must clear bot.orchestrator: {bot_switch}"
+        );
+        let snap_cleared = world.server("local-server").unwrap().snapshot()?;
+        ensure!(
+            snap_cleared
+                .chat_threads
+                .iter()
+                .any(|t| t.id == orch_thread_id && t.orchestrator.is_none())
+                && snap_cleared
+                    .bots
+                    .iter()
+                    .any(|b| b.id == orch_bot_id && b.orchestrator.is_none()),
+            "Snapshot must reflect cleared orchestrator after switching away from orchestrator model"
         );
 
         // Restore default SimAcpTransport on local-server before final quiesce.
