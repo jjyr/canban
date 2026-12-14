@@ -653,6 +653,7 @@ struct Node {
     events: EventMask,
     states: u16,
     parent: Option<NodeId>,
+    frame: Option<nsh_core::geometry::Bounds<nsh_core::geometry::Points>>,
 }
 
 impl Node {
@@ -737,6 +738,9 @@ impl Mounted {
                             .text
                             .clone_from(&text.text);
                     }
+                    MountItem::Frame { id, frame } => {
+                        self.nodes.entry(id).or_default().frame = Some(frame);
+                    }
                     _ => {}
                 }
             }
@@ -746,6 +750,24 @@ impl Mounted {
 
     fn has_text(&self, expected: &str) -> bool {
         self.nodes.values().any(|node| node.text == expected)
+    }
+
+    fn abs_rect(&self, id: NodeId) -> Option<(f32, f32, f32, f32)> {
+        let frame = self.nodes.get(&id)?.frame?;
+        let mut x = frame.origin.x.0;
+        let mut y = frame.origin.y.0;
+        let mut cur = self.nodes.get(&id)?.parent;
+        while let Some(pid) = cur {
+            let Some(pnode) = self.nodes.get(&pid) else {
+                break;
+            };
+            if let Some(pframe) = pnode.frame {
+                x += pframe.origin.x.0;
+                y += pframe.origin.y.0;
+            }
+            cur = pnode.parent;
+        }
+        Some((x, y, frame.size.width.0, frame.size.height.0))
     }
 
     fn controls(&self) -> BTreeMap<NodeId, String> {
@@ -810,6 +832,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
             setup_errors.push(format!("{}: {error:#}", surface.name()));
         }
     }
+    if let Err(error) = verify_rail_long_title_geometry(now_ms, &mut trace) {
+        setup_errors.push(format!("Rail long-title geometry: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -821,6 +846,278 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     );
     record_coverage_hit(COVERAGE);
     Ok(trace.digest())
+}
+
+const RAIL_LONG_TITLE_COVERAGE: &str = "desktop_ui.rail_long_title_pinned_icons_verified";
+
+fn long_title_120(prefix: &str, fill: char) -> String {
+    let mut s = prefix.to_owned();
+    while s.len() < 120 {
+        s.push(fill);
+    }
+    s.truncate(120);
+    s
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct RailLongTitleProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn RailLongTitleProbe(props: RailLongTitleProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let long_bot_name = long_title_120("AutonomousReleaseEngineeringCoordinatorBot-", 'B');
+    let long_project_name = long_title_120("DistributedDeterministicSimulationWorkspace-", 'P');
+    let long_conv_title = long_title_120("InvestigateLongTitleSidebarOverflowRegression-", 'C');
+    let long_bot_id = "long-title-bot";
+    let long_bot_thread_id = "thread:bot:long-title-bot";
+    let long_project_id = "long-title-project";
+    let long_conv_thread_id = "thread:conv:long-title";
+
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(long_project_id.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+
+    let mut snap = snapshot(now_ms);
+    snap.projects
+        .push(project(long_project_id, &long_project_name));
+    snap.bots.push(Bot {
+        id: long_bot_id.into(),
+        slug: long_bot_id.into(),
+        name: long_bot_name.clone(),
+        scope: BotScope::Global,
+        scope_id: None,
+        profile_id: "codex".into(),
+        acp_agent: "codex".into(),
+        model: None,
+        mode: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        role_instruction: String::new(),
+        enabled_toolsets: vec!["core".into()],
+        permission_policy: PermissionPolicy::default(),
+        external_bindings: Default::default(),
+        enabled: true,
+        builtin: false,
+        created_at: now_ms - 86_400_000,
+        updated_at: now_ms - 5_000,
+    });
+    snap.chat_threads.push(ChatThreadSummary {
+        id: long_bot_thread_id.into(),
+        owner: ThreadOwner::Bot {
+            bot_id: long_bot_id.into(),
+        },
+        scope_id: None,
+        bot_id: Some(long_bot_id.into()),
+        title: long_bot_name,
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms - 4_000,
+        last_sequence: 2,
+        last_read_sequence: 1,
+        unread_count: 2,
+        last_preview: Some("Long bot status".into()),
+        active_acp_state: Some(canban_types::AcpSessionState::Running),
+        archived: false,
+        external_channel: None,
+        created_at: now_ms - 86_400_000,
+    });
+    snap.chat_threads.push(ChatThreadSummary {
+        id: long_conv_thread_id.into(),
+        owner: ThreadOwner::conversation(long_conv_thread_id, long_project_id),
+        scope_id: None,
+        bot_id: None,
+        title: long_conv_title,
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms - 3_000,
+        last_sequence: 4,
+        last_read_sequence: 1,
+        unread_count: 3,
+        last_preview: Some("Long conversation preview".into()),
+        active_acp_state: Some(canban_types::AcpSessionState::Running),
+        archived: false,
+        external_channel: None,
+        created_at: now_ms - 86_400_000,
+    });
+    ui.snapshot.set(snap);
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+
+    view().size_full().child(canban_ui::sidebar(ui))
+}
+
+fn verify_rail_long_title_geometry(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let long_bot_name = long_title_120("AutonomousReleaseEngineeringCoordinatorBot-", 'B');
+    let long_project_name = long_title_120("DistributedDeterministicSimulationWorkspace-", 'P');
+    let long_conv_title = long_title_120("InvestigateLongTitleSidebarOverflowRegression-", 'C');
+    ensure!(long_bot_name.len() == 120);
+    ensure!(long_project_name.len() == 120);
+    ensure!(long_conv_title.len() == 120);
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(1800.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<RailLongTitleProbe>(move || {
+        RailLongTitleProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of RailLongTitleProbe")?;
+
+    let sidebar_width = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
+    let sidebar_rect = mounted
+        .nodes
+        .keys()
+        .filter_map(|&id| mounted.abs_rect(id))
+        .find(|&(_, _, w, h)| (w - sidebar_width).abs() < 0.5 && h > 100.0)
+        .context("could not locate 240px workspace sidebar frame")?;
+    let sidebar_left = sidebar_rect.0;
+    let sidebar_right = sidebar_rect.0 + sidebar_rect.2;
+
+    let project_board_label = format!("Open {long_project_name} Board");
+    let project_diff_label = format!("Open {long_project_name} Git Diff");
+    let project_new_conv_label = format!("New {long_project_name} conversation");
+    let required_buttons: [(&str, usize); 6] = [
+        ("Bot Settings", 2),
+        ("Rename conversation", 1),
+        ("Archive conversation", 1),
+        (project_board_label.as_str(), 1),
+        (project_diff_label.as_str(), 1),
+        (project_new_conv_label.as_str(), 1),
+    ];
+
+    let assert_buttons_inside_rail = |mounted: &Mounted, phase: &str| -> Result<()> {
+        for &(btn_label, min_count) in &required_buttons {
+            let matching_ids: Vec<NodeId> = mounted
+                .nodes
+                .iter()
+                .filter_map(|(&id, node)| (node.label.as_deref() == Some(btn_label)).then_some(id))
+                .collect();
+            ensure!(
+                matching_ids.len() >= min_count,
+                "[{phase}] expected at least {min_count} button(s) labelled {btn_label:?}, found {}",
+                matching_ids.len()
+            );
+            for id in matching_ids {
+                let (x, _y, w, _h) = mounted
+                    .abs_rect(id)
+                    .with_context(|| format!("[{phase}] missing frame for {btn_label:?} ({id})"))?;
+                ensure!(
+                    w > 0.0,
+                    "[{phase}] button {btn_label:?} ({id}) has non-positive width {w}"
+                );
+                ensure!(
+                    x >= sidebar_left && x + w <= sidebar_right + 1.0,
+                    "[{phase}] button {btn_label:?} ({id}) rect x={x}..{} escaped 240px sidebar [{sidebar_left}, {sidebar_right}]",
+                    x + w
+                );
+            }
+        }
+        Ok(())
+    };
+
+    assert_buttons_inside_rail(&mounted, "unhovered")?;
+
+    // Hover the 120-char Bot row and 120-char Conversation row and verify 0px layout shift.
+    for (row_kind, target_text) in [
+        ("long-title bot row", long_bot_name.as_str()),
+        ("long-title conversation row", long_conv_title.as_str()),
+    ] {
+        let text_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.text == target_text).then_some(id))
+            .with_context(|| format!("missing rendered text node for {row_kind}"))?;
+        let mut cur = mounted.nodes[&text_id].parent;
+        let mut hover_row_id = None;
+        while let Some(pid) = cur {
+            if let Some(pnode) = mounted.nodes.get(&pid) {
+                if pnode.events.contains(EventKind::MouseEnter) {
+                    hover_row_id = Some(pid);
+                    break;
+                }
+                cur = pnode.parent;
+            } else {
+                break;
+            }
+        }
+        let hover_row_id = hover_row_id
+            .with_context(|| format!("missing MouseEnter outer row ancestor for {row_kind}"))?;
+
+        let row_before = mounted
+            .abs_rect(hover_row_id)
+            .with_context(|| format!("missing frame before hover for {row_kind}"))?;
+        let text_before = mounted
+            .abs_rect(text_id)
+            .with_context(|| format!("missing text frame before hover for {row_kind}"))?;
+        let mouse = EventPayload::Mouse(nsh_core::MouseEvent::new(
+            nsh_core::geometry::point(px(12.0), px(12.0)),
+            nsh_core::geometry::point(px(row_before.0 + 12.0), px(row_before.1 + 12.0)),
+            nsh_core::keymap::Modifiers::default(),
+            None,
+        ));
+        ensure!(
+            core.component_event(hover_row_id, EventKind::MouseEnter, &mouse),
+            "MouseEnter was not handled on {row_kind} ({hover_row_id})"
+        );
+        mounted
+            .pump(&mut core, &clock)
+            .with_context(|| format!("pump after MouseEnter on {row_kind}"))?;
+
+        let row_after = mounted
+            .abs_rect(hover_row_id)
+            .with_context(|| format!("missing frame after hover for {row_kind}"))?;
+        let text_after = mounted
+            .abs_rect(text_id)
+            .with_context(|| format!("missing text frame after hover for {row_kind}"))?;
+        let same_rect = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
+            (a.0 - b.0).abs() < 0.01
+                && (a.1 - b.1).abs() < 0.01
+                && (a.2 - b.2).abs() < 0.01
+                && (a.3 - b.3).abs() < 0.01
+        };
+        ensure!(
+            same_rect(row_before, row_after),
+            "hovering {row_kind} caused outer row layout shift: before={row_before:?} after={row_after:?}"
+        );
+        ensure!(
+            same_rect(text_before, text_after),
+            "hovering {row_kind} caused title text layout shift: before={text_before:?} after={text_after:?}"
+        );
+        assert_buttons_inside_rail(&mounted, row_kind)?;
+    }
+
+    trace.record_actor(
+        99,
+        now_ms,
+        "Rail",
+        "long-title geometry",
+        json!({
+            "sidebar_left": sidebar_left,
+            "sidebar_right": sidebar_right,
+            "verified_buttons": required_buttons.len(),
+        })
+        .to_string(),
+    );
+    record_coverage_hit(RAIL_LONG_TITLE_COVERAGE);
+    Ok(())
 }
 
 fn inspect_surface(

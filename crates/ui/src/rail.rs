@@ -547,7 +547,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     | "project-location"
             );
             let on_review = m.active_page == "review";
-            let mut col = view().p_2().gap_0p5().min_w(px(0.));
+            let mut col = view().w_full().p_2().gap_0p5().min_w(px(0.));
 
             // 1. BOTS [+]
             col = col.child(section_heading_row(
@@ -581,13 +581,20 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                 for grp in bot.groups {
                     let grp_selected = on_chats && m.selected_thread == grp.thread_id;
                     let gtid = grp.thread_id.clone();
-                    col = col.child(view().pl_3().child(external_group_item(
-                        grp.title,
-                        grp_selected,
-                        grp.unread_count,
-                        grp.streaming,
-                        move || state::open_thread(ui.focused_pane(), gtid.clone()),
-                    )));
+                    col = col.child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .pl_3()
+                            .child(external_group_item(
+                                grp.title,
+                                grp_selected,
+                                grp.unread_count,
+                                grp.streaming,
+                                move || state::open_thread(ui.focused_pane(), gtid.clone()),
+                            )),
+                    );
                 }
             }
 
@@ -729,33 +736,40 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         let tid_rename = conv.thread_id.clone();
                         let title_rename = conv.title.clone();
                         let tid_archive = conv.thread_id.clone();
-                        col = col.child(view().pl_3().child(conversation_item(
-                            ui,
-                            conv,
-                            selected,
-                            move || state::open_thread(ui.focused_pane(), tid.clone()),
-                            move || {
-                                let pane = ui.focused_pane();
-                                if pane.page.get_untracked() != "chats" {
-                                    pane.navigate("chats");
-                                }
-                                state::open_rename_conversation(
-                                    pane,
-                                    tid_rename.clone(),
-                                    title_rename.clone(),
-                                );
-                            },
-                            move || {
-                                state::update_conversation(
-                                    ui.focused_pane(),
-                                    tid_archive.clone(),
-                                    None,
-                                    Some(true),
-                                    None,
-                                    None,
-                                );
-                            },
-                        )));
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .pl_3()
+                                .child(conversation_item(
+                                    ui,
+                                    conv,
+                                    selected,
+                                    move || state::open_thread(ui.focused_pane(), tid.clone()),
+                                    move || {
+                                        let pane = ui.focused_pane();
+                                        if pane.page.get_untracked() != "chats" {
+                                            pane.navigate("chats");
+                                        }
+                                        state::open_rename_conversation(
+                                            pane,
+                                            tid_rename.clone(),
+                                            title_rename.clone(),
+                                        );
+                                    },
+                                    move || {
+                                        state::update_conversation(
+                                            ui.focused_pane(),
+                                            tid_archive.clone(),
+                                            None,
+                                            Some(true),
+                                            None,
+                                            None,
+                                        );
+                                    },
+                                )),
+                        );
                     }
                 }
             }
@@ -824,6 +838,9 @@ fn section_heading_row(
     trailing: impl IntoElement,
 ) -> impl IntoElement {
     let mut row = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .pl_2()
         .pr_1()
         .pb_1()
@@ -840,10 +857,17 @@ fn section_heading_row(
         muted(title)
             .text_size(px(10.5))
             .font_weight(FontWeight::SEMIBOLD)
-            .truncate()
-            .min_w(px(0.)),
+            .flex_1()
+            .min_w(px(0.))
+            .truncate(),
     )
-    .child(trailing)
+    .child(
+        view()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .child(trailing),
+    )
 }
 
 fn machine_heading(
@@ -905,6 +929,9 @@ fn machine_heading(
     });
 
     view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .mt_2()
         .pt_2p5()
         .pb_1()
@@ -917,24 +944,26 @@ fn machine_heading(
         .gap_1p5()
         .child(
             view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .min_w(px(0.))
-                .flex_1()
-                .child(status_dot(if !offline {
+                .child(view().flex_shrink_0().child(status_dot(if !offline {
                     SUCCESS
                 } else if is_reconnecting {
                     ACCENT
                 } else {
                     MUTED
-                }))
+                })))
                 .child(
                     muted(machine_name.to_uppercase())
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .min_w(px(0.)),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 ),
         )
         .children(offline_trailing)
@@ -946,6 +975,9 @@ fn project_heading_row(
     actions: impl IntoElement,
 ) -> impl IntoElement {
     view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .pt_1p5()
         .pb_0p5()
         .pl_2p5()
@@ -955,18 +987,34 @@ fn project_heading_row(
         .justify_between()
         .gap_1()
         .child(
-            label(title)
-                .text_size(px(12.))
-                .font_weight(if highlighted {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if highlighted { TEXT } else { MUTED })
-                .truncate()
-                .min_w(px(0.)),
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .tooltip(hint_tooltip(title.clone()).placement(Placement::Right))
+                .child(
+                    label(title)
+                        .text_size(px(12.))
+                        .font_weight(if highlighted {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if highlighted { TEXT } else { MUTED })
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                ),
         )
-        .child(actions)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .child(actions),
+        )
 }
 
 fn bot_row_item(
@@ -977,6 +1025,7 @@ fn bot_row_item(
 ) -> impl IntoElement {
     let icon_kind = crate::runtimes::agent_icon(&bot.acp_agent.trim().to_ascii_lowercase());
     let hovered = signal(false);
+    let display_name = bot.display_name;
 
     let mut right = view().flex_row().items_center().gap_1().flex_shrink_0();
     for plat in bot.platforms {
@@ -1007,14 +1056,14 @@ fn bot_row_item(
     }
 
     view()
+        .relative()
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .min_h(px(28.))
-        .pr_1()
         .rounded(px(6.))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap_0p5()
         .bg(move || {
             if selected || hovered.get() {
                 INSET
@@ -1026,11 +1075,11 @@ fn bot_row_item(
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .child(
             press_target()
-                .flex_1()
+                .w_full()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .min_h(px(28.))
-                .pl_2()
-                .pr_1()
+                .px_2()
                 .py_1()
                 .rounded(px(6.))
                 .flex_row()
@@ -1038,14 +1087,16 @@ fn bot_row_item(
                 .justify_between()
                 .gap_1p5()
                 .focus(|s| s.border_1().border_color(ACCENT))
+                .tooltip(hint_tooltip(display_name.clone()).placement(Placement::Right))
                 .on_press(on_click)
                 .child(
                     view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .min_w(px(0.))
-                        .flex_1()
                         .child(
                             icon_tinted(
                                 icon_kind,
@@ -1062,7 +1113,7 @@ fn bot_row_item(
                             .flex_shrink_0(),
                         )
                         .child(
-                            label(bot.display_name)
+                            label(display_name)
                                 .text_size(px(12.5))
                                 .text_color(if bot.enabled { TEXT } else { MUTED })
                                 .font_weight(if selected || bot.is_main {
@@ -1070,17 +1121,25 @@ fn bot_row_item(
                                 } else {
                                     FontWeight::MEDIUM
                                 })
-                                .truncate()
-                                .min_w(px(0.)),
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate(),
                         ),
                 )
                 .child(right),
         )
         .child(
             view()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .pr_1()
+                .pl_2()
+                .rounded_r(px(6.))
+                .bg(INSET)
                 .flex_row()
                 .items_center()
-                .flex_shrink_0()
                 .opacity(move || if hovered.get() { 1.0_f32 } else { 0.0_f32 })
                 .pointer_events(move || {
                     if hovered.get() {
@@ -1107,6 +1166,8 @@ fn external_group_item(
 ) -> impl IntoElement {
     let mut row = press_target()
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .min_h(px(26.))
         .px_2()
         .py_0p5()
@@ -1118,14 +1179,16 @@ fn external_group_item(
         .bg(if selected { INSET } else { CLEAR })
         .hover(|s| s.bg(INSET))
         .focus(|s| s.border_1().border_color(ACCENT))
+        .tooltip(hint_tooltip(title.clone()).placement(Placement::Right))
         .on_press(on_click)
         .child(
             view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .min_w(px(0.))
-                .flex_1()
                 .child(
                     muted("#")
                         .font_family(MONO_FONT)
@@ -1141,15 +1204,20 @@ fn external_group_item(
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .truncate()
-                        .min_w(px(0.)),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 ),
         );
     if streaming {
-        row = row.child(live_dot(ACCENT));
+        row = row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
     }
     if unread_count > 0 {
-        row = row.child(status(unread_count.to_string(), Tone::Info));
+        row = row.child(
+            view()
+                .flex_shrink_0()
+                .child(status(unread_count.to_string(), Tone::Info)),
+        );
     }
     row
 }
@@ -1172,11 +1240,11 @@ fn conversation_item(
     let hovered = signal(false);
     let pending = computed(move || ui.is_entity_pending(&thread_id));
     let mut main_row = press_target()
-        .flex_1()
+        .w_full()
         .min_w(px(0.))
+        .overflow_hidden()
         .min_h(px(26.))
-        .pl_2()
-        .pr_1()
+        .px_2()
         .py_0p5()
         .rounded(px(6.))
         .flex_row()
@@ -1184,15 +1252,17 @@ fn conversation_item(
         .justify_between()
         .gap_1p5()
         .focus(|s| s.border_1().border_color(ACCENT))
+        .tooltip(hint_tooltip(title.clone()).placement(Placement::Right))
         .disabled(move || pending.get())
         .on_press(on_click)
         .child(
             view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .min_w(px(0.))
-                .flex_1()
                 .child(
                     icon_tinted(Icon::MessageSquare, if selected { ACCENT } else { MUTED })
                         .w(px(12.))
@@ -1207,28 +1277,36 @@ fn conversation_item(
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .truncate()
-                        .min_w(px(0.)),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 ),
         );
     if streaming {
-        main_row = main_row.child(live_dot(ACCENT));
+        main_row = main_row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
     } else {
-        main_row = main_row.child(when(move || pending.get(), || live_dot(MUTED)));
+        main_row = main_row.child(when(
+            move || pending.get(),
+            || view().flex_shrink_0().child(live_dot(MUTED)),
+        ));
     }
     if unread_count > 0 {
-        main_row = main_row.child(status(unread_count.to_string(), Tone::Info));
+        main_row = main_row.child(
+            view()
+                .flex_shrink_0()
+                .child(status(unread_count.to_string(), Tone::Info)),
+        );
     }
 
     view()
+        .relative()
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .min_h(px(26.))
-        .pr_1()
         .rounded(px(6.))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap_0p5()
         .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
         .bg(move || {
             if selected || hovered.get() {
@@ -1242,10 +1320,17 @@ fn conversation_item(
         .child(main_row)
         .child(
             view()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .pr_1()
+                .pl_2()
+                .rounded_r(px(6.))
+                .bg(INSET)
                 .flex_row()
                 .items_center()
                 .gap_0p5()
-                .flex_shrink_0()
                 .opacity(move || {
                     if !pending.get() && hovered.get() {
                         1.0_f32
