@@ -215,7 +215,7 @@ fn set_socket_read_timeout(
     }
 }
 
-fn chunk_chars(text: &str, max_chars: usize) -> Vec<String> {
+pub fn chunk_chars(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 || text.chars().count() <= max_chars {
         return vec![text.to_owned()];
     }

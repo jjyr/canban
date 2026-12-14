@@ -4943,24 +4943,17 @@ pub fn check_channel_protocol_invariants(world: &SimWorld) -> Result<()> {
         let configured_secrets = handle.channel_transport.configured_secrets();
 
         // Track exact reply-targeted non-edit sends to catch any duplicate delivery for the same
-        // inbound message, even if interleaved with other traffic.
+        // inbound message, even if interleaved with other traffic or differing only in `parse_mode`.
         #[allow(clippy::type_complexity)]
-        let mut seen_reply_sends: BTreeSet<(
-            &str,
-            u8,
-            &str,
-            Option<&str>,
-            &str,
-            &str,
-            Option<&str>,
-        )> = BTreeSet::new();
+        let mut seen_reply_sends: BTreeSet<(&str, u8, &str, Option<&str>, &str, &str)> =
+            BTreeSet::new();
 
         // Track the immediately preceding non-edit send per `(account_id, platform, chat_id, topic_id)`
-        // to catch consecutive duplicate deliveries when `reply_to_message_id` is absent.
+        // to catch consecutive duplicate deliveries (including when `parse_mode` differs).
         #[allow(clippy::type_complexity)]
         let mut last_non_edit_by_target: BTreeMap<
             (&str, u8, &str, Option<&str>),
-            (Option<&str>, &str, Option<&str>, usize),
+            (Option<&str>, &str, usize),
         > = BTreeMap::new();
 
         for op in &ops {
@@ -4983,6 +4976,16 @@ pub fn check_channel_protocol_invariants(world: &SimWorld) -> Result<()> {
                 op.message_id,
                 op.platform,
                 op.chat_id
+            );
+
+            // Plain-text fallback must always clear `parse_mode`.
+            ensure!(
+                !(op.used_plain_fallback && op.parse_mode.is_some()),
+                "[{host_name}] CHANNEL FALLBACK VIOLATION: op {} ({:?}) to chat '{}' had used_plain_fallback=true with non-None parse_mode={:?}",
+                op.message_id,
+                op.platform,
+                op.chat_id,
+                op.parse_mode
             );
 
             // (b) Platform wire format compliance.
@@ -5093,7 +5096,6 @@ pub fn check_channel_protocol_invariants(world: &SimWorld) -> Result<()> {
                         op.topic_id.as_deref(),
                         reply_to,
                         op.text.as_str(),
-                        op.parse_mode.as_deref(),
                     );
                     ensure!(
                         seen_reply_sends.insert(key),
@@ -5112,11 +5114,10 @@ pub fn check_channel_protocol_invariants(world: &SimWorld) -> Result<()> {
                     op.chat_id.as_str(),
                     op.topic_id.as_deref(),
                 );
-                if let Some((prev_reply_to, prev_text, prev_pm, prev_chars)) =
+                if let Some((prev_reply_to, prev_text, prev_chars)) =
                     last_non_edit_by_target.get(&target_key)
                     && *prev_reply_to == op.reply_to_message_id.as_deref()
                     && *prev_text == op.text.as_str()
-                    && *prev_pm == op.parse_mode.as_deref()
                 {
                     // Guard against synthetic identical multi-chunk continuations (`reply_to == None`
                     // with full-size chunks); any short/identical consecutive duplicate is a violation.
@@ -5137,7 +5138,6 @@ pub fn check_channel_protocol_invariants(world: &SimWorld) -> Result<()> {
                     (
                         op.reply_to_message_id.as_deref(),
                         op.text.as_str(),
-                        op.parse_mode.as_deref(),
                         char_len,
                     ),
                 );

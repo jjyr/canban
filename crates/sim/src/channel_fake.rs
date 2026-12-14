@@ -497,10 +497,10 @@ impl ChannelTransport for SimAccountChannelTransport {
     }
 
     fn send_message(&self, req: &OutboundSend) -> Result<OutboundMessageReceipt> {
-        // Mirror real platform transport chunking contracts:
+        // Drive the real production platform chunkers from `canban-bot-connector`:
         // - Telegram: caller (`AppServer`) chunks before calling `send_message`, and Telegram API
         //   rejects payloads exceeding `TELEGRAM_MAX_UTF16_UNITS` (4,096 UTF-16 code units).
-        // - Discord/Slack/Feishu: real transports internally chunk by platform char limits.
+        // - Discord/Slack/Feishu: real transports internally chunk via their production chunkers.
         let chunks: Vec<String> = match self.platform {
             ChannelPlatform::Telegram => {
                 if utf16_len(&req.text) > TELEGRAM_MAX_UTF16_UNITS {
@@ -511,9 +511,18 @@ impl ChannelTransport for SimAccountChannelTransport {
                 }
                 vec![req.text.clone()]
             }
-            ChannelPlatform::Discord => chunk_by_chars(&req.text, DISCORD_MAX_CHARS),
-            ChannelPlatform::Slack => chunk_by_chars(&req.text, SLACK_MAX_CHARS),
-            ChannelPlatform::Feishu => chunk_by_chars(&req.text, FEISHU_MAX_CHARS),
+            ChannelPlatform::Discord => {
+                canban_bot_connector::discord::chunk_chars(&req.text, DISCORD_MAX_CHARS)
+            }
+            ChannelPlatform::Slack => {
+                canban_bot_connector::slack::chunk_chars(&req.text, SLACK_MAX_CHARS)
+            }
+            ChannelPlatform::Feishu => {
+                canban_bot_connector::feishu::chunk_by_chars(&req.text, FEISHU_MAX_CHARS)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }
         };
 
         let mut guard = self.state.lock().unwrap();
@@ -585,9 +594,19 @@ impl ChannelTransport for SimAccountChannelTransport {
                 }
                 req.text.clone()
             }
-            ChannelPlatform::Discord => truncate_by_chars(&req.text, DISCORD_MAX_CHARS).to_owned(),
-            ChannelPlatform::Slack => truncate_by_chars(&req.text, SLACK_MAX_CHARS).to_owned(),
-            ChannelPlatform::Feishu => truncate_by_chars(&req.text, FEISHU_MAX_CHARS).to_owned(),
+            ChannelPlatform::Discord => {
+                canban_bot_connector::discord::truncate_chars(&req.text, DISCORD_MAX_CHARS)
+                    .to_owned()
+            }
+            // Production `SlackTransport::edit_message` sends `req.text` verbatim without truncating.
+            ChannelPlatform::Slack => req.text.clone(),
+            ChannelPlatform::Feishu => {
+                canban_bot_connector::feishu::chunk_by_chars(&req.text, FEISHU_MAX_CHARS)
+                    .into_iter()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
+            }
         };
         let units = utf16_len(&effective_text);
 
@@ -637,29 +656,5 @@ impl ChannelTransport for SimAccountChannelTransport {
             topic_id.map(str::to_owned),
         ));
         Ok(())
-    }
-}
-
-fn chunk_by_chars(text: &str, max_chars: usize) -> Vec<String> {
-    if max_chars == 0 || text.is_empty() {
-        return vec![text.to_owned()];
-    }
-    let mut chunks = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let split_byte = rest
-            .char_indices()
-            .nth(max_chars)
-            .map_or(rest.len(), |(byte_idx, _)| byte_idx);
-        chunks.push(rest[..split_byte].to_owned());
-        rest = &rest[split_byte..];
-    }
-    chunks
-}
-
-fn truncate_by_chars(text: &str, max_chars: usize) -> &str {
-    match text.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => &text[..byte_idx],
-        None => text,
     }
 }

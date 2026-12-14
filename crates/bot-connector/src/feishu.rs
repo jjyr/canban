@@ -709,7 +709,7 @@ impl ChannelTransport for FeishuTransport {
     }
 }
 
-fn chunk_by_chars(text: &str, max_chars: usize) -> Vec<&str> {
+pub fn chunk_by_chars(text: &str, max_chars: usize) -> Vec<&str> {
     if text.is_empty() || max_chars == 0 {
         return vec![""];
     }

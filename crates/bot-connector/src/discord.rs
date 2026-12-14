@@ -667,7 +667,7 @@ fn snowflake_timestamp_ms(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn chunk_chars(text: &str, max_chars: usize) -> Vec<String> {
+pub fn chunk_chars(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 || text.is_empty() {
         return vec![text.to_owned()];
     }
@@ -684,7 +684,7 @@ fn chunk_chars(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> &str {
+pub fn truncate_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
         Some((byte_idx, _)) => &text[..byte_idx],
         None => text,
