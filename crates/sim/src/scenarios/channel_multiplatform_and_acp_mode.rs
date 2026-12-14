@@ -24,8 +24,10 @@ use canban_acp::{
     supported_efforts_for_model,
 };
 use canban_bot_connector::{
-    FeishuWsFrame, InboundEvent, channel_thread_id, decode_pbbp2_frame, encode_pbbp2_frame,
-    parse_discord_message_create, parse_feishu_event_payload, parse_slack_event_envelope,
+    ChannelTransportError, DISCORD_MAX_CHARS, FEISHU_MAX_CHARS, FeishuWsFrame, InboundEvent,
+    SLACK_MAX_CHARS, TELEGRAM_MAX_UTF16_UNITS, channel_thread_id, decode_pbbp2_frame,
+    encode_pbbp2_frame, parse_discord_message_create, parse_feishu_event_payload,
+    parse_slack_event_envelope, utf16_len,
 };
 use canban_bots::{
     ChannelPlatform, ChatMessage, ChatMessageStatus, ChatSenderKind, MAIN_BOT_ID,
@@ -37,7 +39,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
     acp_fake::SimAcpScriptedTurn,
-    oracle::InvariantOracle,
+    oracle::{InvariantOracle, validate_telegram_html},
     scenarios::finalize_digest,
     world::{SimWorld, SimWorldConfig, run_with_world},
 };
@@ -988,6 +990,350 @@ pub fn run(seed: u64) -> Result<u64> {
 
         oracle.check_step_invariants(world)?;
         world.hit("channel.multiplatform_lifecycle_and_vault_verified");
+
+        // =========================================================================
+        // Part 2b: Multi-Platform Long-Reply Protocol Compliance, Inbound Dedup,
+        //          and Telegram HTML Parse-Error Fallback (Zero Duplication)
+        // =========================================================================
+        let mut long_reply = String::from(
+            "**Release Summary 🚀** — *verified status* (`x < y && y > 0`) — [Canban Docs](https://canban.dev/docs?a=1&b=2) — 日本語テスト 🦀🔥\n\n",
+        );
+        for sec in 0..8 {
+            long_reply.push_str(&format!(
+                "**SECTION_{sec:02}** — *check* <tag_{sec} & ok> 🦀🔥 日本語\n```rust\n"
+            ));
+            for line in 0..10 {
+                long_reply.push_str(&format!(
+                    "fn verify_{sec:02}_{line:02}(value: usize) {{ let label = \"section_{sec:02}_line_{line:02}_🦀🔥日本語\"; assert!(value != 0 && !label.is_empty()); }}\n"
+                ));
+            }
+            long_reply.push_str("```\n\n");
+        }
+        long_reply.push_str(
+            "**SECTION_END** — [Final Report](https://canban.dev/report?ok=1&done=true) 🦀\n",
+        );
+        ensure!(
+            long_reply.chars().count() > 4_500 && utf16_len(&long_reply) > 4_500,
+            "long reply fixture must exceed 4,500 chars and 4,500 UTF-16 units (chars={}, utf16={})",
+            long_reply.chars().count(),
+            utf16_len(&long_reply)
+        );
+
+        struct ProtocolCase {
+            platform: ChannelPlatform,
+            platform_str: &'static str,
+            create_params: Value,
+            chat_id: &'static str,
+            topic_id: Option<&'static str>,
+            owner_id: &'static str,
+            update_id: i64,
+            expected_min_chunks: usize,
+        }
+
+        let proto_cases = vec![
+            ProtocolCase {
+                platform: ChannelPlatform::Telegram,
+                platform_str: "telegram",
+                create_params: json!({
+                    "platform": "telegram",
+                    "name": "Proto Telegram",
+                    "token": "7888888:AAH-proto-tg-token-111",
+                    "default_bot_id": multi_bot_id,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "owner_user_ids": ["proto-tg-owner"],
+                    },
+                }),
+                chat_id: "proto-tg-chat",
+                topic_id: None,
+                owner_id: "proto-tg-owner",
+                update_id: 551,
+                expected_min_chunks: 2,
+            },
+            ProtocolCase {
+                platform: ChannelPlatform::Discord,
+                platform_str: "discord",
+                create_params: json!({
+                    "platform": "discord",
+                    "name": "Proto Discord",
+                    "token": "MTIz-proto-dc-token-222",
+                    "default_bot_id": multi_bot_id,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "owner_user_ids": ["proto-dc-owner"],
+                    },
+                }),
+                chat_id: "proto-dc-chat",
+                topic_id: None,
+                owner_id: "proto-dc-owner",
+                update_id: 552,
+                expected_min_chunks: 3,
+            },
+            ProtocolCase {
+                platform: ChannelPlatform::Slack,
+                platform_str: "slack",
+                create_params: json!({
+                    "platform": "slack",
+                    "name": "Proto Slack",
+                    "bot_token": "xoxb-proto-sl-bot-token-333",
+                    "app_token": "xapp-proto-sl-app-token-444",
+                    "default_bot_id": multi_bot_id,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "owner_user_ids": ["proto-sl-owner"],
+                    },
+                }),
+                chat_id: "C-PROTO-SL",
+                topic_id: None,
+                owner_id: "proto-sl-owner",
+                update_id: 553,
+                expected_min_chunks: 2,
+            },
+            ProtocolCase {
+                platform: ChannelPlatform::Feishu,
+                platform_str: "feishu",
+                create_params: json!({
+                    "platform": "feishu",
+                    "name": "Proto Feishu",
+                    "app_id": "cli_proto_feishu_555",
+                    "app_secret": "feishu-proto-app-secret-555",
+                    "default_bot_id": multi_bot_id,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "owner_user_ids": ["proto-fs-owner"],
+                    },
+                }),
+                chat_id: "oc_proto_fs",
+                topic_id: None,
+                owner_id: "proto-fs-owner",
+                update_id: 554,
+                expected_min_chunks: 2,
+            },
+        ];
+
+        let mut proto_account_ids: Vec<(ChannelPlatform, String)> = Vec::new();
+        for pcase in &proto_cases {
+            let created = world.server_call(
+                "local-server",
+                "channel.account.create",
+                pcase.create_params.clone(),
+            )?;
+            let account_id = created["account"]["id"]
+                .as_str()
+                .context("proto channel account id missing")?
+                .to_owned();
+            proto_account_ids.push((pcase.platform, account_id.clone()));
+
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": long_reply }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+
+            let inbound_ev = InboundEvent {
+                update_id: pcase.update_id,
+                account_id: account_id.clone(),
+                platform: pcase.platform,
+                chat_id: pcase.chat_id.to_owned(),
+                topic_id: pcase.topic_id.map(str::to_owned),
+                chat_title: None,
+                is_group: false,
+                message_id: format!("proto-in-{}-1", pcase.platform_str),
+                sender_user_id: pcase.owner_id.to_owned(),
+                sender_username: Some(pcase.owner_id.to_owned()),
+                sender_display_name: pcase.owner_id.to_owned(),
+                sender_is_bot: false,
+                bot_hop_count: 0,
+                mentions_bot: false,
+                reply_to_bot: false,
+                text: format!("Send long formatted report over {}", pcase.platform_str),
+                received_at_ms: world.server("local-server").unwrap().now_ms(),
+            };
+
+            let before_count = channel.recorded_for(&account_id).len();
+            channel.push_inbound(inbound_ev.clone());
+            ensure!(
+                world.server("local-server").unwrap().poll_channels_once()? == 1,
+                "expected 1 inbound update polled for {} long-reply test",
+                pcase.platform_str
+            );
+
+            let thread_id =
+                channel_thread_id(&account_id, &multi_bot_id, pcase.chat_id, pcase.topic_id);
+            wait_for_completed_assistant_count(world, &thread_id, 1)?;
+            world.wait_until(5_000, |_| {
+                Ok(channel.recorded_for(&account_id).len()
+                    >= before_count + pcase.expected_min_chunks)
+            })?;
+
+            let new_ops = &channel.recorded_for(&account_id)[before_count..];
+            ensure!(
+                new_ops.len() >= pcase.expected_min_chunks,
+                "expected >= {} chunks for {} long reply, got {}",
+                pcase.expected_min_chunks,
+                pcase.platform_str,
+                new_ops.len()
+            );
+
+            match pcase.platform {
+                ChannelPlatform::Telegram => {
+                    for op in new_ops {
+                        ensure!(
+                            op.utf16_len <= TELEGRAM_MAX_UTF16_UNITS
+                                && op.parse_mode.as_deref() == Some("HTML")
+                                && !op.used_plain_fallback,
+                            "Telegram long-reply chunk violated HTML/UTF-16 contract: {op:?}"
+                        );
+                        validate_telegram_html(&op.text)
+                            .map_err(|e| anyhow::anyhow!("invalid Telegram HTML chunk: {e}"))?;
+                    }
+                    let joined: String = new_ops.iter().map(|op| op.text.as_str()).collect();
+                    ensure!(
+                        joined.contains("<b>Release Summary 🚀</b>")
+                            && joined.contains("<i>verified status</i>")
+                            && joined.contains(
+                                "<a href=\"https://canban.dev/docs?a=1&amp;b=2\">Canban Docs</a>"
+                            )
+                            && joined.contains("<pre><code class=\"language-rust\">")
+                            && joined.contains("SECTION_00")
+                            && joined.contains("SECTION_END")
+                            && joined.contains("日本語テスト 🦀🔥"),
+                        "Telegram HTML chunks lost expected formatting or content"
+                    );
+                }
+                ChannelPlatform::Discord | ChannelPlatform::Slack | ChannelPlatform::Feishu => {
+                    let limit = match pcase.platform {
+                        ChannelPlatform::Discord => DISCORD_MAX_CHARS,
+                        ChannelPlatform::Slack => SLACK_MAX_CHARS,
+                        ChannelPlatform::Feishu => FEISHU_MAX_CHARS,
+                        ChannelPlatform::Telegram => unreachable!(),
+                    };
+                    for op in new_ops {
+                        ensure!(
+                            op.parse_mode.is_none() && op.text.chars().count() <= limit,
+                            "{} chunk violated parse_mode==None or char limit ({limit}): len={}, pm={:?}",
+                            pcase.platform_str,
+                            op.text.chars().count(),
+                            op.parse_mode
+                        );
+                    }
+                    let reconstructed: String = new_ops.iter().map(|op| op.text.as_str()).collect();
+                    ensure!(
+                        reconstructed == long_reply,
+                        "{} chunked reply did not preserve full content verbatim (got {} chars vs expected {} chars)",
+                        pcase.platform_str,
+                        reconstructed.chars().count(),
+                        long_reply.chars().count()
+                    );
+                }
+            }
+
+            // Duplicate inbound `update_id` / message replay + repeated `poll_channels_once`
+            // MUST produce ZERO duplicate outbound messages.
+            let ops_after_first = channel.recorded_for(&account_id).len();
+            channel.push_inbound(inbound_ev);
+            ensure!(
+                world.server("local-server").unwrap().poll_channels_once()? == 0,
+                "replayed {} update_id must be ignored on poll #1",
+                pcase.platform_str
+            );
+            ensure!(
+                world.server("local-server").unwrap().poll_channels_once()? == 0,
+                "repeated {} poll #2 must process 0 updates",
+                pcase.platform_str
+            );
+            world.advance(Duration::from_millis(100))?;
+            ensure!(
+                channel.recorded_for(&account_id).len() == ops_after_first,
+                "duplicate inbound replay on {} produced duplicate outbound messages! before={}, after={}",
+                pcase.platform_str,
+                ops_after_first,
+                channel.recorded_for(&account_id).len()
+            );
+        }
+
+        // Telegram HTML parse error (`400 Bad Request: can't parse entities`) gracefully falls back
+        // to plain text (`used_plain_fallback == true`, `parse_mode == None`) without duplication.
+        let proto_tg_account_id = proto_account_ids
+            .iter()
+            .find(|(p, _)| *p == ChannelPlatform::Telegram)
+            .map(|(_, id)| id.clone())
+            .context("proto Telegram account id missing")?;
+        let tg_ops_before_fb = channel.recorded_for(&proto_tg_account_id).len();
+        let fallbacks_before = channel.entity_parse_fallback_count();
+        channel.queue_send_fault(
+            &proto_tg_account_id,
+            ChannelTransportError::EntityParseError(
+                "400 Bad Request: can't parse entities".to_owned(),
+            ),
+        );
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "**Plain fallback** 🦀 <entities & ok>" }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        channel.push_inbound(InboundEvent {
+            update_id: 560,
+            account_id: proto_tg_account_id.clone(),
+            platform: ChannelPlatform::Telegram,
+            chat_id: "proto-tg-chat".to_owned(),
+            topic_id: None,
+            chat_title: None,
+            is_group: false,
+            message_id: "proto-in-tg-fallback-1".to_owned(),
+            sender_user_id: "proto-tg-owner".to_owned(),
+            sender_username: Some("proto-tg-owner".to_owned()),
+            sender_display_name: "proto-tg-owner".to_owned(),
+            sender_is_bot: false,
+            bot_hop_count: 0,
+            mentions_bot: false,
+            reply_to_bot: false,
+            text: "Trigger Telegram HTML entity parse fallback".to_owned(),
+            received_at_ms: world.server("local-server").unwrap().now_ms(),
+        });
+        ensure!(
+            world.server("local-server").unwrap().poll_channels_once()? == 1,
+            "expected 1 inbound update for Telegram fallback test"
+        );
+        let proto_tg_thread =
+            channel_thread_id(&proto_tg_account_id, &multi_bot_id, "proto-tg-chat", None);
+        wait_for_completed_assistant_count(world, &proto_tg_thread, 2)?;
+        world.wait_until(5_000, |_| {
+            Ok(channel.recorded_for(&proto_tg_account_id).len() > tg_ops_before_fb)
+        })?;
+        world.advance(Duration::from_millis(50))?;
+        let tg_ops_after_fb = channel.recorded_for(&proto_tg_account_id);
+        ensure!(
+            tg_ops_after_fb.len() == tg_ops_before_fb + 1,
+            "Telegram HTML entity parse fallback must deliver exactly 1 message without duplication (before={}, after={})",
+            tg_ops_before_fb,
+            tg_ops_after_fb.len()
+        );
+        let fb_op = tg_ops_after_fb.last().unwrap();
+        ensure!(
+            fb_op.used_plain_fallback
+                && fb_op.parse_mode.is_none()
+                && channel.entity_parse_fallback_count() == fallbacks_before + 1,
+            "expected used_plain_fallback=true and parse_mode=None on entity parse error, got: {fb_op:?}"
+        );
+
+        oracle.check_step_invariants(world)?;
+        for (_, acc_id) in &proto_account_ids {
+            world.server_call(
+                "local-server",
+                "channel.account.delete",
+                json!({ "account_id": acc_id }),
+            )?;
+        }
+        world.hit("channel.protocol_and_dedup_verified");
 
         // =========================================================================
         // Part 3: `SourceTrust::UntrustedExternal` Hard Guardrail Under Default `Auto` Bot Mode

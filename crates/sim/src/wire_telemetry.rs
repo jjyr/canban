@@ -5,6 +5,7 @@
 //! (matching [`crate::trace::CoverageTracker`]) so `canban-sim` can print an aggregated ASCII
 //! report across parallel seeds.
 use crate::acp_fake::{SimAcpPayloadSummary, SimAcpPromptTelemetry};
+use crate::channel_fake::SimChannelOutboundSummary;
 use canban_transport::TransportWireStats;
 use flate2::{Compression, write::GzEncoder};
 use serde_json::Value;
@@ -165,6 +166,8 @@ pub struct WirePayloadTracker {
     pub transport_total_frames: u64,
     /// Aggregated ACP wire prompt payload metrics across simulated sessions.
     pub acp_payload_summary: SimAcpPayloadSummary,
+    /// Aggregated external channel outbound delivery metrics across simulated servers.
+    pub channel_outbound_summary: SimChannelOutboundSummary,
 }
 
 /// Aggregated channel-level peak and total wire transfer metrics across all RPC methods.
@@ -207,6 +210,7 @@ impl WirePayloadTracker {
         self.methods.is_empty()
             && self.transport_total_frames == 0
             && self.acp_payload_summary.total_turns == 0
+            && self.channel_outbound_summary.total_ops == 0
     }
 
     pub fn record_acp_prompt_telemetry(&mut self, rec: &SimAcpPromptTelemetry) {
@@ -215,6 +219,14 @@ impl WirePayloadTracker {
 
     pub fn acp_payload_summary(&self) -> SimAcpPayloadSummary {
         self.acp_payload_summary
+    }
+
+    pub fn record_channel_outbound_summary(&mut self, summary: &SimChannelOutboundSummary) {
+        self.channel_outbound_summary.merge(summary);
+    }
+
+    pub fn channel_outbound_summary(&self) -> SimChannelOutboundSummary {
+        self.channel_outbound_summary
     }
 
     pub fn methods(&self) -> &BTreeMap<(WireChannel, String), MethodPayloadStats> {
@@ -322,6 +334,8 @@ impl WirePayloadTracker {
         );
         self.record_transport_wire_stats(other.transport_wire_stats());
         self.acp_payload_summary.merge(&other.acp_payload_summary);
+        self.channel_outbound_summary
+            .merge(&other.channel_outbound_summary);
     }
 
     /// Formats a compact, deterministic ASCII table report of wire payload measurements.
@@ -468,6 +482,23 @@ impl WirePayloadTracker {
                 acp.avg_prompt_bytes(),
                 acp.max_prompt_bytes,
                 acp.total_system_prompt_bytes,
+            );
+        }
+
+        if self.channel_outbound_summary.total_ops > 0 {
+            let ch = self.channel_outbound_summary;
+            let _ = writeln!(
+                out,
+                "\n  Channel Outbound Telemetry:\n    ops={} (tg={}, dc={}, sl={}, fs={}), edits={}, plain_fallbacks={}, max_utf16={}, max_chars={}",
+                ch.total_ops,
+                ch.telegram_ops,
+                ch.discord_ops,
+                ch.slack_ops,
+                ch.feishu_ops,
+                ch.edit_ops,
+                ch.plain_fallback_ops,
+                ch.max_utf16_len,
+                ch.max_char_len,
             );
         }
 

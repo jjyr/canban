@@ -14,11 +14,12 @@
 use anyhow::{Context, Result, ensure};
 use canban_app_server::{ChannelTransportCredentials, ChannelTransportFactory};
 use canban_bot_connector::{
-    ChannelBotIdentity, ChannelTransport, ChannelTransportError, InboundEvent, OutboundEdit,
-    OutboundMessageReceipt, OutboundSend, TELEGRAM_MAX_UTF16_UNITS, utf16_len,
+    ChannelBotIdentity, ChannelTransport, ChannelTransportError, DISCORD_MAX_CHARS,
+    FEISHU_MAX_CHARS, InboundEvent, OutboundEdit, OutboundMessageReceipt, OutboundSend,
+    SLACK_MAX_CHARS, TELEGRAM_MAX_UTF16_UNITS, utf16_len,
 };
 use canban_bots::ChannelPlatform;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Deterministic record of a [`ChannelTransportFactory::build`] invocation (secrets redacted).
@@ -48,12 +49,63 @@ pub struct RecordedChannelOp {
     pub used_plain_fallback: bool,
 }
 
+/// Aggregated deterministic outbound channel telemetry across simulated servers/seeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SimChannelOutboundSummary {
+    pub total_ops: u64,
+    pub telegram_ops: u64,
+    pub discord_ops: u64,
+    pub slack_ops: u64,
+    pub feishu_ops: u64,
+    pub edit_ops: u64,
+    pub plain_fallback_ops: u64,
+    pub max_utf16_len: usize,
+    pub max_char_len: usize,
+}
+
+impl SimChannelOutboundSummary {
+    pub fn record(&mut self, op: &RecordedChannelOp) {
+        self.total_ops = self.total_ops.saturating_add(1);
+        match op.platform {
+            ChannelPlatform::Telegram => self.telegram_ops = self.telegram_ops.saturating_add(1),
+            ChannelPlatform::Discord => self.discord_ops = self.discord_ops.saturating_add(1),
+            ChannelPlatform::Slack => self.slack_ops = self.slack_ops.saturating_add(1),
+            ChannelPlatform::Feishu => self.feishu_ops = self.feishu_ops.saturating_add(1),
+        }
+        if op.is_edit {
+            self.edit_ops = self.edit_ops.saturating_add(1);
+        }
+        if op.used_plain_fallback {
+            self.plain_fallback_ops = self.plain_fallback_ops.saturating_add(1);
+        }
+        self.max_utf16_len = self.max_utf16_len.max(op.utf16_len);
+        self.max_char_len = self.max_char_len.max(op.text.chars().count());
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.total_ops = self.total_ops.saturating_add(other.total_ops);
+        self.telegram_ops = self.telegram_ops.saturating_add(other.telegram_ops);
+        self.discord_ops = self.discord_ops.saturating_add(other.discord_ops);
+        self.slack_ops = self.slack_ops.saturating_add(other.slack_ops);
+        self.feishu_ops = self.feishu_ops.saturating_add(other.feishu_ops);
+        self.edit_ops = self.edit_ops.saturating_add(other.edit_ops);
+        self.plain_fallback_ops = self
+            .plain_fallback_ops
+            .saturating_add(other.plain_fallback_ops);
+        self.max_utf16_len = self.max_utf16_len.max(other.max_utf16_len);
+        self.max_char_len = self.max_char_len.max(other.max_char_len);
+    }
+}
+
 struct SimChannelState {
     inbound: BTreeMap<String, VecDeque<InboundEvent>>,
     next_update_id: i64,
     next_message_id: u64,
     builds: Vec<RecordedChannelBuild>,
     recorded: Vec<RecordedChannelOp>,
+    configured_secrets: BTreeSet<String>,
+    total_telemetry: SimChannelOutboundSummary,
+    pending_telemetry: SimChannelOutboundSummary,
     typing_calls: Vec<(String, String, Option<String>)>,
     identities: BTreeMap<String, ChannelBotIdentity>,
     get_me_faults: VecDeque<ChannelTransportError>,
@@ -72,6 +124,9 @@ impl Default for SimChannelState {
             next_message_id: 1,
             builds: Vec::new(),
             recorded: Vec::new(),
+            configured_secrets: BTreeSet::new(),
+            total_telemetry: SimChannelOutboundSummary::default(),
+            pending_telemetry: SimChannelOutboundSummary::default(),
             typing_calls: Vec::new(),
             identities: BTreeMap::new(),
             get_me_faults: VecDeque::new(),
@@ -219,6 +274,29 @@ impl SimChannelTransport {
         self.state.lock().unwrap().entity_parse_fallbacks
     }
 
+    /// Returns all non-trivial configured secrets passed to `ChannelTransportFactory::build`
+    /// (for oracle secret-leakage verification; never exposed to snapshots or logs).
+    pub fn configured_secrets(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .configured_secrets
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the cumulative outbound channel telemetry summary recorded on this transport.
+    pub fn outbound_telemetry_summary(&self) -> SimChannelOutboundSummary {
+        self.state.lock().unwrap().total_telemetry
+    }
+
+    /// Drains and returns newly recorded outbound channel telemetry since the last call
+    /// (preventing double-counting across repeated `flush_wire_telemetry` calls).
+    pub fn take_outbound_telemetry_delta(&self) -> SimChannelOutboundSummary {
+        std::mem::take(&mut self.state.lock().unwrap().pending_telemetry)
+    }
+
     /// Returns the number of queued inbound updates currently retained for `account_id`.
     pub fn pending_inbound_count(&self, account_id: &str) -> usize {
         self.state
@@ -281,11 +359,22 @@ impl ChannelTransportFactory for SimChannelTransport {
             }
         }
 
-        self.state
-            .lock()
-            .unwrap()
-            .builds
-            .push(RecordedChannelBuild {
+        {
+            let mut guard = self.state.lock().unwrap();
+            for raw in [
+                Some(credentials.bot_token),
+                credentials.app_token,
+                credentials.app_secret,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let trimmed = raw.trim();
+                if trimmed.len() >= 8 {
+                    guard.configured_secrets.insert(trimmed.to_owned());
+                }
+            }
+            guard.builds.push(RecordedChannelBuild {
                 account_id: account_id.to_owned(),
                 platform,
                 has_bot_token,
@@ -293,6 +382,7 @@ impl ChannelTransportFactory for SimChannelTransport {
                 has_app_token,
                 has_app_secret,
             });
+        }
 
         Ok(Arc::new(SimAccountChannelTransport {
             account_id: account_id.to_owned(),
@@ -407,61 +497,99 @@ impl ChannelTransport for SimAccountChannelTransport {
     }
 
     fn send_message(&self, req: &OutboundSend) -> Result<OutboundMessageReceipt> {
-        let units = utf16_len(&req.text);
-        if self.platform == ChannelPlatform::Telegram && units > TELEGRAM_MAX_UTF16_UNITS {
-            return Err(
-                ChannelTransportError::MessageTooLong("400 MESSAGE_TOO_LONG".to_owned()).into(),
-            );
-        }
+        // Mirror real platform transport chunking contracts:
+        // - Telegram: caller (`AppServer`) chunks before calling `send_message`, and Telegram API
+        //   rejects payloads exceeding `TELEGRAM_MAX_UTF16_UNITS` (4,096 UTF-16 code units).
+        // - Discord/Slack/Feishu: real transports internally chunk by platform char limits.
+        let chunks: Vec<String> = match self.platform {
+            ChannelPlatform::Telegram => {
+                if utf16_len(&req.text) > TELEGRAM_MAX_UTF16_UNITS {
+                    return Err(ChannelTransportError::MessageTooLong(
+                        "400 MESSAGE_TOO_LONG".to_owned(),
+                    )
+                    .into());
+                }
+                vec![req.text.clone()]
+            }
+            ChannelPlatform::Discord => chunk_by_chars(&req.text, DISCORD_MAX_CHARS),
+            ChannelPlatform::Slack => chunk_by_chars(&req.text, SLACK_MAX_CHARS),
+            ChannelPlatform::Feishu => chunk_by_chars(&req.text, FEISHU_MAX_CHARS),
+        };
 
         let mut guard = self.state.lock().unwrap();
-        let mut effective_parse_mode = req.parse_mode.clone();
-        let mut used_plain_fallback = false;
+        let mut last_message_id = String::new();
+        let mut any_plain_fallback = false;
 
-        if let Some(fault) = Self::pop_send_fault(&mut guard, &self.account_id) {
-            match fault {
-                ChannelTransportError::EntityParseError(_) if effective_parse_mode.is_some() => {
-                    // Faithful mirror of `TelegramHttpTransport::send_message`: retry plain text.
-                    guard.entity_parse_fallbacks += 1;
-                    effective_parse_mode = None;
-                    used_plain_fallback = true;
+        for (idx, chunk_text) in chunks.into_iter().enumerate() {
+            let units = utf16_len(&chunk_text);
+            let mut effective_parse_mode = req.parse_mode.clone();
+            let mut used_plain_fallback = false;
+
+            if let Some(fault) = Self::pop_send_fault(&mut guard, &self.account_id) {
+                match fault {
+                    ChannelTransportError::EntityParseError(_)
+                        if effective_parse_mode.is_some() =>
+                    {
+                        // Faithful mirror of `TelegramHttpTransport::send_message`: retry plain text.
+                        guard.entity_parse_fallbacks += 1;
+                        effective_parse_mode = None;
+                        used_plain_fallback = true;
+                        any_plain_fallback = true;
+                    }
+                    other => return Err(other.into()),
                 }
-                other => return Err(other.into()),
             }
+
+            let msg_num = guard.next_message_id;
+            guard.next_message_id = msg_num.saturating_add(1);
+            let message_id = format!("{}-msg-{msg_num}", self.platform_prefix());
+            last_message_id = message_id.clone();
+
+            let op = RecordedChannelOp {
+                account_id: self.account_id.clone(),
+                platform: self.platform,
+                message_id,
+                chat_id: req.chat_id.clone(),
+                topic_id: req.topic_id.clone(),
+                reply_to_message_id: if idx == 0 {
+                    req.reply_to_message_id.clone()
+                } else {
+                    None
+                },
+                text: chunk_text,
+                parse_mode: effective_parse_mode,
+                utf16_len: units,
+                is_edit: false,
+                used_plain_fallback,
+            };
+            guard.total_telemetry.record(&op);
+            guard.pending_telemetry.record(&op);
+            guard.recorded.push(op);
         }
 
-        let msg_num = guard.next_message_id;
-        guard.next_message_id = msg_num.saturating_add(1);
-        let message_id = format!("{}-msg-{msg_num}", self.platform_prefix());
-
-        guard.recorded.push(RecordedChannelOp {
-            account_id: self.account_id.clone(),
-            platform: self.platform,
-            message_id: message_id.clone(),
-            chat_id: req.chat_id.clone(),
-            topic_id: req.topic_id.clone(),
-            reply_to_message_id: req.reply_to_message_id.clone(),
-            text: req.text.clone(),
-            parse_mode: effective_parse_mode,
-            utf16_len: units,
-            is_edit: false,
-            used_plain_fallback,
-        });
-
         Ok(OutboundMessageReceipt {
-            message_id,
+            message_id: last_message_id,
             chat_id: req.chat_id.clone(),
-            used_plain_fallback,
+            used_plain_fallback: any_plain_fallback,
         })
     }
 
     fn edit_message(&self, req: &OutboundEdit) -> Result<OutboundMessageReceipt> {
-        let units = utf16_len(&req.text);
-        if self.platform == ChannelPlatform::Telegram && units > TELEGRAM_MAX_UTF16_UNITS {
-            return Err(
-                ChannelTransportError::MessageTooLong("400 MESSAGE_TOO_LONG".to_owned()).into(),
-            );
-        }
+        let effective_text: String = match self.platform {
+            ChannelPlatform::Telegram => {
+                if utf16_len(&req.text) > TELEGRAM_MAX_UTF16_UNITS {
+                    return Err(ChannelTransportError::MessageTooLong(
+                        "400 MESSAGE_TOO_LONG".to_owned(),
+                    )
+                    .into());
+                }
+                req.text.clone()
+            }
+            ChannelPlatform::Discord => truncate_by_chars(&req.text, DISCORD_MAX_CHARS).to_owned(),
+            ChannelPlatform::Slack => truncate_by_chars(&req.text, SLACK_MAX_CHARS).to_owned(),
+            ChannelPlatform::Feishu => truncate_by_chars(&req.text, FEISHU_MAX_CHARS).to_owned(),
+        };
+        let units = utf16_len(&effective_text);
 
         let mut guard = self.state.lock().unwrap();
         let mut effective_parse_mode = req.parse_mode.clone();
@@ -478,19 +606,22 @@ impl ChannelTransport for SimAccountChannelTransport {
             }
         }
 
-        guard.recorded.push(RecordedChannelOp {
+        let op = RecordedChannelOp {
             account_id: self.account_id.clone(),
             platform: self.platform,
             message_id: req.message_id.clone(),
             chat_id: req.chat_id.clone(),
             topic_id: None,
             reply_to_message_id: None,
-            text: req.text.clone(),
+            text: effective_text,
             parse_mode: effective_parse_mode,
             utf16_len: units,
             is_edit: true,
             used_plain_fallback,
-        });
+        };
+        guard.total_telemetry.record(&op);
+        guard.pending_telemetry.record(&op);
+        guard.recorded.push(op);
 
         Ok(OutboundMessageReceipt {
             message_id: req.message_id.clone(),
@@ -506,5 +637,29 @@ impl ChannelTransport for SimAccountChannelTransport {
             topic_id.map(str::to_owned),
         ));
         Ok(())
+    }
+}
+
+fn chunk_by_chars(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 || text.is_empty() {
+        return vec![text.to_owned()];
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let split_byte = rest
+            .char_indices()
+            .nth(max_chars)
+            .map_or(rest.len(), |(byte_idx, _)| byte_idx);
+        chunks.push(rest[..split_byte].to_owned());
+        rest = &rest[split_byte..];
+    }
+    chunks
+}
+
+fn truncate_by_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
     }
 }

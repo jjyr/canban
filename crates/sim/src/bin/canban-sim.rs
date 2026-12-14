@@ -963,6 +963,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_action_card_sync_checked",
     "oracle.bots_card_embed_checked",
     "oracle.acp_payload_invariants_checked",
+    "oracle.channel_protocol_invariants_checked",
     "desktop_live_chat.chat_topic_preserved",
     "desktop_live_chat.chat_delta_streamed",
     "acp.partial_chunks_and_tool_call",
@@ -1056,6 +1057,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "channel.group_security_ambient_and_loop_guard_verified",
     "channel.utf16_chunking_and_html_fallback_verified",
     "channel.multiplatform_lifecycle_and_vault_verified",
+    "channel.protocol_and_dedup_verified",
     "channel.parsers_and_feishu_proto3_verified",
     "channel.untrusted_external_guardrail_under_default_auto_verified",
     "acp.mode_and_reasoning_effort_verified",
@@ -1271,7 +1273,9 @@ const CHANNEL_SECURITY_AND_FORMATTING_REQUIRED_COVERAGE: &[&str] = &[
 ];
 
 const CHANNEL_MULTIPLATFORM_AND_ACP_MODE_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.channel_protocol_invariants_checked",
     "channel.multiplatform_lifecycle_and_vault_verified",
+    "channel.protocol_and_dedup_verified",
     "channel.parsers_and_feishu_proto3_verified",
     "channel.untrusted_external_guardrail_under_default_auto_verified",
     "acp.mode_and_reasoning_effort_verified",
@@ -1324,6 +1328,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_invariants_checked",
     "oracle.bots_client_server_parity_checked",
     "oracle.acp_payload_invariants_checked",
+    "oracle.channel_protocol_invariants_checked",
     "oracle.interactive_latency_budget_checked",
     "oracle.interactive_latency_budget_verified",
     "oracle.latency_budget.card.move",

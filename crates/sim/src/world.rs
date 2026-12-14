@@ -1787,9 +1787,22 @@ impl SimWorld {
         }
     }
 
+    /// Samples newly recorded channel outbound telemetry from every host's
+    /// [`SimChannelTransport`] into this world's [`WirePayloadTracker`] without double-counting.
+    pub fn sample_channel_outbound_telemetry(&self) {
+        let mut tracker = self.wire_telemetry.lock().unwrap();
+        for handle in self.servers.values() {
+            let delta = handle.channel_transport.take_outbound_telemetry_delta();
+            if delta.total_ops > 0 {
+                tracker.record_channel_outbound_summary(&delta);
+            }
+        }
+    }
+
     /// Flushes this world's wire payload telemetry into the worker-thread-local accumulator.
     pub fn flush_wire_telemetry(&self) {
         self.sample_acp_prompt_telemetry();
+        self.sample_channel_outbound_telemetry();
         let mut wt = self.wire_telemetry.lock().unwrap();
         if !wt.is_empty() {
             let drained = std::mem::take(&mut *wt);
