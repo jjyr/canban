@@ -65,7 +65,6 @@ struct FeedModel {
     loading: bool,
     initialized: bool,
     error: String,
-    streaming_phase: Option<(String, u64)>,
     has_acp_runtime: bool,
     installed_runtime_count: usize,
     has_projects: bool,
@@ -227,6 +226,16 @@ fn streaming_pulse_dots() -> impl IntoElement {
         .items_center()
         .gap(px(3.))
         .pointer_events(PointerEvents::None);
+    let phase = (!reduced).then(|| {
+        let sig = signal(0u32);
+        let tick = set_interval(Duration::from_millis(280), move || {
+            if let Some(p) = sig.try_get() {
+                let _ = sig.try_set((p + 1) % 3);
+            }
+        });
+        cleanup(move || drop(tick));
+        sig
+    });
     for idx in 0..3u32 {
         let dot = view()
             .w(px(5.))
@@ -234,33 +243,54 @@ fn streaming_pulse_dots() -> impl IntoElement {
             .rounded(px(2.5))
             .bg(ACCENT)
             .flex_shrink_0();
-        if reduced {
-            row = row.child(dot.opacity(0.85));
-        } else {
-            let phase = signal(idx);
-            let tick = set_interval(Duration::from_millis(280), move || {
-                if let Some(p) = phase.try_get() {
-                    let _ = phase.try_set((p + 1) % 3);
-                }
-            });
-            cleanup(move || drop(tick));
-            row = row.child(dot.opacity(move || match phase.get() {
+        if let Some(phase_sig) = phase {
+            row = row.child(dot.opacity(move || match (phase_sig.get() + idx) % 3 {
                 0 => 1.0_f32,
                 1 => 0.45_f32,
                 _ => 0.22_f32,
             }));
+        } else {
+            row = row.child(dot.opacity(0.85));
         }
     }
     row
 }
 
-fn streaming_indicator_inline(ui: Ui, phase: String, started_at: u64) -> impl IntoElement {
-    let elapsed_text = signal(state::format_elapsed_streaming(started_at, ui.now_ms()));
-    if started_at > 0 {
-        let timer = set_interval(Duration::from_millis(200), move || {
-            let _ = elapsed_text.try_set(state::format_elapsed_streaming(started_at, ui.now_ms()));
+fn streaming_indicator_footer(
+    ui: Ui,
+    streaming_state: Memo<Option<(String, u64)>>,
+    cursor_on: Signal<bool>,
+) -> impl IntoElement {
+    let initial_started =
+        streaming_state.with_untracked(|s| s.as_ref().map(|(_, t)| *t).unwrap_or(0));
+    let elapsed_text = signal(if initial_started > 0 {
+        state::format_elapsed_streaming(initial_started, ui.now_ms())
+    } else {
+        String::new()
+    });
+    let elapsed_timer = set_interval(Duration::from_millis(200), move || {
+        let started_at =
+            streaming_state.with_untracked(|s| s.as_ref().map(|(_, t)| *t).unwrap_or(0));
+        let next = if started_at > 0 {
+            state::format_elapsed_streaming(started_at, ui.now_ms())
+        } else {
+            String::new()
+        };
+        let _ = elapsed_text.try_set(next);
+    });
+    cleanup(move || drop(elapsed_timer));
+
+    if !canban_ui_kit::motion::reduced() {
+        let _ = cursor_on.try_set(true);
+        let cursor_timer = set_interval(Duration::from_millis(520), move || {
+            if let Some(v) = cursor_on.try_get() {
+                let _ = cursor_on.try_set(!v);
+            }
         });
-        cleanup(move || drop(timer));
+        cleanup(move || {
+            drop(cursor_timer);
+            let _ = cursor_on.try_set(true);
+        });
     }
 
     view()
@@ -271,21 +301,27 @@ fn streaming_indicator_inline(ui: Ui, phase: String, started_at: u64) -> impl In
         .py_0p5()
         .child(streaming_pulse_dots())
         .child(
-            text(phase)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(MUTED),
+            text(move || {
+                streaming_state.with(|s| {
+                    s.as_ref()
+                        .map(|(phase, _)| phase.clone())
+                        .unwrap_or_default()
+                })
+            })
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(MUTED),
         )
-        .children((started_at > 0).then(|| {
+        .child(
             text(move || elapsed_text.get())
                 .font_family(MONO_FONT)
                 .text_size(px(11.))
                 .text_color(MUTED)
-                .opacity(0.75)
-        }))
+                .opacity(0.75),
+        )
 }
 
-fn streaming_cursor() -> impl IntoElement {
+fn streaming_cursor(cursor_on: Signal<bool>) -> impl IntoElement {
     let reduced = canban_ui_kit::motion::reduced();
     let bar = view()
         .w(px(2.))
@@ -297,14 +333,7 @@ fn streaming_cursor() -> impl IntoElement {
     if reduced {
         bar.opacity(0.9)
     } else {
-        let on = signal(true);
-        let timer = set_interval(Duration::from_millis(520), move || {
-            if let Some(v) = on.try_get() {
-                let _ = on.try_set(!v);
-            }
-        });
-        cleanup(move || drop(timer));
-        bar.opacity(move || if on.get() { 1.0_f32 } else { 0.15_f32 })
+        bar.opacity(move || if cursor_on.get() { 1.0_f32 } else { 0.15_f32 })
     }
 }
 
@@ -1398,22 +1427,48 @@ fn message_feed(ui: Ui) -> impl IntoElement {
     let scroll_ref = element_ref();
     let follow = signal(true);
     let show_latest = signal(false);
+    let cursor_on = signal(true);
+    let last_layout_height = stored(0.0_f32);
 
     let last_thread = stored(String::new());
     effect(move || {
         let tid = ui.chats.selected_thread.get();
-        let msg_count = ui
-            .chats
-            .threads
-            .with(|m| m.get(&tid).map(|st| st.messages.len()).unwrap_or(0));
         if last_thread.replace(tid.clone()) != tid {
             follow.set(true);
             show_latest.set(false);
-        }
-        if msg_count > 0 && follow.get_untracked() {
+            last_layout_height.replace(0.0);
             scroll_ref.scroll_to_end(false);
         }
     });
+
+    let streaming_state = computed(move || {
+        let thread_id = ui.chats.selected_thread.get();
+        let (has_streaming_msg, fallback_started_at, streaming_phase) =
+            ui.chats.threads.with(|m| {
+                let msgs = m
+                    .get(&thread_id)
+                    .map(|st| st.messages.as_slice())
+                    .unwrap_or(&[]);
+                let streaming_msg = msgs
+                    .iter()
+                    .rev()
+                    .find(|msg| msg.status == ChatMessageStatus::Streaming);
+                let phase = ui
+                    .snapshot
+                    .with(|snap| state::streaming_phase_and_start(snap, &thread_id, msgs));
+                (
+                    streaming_msg.is_some(),
+                    streaming_msg.map(|msg| msg.created_at).unwrap_or(0),
+                    phase,
+                )
+            });
+        if has_streaming_msg {
+            Some(streaming_phase.unwrap_or_else(|| ("Thinking…".to_owned(), fallback_started_at)))
+        } else {
+            None
+        }
+    });
+    let is_streaming = computed(move || streaming_state.with(Option::is_some));
 
     let feed = computed(move || {
         let thread_id = ui.chats.selected_thread.get();
@@ -1466,8 +1521,6 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 .filter(|a| is_main || a.thread_id == thread_id)
                 .cloned()
                 .collect();
-            let streaming_phase =
-                state::streaming_phase_and_start(snap, &thread_id, &thread_state.messages);
             let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
             let bot_id = bot.as_ref().map(|b| b.id.clone());
             let has_projects = !snap.projects.is_empty();
@@ -1487,7 +1540,6 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 loading: thread_state.loading,
                 initialized: thread_state.initialized,
                 error: thread_state.error,
-                streaming_phase,
                 has_acp_runtime,
                 installed_runtime_count,
                 has_projects,
@@ -1519,9 +1571,14 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 .child(
                     view()
                         .w_full()
-                        .on_layout(move |_: &Bounds<Points>| {
-                            if follow.get_untracked() {
-                                scroll_ref.scroll_to_end(false);
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            let next_h = bounds.size.height.0;
+                            let prev_h = last_layout_height.with(|h| *h);
+                            if (next_h - prev_h).abs() > 0.5 {
+                                last_layout_height.replace(next_h);
+                                if follow.get_untracked() {
+                                    scroll_ref.scroll_to_end(false);
+                                }
                             }
                         })
                         .child(dynamic(move || {
@@ -1626,7 +1683,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         &f.bot_names,
                                         &f.main_name,
                                         &f.pending_actions,
-                                        f.streaming_phase.as_ref(),
+                                        cursor_on,
                                         retry_prompt,
                                         now_ms,
                                         msg_idx == 0,
@@ -1636,7 +1693,25 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                             }
 
                             centered_feed_wrapper(container).into_element()
-                        })),
+                        }))
+                        .child(when(
+                            move || is_streaming.get(),
+                            move || {
+                                centered_feed_wrapper(
+                                    view()
+                                        .w_full()
+                                        .max_w(px(FEED_MAX_WIDTH))
+                                        .px_5()
+                                        .pb_4()
+                                        .min_w(px(0.))
+                                        .child(streaming_indicator_footer(
+                                            ui,
+                                            streaming_state,
+                                            cursor_on,
+                                        )),
+                                )
+                            },
+                        )),
                 ),
         )
         .child(when(
@@ -1839,7 +1914,7 @@ fn render_message(
     bot_names: &BTreeMap<String, String>,
     main_name: &str,
     pending_actions: &[PendingAction],
-    streaming_phase: Option<&(String, u64)>,
+    cursor_on: Signal<bool>,
     retry_prompt: Option<String>,
     now_ms: u64,
     is_first: bool,
@@ -1946,8 +2021,14 @@ fn render_message(
                     }
                     let part_idx = start + offset;
                     let part_key = format!("{}:{part_idx}", msg.id);
-                    body_parts =
-                        body_parts.child(render_part(ui, &part_key, part, pending_actions, false));
+                    body_parts = body_parts.child(render_part(
+                        ui,
+                        &part_key,
+                        part,
+                        pending_actions,
+                        false,
+                        cursor_on,
+                    ));
                     has_body_children = true;
                 }
             }
@@ -1975,6 +2056,7 @@ fn render_message(
                 &msg.parts[idx],
                 pending_actions,
                 is_streaming_tail,
+                cursor_on,
             ));
             has_body_children = true;
             idx += 1;
@@ -2101,14 +2183,6 @@ fn render_message(
             ChatMessageStatus::Failed => Some(status("Failed", Tone::Attention).into_element()),
             ChatMessageStatus::Completed => None,
         };
-        let streaming_tail_el: Option<AnyElement> = if msg.status == ChatMessageStatus::Streaming {
-            let (phase, started_at) = streaming_phase
-                .cloned()
-                .unwrap_or_else(|| ("Thinking…".to_owned(), msg.created_at));
-            Some(streaming_indicator_inline(ui, phase, started_at).into_element())
-        } else {
-            None
-        };
 
         if source_tag.is_some() || is_external || status_el.is_some() {
             let mut left_meta = view().flex_row().items_center().gap_1p5();
@@ -2142,7 +2216,6 @@ fn render_message(
         }
 
         row.children(has_body_children.then_some(body_parts))
-            .children(streaming_tail_el)
             .child(hover_meta)
     }
 }
@@ -3084,6 +3157,7 @@ fn render_part(
     part: &ChatContentPart,
     pending_actions: &[PendingAction],
     is_streaming_tail: bool,
+    cursor_on: Signal<bool>,
 ) -> AnyElement {
     match part {
         ChatContentPart::Text { text } => {
@@ -3095,7 +3169,12 @@ fn render_part(
                         ui.notify("Copied");
                     }));
             if is_streaming_tail {
-                block = block.child(view().flex_row().items_center().child(streaming_cursor()));
+                block = block.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .child(streaming_cursor(cursor_on)),
+                );
             }
             block.into_element()
         }

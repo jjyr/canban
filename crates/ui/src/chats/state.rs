@@ -12,11 +12,15 @@ use canban_types::{
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 pub const LEGACY_CHIEF_BOT_ID: &str = "chief";
 pub const LEGACY_CHIEF_THREAD_ID: &str = "thread:bot:chief";
+
+pub const DESKTOP_CHAT_CACHE_MAX_THREADS: usize = 24;
+pub const DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD: usize = 300;
+const DESKTOP_CHAT_EXPANDED_UI_MAX_ENTRIES: usize = 256;
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -360,6 +364,9 @@ pub struct State {
     pub bot_search_focus_handled: Stored<u64>,
     pub channel: super::channel_state::ChannelState,
     pending_thread_reloads: Stored<BTreeSet<String>>,
+    thread_lru: Stored<VecDeque<String>>,
+    expanded_tools_lru: Stored<VecDeque<String>>,
+    expanded_thinking_lru: Stored<VecDeque<String>>,
     request_seq: Stored<u64>,
 }
 
@@ -402,6 +409,9 @@ impl State {
             bot_search_focus_handled: stored(0),
             channel: super::channel_state::ChannelState::new(),
             pending_thread_reloads: stored(BTreeSet::new()),
+            thread_lru: stored(VecDeque::new()),
+            expanded_tools_lru: stored(VecDeque::new()),
+            expanded_thinking_lru: stored(VecDeque::new()),
             request_seq: stored(0),
         }
     }
@@ -1859,6 +1869,7 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
             ui.navigate("chats");
         }
     });
+    touch_thread_lru(ui, &thread_id);
     if fetch_messages {
         let already_initialized = ui
             .chats
@@ -1906,16 +1917,19 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             snap.chat_threads.push(summary);
             let _ = ui.snapshot.try_set(snap);
         }
-        if let Some(mut map) = ui.chats.threads.try_get() {
-            map.entry(thread_id.clone())
-                .or_insert_with(|| ThreadMessagesState {
-                    messages: Vec::new(),
-                    loading: false,
-                    initialized: true,
-                    highwater_sequence: 0,
-                    error: String::new(),
-                });
-            let _ = ui.chats.threads.try_set(map);
+        if ui.chats.epoch.try_get().is_some() {
+            ui.chats.threads.update(|map| {
+                map.entry(thread_id.clone())
+                    .or_insert_with(|| ThreadMessagesState {
+                        messages: Vec::new(),
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: 0,
+                        error: String::new(),
+                    });
+            });
+            touch_thread_lru(ui, &thread_id);
+            evict_chat_thread_cache_lru(ui);
         }
         open_thread_inner(ui, thread_id, false);
         if let Some(n) = ui.chats.composer_focus.try_get() {
@@ -1981,16 +1995,19 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                 let _ = ui.snapshot.try_set(snap);
             }
             if let Some(tid) = target_tid {
-                if let Some(mut map) = ui.chats.threads.try_get() {
-                    map.entry(tid.clone())
-                        .or_insert_with(|| ThreadMessagesState {
-                            messages: Vec::new(),
-                            loading: false,
-                            initialized: true,
-                            highwater_sequence: 0,
-                            error: String::new(),
-                        });
-                    let _ = ui.chats.threads.try_set(map);
+                if ui.chats.epoch.try_get().is_some() {
+                    ui.chats.threads.update(|map| {
+                        map.entry(tid.clone())
+                            .or_insert_with(|| ThreadMessagesState {
+                                messages: Vec::new(),
+                                loading: false,
+                                initialized: true,
+                                highwater_sequence: 0,
+                                error: String::new(),
+                            });
+                    });
+                    touch_thread_lru(ui, &tid);
+                    evict_chat_thread_cache_lru(ui);
                 }
                 open_thread_inner(ui, tid, false);
                 if let Some(n) = ui.chats.composer_focus.try_get() {
@@ -2549,6 +2566,85 @@ pub fn load_bot_commands(ui: Ui, bot_id: String, acp_agent: String) {
     });
 }
 
+fn touch_thread_lru(ui: Ui, thread_id: &str) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let _ = ui.chats.thread_lru.try_with(|lru| {
+        if lru.back().map(String::as_str) == Some(thread_id) {
+            return;
+        }
+        lru.retain(|id| id != thread_id);
+        lru.push_back(thread_id.to_owned());
+    });
+}
+
+fn trim_thread_messages(entry: &mut ThreadMessagesState) {
+    if entry.messages.len() <= DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD {
+        return;
+    }
+    let mut excess = entry.messages.len() - DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD;
+    entry.messages.retain(|m| {
+        if excess > 0 && !m.id.starts_with("optimistic:") {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
+    if ui.chats.epoch.try_get().is_none() {
+        return;
+    }
+    let selected_tid = ui.chats.selected_thread.try_get().unwrap_or_default();
+    let needs_work = ui.chats.threads.with_untracked(|map| {
+        map.len() > DESKTOP_CHAT_CACHE_MAX_THREADS
+            || map
+                .values()
+                .any(|st| st.messages.len() > DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD)
+    });
+    if !needs_work {
+        return;
+    }
+    ui.chats.threads.update(|map| {
+        for entry in map.values_mut() {
+            trim_thread_messages(entry);
+        }
+        while map.len() > DESKTOP_CHAT_CACHE_MAX_THREADS {
+            let mut victim: Option<String> = None;
+            let _ = ui.chats.thread_lru.try_with(|lru| {
+                while let Some(candidate) = lru.pop_front() {
+                    if candidate == selected_tid {
+                        continue;
+                    }
+                    if map.contains_key(&candidate) {
+                        victim = Some(candidate);
+                        break;
+                    }
+                }
+            });
+            if victim.is_none() {
+                victim = map
+                    .keys()
+                    .find(|k| k.as_str() != selected_tid.as_str())
+                    .cloned();
+            }
+            let Some(evict_id) = victim else {
+                break;
+            };
+            map.remove(&evict_id);
+            let _ = ui.chats.thread_lru.try_with(|lru| {
+                lru.retain(|id| id != &evict_id);
+            });
+        }
+        let _ = ui.chats.thread_lru.try_with(|lru| {
+            lru.retain(|id| map.contains_key(id));
+        });
+    });
+}
+
 pub fn apply_chat_delta_event(
     ui: Ui,
     host_id: &str,
@@ -2571,6 +2667,7 @@ pub fn apply_chat_delta_event(
 
     let selected_tid = ui.chats.selected_thread.try_get().unwrap_or_default();
     let on_chats = ui.page.try_get().as_deref() == Some("chats");
+    let is_selected = selected_tid == qualified_tid;
 
     let parsed_patch = patch
         .and_then(|v| serde_json::from_value::<ChatDeltaPatch>(v).ok())
@@ -2580,19 +2677,22 @@ pub fn apply_chat_delta_event(
                 .map(|message| ChatDeltaPatch::FullMessage { message })
         });
     let Some(delta_patch) = parsed_patch else {
-        if selected_tid == qualified_tid {
+        if is_selected {
             load_thread_messages(ui, qualified_tid, true);
         }
         return;
     };
 
-    let Some(mut map) = ui.chats.threads.try_get() else {
+    if ui.chats.epoch.try_get().is_none() {
         return;
-    };
+    }
 
-    let is_initialized = map.get(&qualified_tid).is_some_and(|st| st.initialized);
+    let is_initialized = ui
+        .chats
+        .threads
+        .with_untracked(|map| map.get(&qualified_tid).is_some_and(|st| st.initialized));
     if !is_initialized {
-        if selected_tid == qualified_tid {
+        if is_selected {
             load_thread_messages(ui, qualified_tid, true);
         }
         return;
@@ -2600,46 +2700,67 @@ pub fn apply_chat_delta_event(
 
     let mut needs_fallback = false;
     let mut mark_read_seq = None;
-    if let Some(entry) = map.get_mut(&qualified_tid) {
-        let prev_highwater = entry.highwater_sequence;
-        if let ChatDeltaPatch::FullMessage { ref message } = delta_patch {
-            if let Some(key) = message.client_request_key.as_deref() {
-                entry.messages.retain(|m| {
-                    !(m.id.starts_with("optimistic:")
-                        && m.client_request_key.as_deref() == Some(key))
-                });
+    ui.chats.threads.update(|map| {
+        if let Some(entry) = map.get_mut(&qualified_tid) {
+            let prev_highwater = entry.highwater_sequence;
+            let mut has_sequence_gap = false;
+            if let ChatDeltaPatch::FullMessage { ref message } = delta_patch {
+                if let Some(key) = message.client_request_key.as_deref() {
+                    entry.messages.retain(|m| {
+                        !(m.id.starts_with("optimistic:")
+                            && m.client_request_key.as_deref() == Some(key))
+                    });
+                }
+                if prev_highwater > 0 && message.sequence > prev_highwater.saturating_add(1) {
+                    has_sequence_gap = true;
+                    needs_fallback = true;
+                }
             }
-            if prev_highwater > 0 && message.sequence > prev_highwater.saturating_add(1) {
+            if delta_patch.apply_to(&mut entry.messages) {
+                if matches!(delta_patch, ChatDeltaPatch::FullMessage { .. }) {
+                    entry.messages.sort_by_key(|m| m.sequence);
+                }
+                if has_sequence_gap {
+                    // Preserve `prev_highwater` so incremental reload fetches
+                    // `after_sequence = prev_highwater.saturating_sub(1)` and recovers
+                    // all missed messages `[prev_highwater + 1 .. message.sequence - 1]`.
+                    entry.highwater_sequence = prev_highwater;
+                    if !is_selected {
+                        // Drop the partial tail past the gap and mark uninitialized so
+                        // opening this cached thread later fetches the missing gap cleanly.
+                        entry.messages.retain(|m| {
+                            m.id.starts_with("optimistic:") || m.sequence <= prev_highwater
+                        });
+                        entry.initialized = false;
+                    }
+                } else {
+                    entry.highwater_sequence = entry
+                        .messages
+                        .iter()
+                        .filter(|m| !m.id.starts_with("optimistic:"))
+                        .map(|m| m.sequence)
+                        .max()
+                        .unwrap_or(entry.highwater_sequence);
+                    if on_chats && is_selected && entry.highwater_sequence > prev_highwater {
+                        mark_read_seq = Some(entry.highwater_sequence);
+                    }
+                }
+                trim_thread_messages(entry);
+            } else {
                 needs_fallback = true;
+                if !is_selected {
+                    entry.initialized = false;
+                }
             }
         }
-        if delta_patch.apply_to(&mut entry.messages) {
-            if matches!(delta_patch, ChatDeltaPatch::FullMessage { .. }) {
-                entry.messages.sort_by_key(|m| m.sequence);
-            }
-            entry.highwater_sequence = entry
-                .messages
-                .iter()
-                .filter(|m| !m.id.starts_with("optimistic:"))
-                .map(|m| m.sequence)
-                .max()
-                .unwrap_or(entry.highwater_sequence);
-            if on_chats
-                && selected_tid == qualified_tid
-                && entry.highwater_sequence > prev_highwater
-            {
-                mark_read_seq = Some(entry.highwater_sequence);
-            }
-        } else {
-            needs_fallback = true;
-        }
-    }
-    let _ = ui.chats.threads.try_set(map);
+    });
+    touch_thread_lru(ui, &qualified_tid);
+    evict_chat_thread_cache_lru(ui);
 
     if let Some(seq) = mark_read_seq {
         mark_thread_read(ui, qualified_tid.clone(), seq);
     }
-    if needs_fallback && selected_tid == qualified_tid {
+    if needs_fallback && is_selected {
         load_thread_messages(ui, qualified_tid, true);
     }
 }
@@ -2698,70 +2819,78 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                 let incoming: Vec<ChatMessage> =
                     serde_json::from_value(val["messages"].clone()).unwrap_or_default();
                 let mut latest_seq = 0u64;
-                let mut alive = false;
-                if let Some(mut map) = ui.chats.threads.try_get() {
-                    let entry = map.entry(tid_cb.clone()).or_default();
-                    entry.loading = false;
-                    entry.initialized = true;
-                    entry.error.clear();
-                    let pending_optimistic: Vec<ChatMessage> = entry
-                        .messages
-                        .iter()
-                        .filter(|m| m.id.starts_with("optimistic:"))
-                        .cloned()
-                        .collect();
-                    if after_seq.is_none() {
-                        entry.messages = incoming;
-                    } else {
-                        for msg in incoming {
-                            if let Some(key) = msg.client_request_key.as_deref() {
-                                entry.messages.retain(|m| {
-                                    !(m.id.starts_with("optimistic:")
-                                        && m.client_request_key.as_deref() == Some(key))
-                                });
+                let alive = if ui.chats.epoch.try_get().is_some() {
+                    ui.chats.threads.update(|map| {
+                        let entry = map.entry(tid_cb.clone()).or_default();
+                        entry.loading = false;
+                        entry.initialized = true;
+                        entry.error.clear();
+                        let pending_optimistic: Vec<ChatMessage> = entry
+                            .messages
+                            .iter()
+                            .filter(|m| m.id.starts_with("optimistic:"))
+                            .cloned()
+                            .collect();
+                        if after_seq.is_none() {
+                            entry.messages = incoming;
+                        } else {
+                            for msg in incoming {
+                                if let Some(key) = msg.client_request_key.as_deref() {
+                                    entry.messages.retain(|m| {
+                                        !(m.id.starts_with("optimistic:")
+                                            && m.client_request_key.as_deref() == Some(key))
+                                    });
+                                }
+                                if let Some(existing) =
+                                    entry.messages.iter_mut().find(|m| m.id == msg.id)
+                                {
+                                    *existing = msg;
+                                } else {
+                                    entry.messages.push(msg);
+                                }
                             }
-                            if let Some(existing) =
-                                entry.messages.iter_mut().find(|m| m.id == msg.id)
-                            {
-                                *existing = msg;
-                            } else {
-                                entry.messages.push(msg);
+                            entry.messages.sort_by_key(|m| m.sequence);
+                        }
+                        for opt in pending_optimistic {
+                            let matched = opt.client_request_key.as_deref().is_some_and(|key| {
+                                entry.messages.iter().any(|m| {
+                                    !m.id.starts_with("optimistic:")
+                                        && m.client_request_key.as_deref() == Some(key)
+                                })
+                            });
+                            if !matched && !entry.messages.iter().any(|m| m.id == opt.id) {
+                                entry.messages.push(opt);
                             }
                         }
-                        entry.messages.sort_by_key(|m| m.sequence);
-                    }
-                    for opt in pending_optimistic {
-                        let matched = opt.client_request_key.as_deref().is_some_and(|key| {
-                            entry.messages.iter().any(|m| {
-                                !m.id.starts_with("optimistic:")
-                                    && m.client_request_key.as_deref() == Some(key)
-                            })
-                        });
-                        if !matched && !entry.messages.iter().any(|m| m.id == opt.id) {
-                            entry.messages.push(opt);
-                        }
-                    }
-                    entry.highwater_sequence = entry
-                        .messages
-                        .iter()
-                        .filter(|m| !m.id.starts_with("optimistic:"))
-                        .map(|m| m.sequence)
-                        .max()
-                        .unwrap_or(entry.highwater_sequence);
-                    latest_seq = entry.highwater_sequence;
-                    alive = ui.chats.threads.try_set(map);
-                }
+                        entry.highwater_sequence = entry
+                            .messages
+                            .iter()
+                            .filter(|m| !m.id.starts_with("optimistic:"))
+                            .map(|m| m.sequence)
+                            .max()
+                            .unwrap_or(entry.highwater_sequence);
+                        trim_thread_messages(entry);
+                        latest_seq = entry.highwater_sequence;
+                    });
+                    touch_thread_lru(ui, &tid_cb);
+                    evict_chat_thread_cache_lru(ui);
+                    true
+                } else {
+                    false
+                };
                 if latest_seq > 0 {
                     mark_thread_read(ui, tid_cb.clone(), latest_seq);
                 }
                 alive
             }
             Err(err) => {
-                if let Some(mut map) = ui.chats.threads.try_get() {
-                    let entry = map.entry(tid_cb.clone()).or_default();
-                    entry.loading = false;
-                    entry.error = err.to_string();
-                    ui.chats.threads.try_set(map)
+                if ui.chats.epoch.try_get().is_some() {
+                    ui.chats.threads.update(|map| {
+                        let entry = map.entry(tid_cb.clone()).or_default();
+                        entry.loading = false;
+                        entry.error = err.to_string();
+                    });
+                    true
                 } else {
                     false
                 }
@@ -3162,7 +3291,10 @@ fn send_payload_with_queue_restore(
             entry.messages.push(msg);
             entry.highwater_sequence = next_seq;
             entry.initialized = true;
+            trim_thread_messages(entry);
         });
+        touch_thread_lru(ui, &thread_id);
+        evict_chat_thread_cache_lru(ui);
         if clear_composer {
             clear_thread_composer(ui, &thread_id);
         }
@@ -3231,9 +3363,17 @@ fn send_payload_with_queue_restore(
             entry.messages.push(opt_msg);
         }
         entry.initialized = true;
+        trim_thread_messages(entry);
     });
+    touch_thread_lru(ui, &thread_id);
+    evict_chat_thread_cache_lru(ui);
     let saved_text = text.clone();
     let saved_images = images.clone();
+    let saved_pending_send_key = if clear_composer && method == "chat.send" {
+        Some(req_key.clone())
+    } else {
+        None
+    };
     if clear_composer {
         clear_thread_composer(ui, &thread_id);
     }
@@ -3243,40 +3383,47 @@ fn send_payload_with_queue_restore(
     let req_key_cb = req_key;
     dispatch_complete(ui, method, params, move |res| match res {
         Ok(val) => {
-            if let Some(mut map) = ui.chats.threads.try_get() {
-                let entry = map.entry(tid_cb.clone()).or_default();
-                entry.messages.retain(|m| {
-                    m.id != opt_id_cb
-                        && m.client_request_key.as_deref() != Some(req_key_cb.as_str())
-                });
-                if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone()) {
-                    if let Some(existing) = entry.messages.iter_mut().find(|m| m.id == msg.id) {
-                        *existing = msg;
-                    } else {
-                        entry.messages.push(msg);
+            let mut hydrated = false;
+            if ui.chats.epoch.try_get().is_some() {
+                ui.chats.threads.update(|map| {
+                    let entry = map.entry(tid_cb.clone()).or_default();
+                    entry.messages.retain(|m| {
+                        m.id != opt_id_cb
+                            && m.client_request_key.as_deref() != Some(req_key_cb.as_str())
+                    });
+                    if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone()) {
+                        if let Some(existing) = entry.messages.iter_mut().find(|m| m.id == msg.id) {
+                            *existing = msg;
+                        } else {
+                            entry.messages.push(msg);
+                        }
+                        entry.messages.sort_by_key(|m| m.sequence);
+                        entry.highwater_sequence = entry
+                            .messages
+                            .iter()
+                            .filter(|m| !m.id.starts_with("optimistic:"))
+                            .map(|m| m.sequence)
+                            .max()
+                            .unwrap_or(entry.highwater_sequence);
+                        entry.initialized = true;
+                        trim_thread_messages(entry);
+                        hydrated = true;
                     }
-                    entry.messages.sort_by_key(|m| m.sequence);
-                    entry.highwater_sequence = entry
-                        .messages
-                        .iter()
-                        .filter(|m| !m.id.starts_with("optimistic:"))
-                        .map(|m| m.sequence)
-                        .max()
-                        .unwrap_or(entry.highwater_sequence);
-                    entry.initialized = true;
-                }
-                let _ = ui.chats.threads.try_set(map);
+                });
+                touch_thread_lru(ui, &tid_cb);
+                evict_chat_thread_cache_lru(ui);
             }
-            if let Some(e) = ui.chats.epoch.try_get() {
+            if !hydrated && let Some(e) = ui.chats.epoch.try_get() {
                 let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
             }
         }
         Err(err) => {
-            if let Some(mut map) = ui.chats.threads.try_get()
-                && let Some(entry) = map.get_mut(&tid_cb)
-            {
-                entry.messages.retain(|m| m.id != opt_id_cb);
-                let _ = ui.chats.threads.try_set(map);
+            if ui.chats.epoch.try_get().is_some() {
+                ui.chats.threads.update(|map| {
+                    if let Some(entry) = map.get_mut(&tid_cb) {
+                        entry.messages.retain(|m| m.id != opt_id_cb);
+                    }
+                });
             }
             if !restore_queue.is_empty()
                 && let Some(mut q) = ui.chats.queued_messages.try_get()
@@ -3288,6 +3435,7 @@ fn send_payload_with_queue_restore(
                 let _ = ui.chats.queued_messages.try_set(q);
             }
             if clear_composer {
+                let mut restored_composer = false;
                 if ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())
                     && ui
                         .chats
@@ -3296,15 +3444,20 @@ fn send_payload_with_queue_restore(
                         .is_some_and(|d| d.trim().is_empty())
                 {
                     let _ = ui.chats.draft.try_set(saved_text.clone());
+                    restored_composer = true;
                 }
                 if let Some(mut m) = ui.chats.drafts_by_thread.try_get() {
                     m.entry(tid_cb.clone())
                         .and_modify(|d| {
                             if d.trim().is_empty() {
                                 *d = saved_text.clone();
+                                restored_composer = true;
                             }
                         })
-                        .or_insert(saved_text);
+                        .or_insert_with(|| {
+                            restored_composer = true;
+                            saved_text
+                        });
                     let _ = ui.chats.drafts_by_thread.try_set(m);
                 }
                 if !saved_images.is_empty()
@@ -3313,8 +3466,16 @@ fn send_payload_with_queue_restore(
                     let imgs = m.entry(tid_cb.clone()).or_default();
                     if imgs.is_empty() {
                         *imgs = saved_images;
+                        restored_composer = true;
                     }
                     let _ = ui.chats.images_by_thread.try_set(m);
+                }
+                if restored_composer
+                    && let Some(key) = saved_pending_send_key
+                    && ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())
+                    && ui.chats.pending_send_key.try_get().flatten().is_none()
+                {
+                    let _ = ui.chats.pending_send_key.try_set(Some(key));
                 }
             }
             ui.notify_error(format!("Failed to send message: {err}"));
@@ -3463,15 +3624,24 @@ pub fn cancel_streaming(ui: Ui, thread_id: String) {
     ui.chats.cancelled_threads.update(|s| {
         s.insert(thread_id.clone());
     });
+    let tid_cb = thread_id.clone();
     dispatch_complete(
         ui,
         "chat.cancel",
         json!({ "thread_id": thread_id }),
-        move |res| {
-            if res.is_ok()
-                && let Some(e) = ui.chats.epoch.try_get()
-            {
-                let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+        move |res| match res {
+            Ok(_) => {
+                if let Some(e) = ui.chats.epoch.try_get() {
+                    let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+                }
+            }
+            Err(err) => {
+                if ui.chats.epoch.try_get().is_some() {
+                    ui.chats.cancelled_threads.update(|s| {
+                        s.remove(&tid_cb);
+                    });
+                }
+                ui.notify_error(format!("Stop failed: {err}"));
             }
         },
     );
@@ -3589,16 +3759,50 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
 
 pub fn toggle_tool_expanded(ui: Ui, key: String) {
     ui.chats.expanded_tools.update(|set| {
-        if !set.remove(&key) {
-            set.insert(key);
+        if set.remove(&key) {
+            let _ = ui.chats.expanded_tools_lru.try_with(|lru| {
+                lru.retain(|k| k != &key);
+            });
+        } else {
+            set.insert(key.clone());
+            let _ = ui.chats.expanded_tools_lru.try_with(|lru| {
+                lru.retain(|k| k != &key);
+                lru.push_back(key);
+                while set.len() > DESKTOP_CHAT_EXPANDED_UI_MAX_ENTRIES {
+                    if let Some(oldest) = lru.pop_front() {
+                        set.remove(&oldest);
+                    } else if let Some(first) = set.iter().next().cloned() {
+                        set.remove(&first);
+                    } else {
+                        break;
+                    }
+                }
+            });
         }
     });
 }
 
 pub fn toggle_thinking_expanded(ui: Ui, key: String) {
     ui.chats.expanded_thinking.update(|set| {
-        if !set.remove(&key) {
-            set.insert(key);
+        if set.remove(&key) {
+            let _ = ui.chats.expanded_thinking_lru.try_with(|lru| {
+                lru.retain(|k| k != &key);
+            });
+        } else {
+            set.insert(key.clone());
+            let _ = ui.chats.expanded_thinking_lru.try_with(|lru| {
+                lru.retain(|k| k != &key);
+                lru.push_back(key);
+                while set.len() > DESKTOP_CHAT_EXPANDED_UI_MAX_ENTRIES {
+                    if let Some(oldest) = lru.pop_front() {
+                        set.remove(&oldest);
+                    } else if let Some(first) = set.iter().next().cloned() {
+                        set.remove(&first);
+                    } else {
+                        break;
+                    }
+                }
+            });
         }
     });
 }
