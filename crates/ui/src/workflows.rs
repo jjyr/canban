@@ -137,7 +137,6 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
-                .flex_1()
                 .items_center()
                 .gap_2()
                 .min_w(px(0.))
@@ -158,8 +157,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(13.5))
                     .truncate()
-                    .min_w(px(0.))
-                    .flex_1(),
+                    .min_w(px(0.)),
                 ),
         )
         .child(view().flex_1().h_full().window_drag(true))

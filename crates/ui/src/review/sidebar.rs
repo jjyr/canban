@@ -917,8 +917,7 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate()
-                                    .min_w(px(0.))
-                                    .flex_1(),
+                                    .min_w(px(0.)),
                                 )
                                 .child(
                                     icon(Icon::ChevronDown)

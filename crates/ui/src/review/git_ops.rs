@@ -853,8 +853,7 @@ pub fn render_checkout_picker(ui: Ui) -> impl IntoElement {
             .font_family(MONO_FONT)
             .text_size(px(11.5))
             .truncate()
-            .min_w(px(0.))
-            .flex_1(),
+            .min_w(px(0.)),
         )
         .child(
             icon(Icon::ChevronDown)
