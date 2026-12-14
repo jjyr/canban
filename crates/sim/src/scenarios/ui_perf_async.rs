@@ -13,9 +13,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use canban_types::{
     Bot, BotSchedule, BotScope, Card, CardEventSummary, CardResolution, ChannelAccountStatus,
     ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
-    ChannelPolicyConfig, ChatThreadSummary, HostSummary, ManagedWorktree, PairingRequest,
-    PairingStatus, PendingAction, PendingActionStatus, PermissionPolicy, Project, ScheduleOverlap,
-    ScheduleState, Snapshot, SourceTrust, Stage, TerminalContext, TerminalEntry, TerminalGitSync,
+    ChannelPolicyConfig, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, ChatThreadSummary, HostSummary, ManagedWorktree, PairingRequest, PairingStatus,
+    PendingAction, PendingActionStatus, PermissionPolicy, Project, ScheduleOverlap, ScheduleState,
+    Snapshot, SourceTrust, Stage, TerminalContext, TerminalEntry, TerminalGitSync,
     TerminalGitWorktree, ThreadOwner, Workflow,
 };
 use canban_ui::{
@@ -2217,6 +2218,265 @@ fn optimistic_ux_and_desktop_invariants(
     assert_all_22_projected(&snap_after_post_stale, "post-receipt-stale-poll")?;
     world.hit("ui_perf_async.optimistic_zero_flicker_monotonicity");
 
+    // Feed a converged server snapshot reflecting all 22 mutations and verify CommittedWrites drains to 0.
+    let converged_snap = snap_after_post_stale.clone();
+    {
+        let mut mirror_cw = CommittedWrites::default();
+        let b = &base_snap;
+        let mut c = b
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-archive")
+            .unwrap()
+            .clone();
+        c.archived_at = Some(now_ms + 10);
+        c.revision += 1;
+        mirror_cw.record("card.archive", &json!(c), "local");
+
+        let mut c = b
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-restore")
+            .unwrap()
+            .clone();
+        c.archived_at = None;
+        c.removed_at = None;
+        c.revision += 1;
+        mirror_cw.record("card.restore", &json!(c), "local");
+
+        mirror_cw.record(
+            "card.remove",
+            &json!({ "removed": true, "card_id": "card-opt-remove" }),
+            "local",
+        );
+
+        let mut c = b
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-move")
+            .unwrap()
+            .clone();
+        c.stage = "in_progress".into();
+        c.revision += 1;
+        mirror_cw.record("card.move", &json!(c), "local");
+
+        let mut c = b
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-resolve")
+            .unwrap()
+            .clone();
+        c.resolution = Some(CardResolution {
+            resolved_at: now_ms + 11,
+            kind: "manual".into(),
+            reason: None,
+            actor: "user".into(),
+        });
+        c.revision += 1;
+        mirror_cw.record("card.resolve", &json!(c), "local");
+
+        let mut c = b
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-reopen")
+            .unwrap()
+            .clone();
+        c.resolution = None;
+        c.revision += 1;
+        mirror_cw.record("card.reopen", &json!(c), "local");
+
+        let mut c = b
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-hold")
+            .unwrap()
+            .clone();
+        c.hold_auto_merge = true;
+        c.revision += 1;
+        mirror_cw.record("card.hold_auto_merge", &json!(c), "local");
+
+        let mut c = b
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-assign")
+            .unwrap()
+            .clone();
+        c.assignee = Some("alice".into());
+        c.revision += 1;
+        mirror_cw.record("card.update", &json!(c), "local");
+
+        let mut t = b
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-archive")
+            .unwrap()
+            .clone();
+        t.archived = true;
+        mirror_cw.record("chat.thread.update", &json!({ "thread": t }), "local");
+
+        let mut t = b
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-rename")
+            .unwrap()
+            .clone();
+        t.title = "Renamed Optimistic".into();
+        mirror_cw.record("chat.thread.update", &json!({ "thread": t }), "local");
+
+        mirror_cw.record(
+            "chat.thread.delete",
+            &json!({ "deleted": true, "thread_id": "thread-opt-delete" }),
+            "local",
+        );
+        mirror_cw.record(
+            "chat.mark_read",
+            &json!({ "read_cursor": { "thread_id": "thread-opt-read", "last_read_sequence": 5 } }),
+            "local",
+        );
+
+        let mut a = b.pending_actions[0].clone();
+        a.status = PendingActionStatus::Resolved;
+        a.resolved_at = Some(now_ms + 12);
+        mirror_cw.record("action.resolve", &json!({ "action": a }), "local");
+
+        let mut bot = b
+            .bots
+            .iter()
+            .find(|x| x.id == "bot-opt-toggle")
+            .unwrap()
+            .clone();
+        bot.enabled = false;
+        bot.updated_at = now_ms + 12;
+        mirror_cw.record("bot.update", &json!({ "bot": bot }), "local");
+        mirror_cw.record(
+            "bot.delete",
+            &json!({ "deleted": true, "bot_id": "bot-opt-delete" }),
+            "local",
+        );
+
+        let mut bs = b
+            .bot_schedules
+            .iter()
+            .find(|x| x.id == "bsched-opt-toggle")
+            .unwrap()
+            .clone();
+        bs.enabled = false;
+        bs.updated_at = now_ms + 12;
+        mirror_cw.record("bot.schedule.update", &json!({ "schedule": bs }), "local");
+        mirror_cw.record(
+            "bot.schedule.delete",
+            &json!({ "deleted": true, "id": "bsched-opt-delete" }),
+            "local",
+        );
+
+        mirror_cw.record(
+            "channel.binding.delete",
+            &json!({ "deleted": true, "binding_id": "bind-opt-1" }),
+            "local",
+        );
+        mirror_cw.record(
+            "channel.account.delete",
+            &json!({ "deleted": true, "account_id": "acc-opt-delete" }),
+            "local",
+        );
+
+        let mut p = b
+            .channel_pairings
+            .iter()
+            .find(|x| x.id == "pair-opt-resolve")
+            .unwrap()
+            .clone();
+        p.status = PairingStatus::Approved;
+        p.resolved_at = Some(now_ms + 12);
+        mirror_cw.record("channel.pairing.approve", &json!({ "pairing": p }), "local");
+
+        let mut sc = b
+            .schedule_states
+            .iter()
+            .find(|x| x.id == "sched-opt-toggle")
+            .unwrap()
+            .clone();
+        sc.enabled = false;
+        sc.updated_at = now_ms + 12;
+        mirror_cw.record("schedule.toggle", &json!(sc), "local");
+        mirror_cw.record(
+            "schedule.delete",
+            &json!({
+                "deleted": true,
+                "project_id": "proj-1",
+                "filename": "daily.yaml",
+                "rule_id": "rule-delete",
+            }),
+            "local",
+        );
+
+        let mut converged_check = converged_snap.clone();
+        mirror_cw.reconcile(&mut converged_check);
+        ensure!(
+            mirror_cw.pending_card_count() == 0
+                && mirror_cw.pending_card_revisions().is_empty()
+                && mirror_cw.pending_comment_count() == 0
+                && mirror_cw.pending_deleted_comment_count() == 0
+                && mirror_cw.pending_terminal_count() == 0
+                && mirror_cw.pending_card_read_count() == 0
+                && mirror_cw.pending_schedule_state_count() == 0
+                && mirror_cw.pending_review_draft_count() == 0
+                && mirror_cw.pending_worktree_count() == 0
+                && mirror_cw.pending_env_update_count() == 0
+                && mirror_cw.pending_chat_thread_count() == 0
+                && mirror_cw.pending_bot_count() == 0
+                && mirror_cw.pending_bot_schedule_count() == 0
+                && mirror_cw.pending_action_count() == 0
+                && mirror_cw.pending_channel_count() == 0,
+            "CommittedWrites did not drain to 0 after converged server snapshot: cards={} schedules={} chat_threads={} bots={} bot_schedules={} actions={} channels={}",
+            mirror_cw.pending_card_count(),
+            mirror_cw.pending_schedule_state_count(),
+            mirror_cw.pending_chat_thread_count(),
+            mirror_cw.pending_bot_count(),
+            mirror_cw.pending_bot_schedule_count(),
+            mirror_cw.pending_action_count(),
+            mirror_cw.pending_channel_count(),
+        );
+    }
+    let converged_for_ui = converged_snap.clone();
+    s.act(move |ui| ui.accept_snapshot(converged_for_ui))?;
+    // Verify subsequent authoritative server edits are NOT clobbered by drained CommittedWrites.
+    let mut post_converged = converged_snap.clone();
+    if let Some(t) = post_converged
+        .chat_threads
+        .iter_mut()
+        .find(|t| t.id == "thread-opt-rename")
+    {
+        t.title = "Server Post-Converge Title".into();
+        t.last_message_at = now_ms + 50;
+    }
+    if let Some(c) = post_converged
+        .cards
+        .iter_mut()
+        .find(|c| c.id == "card-opt-assign")
+    {
+        c.assignee = Some("bob".into());
+        c.revision += 1;
+    }
+    s.act(move |ui| ui.accept_snapshot(post_converged))?;
+    let snap_post_converged = s.read(|ui| ui.snapshot.get_untracked())?;
+    ensure!(
+        snap_post_converged
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-rename")
+            .is_some_and(|t| t.title == "Server Post-Converge Title"),
+        "drained CommittedWrites clobbered subsequent server chat thread update"
+    );
+    ensure!(
+        snap_post_converged
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-assign")
+            .is_some_and(|c| c.assignee.as_deref() == Some("bob")),
+        "drained CommittedWrites clobbered subsequent server card update"
+    );
+
     // -------------------------------------------------------------------------
     // 3. Rollback + Explicit Failure Notification Oracle
     // -------------------------------------------------------------------------
@@ -2287,6 +2547,10 @@ fn optimistic_ux_and_desktop_invariants(
         "expected non-empty failure notice in ui.operation_error, got {err_msg:?}"
     );
     ensure!(
+        s_err.mounted.text("RPC failed"),
+        "expected visible failure notice banner to render in PerfMounted after failed async mutation"
+    );
+    ensure!(
         reverted_snap
             .cards
             .iter()
@@ -2329,6 +2593,10 @@ fn optimistic_ux_and_desktop_invariants(
     ensure!(
         direct_err == "explicit-notify-error-check",
         "ui.notify_error did not set ui.operation_error: got {direct_err:?}"
+    );
+    ensure!(
+        s_err.mounted.text("explicit-notify-error-check"),
+        "ui.notify_error did not render visible error notice in PerfMounted"
     );
 
     // Verify standalone `InFlightMutations` + `CommittedWrites` unit-level contracts (no #[test]).
@@ -2401,6 +2669,447 @@ fn optimistic_ux_and_desktop_invariants(
     Ok(())
 }
 
+fn make_chat_msg(
+    thread_id: &str,
+    seq: u64,
+    text: &str,
+    status: ChatMessageStatus,
+    now_ms: u64,
+) -> ChatMessage {
+    ChatMessage {
+        id: format!("{thread_id}-msg-{seq}"),
+        thread_id: thread_id.to_owned(),
+        sequence: seq,
+        client_request_key: None,
+        sender_kind: if seq % 2 == 1 {
+            ChatSenderKind::User
+        } else {
+            ChatSenderKind::Bot
+        },
+        sender_id: if seq % 2 == 1 {
+            "user".into()
+        } else {
+            "main".into()
+        },
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: text.to_owned(),
+        }],
+        status,
+        created_at: now_ms + seq * 10,
+        updated_at: now_ms + seq * 10,
+    }
+}
+
+fn desktop_chat_cache_gap_and_reload_regressions(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    let mut snap = build_fixture(1, now_ms);
+    snap.bots.push(Bot {
+        id: "main".into(),
+        slug: "main".into(),
+        name: "Chief".into(),
+        scope: BotScope::Global,
+        scope_id: None,
+        profile_id: "codex".into(),
+        acp_agent: "codex".into(),
+        model: None,
+        mode: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        role_instruction: String::new(),
+        enabled_toolsets: vec!["core".into()],
+        permission_policy: PermissionPolicy::default(),
+        external_bindings: Default::default(),
+        enabled: true,
+        builtin: true,
+        created_at: now_ms,
+        updated_at: now_ms,
+    });
+    let total_lru_threads = chats_state::DESKTOP_CHAT_CACHE_MAX_THREADS + 6;
+    for i in 0..total_lru_threads {
+        let tid = format!("thread-lru-{i:02}");
+        snap.chat_threads.push(ChatThreadSummary {
+            id: tid.clone(),
+            owner: ThreadOwner::Bot {
+                bot_id: "main".into(),
+            },
+            scope_id: None,
+            bot_id: Some("main".into()),
+            title: format!("LRU Thread {i:02}"),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms + i as u64,
+            last_sequence: 1,
+            last_read_sequence: 0,
+            unread_count: 1,
+            last_preview: None,
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        });
+    }
+    for (tid, title) in [
+        ("thread-gap", "Gap Recovery Thread"),
+        ("thread-reload", "Concurrent Reload Thread"),
+    ] {
+        snap.chat_threads.push(ChatThreadSummary {
+            id: tid.into(),
+            owner: ThreadOwner::Bot {
+                bot_id: "main".into(),
+            },
+            scope_id: None,
+            bot_id: Some("main".into()),
+            title: title.into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms,
+            last_sequence: 5,
+            last_read_sequence: 0,
+            unread_count: 1,
+            last_preview: None,
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        });
+    }
+
+    let mut s = PerfSession::new(now_ms, seed + 17, snap, "chats", true)?;
+    // Drain any initial bootstrap RPCs triggered by mounting Chats.
+    for req in s.requests() {
+        let reply = match req.method {
+            "chat.messages.list" => json!({ "messages": [] }),
+            "bot.acp.runtimes" => json!({ "default_acp_agent": "codex", "runtimes": [] }),
+            "bot.commands" => json!({ "commands": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Desktop Chat Memory / LRU Bound + Selected Thread Pinning
+    // -------------------------------------------------------------------------
+    let pinned_tid = "thread-lru-00".to_owned();
+    let pinned_for_select = pinned_tid.clone();
+    s.act(move |ui| {
+        ui.chats.selected_thread.set(pinned_for_select.clone());
+        chats_state::load_thread_messages(ui, pinned_for_select, false);
+    })?;
+    for req in s.requests() {
+        let reply = if req.method == "chat.messages.list" {
+            let tid = req.params["thread_id"].as_str().unwrap_or("");
+            json!({
+                "messages": [make_chat_msg(tid, 1, "Pinned thread msg 1", ChatMessageStatus::Completed, now_ms)]
+            })
+        } else {
+            json!({ "ok": true })
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    // Drain any follow-up mark_read RPC.
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    // Load 29 additional threads (> DESKTOP_CHAT_CACHE_MAX_THREADS = 24) while `thread-lru-00` stays selected.
+    for i in 1..total_lru_threads {
+        let tid = format!("thread-lru-{i:02}");
+        let tid_load = tid.clone();
+        s.act(move |ui| {
+            chats_state::load_thread_messages(ui, tid_load, false);
+        })?;
+        for req in s.requests() {
+            let reply = if req.method == "chat.messages.list" {
+                let req_tid = req.params["thread_id"].as_str().unwrap_or("");
+                json!({
+                    "messages": [make_chat_msg(req_tid, 1, "Loaded thread msg 1", ChatMessageStatus::Completed, now_ms)]
+                })
+            } else {
+                json!({ "ok": true })
+            };
+            s.respond(req, Ok(reply))?;
+        }
+        for req in s.requests() {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+        // Also exercise `apply_chat_delta_event` on the newest thread so both LRU paths are verified.
+        let delta_tid = tid.clone();
+        let delta_msg = make_chat_msg(
+            &delta_tid,
+            2,
+            "Delta msg 2",
+            ChatMessageStatus::Completed,
+            now_ms,
+        );
+        s.act(move |ui| {
+            chats_state::apply_chat_delta_event(
+                ui,
+                "local",
+                &delta_tid,
+                Some(
+                    serde_json::to_value(ChatDeltaPatch::FullMessage { message: delta_msg })
+                        .unwrap(),
+                ),
+                None,
+            );
+        })?;
+        for req in s.requests() {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+    }
+
+    let (cached_len, has_pinned, has_latest) = s.read(move |ui| {
+        ui.chats.threads.with_untracked(|map| {
+            let latest_tid = format!("thread-lru-{:02}", total_lru_threads - 1);
+            (
+                map.len(),
+                map.contains_key(&pinned_tid),
+                map.contains_key(&latest_tid),
+            )
+        })
+    })?;
+    ensure!(
+        cached_len <= chats_state::DESKTOP_CHAT_CACHE_MAX_THREADS,
+        "Desktop chat cache exceeded LRU ceiling: {cached_len} > {}",
+        chats_state::DESKTOP_CHAT_CACHE_MAX_THREADS
+    );
+    ensure!(
+        cached_len == chats_state::DESKTOP_CHAT_CACHE_MAX_THREADS,
+        "expected Desktop chat cache to fill up to LRU ceiling {}, got {cached_len}",
+        chats_state::DESKTOP_CHAT_CACHE_MAX_THREADS
+    );
+    ensure!(
+        has_pinned,
+        "selected thread `thread-lru-00` was evicted by LRU instead of staying pinned"
+    );
+    ensure!(
+        has_latest,
+        "most recently touched thread was unexpectedly evicted by LRU"
+    );
+    world.hit("desktop_ui.chat_cache_lru_bounded");
+
+    // -------------------------------------------------------------------------
+    // 2. ChatDelta Gap Recovery (Regression Lock for P0 #1)
+    // -------------------------------------------------------------------------
+    s.act(|ui| {
+        ui.chats.selected_thread.set("thread-gap".into());
+        chats_state::load_thread_messages(ui, "thread-gap".into(), false);
+    })?;
+    for req in s.requests() {
+        let reply = if req.method == "chat.messages.list" {
+            json!({
+                "messages": [
+                    make_chat_msg("thread-gap", 1, "msg-1", ChatMessageStatus::Completed, now_ms),
+                    make_chat_msg("thread-gap", 2, "msg-2", ChatMessageStatus::Completed, now_ms),
+                ]
+            })
+        } else {
+            json!({ "ok": true })
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    // Deliver a ChatDelta FullMessage at sequence = 5 (skipping 3 and 4).
+    let gap_msg_5 = make_chat_msg(
+        "thread-gap",
+        5,
+        "msg-5",
+        ChatMessageStatus::Completed,
+        now_ms,
+    );
+    s.act(move |ui| {
+        chats_state::apply_chat_delta_event(
+            ui,
+            "local",
+            "thread-gap",
+            Some(serde_json::to_value(ChatDeltaPatch::FullMessage { message: gap_msg_5 }).unwrap()),
+            None,
+        );
+    })?;
+
+    // Immediately verify highwater_sequence stayed at 2 (NOT 5!).
+    let highwater_before_reload = s.read(|ui| {
+        ui.chats
+            .threads
+            .with_untracked(|map| map.get("thread-gap").map(|st| st.highwater_sequence))
+    })?;
+    ensure!(
+        highwater_before_reload == Some(2),
+        "ChatDelta gap regression: highwater_sequence advanced to {:?} instead of staying 2",
+        highwater_before_reload
+    );
+
+    // Find the triggered incremental reload RPC and assert after_sequence == 1.
+    let gap_reqs = s.requests();
+    let mut reload_req = None;
+    for req in gap_reqs {
+        if req.method == "chat.messages.list" && req.params["thread_id"] == "thread-gap" {
+            reload_req = Some(req);
+        } else {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+    }
+    let reload_req = reload_req
+        .context("ChatDelta gap did not trigger incremental chat.messages.list reload")?;
+    ensure!(
+        reload_req.params["after_sequence"] == json!(1),
+        "ChatDelta gap reload requested after_sequence={}, expected 1",
+        reload_req.params["after_sequence"]
+    );
+    s.respond(
+        reload_req,
+        Ok(json!({
+            "messages": [
+                make_chat_msg("thread-gap", 2, "msg-2", ChatMessageStatus::Completed, now_ms),
+                make_chat_msg("thread-gap", 3, "msg-3", ChatMessageStatus::Completed, now_ms),
+                make_chat_msg("thread-gap", 4, "msg-4", ChatMessageStatus::Completed, now_ms),
+                make_chat_msg("thread-gap", 5, "msg-5", ChatMessageStatus::Completed, now_ms),
+            ]
+        })),
+    )?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    let (recovered_seqs, recovered_hw) = s.read(|ui| {
+        ui.chats.threads.with_untracked(|map| {
+            let st = map.get("thread-gap").expect("thread-gap present");
+            (
+                st.messages.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+                st.highwater_sequence,
+            )
+        })
+    })?;
+    ensure!(
+        recovered_seqs == vec![1, 2, 3, 4, 5] && recovered_hw == 5,
+        "ChatDelta gap recovery failed: seqs={recovered_seqs:?} highwater={recovered_hw}"
+    );
+    world.hit("desktop_ui.chat_delta_gap_recovered");
+
+    // -------------------------------------------------------------------------
+    // 3. Concurrent Reload Queue (`pending_thread_reloads`)
+    // -------------------------------------------------------------------------
+    s.act(|ui| {
+        ui.chats.selected_thread.set("thread-reload".into());
+        chats_state::load_thread_messages(ui, "thread-reload".into(), false);
+    })?;
+    for req in s.requests() {
+        let reply = if req.method == "chat.messages.list" {
+            json!({
+                "messages": [
+                    make_chat_msg("thread-reload", 1, "seed-1", ChatMessageStatus::Completed, now_ms),
+                ]
+            })
+        } else {
+            json!({ "ok": true })
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    // Fire RPC #1 and hold it in flight.
+    s.act(|ui| {
+        chats_state::load_thread_messages(ui, "thread-reload".into(), true);
+    })?;
+    let mut rpc1 = None;
+    for req in s.requests() {
+        if req.method == "chat.messages.list" && req.params["thread_id"] == "thread-reload" {
+            rpc1 = Some(req);
+        } else {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+    }
+    let rpc1 = rpc1.context("expected first chat.messages.list RPC #1")?;
+
+    // Invoke load_thread_messages #2 while RPC #1 is still in flight.
+    s.act(|ui| {
+        chats_state::load_thread_messages(ui, "thread-reload".into(), true);
+    })?;
+    let mid_reqs = s.requests();
+    ensure!(
+        !mid_reqs.iter().any(|r| r.method == "chat.messages.list"),
+        "concurrent load_thread_messages fired overlapping chat.messages.list instead of queueing in pending_thread_reloads"
+    );
+    for req in mid_reqs {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    // Resolve RPC #1 with [1, 2]; RPC #2 must fire automatically with after_sequence == 1.
+    s.respond(
+        rpc1,
+        Ok(json!({
+            "messages": [
+                make_chat_msg("thread-reload", 1, "seed-1", ChatMessageStatus::Completed, now_ms),
+                make_chat_msg("thread-reload", 2, "reply-2", ChatMessageStatus::Completed, now_ms),
+            ]
+        })),
+    )?;
+    let mut rpc2 = None;
+    for req in s.requests() {
+        if req.method == "chat.messages.list" && req.params["thread_id"] == "thread-reload" {
+            rpc2 = Some(req);
+        } else {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+    }
+    let rpc2 = rpc2.context(
+        "queued pending_thread_reloads RPC #2 did not automatically fire on RPC #1 settle",
+    )?;
+    ensure!(
+        rpc2.params["after_sequence"] == json!(1),
+        "queued follow-up reload #2 expected after_sequence=1, got {}",
+        rpc2.params["after_sequence"]
+    );
+    s.respond(
+        rpc2,
+        Ok(json!({
+            "messages": [
+                make_chat_msg("thread-reload", 2, "reply-2", ChatMessageStatus::Completed, now_ms),
+                make_chat_msg("thread-reload", 3, "queued-reply-3", ChatMessageStatus::Completed, now_ms),
+            ]
+        })),
+    )?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    let (reload_seqs, has_reply_3) = s.read(|ui| {
+        ui.chats.threads.with_untracked(|map| {
+            let st = map.get("thread-reload").expect("thread-reload present");
+            let seqs = st.messages.iter().map(|m| m.sequence).collect::<Vec<_>>();
+            let found_3 = st.messages.iter().any(|m| {
+                m.sequence == 3
+                    && m.parts.iter().any(
+                        |p| matches!(p, ChatContentPart::Text { text } if text == "queued-reply-3"),
+                    )
+            });
+            (seqs, found_3)
+        })
+    })?;
+    ensure!(
+        reload_seqs == vec![1, 2, 3] && has_reply_3,
+        "concurrent reload queue dropped reply-3: seqs={reload_seqs:?} has_reply_3={has_reply_3}"
+    );
+    world.hit("desktop_ui.concurrent_reload_queued");
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let config = SimWorldConfig::desktop_default(seed, "ui_perf_async");
     run_with_world(config, |world| {
@@ -2416,6 +3125,7 @@ pub fn run(seed: u64) -> Result<u64> {
         startup_regressions(world, now_ms, seed)?;
         surface_switch_retention(world, now_ms, seed)?;
         optimistic_ux_and_desktop_invariants(world, now_ms, seed)?;
+        desktop_chat_cache_gap_and_reload_regressions(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;
         Ok(super::finalize_digest(world))
     })

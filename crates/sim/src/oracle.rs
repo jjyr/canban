@@ -2338,6 +2338,29 @@ impl InvariantOracle {
                 snap.github_issues.len(),
                 snap.cards.len()
             );
+
+            const MAX_SIM_SNAPSHOT_JSON_BYTES: usize = 512 * 1024;
+            let raw_bytes = serde_json::to_vec(&snap)
+                .with_context(|| format!("[{host_name}] failed to serialize server Snapshot"))?;
+            if raw_bytes.len() > MAX_SIM_SNAPSHOT_JSON_BYTES {
+                let snap_val = serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null);
+                let mut fields: Vec<(String, usize)> =
+                    crate::wire_telemetry::measure_snapshot_fields(&snap_val)
+                        .into_iter()
+                        .collect();
+                fields.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let top_fields: Vec<String> = fields
+                    .into_iter()
+                    .take(8)
+                    .map(|(k, v)| format!("{k}={v}B"))
+                    .collect();
+                bail!(
+                    "[{host_name}] server Snapshot serialized JSON size {}B exceeded ceiling {}B (top fields: {})",
+                    raw_bytes.len(),
+                    MAX_SIM_SNAPSHOT_JSON_BYTES,
+                    top_fields.join(", ")
+                );
+            }
         }
         Ok(())
     }
@@ -3160,8 +3183,13 @@ impl InvariantOracle {
                             && writes.pending_schedule_state_count() == 0
                             && writes.pending_review_draft_count() == 0
                             && writes.pending_worktree_count() == 0
-                            && writes.pending_env_update_count() == 0,
-                        "[{client_name}] UI CommittedWrites did not drain cleanly at quiescence: cards={} ({:?}) card_revs={:?} comments={} deleted_comments={} terminals={} card_reads={} schedules={} drafts={} worktrees={} env={}",
+                            && writes.pending_env_update_count() == 0
+                            && writes.pending_chat_thread_count() == 0
+                            && writes.pending_bot_count() == 0
+                            && writes.pending_bot_schedule_count() == 0
+                            && writes.pending_action_count() == 0
+                            && writes.pending_channel_count() == 0,
+                        "[{client_name}] UI CommittedWrites did not drain cleanly at quiescence: cards={} ({:?}) card_revs={:?} comments={} deleted_comments={} terminals={} card_reads={} schedules={} drafts={} worktrees={} env={} chat_threads={} bots={} bot_schedules={} actions={} channels={}",
                         writes.pending_card_count(),
                         writes.pending_card_ids(),
                         writes.pending_card_revisions(),
@@ -3173,6 +3201,11 @@ impl InvariantOracle {
                         writes.pending_review_draft_count(),
                         writes.pending_worktree_count(),
                         writes.pending_env_update_count(),
+                        writes.pending_chat_thread_count(),
+                        writes.pending_bot_count(),
+                        writes.pending_bot_schedule_count(),
+                        writes.pending_action_count(),
+                        writes.pending_channel_count(),
                     );
                     // Also verify projected snapshot equals authoritative server state on every live host.
                     for (norm_host, (_, srv_snap)) in &live_servers {

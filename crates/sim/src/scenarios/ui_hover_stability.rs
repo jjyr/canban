@@ -1,9 +1,13 @@
 //! Mount desktop views and preserve their interaction identity during background updates.
 use crate::trace::{EventTrace, record_coverage_hit};
 use anyhow::{Context, Result, ensure};
-use canban_types::{Card, HostConnectionState, HostSummary, Project, ReviewPreview, Snapshot};
+use canban_types::{
+    Bot, BotScope, Card, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, ChatThreadSummary, HostConnectionState, HostSummary, MAIN_BOT_ID,
+    MAIN_THREAD_ID, PermissionPolicy, Project, ReviewPreview, Snapshot, ThreadOwner,
+};
 use canban_ui::{
-    board, card, hosts, overview, presenter::Ui, review, schedules, utilities, workflows,
+    board, card, chats, hosts, overview, presenter::Ui, review, schedules, utilities, workflows,
 };
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventMask, EventPayload, MountItem, NodeId, element::Root,
@@ -22,6 +26,10 @@ const CARD: &str = "review-card";
 const ACTIVE_CARD: &str = "active";
 const HEARTBEAT_TERMINAL: &str = "background-terminal";
 const WORKFLOW: &str = "nightly.yaml";
+const STREAM_MSG_ID: &str = "stream-msg-2";
+const HELPER_BOT_ID: &str = "helper-bot";
+const HELPER_THREAD_ID: &str = "thread:bot:helper-bot";
+const HELPER_STREAM_MSG_ID: &str = "helper-stream-msg-2";
 
 macro_rules! fixture {
     ($($tokens:tt)*) => {
@@ -36,6 +44,7 @@ enum Surface {
     LiveActivity,
     Board,
     Card,
+    Chats,
     Schedules,
     Workflows,
     Review,
@@ -44,12 +53,13 @@ enum Surface {
 }
 
 impl Surface {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::UtilityBar,
         Self::Overview,
         Self::LiveActivity,
         Self::Board,
         Self::Card,
+        Self::Chats,
         Self::Schedules,
         Self::Workflows,
         Self::Review,
@@ -64,6 +74,7 @@ impl Surface {
             Self::LiveActivity => "Live Activity",
             Self::Board => "Board",
             Self::Card => "Card",
+            Self::Chats => "Chats",
             Self::Schedules => "Schedules",
             Self::Workflows => "Workflows",
             Self::Review => "Review",
@@ -74,7 +85,7 @@ impl Surface {
 
     fn page(self) -> &'static str {
         match self {
-            Self::Rail | Self::UtilityBar | Self::LiveActivity => "chats",
+            Self::Rail | Self::UtilityBar | Self::LiveActivity | Self::Chats => "chats",
             Self::Chrome | Self::Board => "board",
             Self::Overview => "overview",
             Self::Card => "card",
@@ -91,6 +102,7 @@ impl Surface {
             Self::LiveActivity => overview::popover(ui).into_element(),
             Self::Board => board::screen(ui).into_element(),
             Self::Card => card::at(ui, CARD.into()).into_element(),
+            Self::Chats => chats::screen(ui).into_element(),
             Self::Schedules => view()
                 .flex_1()
                 .min_h(px(0.))
@@ -123,15 +135,17 @@ enum Perturbation {
     Usage,
     Hosts,
     SnapshotHeartbeat,
+    ChatDelta,
 }
 
 impl Perturbation {
-    const BACKGROUND_UPDATES: [Self; 5] = [
+    const BACKGROUND_UPDATES: [Self; 6] = [
         Self::RuntimeClock,
         Self::UtilityClock,
         Self::Usage,
         Self::Hosts,
         Self::SnapshotHeartbeat,
+        Self::ChatDelta,
     ];
 
     fn for_surface(_surface: Surface) -> impl Iterator<Item = Self> {
@@ -145,6 +159,7 @@ impl Perturbation {
             Self::Usage => "usage update",
             Self::Hosts => "hosts heartbeat and RTT",
             Self::SnapshotHeartbeat => "unrelated terminal observed_at",
+            Self::ChatDelta => "live streaming ChatDelta chunk",
         }
     }
 
@@ -171,6 +186,20 @@ impl Perturbation {
                 let lifecycle = &mut terminal.agent.as_mut().expect("heartbeat agent").lifecycle;
                 lifecycle.observed_at = lifecycle.observed_at.map(|ms| ms + 5_000);
             }),
+            Self::ChatDelta => {
+                let patch = ChatDeltaPatch::AppendText {
+                    message_id: HELPER_STREAM_MSG_ID.into(),
+                    part_index: 0,
+                    delta: " ...live streaming chunk".into(),
+                };
+                chats::state::apply_chat_delta_event(
+                    ui,
+                    "local",
+                    HELPER_THREAD_ID,
+                    Some(serde_json::to_value(patch).expect("chat delta patch")),
+                    None,
+                );
+            }
         }
     }
 }
@@ -228,6 +257,95 @@ fn HoverProbe(props: ProbeProps) -> impl IntoElement {
     if matches!(surface, Surface::Review) {
         ui.review.set(Some(review_preview()));
     }
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+    ui.chats.threads.update(|map| {
+        map.insert(
+            MAIN_THREAD_ID.into(),
+            chats::state::ThreadMessagesState {
+                messages: vec![
+                    ChatMessage {
+                        id: "user-msg-1".into(),
+                        thread_id: MAIN_THREAD_ID.into(),
+                        sequence: 1,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::User,
+                        sender_id: "user".into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: "Check worker health".into(),
+                        }],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms - 15_000,
+                        updated_at: now_ms - 15_000,
+                    },
+                    ChatMessage {
+                        id: STREAM_MSG_ID.into(),
+                        thread_id: MAIN_THREAD_ID.into(),
+                        sequence: 2,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::Bot,
+                        sender_id: MAIN_BOT_ID.into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: "Inspecting active worker".into(),
+                        }],
+                        status: ChatMessageStatus::Streaming,
+                        created_at: now_ms - 10_000,
+                        updated_at: now_ms - 5_000,
+                    },
+                ],
+                loading: false,
+                initialized: true,
+                highwater_sequence: 2,
+                error: String::new(),
+            },
+        );
+        map.insert(
+            HELPER_THREAD_ID.into(),
+            chats::state::ThreadMessagesState {
+                messages: vec![
+                    ChatMessage {
+                        id: "helper-user-msg-1".into(),
+                        thread_id: HELPER_THREAD_ID.into(),
+                        sequence: 1,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::User,
+                        sender_id: "user".into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: "Monitor build host".into(),
+                        }],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms - 60_000,
+                        updated_at: now_ms - 60_000,
+                    },
+                    ChatMessage {
+                        id: HELPER_STREAM_MSG_ID.into(),
+                        thread_id: HELPER_THREAD_ID.into(),
+                        sequence: 2,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::Bot,
+                        sender_id: HELPER_BOT_ID.into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: "Background bot streaming".into(),
+                        }],
+                        status: ChatMessageStatus::Streaming,
+                        created_at: now_ms - 10_000,
+                        updated_at: now_ms - 5_000,
+                    },
+                ],
+                loading: false,
+                initialized: true,
+                highwater_sequence: 2,
+                error: String::new(),
+            },
+        );
+    });
 
     let step = stored(0_usize);
     view()
@@ -359,6 +477,98 @@ fn snapshot(now_ms: u64) -> Snapshot {
             "started_at": now_ms - 3_600_000, "completed_at": now_ms - 3_590_000,
             "updated_at": now_ms - 3_590_000,
         })],
+        bots: vec![
+            Bot {
+                id: MAIN_BOT_ID.into(),
+                slug: MAIN_BOT_ID.into(),
+                name: "Chief".into(),
+                scope: BotScope::Global,
+                scope_id: None,
+                profile_id: "codex".into(),
+                acp_agent: "codex".into(),
+                model: None,
+                mode: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                role_instruction: String::new(),
+                enabled_toolsets: vec!["core".into()],
+                permission_policy: PermissionPolicy::default(),
+                external_bindings: Default::default(),
+                enabled: true,
+                builtin: true,
+                created_at: now_ms - 86_400_000,
+                updated_at: now_ms - 5_000,
+            },
+            Bot {
+                id: HELPER_BOT_ID.into(),
+                slug: HELPER_BOT_ID.into(),
+                name: "Ops Helper".into(),
+                scope: BotScope::Global,
+                scope_id: None,
+                profile_id: "claude".into(),
+                acp_agent: "claude".into(),
+                model: None,
+                mode: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                role_instruction: String::new(),
+                enabled_toolsets: vec!["core".into()],
+                permission_policy: PermissionPolicy::default(),
+                external_bindings: Default::default(),
+                enabled: true,
+                builtin: false,
+                created_at: now_ms - 86_400_000,
+                updated_at: now_ms - 10_000,
+            },
+        ],
+        chat_threads: vec![
+            ChatThreadSummary {
+                id: MAIN_THREAD_ID.into(),
+                owner: ThreadOwner::Bot {
+                    bot_id: MAIN_BOT_ID.into(),
+                },
+                scope_id: None,
+                bot_id: Some(MAIN_BOT_ID.into()),
+                title: "Chief".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 5_000,
+                last_sequence: 2,
+                last_read_sequence: 1,
+                unread_count: 1,
+                last_preview: Some("Inspecting active worker".into()),
+                active_acp_state: Some(canban_types::AcpSessionState::Running),
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 86_400_000,
+            },
+            ChatThreadSummary {
+                id: HELPER_THREAD_ID.into(),
+                owner: ThreadOwner::Bot {
+                    bot_id: HELPER_BOT_ID.into(),
+                },
+                scope_id: None,
+                bot_id: Some(HELPER_BOT_ID.into()),
+                title: "Ops Helper".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 60_000,
+                last_sequence: 2,
+                last_read_sequence: 1,
+                unread_count: 1,
+                last_preview: Some("Background bot streaming".into()),
+                active_acp_state: Some(canban_types::AcpSessionState::Running),
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 86_400_000,
+            },
+        ],
         ..Snapshot::default()
     }
 }
@@ -731,6 +941,7 @@ fn validate_fixture(surface: Surface, mounted: &Mounted) -> Result<()> {
     let text: &[&str] = match surface {
         Surface::Board => &["Implement worker health"],
         Surface::Card => &["Review worker changes"],
+        Surface::Chats => &["Check worker health"],
         Surface::Schedules => &["Nightly checks / nightly"],
         Surface::Workflows => &[WORKFLOW],
         Surface::Review => &["worker.rs"],
