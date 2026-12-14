@@ -63,6 +63,7 @@ struct HeaderModel {
 struct FeedModel {
     thread_id: String,
     bot_id: Option<String>,
+    task_card_id: Option<String>,
     is_main: bool,
     is_conversation: bool,
     bot_display_name: String,
@@ -1660,12 +1661,14 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 .collect();
             let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
             let bot_id = bot.as_ref().map(|b| b.id.clone());
+            let task_card_id = state::card_id_for_thread(snap, &thread_id);
             let has_projects = !snap.projects.is_empty();
             let has_schedules = !snap.bot_schedules.is_empty() || !snap.schedule_states.is_empty();
             let has_open_needs = state::needs_you_count(snap) > 0;
             FeedModel {
                 thread_id,
                 bot_id,
+                task_card_id,
                 is_main,
                 is_conversation,
                 bot_display_name,
@@ -1817,6 +1820,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         ui,
                                         msg.clone(),
                                         f.bot_id.as_deref(),
+                                        f.task_card_id.as_deref(),
                                         &f.bot_names,
                                         &f.main_name,
                                         &f.pending_actions,
@@ -2048,6 +2052,7 @@ fn render_message(
     ui: Ui,
     msg: ChatMessage,
     thread_bot_id: Option<&str>,
+    task_card_id: Option<&str>,
     bot_names: &BTreeMap<String, String>,
     main_name: &str,
     pending_actions: &[PendingAction],
@@ -2163,6 +2168,8 @@ fn render_message(
                         &part_key,
                         part,
                         pending_actions,
+                        task_card_id,
+                        &timestamp,
                         false,
                         cursor_on,
                     ));
@@ -2192,6 +2199,8 @@ fn render_message(
                 &part_key,
                 &msg.parts[idx],
                 pending_actions,
+                task_card_id,
+                &timestamp,
                 is_streaming_tail,
                 cursor_on,
             ));
@@ -2215,6 +2224,10 @@ fn render_message(
     } else {
         row.pt_3()
     };
+
+    if is_workflow_task_start_message(&msg) {
+        return row.child(render_workflow_task_start(ui, &msg, &timestamp));
+    }
 
     if msg.sender_kind == ChatSenderKind::System
         && msg.parts.len() == 1
@@ -2371,9 +2384,618 @@ fn is_tool_failed(status: &str) -> bool {
     )
 }
 
+fn is_outcome_report_tool(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("canban_report_outcome")
+        || trimmed.to_ascii_lowercase().ends_with("report_outcome")
+}
+
+fn is_workflow_task_start_message(msg: &ChatMessage) -> bool {
+    if msg.sender_kind == ChatSenderKind::System {
+        let is_wf_sender = msg.sender_id.trim().starts_with("workflow:");
+        let is_wf_key = msg
+            .client_request_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| k.starts_with("wf:"));
+        if is_wf_sender || is_wf_key {
+            return true;
+        }
+    }
+    msg.parts.iter().any(|part| {
+        matches!(
+            part,
+            ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start")
+        )
+    })
+}
+
+fn extract_workflow_step_label(client_request_key: Option<&str>) -> Option<String> {
+    let key = client_request_key?.trim();
+    let rest = key.strip_prefix("wf:")?;
+    let mut parts = rest.split(':');
+    let _run = parts.next()?;
+    let _kind = parts.next()?;
+    let step = parts.next()?.trim();
+    if step.is_empty() {
+        None
+    } else {
+        Some(step.to_owned())
+    }
+}
+
+fn strip_markdown_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let mut next = s;
+        let hashes = next.bytes().take_while(|&b| b == b'#').count();
+        if hashes > 0 {
+            let after = &next[hashes..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                next = after.trim_start();
+            }
+        }
+        if let Some(after) = next.strip_prefix('>') {
+            next = after.trim_start();
+        }
+        let next = next
+            .strip_prefix("- ")
+            .or_else(|| next.strip_prefix("* "))
+            .or_else(|| next.strip_prefix("+ "))
+            .unwrap_or(next);
+        if next.len() == s.len() {
+            break;
+        }
+        s = next.trim_start();
+    }
+    s
+}
+
+fn is_horizontal_rule_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3
+        && (trimmed.bytes().all(|b| b == b'-')
+            || trimmed.bytes().all(|b| b == b'*')
+            || trimmed.bytes().all(|b| b == b'_')
+            || trimmed.bytes().all(|b| b == b'='))
+}
+
+fn extract_workflow_brief_summary(raw: &str) -> String {
+    let mut in_fence = false;
+    let mut after_task_heading = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || is_horizontal_rule_line(trimmed) {
+            continue;
+        }
+        let stripped = strip_markdown_prefix(trimmed);
+        let lower = stripped.to_ascii_lowercase();
+        if after_task_heading {
+            if !trimmed.starts_with('#') && !trimmed.starts_with('<') && !stripped.is_empty() {
+                return normalize_inline_text(stripped);
+            }
+            after_task_heading = false;
+        }
+        if trimmed.starts_with('#') && matches!(lower.as_str(), "task" | "goal" | "objective") {
+            after_task_heading = true;
+            continue;
+        }
+        for prefix in ["task:", "card:", "title:"] {
+            if lower.starts_with(prefix) {
+                let rest = stripped[prefix.len()..].trim();
+                if !rest.is_empty() {
+                    return normalize_inline_text(rest);
+                }
+            }
+        }
+    }
+
+    in_fence = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('<')
+            || is_horizontal_rule_line(trimmed)
+        {
+            continue;
+        }
+        let stripped = strip_markdown_prefix(trimmed);
+        if stripped.is_empty() {
+            continue;
+        }
+        let lower = stripped.to_ascii_lowercase();
+        let is_instruction = [
+            "you are ",
+            "follow ",
+            "do not ",
+            "always ",
+            "never ",
+            "important:",
+            "note:",
+            "instructions:",
+            "rules:",
+            "system:",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p));
+        if !is_instruction {
+            return normalize_inline_text(stripped);
+        }
+    }
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") || is_horizontal_rule_line(trimmed) {
+            continue;
+        }
+        let stripped = strip_markdown_prefix(trimmed);
+        if !stripped.is_empty() {
+            return normalize_inline_text(stripped);
+        }
+    }
+
+    "Workflow prompt".to_owned()
+}
+
+fn render_workflow_task_start(ui: Ui, msg: &ChatMessage, timestamp: &str) -> View {
+    let embed_start = msg.parts.iter().find_map(|part| match part {
+        ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start") => {
+            Some(embed)
+        }
+        _ => None,
+    });
+    let raw_prompt = {
+        let text_parts: Vec<&str> = msg
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+                _ => None,
+            })
+            .collect();
+        if !text_parts.is_empty() {
+            text_parts.join("\n\n")
+        } else if let Some(embed) = embed_start {
+            embed.payload["prompt"]
+                .as_str()
+                .or_else(|| embed.payload["body"].as_str())
+                .or(embed.subtitle.as_deref())
+                .unwrap_or(embed.title.as_str())
+                .trim()
+                .to_owned()
+        } else {
+            String::new()
+        }
+    };
+
+    let step_name = extract_workflow_step_label(msg.client_request_key.as_deref()).or_else(|| {
+        embed_start.and_then(|e| {
+            e.payload["step"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    });
+    let agent_handle = msg
+        .profile_id
+        .as_deref()
+        .or_else(|| {
+            embed_start.and_then(|e| {
+                e.payload["profile_id"]
+                    .as_str()
+                    .or_else(|| e.payload["agent"].as_str())
+            })
+        })
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("@{s}"));
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    match step_name {
+        Some(step) => meta_parts.push(format!("Step · {step}")),
+        None => meta_parts.push("Workflow Step".to_owned()),
+    }
+    if let Some(agent) = agent_handle {
+        meta_parts.push(agent);
+    }
+    if !timestamp.is_empty() {
+        meta_parts.push(timestamp.to_owned());
+    }
+    let header_meta = meta_parts.join(" · ");
+    let summary_line = extract_workflow_brief_summary(&raw_prompt);
+
+    render_task_brief_block(
+        ui,
+        format!("wf-prompt:{}", msg.id),
+        header_meta,
+        summary_line,
+        raw_prompt,
+    )
+}
+
+fn render_task_brief_block(
+    ui: Ui,
+    expand_key: String,
+    header_meta: String,
+    summary_line: String,
+    raw_prompt: String,
+) -> View {
+    let toggle_key = expand_key.clone();
+    let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&expand_key)));
+    let has_body = !raw_prompt.trim().is_empty();
+
+    let mut header_row = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            muted(header_meta)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .truncate(),
+        );
+
+    if has_body {
+        header_row = header_row.child(
+            press_target()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(4.))
+                .hover(|s| s.bg(INSET))
+                .flex_shrink_0()
+                .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
+                .child(
+                    muted(move || {
+                        if expanded.get() {
+                            "Prompt ▾"
+                        } else {
+                            "Prompt ▸"
+                        }
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM),
+                ),
+        );
+    }
+
+    let mut block = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .pl_2p5()
+        .py_1p5()
+        .border_l(px(2.))
+        .border_color(ACCENT)
+        .gap_1()
+        .child(header_row)
+        .child(
+            label(summary_line)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .truncate(),
+        );
+
+    if has_body {
+        let prompt_body = raw_prompt;
+        block = block.child(when(
+            move || expanded.get(),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .mt_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .child(
+                        label(prompt_body.clone())
+                            .text_size(px(12.))
+                            .text_color(TEXT)
+                            .select_text(),
+                    )
+            },
+        ));
+    }
+
+    block
+}
+
+struct OutcomeReportData {
+    outcome: String,
+    summary: String,
+    stage_or_step: Option<String>,
+    commit_or_diff: Option<String>,
+    card_id: Option<String>,
+}
+
+fn parse_json_value_or_string(val: &serde_json::Value) -> Option<serde_json::Value> {
+    match val {
+        serde_json::Value::Object(_) => Some(val.clone()),
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s.trim()).ok(),
+        _ => None,
+    }
+}
+
+fn json_str_field<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = obj.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn outcome_data_from_tool_call(
+    arguments: &serde_json::Value,
+    status: &str,
+    output: Option<&serde_json::Value>,
+    error: Option<&str>,
+    fallback_card_id: Option<&str>,
+) -> OutcomeReportData {
+    let args_obj = parse_json_value_or_string(arguments).unwrap_or(serde_json::Value::Null);
+    let out_obj = output
+        .and_then(parse_json_value_or_string)
+        .unwrap_or(serde_json::Value::Null);
+
+    let outcome = json_str_field(&args_obj, &["outcome", "state", "status"])
+        .or_else(|| json_str_field(&out_obj, &["outcome", "state", "status"]))
+        .or_else(|| {
+            let trimmed = status.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("completed")
+        .to_owned();
+
+    let summary = json_str_field(&args_obj, &["summary", "message", "body", "reason"])
+        .or_else(|| json_str_field(&out_obj, &["summary", "message", "body", "reason"]))
+        .or_else(|| {
+            output
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('{'))
+        })
+        .or_else(|| error.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_owned();
+
+    let stage_or_step = json_str_field(&args_obj, &["stage", "step"])
+        .or_else(|| json_str_field(&out_obj, &["stage", "step"]))
+        .map(str::to_owned);
+
+    let commit_or_diff = json_str_field(&args_obj, &["commit", "diff_summary", "branch"])
+        .or_else(|| json_str_field(&out_obj, &["commit", "diff_summary", "branch"]))
+        .map(str::to_owned);
+
+    let card_id = json_str_field(&args_obj, &["card_id"])
+        .or_else(|| json_str_field(&out_obj, &["card_id"]))
+        .or(fallback_card_id)
+        .map(str::to_owned);
+
+    OutcomeReportData {
+        outcome,
+        summary,
+        stage_or_step,
+        commit_or_diff,
+        card_id,
+    }
+}
+
+fn outcome_data_from_embed(embed: &RichEmbed, fallback_card_id: Option<&str>) -> OutcomeReportData {
+    let outcome = json_str_field(&embed.payload, &["outcome", "state", "status"])
+        .or_else(|| {
+            embed
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("completed")
+        .to_owned();
+
+    let summary = json_str_field(&embed.payload, &["summary", "message", "body", "reason"])
+        .or_else(|| {
+            embed
+                .subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let trimmed = embed.title.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("")
+        .to_owned();
+
+    let stage_or_step = json_str_field(&embed.payload, &["stage", "step"]).map(str::to_owned);
+    let commit_or_diff =
+        json_str_field(&embed.payload, &["commit", "diff_summary", "branch"]).map(str::to_owned);
+    let card_id = json_str_field(&embed.payload, &["card_id"])
+        .or_else(|| {
+            embed
+                .resource_ref
+                .as_ref()
+                .filter(|r| r.kind == "card")
+                .map(|r| r.id.as_str())
+        })
+        .or(fallback_card_id)
+        .map(str::to_owned);
+
+    OutcomeReportData {
+        outcome,
+        summary,
+        stage_or_step,
+        commit_or_diff,
+        card_id,
+    }
+}
+
+fn outcome_visual_style(outcome: &str) -> (&'static str, String, ThemeColor) {
+    match outcome.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "succeeded" | "ok" => ("✓", "Completed".to_owned(), SUCCESS),
+        "blocked" | "needs_input" | "waiting" | "paused" => {
+            ("!", "Blocked · Needs input".to_owned(), ATTENTION)
+        }
+        "failed" | "error" | "aborted" | "cancelled" | "canceled" => {
+            ("×", "Failed".to_owned(), DANGER)
+        }
+        "backlog" | "returned" | "requeued" => ("↩", "Returned to Backlog".to_owned(), MUTED),
+        other if !other.is_empty() => {
+            let mut chars = other.chars();
+            let title = match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Outcome".to_owned(),
+            };
+            ("•", title, ACCENT)
+        }
+        _ => ("•", "Outcome".to_owned(), ACCENT),
+    }
+}
+
+fn render_outcome_report(ui: Ui, data: OutcomeReportData, timestamp: &str) -> View {
+    let (icon_glyph, status_title, tone_color) = outcome_visual_style(&data.outcome);
+
+    let mut header_left = view()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(
+            text(icon_glyph)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tone_color)
+                .flex_shrink_0(),
+        )
+        .child(
+            label(status_title)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .flex_shrink_0(),
+        );
+    if let Some(stage) = data.stage_or_step {
+        header_left = header_left.child(
+            muted(format!("· {stage}"))
+                .text_size(px(11.5))
+                .truncate()
+                .min_w(px(0.)),
+        );
+    }
+
+    let mut header_row = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(header_left);
+    if !timestamp.is_empty() {
+        header_row = header_row.child(
+            muted(timestamp.to_owned())
+                .text_size(px(11.))
+                .flex_shrink_0(),
+        );
+    }
+
+    let mut block = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .pl_2p5()
+        .py_2()
+        .border_l(px(2.))
+        .border_color(tone_color)
+        .gap_1p5()
+        .child(header_row);
+
+    if !data.summary.trim().is_empty() {
+        block = block.child(view().w_full().min_w(px(0.)).overflow_hidden().child(
+            canban_ui_kit::markdown::rich_reader(&data.summary, move || {
+                ui.notify("Copied");
+            }),
+        ));
+    }
+
+    if data.commit_or_diff.is_some() || data.card_id.is_some() {
+        let mut footer = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pt_0p5();
+
+        if let Some(commit) = data.commit_or_diff {
+            footer = footer.child(
+                muted(commit)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate(),
+            );
+        } else {
+            footer = footer.child(view().flex_1().min_w(px(0.)));
+        }
+
+        if let Some(cid) = data.card_id {
+            let cid_open = cid;
+            footer = footer.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(compact_action("Diff", Variant::Quiet, move |_| {
+                        crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
+                    }))
+                    .child(compact_action("Open Task ↗", Variant::Quiet, move |_| {
+                        ui.focused_pane().open_card(cid_open.clone());
+                    })),
+            );
+        }
+
+        block = block.child(footer);
+    }
+
+    block
+}
+
 fn is_activity_part(part: &ChatContentPart) -> bool {
     match part {
-        ChatContentPart::ToolCall { .. } | ChatContentPart::Thinking { .. } => true,
+        ChatContentPart::ToolCall { name, .. } => !is_outcome_report_tool(name),
+        ChatContentPart::Thinking { .. } => true,
         ChatContentPart::Text { text } => text.trim().is_empty(),
         _ => false,
     }
@@ -3353,11 +3975,14 @@ pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &st
         .child(muted(caption).text_size(px(11.)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_part(
     ui: Ui,
     part_key: &str,
     part: &ChatContentPart,
     pending_actions: &[PendingAction],
+    task_card_id: Option<&str>,
+    timestamp: &str,
     is_streaming_tail: bool,
     cursor_on: Signal<bool>,
 ) -> AnyElement {
@@ -3448,7 +4073,27 @@ fn render_part(
             }
             col.into_element()
         }
-        ChatContentPart::ToolCall { .. } => render_single_tool_row(ui, part_key, part),
+        ChatContentPart::ToolCall {
+            name,
+            arguments,
+            status,
+            output,
+            error,
+            ..
+        } => {
+            if is_outcome_report_tool(name) {
+                let data = outcome_data_from_tool_call(
+                    arguments,
+                    status,
+                    output.as_ref(),
+                    error.as_deref(),
+                    task_card_id,
+                );
+                render_outcome_report(ui, data, timestamp).into_element()
+            } else {
+                render_single_tool_row(ui, part_key, part)
+            }
+        }
         ChatContentPart::Subagent { .. } => {
             render_single_subagent_row(ui, part_key, part, ui.chats.expanded_tools)
         }
@@ -3511,6 +4156,38 @@ fn render_part(
             col.into_element()
         }
         ChatContentPart::RichEmbed(embed) => {
+            if embed.kind.eq_ignore_ascii_case("task_outcome") {
+                let data = outcome_data_from_embed(embed, task_card_id);
+                return render_outcome_report(ui, data, timestamp).into_element();
+            }
+            if embed.kind.eq_ignore_ascii_case("task_step_start") {
+                let raw_prompt = embed.payload["prompt"]
+                    .as_str()
+                    .or_else(|| embed.payload["body"].as_str())
+                    .or(embed.subtitle.as_deref())
+                    .unwrap_or(embed.title.as_str())
+                    .trim()
+                    .to_owned();
+                let step = embed.payload["step"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let header_meta = match step {
+                    Some(s) if !timestamp.is_empty() => format!("Step · {s} · {timestamp}"),
+                    Some(s) => format!("Step · {s}"),
+                    None if !timestamp.is_empty() => format!("Workflow Step · {timestamp}"),
+                    None => "Workflow Step".to_owned(),
+                };
+                let summary_line = extract_workflow_brief_summary(&raw_prompt);
+                return render_task_brief_block(
+                    ui,
+                    format!("wf-prompt:{part_key}"),
+                    header_meta,
+                    summary_line,
+                    raw_prompt,
+                )
+                .into_element();
+            }
             if embed.kind == "image"
                 && let (Some(mime), Some(data)) = (
                     embed.payload["mime_type"].as_str(),

@@ -874,6 +874,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_chrome_bar_long_title_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Chrome bar long-title geometry: {error:#}"));
     }
+    if let Err(error) = verify_task_brief_and_outcome_report(now_ms, &mut trace) {
+        setup_errors.push(format!("Task brief & outcome report: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -1687,6 +1690,262 @@ fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) ->
         .to_string(),
     );
     record_coverage_hit(CHROME_BAR_LONG_TITLE_COVERAGE);
+    Ok(())
+}
+
+const TASK_BRIEF_OUTCOME_COVERAGE: &str = "desktop_ui.task_brief_and_outcome_report_verified";
+const WORKFLOW_PROMPT_SENTINEL: &str = "RAW_PROMPT_BODY_SENTINEL_HIDDEN_BY_DEFAULT";
+
+#[derive(Clone, PartialEq, Props)]
+struct TaskBriefOutcomeProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn TaskBriefOutcomeProbe(props: TaskBriefOutcomeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let task_card_id = "task-brief-card";
+    let task_thread_id = "thread:card:task-brief-card";
+
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+
+    let mut snap = snapshot(now_ms);
+    snap.cards.push(fixture_card(
+        task_card_id,
+        PROJECT,
+        42,
+        "Fix keepalive timeout",
+        "develop",
+        now_ms - 30_000,
+    ));
+    snap.chat_threads.push(ChatThreadSummary {
+        id: task_thread_id.into(),
+        owner: ThreadOwner::Resource(ResourceRef::new("card", task_card_id, Some(PROJECT.into()))),
+        scope_id: Some(PROJECT.into()),
+        bot_id: None,
+        title: "Fix keepalive timeout".into(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms - 5_000,
+        last_sequence: 2,
+        last_read_sequence: 2,
+        unread_count: 0,
+        last_preview: Some("Fixed keepalive timeout cleanly.".into()),
+        active_acp_state: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms - 30_000,
+    });
+    ui.snapshot.set(snap);
+    ui.chats.selected_thread.set(task_thread_id.into());
+
+    let long_workflow_prompt = format!(
+        "# Workflow Instructions\n\
+         You are an autonomous developer working on this task.\n\
+         Always run verification before reporting.\n\n\
+         ## Task\n\
+         Fix keepalive timeout in the sync transport layer.\n\n\
+         Detailed checklist:\n\
+         - {WORKFLOW_PROMPT_SENTINEL}\n\
+         - Inspect reconnect backoff and heartbeat jitter.\n"
+    );
+
+    ui.chats.threads.update(|map| {
+        map.insert(
+            task_thread_id.into(),
+            chats::state::ThreadMessagesState {
+                messages: vec![
+                    ChatMessage {
+                        id: "wf-start-msg-1".into(),
+                        thread_id: task_thread_id.into(),
+                        sequence: 1,
+                        client_request_key: Some("wf:run-1:agent:develop:1".into()),
+                        sender_kind: ChatSenderKind::System,
+                        sender_id: "workflow:run-1".into(),
+                        profile_id: Some("developer".into()),
+                        external_sender: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: long_workflow_prompt,
+                        }],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms - 25_000,
+                        updated_at: now_ms - 25_000,
+                    },
+                    ChatMessage {
+                        id: "agent-outcome-msg-2".into(),
+                        thread_id: task_thread_id.into(),
+                        sequence: 2,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::Agent,
+                        sender_id: "agent-dev".into(),
+                        profile_id: Some("developer".into()),
+                        external_sender: None,
+                        parts: vec![
+                            ChatContentPart::ToolCall {
+                                id: "tc-status".into(),
+                                name: "git status".into(),
+                                arguments: json!({}),
+                                status: "completed".into(),
+                                output: Some(json!("clean")),
+                                error: None,
+                            },
+                            ChatContentPart::ToolCall {
+                                id: "tc-outcome".into(),
+                                name: "canban_report_outcome".into(),
+                                arguments: json!({
+                                    "outcome": "completed",
+                                    "summary": "Fixed keepalive timeout cleanly."
+                                }),
+                                status: "completed".into(),
+                                output: Some(json!({"ok": true})),
+                                error: None,
+                            },
+                        ],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms - 5_000,
+                        updated_at: now_ms - 5_000,
+                    },
+                ],
+                loading: false,
+                initialized: true,
+                highwater_sequence: 2,
+                error: String::new(),
+            },
+        );
+    });
+
+    view().w(px(640.)).h(px(900.)).child(chats::screen(ui))
+}
+
+fn verify_task_brief_and_outcome_report(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let chat_width = 640.0_f32;
+    let chat_left = 0.0_f32;
+    let chat_right = chat_width;
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(chat_width), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<TaskBriefOutcomeProbe>(move || {
+        TaskBriefOutcomeProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of TaskBriefOutcomeProbe")?;
+
+    let check_bounded = |id: NodeId, what: &str| -> Result<(f32, f32, f32, f32)> {
+        let rect = mounted
+            .abs_rect(id)
+            .with_context(|| format!("missing frame for {what} ({id})"))?;
+        ensure!(
+            rect.2 > 0.0,
+            "{what} ({id}) has non-positive width {}",
+            rect.2
+        );
+        ensure!(
+            rect.0 >= chat_left && rect.0 + rect.2 <= chat_right + 1.0,
+            "{what} ({id}) rect x={}..{} escaped bounded chat column [{chat_left}, {chat_right}]",
+            rect.0,
+            rect.0 + rect.2
+        );
+        Ok(rect)
+    };
+
+    let prompt_toggle_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Prompt ▸").then_some(id))
+        .context("missing 'Prompt ▸' toggle for workflow:* system start brief")?;
+    let prompt_toggle_rect = check_bounded(prompt_toggle_id, "workflow prompt toggle")?;
+
+    let brief_summary_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.text == "Fix keepalive timeout in the sync transport layer.").then_some(id)
+        })
+        .context("missing 1-line extracted task brief summary")?;
+    let brief_summary_rect = check_bounded(brief_summary_id, "workflow brief summary")?;
+
+    ensure!(
+        !mounted
+            .nodes
+            .values()
+            .any(|node| node.text.contains(WORKFLOW_PROMPT_SENTINEL)),
+        "raw workflow prompt body must be hidden by default when collapsed"
+    );
+
+    let outcome_title_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Completed").then_some(id))
+        .context("missing 'Completed' title in structured Outcome Report")?;
+    let outcome_title_rect = check_bounded(outcome_title_id, "outcome report status title")?;
+
+    let outcome_summary_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            node.text
+                .contains("Fixed keepalive timeout cleanly.")
+                .then_some(id)
+        })
+        .context("missing 'Fixed keepalive timeout cleanly.' body in structured Outcome Report")?;
+    let outcome_summary_rect = check_bounded(outcome_summary_id, "outcome report summary body")?;
+
+    ensure!(
+        !mounted
+            .nodes
+            .values()
+            .any(|node| node.text.contains("{\"outcome\":")),
+        "canban_report_outcome must not dump raw JSON in the chat feed"
+    );
+
+    let diff_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Diff").then_some(id))
+        .context("missing 'Diff' action in Outcome Report footer")?;
+    let diff_btn_rect = check_bounded(diff_btn_id, "outcome report Diff button")?;
+
+    let open_task_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Open Task ↗").then_some(id))
+        .context("missing 'Open Task ↗' action in Outcome Report footer")?;
+    let open_task_btn_rect = check_bounded(open_task_btn_id, "outcome report Open Task button")?;
+
+    trace.record_actor(
+        102,
+        now_ms,
+        "Chats",
+        "task-brief-and-outcome-report",
+        json!({
+            "chat_right": chat_right,
+            "prompt_toggle_right": prompt_toggle_rect.0 + prompt_toggle_rect.2,
+            "brief_summary_right": brief_summary_rect.0 + brief_summary_rect.2,
+            "outcome_title_right": outcome_title_rect.0 + outcome_title_rect.2,
+            "outcome_summary_right": outcome_summary_rect.0 + outcome_summary_rect.2,
+            "diff_btn_right": diff_btn_rect.0 + diff_btn_rect.2,
+            "open_task_btn_right": open_task_btn_rect.0 + open_task_btn_rect.2,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(TASK_BRIEF_OUTCOME_COVERAGE);
     Ok(())
 }
 

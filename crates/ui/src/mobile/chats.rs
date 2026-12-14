@@ -3712,6 +3712,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             let msg_env = computed(move || {
                 model.with(|m| MessageRenderEnv {
                     bot_id: m.bot_id.clone(),
+                    card_id: m.card_id.clone(),
                     bot_names: m.bot_names.clone(),
                     action_map: m
                         .open_actions
@@ -5377,6 +5378,7 @@ struct MobileMessageCtx {
 #[derive(Clone, PartialEq)]
 struct MessageRenderEnv {
     bot_id: Option<String>,
+    card_id: Option<String>,
     bot_names: BTreeMap<String, (String, bool)>,
     action_map: BTreeMap<String, PendingAction>,
 }
@@ -5453,6 +5455,16 @@ fn render_mobile_message(
         .gap_2();
     if !is_first {
         row = row.pt_3();
+    }
+
+    let msg_timestamp = compact_age(now_ms, msg.created_at);
+
+    if is_mobile_workflow_task_start_message(msg) {
+        return row.child(render_mobile_workflow_task_start(
+            msg,
+            &msg_timestamp,
+            expanded_tools,
+        ));
     }
 
     if msg.sender_kind == ChatSenderKind::System
@@ -5658,8 +5670,32 @@ fn render_mobile_message(
             } => {
                 row = row.child(render_image_preview(name, mime_type, data_base64));
             }
-            // Handled above by `is_mobile_activity_part` grouping.
-            ChatContentPart::Thinking { .. } | ChatContentPart::ToolCall { .. } => {}
+            // Handled above by `is_mobile_activity_part` grouping, except outcome reports.
+            ChatContentPart::Thinking { .. } => {}
+            ChatContentPart::ToolCall {
+                name,
+                arguments,
+                status,
+                output,
+                error,
+                ..
+            } => {
+                if is_mobile_outcome_report_tool(name) {
+                    let data = mobile_outcome_data_from_tool_call(
+                        arguments,
+                        status,
+                        output.as_ref(),
+                        error.as_deref(),
+                        env.card_id.as_deref(),
+                    );
+                    row = row.child(render_mobile_outcome_report(
+                        ui,
+                        state,
+                        data,
+                        &msg_timestamp,
+                    ));
+                }
+            }
             ChatContentPart::Plan { steps } => {
                 if !steps.is_empty() {
                     let mut list = view()
@@ -5748,7 +5784,45 @@ fn render_mobile_message(
                 );
             }
             ChatContentPart::RichEmbed(embed) => {
-                if embed.kind == "card"
+                if embed.kind.eq_ignore_ascii_case("task_outcome") {
+                    let data = mobile_outcome_data_from_embed(embed, env.card_id.as_deref());
+                    row = row.child(render_mobile_outcome_report(
+                        ui,
+                        state,
+                        data,
+                        &msg_timestamp,
+                    ));
+                } else if embed.kind.eq_ignore_ascii_case("task_step_start") {
+                    let raw_prompt = embed.payload["prompt"]
+                        .as_str()
+                        .or_else(|| embed.payload["body"].as_str())
+                        .or(embed.subtitle.as_deref())
+                        .unwrap_or(embed.title.as_str())
+                        .trim()
+                        .to_owned();
+                    let step = embed.payload["step"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let header_meta = match step {
+                        Some(s) if !msg_timestamp.is_empty() => {
+                            format!("Step · {s} · {msg_timestamp}")
+                        }
+                        Some(s) => format!("Step · {s}"),
+                        None if !msg_timestamp.is_empty() => {
+                            format!("Workflow Step · {msg_timestamp}")
+                        }
+                        None => "Workflow Step".to_owned(),
+                    };
+                    let summary_line = extract_mobile_workflow_brief_summary(&raw_prompt);
+                    row = row.child(render_mobile_task_brief_block(
+                        format!("wf-prompt:{}:{idx}", msg.id),
+                        header_meta,
+                        summary_line,
+                        raw_prompt,
+                        expanded_tools,
+                    ));
+                } else if embed.kind == "card"
                     || embed.kind == "card_status"
                     || embed
                         .resource_ref
@@ -6777,9 +6851,638 @@ pub(crate) fn render_mobile_action_card(
     block
 }
 
+fn is_mobile_outcome_report_tool(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("canban_report_outcome")
+        || trimmed.to_ascii_lowercase().ends_with("report_outcome")
+}
+
+fn is_mobile_workflow_task_start_message(msg: &ChatMessage) -> bool {
+    if msg.sender_kind == ChatSenderKind::System {
+        let is_wf_sender = msg.sender_id.trim().starts_with("workflow:");
+        let is_wf_key = msg
+            .client_request_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| k.starts_with("wf:"));
+        if is_wf_sender || is_wf_key {
+            return true;
+        }
+    }
+    msg.parts.iter().any(|part| {
+        matches!(
+            part,
+            ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start")
+        )
+    })
+}
+
+fn extract_mobile_workflow_step_label(client_request_key: Option<&str>) -> Option<String> {
+    let key = client_request_key?.trim();
+    let rest = key.strip_prefix("wf:")?;
+    let mut parts = rest.split(':');
+    let _run = parts.next()?;
+    let _kind = parts.next()?;
+    let step = parts.next()?.trim();
+    if step.is_empty() {
+        None
+    } else {
+        Some(step.to_owned())
+    }
+}
+
+fn strip_mobile_markdown_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let mut next = s;
+        let hashes = next.bytes().take_while(|&b| b == b'#').count();
+        if hashes > 0 {
+            let after = &next[hashes..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                next = after.trim_start();
+            }
+        }
+        if let Some(after) = next.strip_prefix('>') {
+            next = after.trim_start();
+        }
+        let next = next
+            .strip_prefix("- ")
+            .or_else(|| next.strip_prefix("* "))
+            .or_else(|| next.strip_prefix("+ "))
+            .unwrap_or(next);
+        if next.len() == s.len() {
+            break;
+        }
+        s = next.trim_start();
+    }
+    s
+}
+
+fn is_mobile_horizontal_rule_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3
+        && (trimmed.bytes().all(|b| b == b'-')
+            || trimmed.bytes().all(|b| b == b'*')
+            || trimmed.bytes().all(|b| b == b'_')
+            || trimmed.bytes().all(|b| b == b'='))
+}
+
+fn extract_mobile_workflow_brief_summary(raw: &str) -> String {
+    let mut in_fence = false;
+    let mut after_task_heading = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || is_mobile_horizontal_rule_line(trimmed) {
+            continue;
+        }
+        let stripped = strip_mobile_markdown_prefix(trimmed);
+        let lower = stripped.to_ascii_lowercase();
+        if after_task_heading {
+            if !trimmed.starts_with('#') && !trimmed.starts_with('<') && !stripped.is_empty() {
+                return normalize_inline_text(stripped);
+            }
+            after_task_heading = false;
+        }
+        if trimmed.starts_with('#') && matches!(lower.as_str(), "task" | "goal" | "objective") {
+            after_task_heading = true;
+            continue;
+        }
+        for prefix in ["task:", "card:", "title:"] {
+            if lower.starts_with(prefix) {
+                let rest = stripped[prefix.len()..].trim();
+                if !rest.is_empty() {
+                    return normalize_inline_text(rest);
+                }
+            }
+        }
+    }
+
+    in_fence = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('<')
+            || is_mobile_horizontal_rule_line(trimmed)
+        {
+            continue;
+        }
+        let stripped = strip_mobile_markdown_prefix(trimmed);
+        if stripped.is_empty() {
+            continue;
+        }
+        let lower = stripped.to_ascii_lowercase();
+        let is_instruction = [
+            "you are ",
+            "follow ",
+            "do not ",
+            "always ",
+            "never ",
+            "important:",
+            "note:",
+            "instructions:",
+            "rules:",
+            "system:",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p));
+        if !is_instruction {
+            return normalize_inline_text(stripped);
+        }
+    }
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("```")
+            || is_mobile_horizontal_rule_line(trimmed)
+        {
+            continue;
+        }
+        let stripped = strip_mobile_markdown_prefix(trimmed);
+        if !stripped.is_empty() {
+            return normalize_inline_text(stripped);
+        }
+    }
+
+    "Workflow prompt".to_owned()
+}
+
+fn render_mobile_workflow_task_start(
+    msg: &ChatMessage,
+    timestamp: &str,
+    expanded_tools: Signal<BTreeSet<String>>,
+) -> AnyElement {
+    let embed_start = msg.parts.iter().find_map(|part| match part {
+        ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start") => {
+            Some(embed)
+        }
+        _ => None,
+    });
+    let raw_prompt = {
+        let text_parts: Vec<&str> = msg
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+                _ => None,
+            })
+            .collect();
+        if !text_parts.is_empty() {
+            text_parts.join("\n\n")
+        } else if let Some(embed) = embed_start {
+            embed.payload["prompt"]
+                .as_str()
+                .or_else(|| embed.payload["body"].as_str())
+                .or(embed.subtitle.as_deref())
+                .unwrap_or(embed.title.as_str())
+                .trim()
+                .to_owned()
+        } else {
+            String::new()
+        }
+    };
+
+    let step_name =
+        extract_mobile_workflow_step_label(msg.client_request_key.as_deref()).or_else(|| {
+            embed_start.and_then(|e| {
+                e.payload["step"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+    let agent_handle = msg
+        .profile_id
+        .as_deref()
+        .or_else(|| {
+            embed_start.and_then(|e| {
+                e.payload["profile_id"]
+                    .as_str()
+                    .or_else(|| e.payload["agent"].as_str())
+            })
+        })
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("@{s}"));
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    match step_name {
+        Some(step) => meta_parts.push(format!("Step · {step}")),
+        None => meta_parts.push("Workflow Step".to_owned()),
+    }
+    if let Some(agent) = agent_handle {
+        meta_parts.push(agent);
+    }
+    if !timestamp.is_empty() {
+        meta_parts.push(timestamp.to_owned());
+    }
+    let header_meta = meta_parts.join(" · ");
+    let summary_line = extract_mobile_workflow_brief_summary(&raw_prompt);
+
+    render_mobile_task_brief_block(
+        format!("wf-prompt:{}", msg.id),
+        header_meta,
+        summary_line,
+        raw_prompt,
+        expanded_tools,
+    )
+}
+
+fn render_mobile_task_brief_block(
+    expand_key: String,
+    header_meta: String,
+    summary_line: String,
+    raw_prompt: String,
+    expanded_tools: Signal<BTreeSet<String>>,
+) -> AnyElement {
+    let k_check = expand_key.clone();
+    let is_open = computed(move || expanded_tools.with(|set| set.contains(&k_check)));
+    let has_body = !raw_prompt.trim().is_empty();
+
+    dynamic(move || {
+        let open = is_open.get();
+        let toggle_key = expand_key.clone();
+        let mut header_row = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                text(header_meta.clone())
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(MUTED)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .truncate(),
+            );
+
+        if has_body {
+            header_row = header_row.child(
+                press_target()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .active(|s| s.bg(INSET).opacity(0.72))
+                    .flex_shrink_0()
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        expanded_tools.update(|set| {
+                            if !set.remove(&toggle_key) {
+                                set.insert(toggle_key.clone());
+                            }
+                        });
+                    })
+                    .child(
+                        text(if open { "Prompt ▾" } else { "Prompt ▸" })
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(MUTED),
+                    ),
+            );
+        }
+
+        let mut block = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .pl_2p5()
+            .py_1p5()
+            .border_l(px(2.))
+            .border_color(ACCENT)
+            .gap_1()
+            .child(header_row)
+            .child(
+                text(summary_line.clone())
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(TEXT)
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .truncate(),
+            );
+
+        if has_body && open {
+            block = block.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .mt_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .child(text(raw_prompt.clone()).text_size(px(13.)).text_color(TEXT)),
+            );
+        }
+
+        block.into_element()
+    })
+    .into_element()
+}
+
+struct MobileOutcomeReportData {
+    outcome: String,
+    summary: String,
+    stage_or_step: Option<String>,
+    commit_or_diff: Option<String>,
+    card_id: Option<String>,
+}
+
+fn mobile_parse_json_value_or_string(val: &Value) -> Option<Value> {
+    match val {
+        Value::Object(_) => Some(val.clone()),
+        Value::String(s) => serde_json::from_str::<Value>(s.trim()).ok(),
+        _ => None,
+    }
+}
+
+fn mobile_json_str_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn mobile_outcome_data_from_tool_call(
+    arguments: &Value,
+    status: &str,
+    output: Option<&Value>,
+    error: Option<&str>,
+    fallback_card_id: Option<&str>,
+) -> MobileOutcomeReportData {
+    let args_obj = mobile_parse_json_value_or_string(arguments).unwrap_or(Value::Null);
+    let out_obj = output
+        .and_then(mobile_parse_json_value_or_string)
+        .unwrap_or(Value::Null);
+
+    let outcome = mobile_json_str_field(&args_obj, &["outcome", "state", "status"])
+        .or_else(|| mobile_json_str_field(&out_obj, &["outcome", "state", "status"]))
+        .or_else(|| {
+            let trimmed = status.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("completed")
+        .to_owned();
+
+    let summary = mobile_json_str_field(&args_obj, &["summary", "message", "body", "reason"])
+        .or_else(|| mobile_json_str_field(&out_obj, &["summary", "message", "body", "reason"]))
+        .or_else(|| {
+            output
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('{'))
+        })
+        .or_else(|| error.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_owned();
+
+    let stage_or_step = mobile_json_str_field(&args_obj, &["stage", "step"])
+        .or_else(|| mobile_json_str_field(&out_obj, &["stage", "step"]))
+        .map(str::to_owned);
+
+    let commit_or_diff = mobile_json_str_field(&args_obj, &["commit", "diff_summary", "branch"])
+        .or_else(|| mobile_json_str_field(&out_obj, &["commit", "diff_summary", "branch"]))
+        .map(str::to_owned);
+
+    let card_id = mobile_json_str_field(&args_obj, &["card_id"])
+        .or_else(|| mobile_json_str_field(&out_obj, &["card_id"]))
+        .or(fallback_card_id)
+        .map(str::to_owned);
+
+    MobileOutcomeReportData {
+        outcome,
+        summary,
+        stage_or_step,
+        commit_or_diff,
+        card_id,
+    }
+}
+
+fn mobile_outcome_data_from_embed(
+    embed: &RichEmbed,
+    fallback_card_id: Option<&str>,
+) -> MobileOutcomeReportData {
+    let outcome = mobile_json_str_field(&embed.payload, &["outcome", "state", "status"])
+        .or_else(|| {
+            embed
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("completed")
+        .to_owned();
+
+    let summary = mobile_json_str_field(&embed.payload, &["summary", "message", "body", "reason"])
+        .or_else(|| {
+            embed
+                .subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let trimmed = embed.title.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("")
+        .to_owned();
+
+    let stage_or_step =
+        mobile_json_str_field(&embed.payload, &["stage", "step"]).map(str::to_owned);
+    let commit_or_diff =
+        mobile_json_str_field(&embed.payload, &["commit", "diff_summary", "branch"])
+            .map(str::to_owned);
+    let card_id = mobile_json_str_field(&embed.payload, &["card_id"])
+        .or_else(|| {
+            embed
+                .resource_ref
+                .as_ref()
+                .filter(|r| r.kind == "card")
+                .map(|r| r.id.as_str())
+        })
+        .or(fallback_card_id)
+        .map(str::to_owned);
+
+    MobileOutcomeReportData {
+        outcome,
+        summary,
+        stage_or_step,
+        commit_or_diff,
+        card_id,
+    }
+}
+
+fn mobile_outcome_visual_style(outcome: &str) -> (&'static str, String, ThemeColor) {
+    match outcome.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "succeeded" | "ok" => ("✓", "Completed".to_owned(), SUCCESS),
+        "blocked" | "needs_input" | "waiting" | "paused" => {
+            ("!", "Blocked · Needs input".to_owned(), ATTENTION)
+        }
+        "failed" | "error" | "aborted" | "cancelled" | "canceled" => {
+            ("×", "Failed".to_owned(), DANGER)
+        }
+        "backlog" | "returned" | "requeued" => ("↩", "Returned to Backlog".to_owned(), MUTED),
+        other if !other.is_empty() => {
+            let mut chars = other.chars();
+            let title = match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Outcome".to_owned(),
+            };
+            ("•", title, ACCENT)
+        }
+        _ => ("•", "Outcome".to_owned(), ACCENT),
+    }
+}
+
+fn render_mobile_outcome_report(
+    ui: Ui,
+    state: MobileState,
+    data: MobileOutcomeReportData,
+    timestamp: &str,
+) -> View {
+    let (icon_glyph, status_title, tone_color) = mobile_outcome_visual_style(&data.outcome);
+
+    let mut header_left = view()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(
+            text(icon_glyph)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tone_color)
+                .flex_shrink_0(),
+        )
+        .child(
+            text(status_title)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT)
+                .flex_shrink_0(),
+        );
+    if let Some(stage) = data.stage_or_step {
+        header_left = header_left.child(
+            text(format!("· {stage}"))
+                .text_size(px(12.))
+                .text_color(MUTED)
+                .truncate()
+                .min_w(px(0.)),
+        );
+    }
+
+    let mut header_row = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(header_left);
+    if !timestamp.is_empty() {
+        header_row = header_row.child(mobile_footnote(timestamp.to_owned()).flex_shrink_0());
+    }
+
+    let mut block = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .pl_2p5()
+        .py_2()
+        .border_l(px(2.))
+        .border_color(tone_color)
+        .gap_1p5()
+        .child(header_row);
+
+    if !data.summary.trim().is_empty() {
+        block = block.child(render_mobile_markdown(ui, &data.summary));
+    }
+
+    if data.commit_or_diff.is_some() || data.card_id.is_some() {
+        let mut footer = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pt_0p5();
+
+        if let Some(commit) = data.commit_or_diff {
+            footer = footer.child(
+                text(commit)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(MUTED)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate(),
+            );
+        } else {
+            footer = footer.child(view().flex_1().min_w(px(0.)));
+        }
+
+        if let Some(cid) = data.card_id {
+            let cid_diff = cid.clone();
+            let cid_open = cid;
+            footer = footer.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(mobile_inline_button("Diff", Variant::Quiet, move |_| {
+                        trigger_haptic(Haptic::Selection);
+                        state.push_card(cid_diff.clone(), CardSegment::Diff);
+                    }))
+                    .child(mobile_inline_button(
+                        "Open Task ↗",
+                        Variant::Quiet,
+                        move |_| {
+                            trigger_haptic(Haptic::Selection);
+                            state.push_card(cid_open.clone(), CardSegment::Conversation);
+                        },
+                    )),
+            );
+        }
+
+        block = block.child(footer);
+    }
+
+    block
+}
+
 fn is_mobile_activity_part(part: &ChatContentPart) -> bool {
     match part {
-        ChatContentPart::ToolCall { .. } | ChatContentPart::Thinking { .. } => true,
+        ChatContentPart::ToolCall { name, .. } => !is_mobile_outcome_report_tool(name),
+        ChatContentPart::Thinking { .. } => true,
         ChatContentPart::Text { text } => text.trim().is_empty(),
         _ => false,
     }
