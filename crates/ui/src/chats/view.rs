@@ -1,12 +1,13 @@
 use super::state::{
-    self, AcpRuntimeEntry, AcpRuntimesState, ChatImageAttachment, DrawerTab, QueuedChatMessage,
+    self, AcpChoiceOption, AcpRuntimeEntry, AcpRuntimesState, ChatImageAttachment, DrawerTab,
+    QueuedChatMessage,
 };
 use crate::files::sidebar::WorkbenchTab;
 use crate::presenter::Ui;
 use canban_types::{
     ActionCard, ActionCardOption, ChannelPlatform, ChatContentPart, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ExternalChannelMeta, GLOBAL_PROJECT_ID, PendingAction, PendingActionStatus,
-    RichEmbed,
+    ChatSenderKind, ExternalChannelMeta, GLOBAL_PROJECT_ID, OrchestratorConfig, PendingAction,
+    PendingActionStatus, RichEmbed, is_orchestrator_model_id,
 };
 use canban_ui_kit::{markdown::MarkdownInput, tokens::*, *};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
@@ -23,12 +24,14 @@ enum AcpPickerTarget {
         acp_agent: String,
         model: Option<String>,
         reasoning_effort: Option<String>,
+        orchestrator: Option<OrchestratorConfig>,
     },
     Conversation {
         thread_id: String,
         acp_agent: String,
         model: Option<String>,
         reasoning_effort: Option<String>,
+        orchestrator: Option<OrchestratorConfig>,
     },
 }
 
@@ -166,6 +169,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                         let model = state::thread_effective_acp_model(t, bot.as_ref());
                         let reasoning_effort =
                             state::thread_effective_reasoning_effort(t, bot.as_ref());
+                        let orchestrator = state::thread_effective_orchestrator(t, bot.as_ref());
                         let label = state::thread_acp_pill_label(t, bot.as_ref(), runtimes);
                         (
                             Some(AcpPickerTarget::Conversation {
@@ -173,6 +177,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                                 acp_agent: agent.clone(),
                                 model,
                                 reasoning_effort,
+                                orchestrator,
                             }),
                             label,
                             agent,
@@ -189,6 +194,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                             acp_agent: agent.clone(),
                             model: b.model.clone(),
                             reasoning_effort: b.reasoning_effort.clone(),
+                            orchestrator: b.orchestrator.clone(),
                         }),
                         label,
                         agent,
@@ -386,28 +392,43 @@ fn acp_runtime_popover_body(
     } else {
         AcpRuntimesState::fallback_preview()
     };
-    let (active_agent, current_model_opt, current_effort_opt) = match &target {
+    let (active_agent, current_model_opt, current_effort_opt, current_orch_opt) = match &target {
         AcpPickerTarget::Bot {
             acp_agent,
             model,
             reasoning_effort,
+            orchestrator,
             ..
-        } => (acp_agent.clone(), model.clone(), reasoning_effort.clone()),
+        } => (
+            acp_agent.clone(),
+            model.clone(),
+            reasoning_effort.clone(),
+            orchestrator.clone(),
+        ),
         AcpPickerTarget::Conversation {
             acp_agent,
             model,
             reasoning_effort,
+            orchestrator,
             ..
-        } => (acp_agent.clone(), model.clone(), reasoning_effort.clone()),
+        } => (
+            acp_agent.clone(),
+            model.clone(),
+            reasoning_effort.clone(),
+            orchestrator.clone(),
+        ),
     };
     let active_runtime = rt_state.runtime(&active_agent).cloned();
+    let supports_orch = active_runtime
+        .as_ref()
+        .is_some_and(|r| r.supports_orchestrator);
     let caps = active_runtime
         .as_ref()
         .and_then(|r| r.capabilities.as_ref());
 
     let mut panel = view()
         .w(px(268.))
-        .max_h(px(420.))
+        .max_h(px(520.))
         .bg(SURFACE)
         .border_1()
         .border_color(BORDER)
@@ -609,8 +630,11 @@ fn acp_runtime_popover_body(
                     let is_sel = current_model == m.id;
                     let tgt = tgt_models.clone();
                     let mid = m.id.clone();
+                    let keep_open_for_orch = supports_orch && is_orchestrator_model_id(&mid);
                     rows = rows.child(dropdown_option_row(display, is_sel, move || {
-                        open.set(false);
+                        if !keep_open_for_orch {
+                            open.set(false);
+                        }
                         match &tgt {
                             AcpPickerTarget::Bot { bot_id, .. } => {
                                 state::update_bot_acp_config(
@@ -646,73 +670,82 @@ fn acp_runtime_popover_body(
             }));
     }
 
-    {
-        let mut current_effort = current_effort_opt
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        if current_effort.is_empty()
-            && let Some(c) = caps
-            && let Some(raw_model) = current_model_opt.as_deref()
-            && let Some((_, eff)) = extract_collapsed_model_effort(raw_model, &c.models)
-        {
-            current_effort = eff.to_owned();
-        }
-        let effort_options: [(&'static str, Option<&'static str>); 5] = [
-            ("Default", None),
-            ("Low", Some("low")),
-            ("Med", Some("medium")),
-            ("High", Some("high")),
-            ("Max", Some("xhigh")),
-        ];
-        let mut eff_row = view().px_1().flex_row().flex_wrap().items_center().gap_1();
-        for (lbl, val) in effort_options {
-            let is_sel = match val {
-                None => current_effort.is_empty(),
-                Some(v) => current_effort == v,
-            };
-            let tgt = target.clone();
-            eff_row = eff_row.child(compact_segment(
-                lbl,
-                None,
-                move || is_sel,
-                move |_| {
-                    open.set(false);
-                    let next = val.map(str::to_owned);
-                    match &tgt {
-                        AcpPickerTarget::Bot { bot_id, .. } => {
-                            state::update_bot_acp_config(
-                                ui,
-                                bot_id.clone(),
-                                None,
-                                None,
-                                Some(next),
-                            );
-                        }
-                        AcpPickerTarget::Conversation { thread_id, .. } => {
-                            state::update_conversation_effort(ui, thread_id.clone(), next);
-                        }
+    let effective_model = current_model_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            caps.and_then(|c| c.current_model_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let is_orchestrator_mode =
+        supports_orch && effective_model.is_some_and(is_orchestrator_model_id);
+
+    if is_orchestrator_mode {
+        if let Some(rt) = active_runtime.clone() {
+            let tgt_orch = target.clone();
+            let orch_cur = current_orch_opt.clone();
+            content = content.child(acp_orchestrator_sections(
+                rt,
+                move || orch_cur.clone(),
+                move |next_orch| match &tgt_orch {
+                    AcpPickerTarget::Bot { bot_id, .. } => {
+                        state::update_bot_orchestrator(ui, bot_id.clone(), next_orch);
+                    }
+                    AcpPickerTarget::Conversation { thread_id, .. } => {
+                        state::update_conversation_orchestrator(ui, thread_id.clone(), next_orch);
                     }
                 },
             ));
         }
-        content = content
-            .child(
+    } else if let Some(rt) = active_runtime.as_ref() {
+        let supported_efforts = supported_efforts_for_acp_model(rt, current_model_opt.as_deref());
+        if !supported_efforts.is_empty() {
+            let mut current_effort = current_effort_opt
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if current_effort.is_empty()
+                && let Some(c) = caps
+                && let Some(raw_model) = current_model_opt.as_deref()
+                && let Some((_, eff)) = extract_collapsed_model_effort(raw_model, &c.models)
+            {
+                current_effort = eff.to_owned();
+            }
+            let current_effort_val = (!current_effort.is_empty()).then_some(current_effort);
+            let tgt = target.clone();
+            content = content.child(
                 view()
                     .mt_1()
                     .pt_2()
-                    .px_2()
-                    .pb_1()
+                    .px_1()
                     .border_t_1()
                     .border_color(BORDER)
-                    .child(
-                        muted("EFFORT")
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD),
-                    ),
-            )
-            .child(eff_row);
+                    .child(acp_effort_selector(
+                        supported_efforts,
+                        move || current_effort_val.clone(),
+                        move |next| {
+                            open.set(false);
+                            match &tgt {
+                                AcpPickerTarget::Bot { bot_id, .. } => {
+                                    state::update_bot_acp_config(
+                                        ui,
+                                        bot_id.clone(),
+                                        None,
+                                        None,
+                                        Some(next),
+                                    );
+                                }
+                                AcpPickerTarget::Conversation { thread_id, .. } => {
+                                    state::update_conversation_effort(ui, thread_id.clone(), next);
+                                }
+                            }
+                        },
+                    )),
+            );
+        }
     }
 
     panel = panel
@@ -4545,7 +4578,8 @@ pub(super) fn acp_agent_selector_list(
 
 use state::{
     channel_platform_icon, collapse_acp_model_options, extract_collapsed_model_effort,
-    normalize_selected_model_id,
+    format_effort_label, is_effort_supported, normalize_selected_model_id,
+    supported_efforts_for_acp_model,
 };
 
 pub(super) fn acp_model_combobox(
@@ -4722,34 +4756,40 @@ pub(super) fn acp_model_combobox(
 }
 
 pub(super) fn acp_effort_selector(
-    selected_effort: impl Fn() -> Option<String> + Copy + 'static,
-    on_select_effort: impl Fn(Option<String>) + Copy + 'static,
+    supported_efforts: Vec<String>,
+    selected_effort: impl Fn() -> Option<String> + Clone + 'static,
+    on_select_effort: impl Fn(Option<String>) + Clone + 'static,
 ) -> impl IntoElement {
-    let options: [(&'static str, Option<&'static str>); 5] = [
-        ("Default", None),
-        ("Low", Some("low")),
-        ("Med", Some("medium")),
-        ("High", Some("high")),
-        ("Max", Some("xhigh")),
-    ];
+    if supported_efforts.is_empty() {
+        return view().into_element();
+    }
     let mut row = view().flex_row().flex_wrap().items_center().gap_1();
-    for (lbl, val) in options {
+    {
+        let sel_fn = selected_effort.clone();
+        let on_sel = on_select_effort.clone();
+        row = row.child(compact_segment(
+            "Default",
+            None,
+            move || sel_fn().as_deref().map(str::trim).is_none_or(str::is_empty),
+            move |_| on_sel(None),
+        ));
+    }
+    for level in supported_efforts {
+        let lbl = format_effort_label(&level);
+        let level_cmp = level.trim().to_ascii_lowercase();
+        let level_click = level_cmp.clone();
+        let sel_fn = selected_effort.clone();
+        let on_sel = on_select_effort.clone();
         row = row.child(compact_segment(
             lbl,
             None,
             move || {
-                let cur = selected_effort();
-                let norm = cur
+                sel_fn()
                     .as_deref()
                     .map(str::trim)
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                match val {
-                    None => norm.is_empty(),
-                    Some(v) => norm == v,
-                }
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&level_cmp))
             },
-            move |_| on_select_effort(val.map(str::to_owned)),
+            move |_| on_sel(Some(level_click.clone())),
         ));
     }
     view()
@@ -4757,6 +4797,292 @@ pub(super) fn acp_effort_selector(
         .min_w(px(0.))
         .child(muted("Effort").text_size(px(11.5)))
         .child(row)
+        .into_element()
+}
+
+fn acp_searchable_model_dropdown(
+    models: Vec<AcpChoiceOption>,
+    selected_model: impl Fn() -> Option<String> + Clone + 'static,
+    on_select_model: impl Fn(Option<String>) + Clone + 'static,
+) -> impl IntoElement {
+    let dropdown_open = signal(false);
+    let search_query = signal(String::new());
+    let models_for_trigger = models.clone();
+    let models_for_list = models;
+    let sel_for_trigger = selected_model.clone();
+
+    view()
+        .gap_1()
+        .min_w(px(0.))
+        .child(
+            press_target()
+                .w_full()
+                .h(px(30.))
+                .px_2p5()
+                .rounded(px(6.))
+                .bg(INSET)
+                .border_1()
+                .border_color(move || if dropdown_open.get() { ACCENT } else { BORDER })
+                .hover(|s| s.bg(SELECTED))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .on_press(move || {
+                    let next = !dropdown_open.get_untracked();
+                    dropdown_open.set(next);
+                    if !next {
+                        search_query.set(String::new());
+                    }
+                })
+                .child(
+                    label(move || {
+                        let cur = sel_for_trigger();
+                        let trimmed = cur.as_deref().map(str::trim).unwrap_or("");
+                        if trimmed.is_empty() {
+                            "Default".to_owned()
+                        } else {
+                            let normalized =
+                                normalize_selected_model_id(trimmed, &models_for_trigger);
+                            models_for_trigger
+                                .iter()
+                                .find(|m| m.id.eq_ignore_ascii_case(normalized))
+                                .map(|m| {
+                                    if m.name.trim().is_empty() {
+                                        m.id.clone()
+                                    } else {
+                                        m.name.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| normalized.to_owned())
+                        }
+                    })
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .min_w(px(0.)),
+                )
+                .child(
+                    icon_tinted(Icon::ChevronDown, MUTED)
+                        .w(px(12.))
+                        .h(px(12.))
+                        .flex_shrink_0(),
+                ),
+        )
+        .child(when(
+            move || dropdown_open.get(),
+            move || {
+                let models = models_for_list.clone();
+                let sel_fn = selected_model.clone();
+                let on_sel = on_select_model.clone();
+                view()
+                    .pt_1()
+                    .pb_1()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .bg(BACKGROUND)
+                    .child(
+                        nsh_base::input()
+                            .w_full()
+                            .h(px(28.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .bg(INSET)
+                            .border_1()
+                            .border_color(BORDER)
+                            .focus(|s| s.border_color(ACCENT))
+                            .text_size(px(11.5))
+                            .text_color(TEXT)
+                            .placeholder("Filter models…")
+                            .value(move || search_query.get())
+                            .on_change(move |v: &str| search_query.set(v.to_owned())),
+                    )
+                    .child(scroll().max_h(px(160.)).child(dynamic(move || {
+                        let q = search_query.get().trim().to_ascii_lowercase();
+                        let cur_raw = sel_fn();
+                        let cur =
+                            normalize_selected_model_id(cur_raw.as_deref().unwrap_or(""), &models)
+                                .to_owned();
+                        let mut list = view().gap_0p5();
+                        if q.is_empty() || "default".contains(&q) {
+                            let is_def = cur.is_empty();
+                            let on_def = on_sel.clone();
+                            list = list.child(dropdown_option_row("Default", is_def, move || {
+                                on_def(None);
+                                search_query.set(String::new());
+                                dropdown_open.set(false);
+                            }));
+                        }
+                        let mut matched = 0usize;
+                        for opt in &models {
+                            let display = if opt.name.trim().is_empty() {
+                                opt.id.clone()
+                            } else {
+                                opt.name.clone()
+                            };
+                            if !q.is_empty()
+                                && !display.to_ascii_lowercase().contains(&q)
+                                && !opt.id.to_ascii_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            matched += 1;
+                            let is_sel = cur.eq_ignore_ascii_case(&opt.id);
+                            let id_click = opt.id.clone();
+                            let on_opt = on_sel.clone();
+                            list = list.child(dropdown_option_row(display, is_sel, move || {
+                                on_opt(Some(id_click.clone()));
+                                search_query.set(String::new());
+                                dropdown_open.set(false);
+                            }));
+                        }
+                        if matched == 0 && !q.is_empty() && !"default".contains(&q) {
+                            list = list.child(
+                                view()
+                                    .px_2()
+                                    .py_1()
+                                    .child(muted("No matching models").text_size(px(11.5))),
+                            );
+                        }
+                        list.into_element()
+                    })))
+            },
+        ))
+}
+
+pub(super) fn acp_orchestrator_sections(
+    rt: AcpRuntimeEntry,
+    current: impl Fn() -> Option<OrchestratorConfig> + Clone + 'static,
+    on_change: impl Fn(Option<OrchestratorConfig>) + Clone + 'static,
+) -> impl IntoElement {
+    let raw_models = rt
+        .capabilities
+        .as_ref()
+        .map(|c| c.models.as_slice())
+        .unwrap_or(&[]);
+    let non_orch_models: Vec<AcpChoiceOption> = collapse_acp_model_options(raw_models)
+        .into_iter()
+        .filter(|m| !is_orchestrator_model_id(&m.id))
+        .collect();
+
+    let rt_planner_change = rt.clone();
+    let rt_planner_eff = rt.clone();
+    let cur_planner_model = current.clone();
+    let cur_planner_change = current.clone();
+    let on_planner_model = on_change.clone();
+    let cur_planner_eff_dyn = current.clone();
+    let on_planner_eff = on_change.clone();
+
+    let rt_worker_change = rt.clone();
+    let rt_worker_eff = rt;
+    let cur_worker_model = current.clone();
+    let cur_worker_change = current.clone();
+    let on_worker_model = on_change.clone();
+    let cur_worker_eff_dyn = current;
+    let on_worker_eff = on_change;
+
+    view()
+        .gap_2()
+        .min_w(px(0.))
+        .child(
+            view()
+                .pt_2()
+                .border_t_1()
+                .border_color(BORDER)
+                .gap_1p5()
+                .min_w(px(0.))
+                .child(
+                    muted("Planner")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(acp_searchable_model_dropdown(
+                    non_orch_models.clone(),
+                    move || cur_planner_model().and_then(|c| c.planner_model),
+                    move |next_model| {
+                        let mut cfg = cur_planner_change().unwrap_or_default();
+                        cfg.planner_model = next_model.clone();
+                        let supported = supported_efforts_for_acp_model(
+                            &rt_planner_change,
+                            next_model.as_deref(),
+                        );
+                        if !is_effort_supported(&supported, cfg.planner_effort.as_deref()) {
+                            cfg.planner_effort = None;
+                        }
+                        on_planner_model(cfg.into_non_empty());
+                    },
+                ))
+                .child(dynamic(move || {
+                    let pm = cur_planner_eff_dyn().and_then(|c| c.planner_model);
+                    let effs = supported_efforts_for_acp_model(&rt_planner_eff, pm.as_deref());
+                    if effs.is_empty() {
+                        return view().into_element();
+                    }
+                    let cur_eff = cur_planner_eff_dyn.clone();
+                    let cur_eff_set = cur_planner_eff_dyn.clone();
+                    let on_eff = on_planner_eff.clone();
+                    acp_effort_selector(
+                        effs,
+                        move || cur_eff().and_then(|c| c.planner_effort),
+                        move |next_eff| {
+                            let mut cfg = cur_eff_set().unwrap_or_default();
+                            cfg.planner_effort = next_eff;
+                            on_eff(cfg.into_non_empty());
+                        },
+                    )
+                    .into_element()
+                })),
+        )
+        .child(
+            view()
+                .pt_2()
+                .border_t_1()
+                .border_color(BORDER)
+                .gap_1p5()
+                .min_w(px(0.))
+                .child(
+                    muted("Worker")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(acp_searchable_model_dropdown(
+                    non_orch_models,
+                    move || cur_worker_model().and_then(|c| c.worker_model),
+                    move |next_model| {
+                        let mut cfg = cur_worker_change().unwrap_or_default();
+                        cfg.worker_model = next_model.clone();
+                        let supported = supported_efforts_for_acp_model(
+                            &rt_worker_change,
+                            next_model.as_deref(),
+                        );
+                        if !is_effort_supported(&supported, cfg.worker_effort.as_deref()) {
+                            cfg.worker_effort = None;
+                        }
+                        on_worker_model(cfg.into_non_empty());
+                    },
+                ))
+                .child(dynamic(move || {
+                    let wm = cur_worker_eff_dyn().and_then(|c| c.worker_model);
+                    let effs = supported_efforts_for_acp_model(&rt_worker_eff, wm.as_deref());
+                    if effs.is_empty() {
+                        return view().into_element();
+                    }
+                    let cur_eff = cur_worker_eff_dyn.clone();
+                    let cur_eff_set = cur_worker_eff_dyn.clone();
+                    let on_eff = on_worker_eff.clone();
+                    acp_effort_selector(
+                        effs,
+                        move || cur_eff().and_then(|c| c.worker_effort),
+                        move |next_eff| {
+                            let mut cfg = cur_eff_set().unwrap_or_default();
+                            cfg.worker_effort = next_eff;
+                            on_eff(cfg.into_non_empty());
+                        },
+                    )
+                    .into_element()
+                })),
+        )
 }
 
 fn rename_conversation_modal(ui: Ui) -> impl IntoElement {

@@ -1,12 +1,17 @@
 //! Unified 320px right-hand Bot & Channel Bindings drawer (Create + Edit modes).
 
 use super::channel_state::{self, BindSourceTab, BotPermissionTier, ChannelVerifyStatus};
-use super::state::{self, DrawerTab, channel_platform_icon, extract_collapsed_model_effort};
-use super::view::{acp_agent_selector_list, acp_effort_selector, acp_model_combobox};
+use super::state::{
+    self, AcpRuntimesState, DrawerTab, channel_platform_icon, extract_collapsed_model_effort,
+};
+use super::view::{
+    acp_agent_selector_list, acp_effort_selector, acp_model_combobox, acp_orchestrator_sections,
+};
 use crate::presenter::Ui;
 use canban_types::{
     BotSchedule, ChannelAccountStatus, ChannelAccountSummary, ChannelBinding, ChannelPlatform,
     DmPolicy, DmScope, GroupPolicy, GroupSenderPolicy, GroupTrigger, PairingRequest, PairingStatus,
+    is_orchestrator_model_id,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
@@ -442,10 +447,30 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                     move |agent| {
                         let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
                         if is_create {
+                            let supported = ui.chats.acp_runtimes.with_untracked(|rt_state| {
+                                let eff_rt = if rt_state.loaded || !rt_state.runtimes.is_empty() {
+                                    rt_state.runtime(&agent).cloned()
+                                } else {
+                                    AcpRuntimesState::fallback_preview()
+                                        .runtime(&agent)
+                                        .cloned()
+                                };
+                                eff_rt
+                                    .as_ref()
+                                    .map(|r| state::supported_efforts_for_acp_model(r, None))
+                                    .unwrap_or_default()
+                            });
                             ui.chats.bot_settings.update(|s| {
                                 s.acp_agent = agent;
                                 s.model = None;
                                 s.mode = None;
+                                s.orchestrator = None;
+                                if !state::is_effort_supported(
+                                    &supported,
+                                    s.reasoning_effort.as_deref(),
+                                ) {
+                                    s.reasoning_effort = None;
+                                }
                                 s.dirty = true;
                             });
                         } else {
@@ -489,7 +514,38 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                     move |model| {
                         let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
                         if is_create {
+                            let agent = ui.chats.bot_settings.with_untracked(|s| {
+                                if s.acp_agent.is_empty() {
+                                    "agy".to_owned()
+                                } else {
+                                    s.acp_agent.clone()
+                                }
+                            });
+                            let supported = ui.chats.acp_runtimes.with_untracked(|rt_state| {
+                                let eff_rt = if rt_state.loaded || !rt_state.runtimes.is_empty() {
+                                    rt_state.runtime(&agent).cloned()
+                                } else {
+                                    AcpRuntimesState::fallback_preview()
+                                        .runtime(&agent)
+                                        .cloned()
+                                };
+                                eff_rt
+                                    .as_ref()
+                                    .map(|r| {
+                                        state::supported_efforts_for_acp_model(r, model.as_deref())
+                                    })
+                                    .unwrap_or_default()
+                            });
                             ui.chats.bot_settings.update(|s| {
+                                if !model.as_deref().is_some_and(is_orchestrator_model_id) {
+                                    s.orchestrator = None;
+                                }
+                                if !state::is_effort_supported(
+                                    &supported,
+                                    s.reasoning_effort.as_deref(),
+                                ) {
+                                    s.reasoning_effort = None;
+                                }
                                 s.model = model;
                                 s.dirty = true;
                             });
@@ -499,51 +555,139 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                         }
                     },
                 ))
-                .child(acp_effort_selector(
-                    move || {
-                        if create_mode.get() {
-                            ui.chats.bot_settings.with(|s| s.reasoning_effort.clone())
-                        } else if let Some(b) = active_bot.get() {
-                            if b.reasoning_effort
-                                .as_deref()
-                                .map(str::trim)
-                                .is_some_and(|s| !s.is_empty())
-                            {
-                                b.reasoning_effort
+                .child(dynamic(move || {
+                    let is_create = create_mode.get();
+                    let raw_rt = ui.chats.acp_runtimes.get();
+                    let rt_state = if raw_rt.loaded || !raw_rt.runtimes.is_empty() {
+                        raw_rt
+                    } else {
+                        AcpRuntimesState::fallback_preview()
+                    };
+                    let agent = if is_create {
+                        ui.chats.bot_settings.with(|s| {
+                            if s.acp_agent.is_empty() {
+                                "agy".to_owned()
                             } else {
-                                ui.chats.acp_runtimes.with(|rt| {
-                                    let agent = state::bot_effective_acp_agent(&b, rt);
-                                    let raw_models = rt
-                                        .runtime(&agent)
-                                        .and_then(|r| r.capabilities.as_ref())
-                                        .map(|c| c.models.as_slice())
-                                        .unwrap_or(&[]);
-                                    b.model.as_deref().and_then(|m| {
-                                        extract_collapsed_model_effort(m, raw_models)
-                                            .map(|(_, eff)| eff.to_owned())
-                                    })
-                                })
+                                s.acp_agent.clone()
                             }
-                        } else {
-                            None
-                        }
-                    },
-                    move |effort| {
-                        let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                        if is_create {
-                            ui.chats.bot_settings.update(|s| {
-                                s.reasoning_effort = effort;
-                                s.dirty = true;
-                            });
-                        } else {
-                            let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                            ui.chats.bot_settings.update(|s| {
-                                s.reasoning_effort = effort.clone();
-                            });
-                            state::update_bot_acp_config(ui, bot_id, None, None, Some(effort));
-                        }
-                    },
-                ))
+                        })
+                    } else {
+                        active_bot
+                            .get()
+                            .map(|b| state::bot_effective_acp_agent(&b, &rt_state))
+                            .unwrap_or_else(|| {
+                                if rt_state.default_acp_agent.trim().is_empty() {
+                                    "agy".to_owned()
+                                } else {
+                                    rt_state.default_acp_agent.clone()
+                                }
+                            })
+                    };
+                    let Some(rt_entry) = rt_state.runtime(&agent).cloned() else {
+                        return view().into_element();
+                    };
+                    let selected_model = if is_create {
+                        ui.chats.bot_settings.with(|s| s.model.clone())
+                    } else {
+                        active_bot.get().and_then(|b| b.model)
+                    };
+                    let effective_model = selected_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            rt_entry
+                                .capabilities
+                                .as_ref()
+                                .and_then(|c| c.current_model_id.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if rt_entry.supports_orchestrator
+                        && effective_model.is_some_and(is_orchestrator_model_id)
+                    {
+                        return acp_orchestrator_sections(
+                            rt_entry,
+                            move || {
+                                if create_mode.get() {
+                                    ui.chats.bot_settings.with(|s| s.orchestrator.clone())
+                                } else {
+                                    active_bot.get().and_then(|b| b.orchestrator)
+                                }
+                            },
+                            move |next_orch| {
+                                let is_create =
+                                    ui.chats.bot_settings.with_untracked(|s| s.create_mode);
+                                if is_create {
+                                    ui.chats.bot_settings.update(|s| {
+                                        s.orchestrator = next_orch;
+                                        s.dirty = true;
+                                    });
+                                } else {
+                                    let bot_id =
+                                        ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                                    state::update_bot_orchestrator(ui, bot_id, next_orch);
+                                }
+                            },
+                        )
+                        .into_element();
+                    }
+                    let supported = state::supported_efforts_for_acp_model(
+                        &rt_entry,
+                        selected_model.as_deref(),
+                    );
+                    if supported.is_empty() {
+                        return view().into_element();
+                    }
+                    acp_effort_selector(
+                        supported,
+                        move || {
+                            if create_mode.get() {
+                                ui.chats.bot_settings.with(|s| s.reasoning_effort.clone())
+                            } else if let Some(b) = active_bot.get() {
+                                if b.reasoning_effort
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|s| !s.is_empty())
+                                {
+                                    b.reasoning_effort
+                                } else {
+                                    ui.chats.acp_runtimes.with(|rt| {
+                                        let agent = state::bot_effective_acp_agent(&b, rt);
+                                        let raw_models = rt
+                                            .runtime(&agent)
+                                            .and_then(|r| r.capabilities.as_ref())
+                                            .map(|c| c.models.as_slice())
+                                            .unwrap_or(&[]);
+                                        b.model.as_deref().and_then(|m| {
+                                            extract_collapsed_model_effort(m, raw_models)
+                                                .map(|(_, eff)| eff.to_owned())
+                                        })
+                                    })
+                                }
+                            } else {
+                                None
+                            }
+                        },
+                        move |effort| {
+                            let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
+                            if is_create {
+                                ui.chats.bot_settings.update(|s| {
+                                    s.reasoning_effort = effort;
+                                    s.dirty = true;
+                                });
+                            } else {
+                                let bot_id =
+                                    ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                                ui.chats.bot_settings.update(|s| {
+                                    s.reasoning_effort = effort.clone();
+                                });
+                                state::update_bot_acp_config(ui, bot_id, None, None, Some(effort));
+                            }
+                        },
+                    )
+                    .into_element()
+                }))
                 .child(
                     view()
                         .gap_1()

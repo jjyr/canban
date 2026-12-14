@@ -5,8 +5,9 @@ use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
-    PendingAction, PendingActionStatus, PermissionPreset, Profile, Project, ResourceRef, Snapshot,
-    ThreadOwner, bot_thread_id, is_global_project_id,
+    OrchestratorConfig, PendingAction, PendingActionStatus, PermissionPreset, Profile, Project,
+    ResourceRef, Snapshot, ThreadOwner, bot_thread_id, is_global_project_id,
+    is_orchestrator_model_id,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -269,6 +270,7 @@ pub struct BotSettingsDraft {
     pub model: Option<String>,
     pub mode: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub orchestrator: Option<OrchestratorConfig>,
     pub role_instruction: String,
     pub permission_preset: PermissionPreset,
     pub permission_tier: super::channel_state::BotPermissionTier,
@@ -304,6 +306,7 @@ pub struct NewBotDraft {
     pub model: Option<String>,
     pub mode: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub orchestrator: Option<OrchestratorConfig>,
     pub role_instruction: String,
     pub permission_preset: PermissionPreset,
     pub saving: bool,
@@ -874,18 +877,79 @@ pub fn reasoning_effort_short_label(effort: Option<&str>) -> Option<&'static str
         .as_deref()
     {
         Some("low") => Some("Low"),
-        Some("medium") => Some("Med"),
+        Some("medium") | Some("med") => Some("Med"),
         Some("high") => Some("High"),
-        Some("xhigh") => Some("Max"),
+        Some("xhigh") | Some("x-high") => Some("XHigh"),
+        Some("max") => Some("Max"),
+        Some("minimal") => Some("Minimal"),
         _ => None,
     }
 }
 
+pub(crate) fn format_effort_label(level: &str) -> String {
+    if let Some(short) = reasoning_effort_short_label(Some(level)) {
+        return short.to_owned();
+    }
+    let trimmed = level.trim();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+pub fn supported_efforts_for_acp_model(
+    rt: &AcpRuntimeEntry,
+    selected_model: Option<&str>,
+) -> Vec<String> {
+    let Some(caps) = rt.capabilities.as_ref() else {
+        return Vec::new();
+    };
+    let effective = selected_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            caps.current_model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(mid) = effective else {
+        return Vec::new();
+    };
+    if is_orchestrator_model_id(mid) {
+        return Vec::new();
+    }
+    let collapsed = collapse_acp_model_options(&caps.models);
+    let normalized = normalize_selected_model_id(mid, &collapsed);
+    if is_orchestrator_model_id(normalized) {
+        return Vec::new();
+    }
+    let matched = collapsed
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(normalized))
+        .or_else(|| caps.models.iter().find(|m| m.id.eq_ignore_ascii_case(mid)));
+    let Some(opt) = matched else {
+        return Vec::new();
+    };
+    opt.supported_efforts
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn is_effort_supported(supported: &[String], effort: Option<&str>) -> bool {
+    let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    supported.iter().any(|s| s.eq_ignore_ascii_case(eff))
+}
+
 pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
     let agent = bot_effective_acp_agent(bot, runtimes);
-    let caps = runtimes
-        .runtime(&agent)
-        .and_then(|r| r.capabilities.as_ref());
+    let rt = runtimes.runtime(&agent);
+    let caps = rt.and_then(|r| r.capabilities.as_ref());
     let raw_model = bot
         .model
         .as_deref()
@@ -896,6 +960,14 @@ pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
+    if rt.is_some_and(|r| r.supports_orchestrator)
+        && raw_model.is_some_and(is_orchestrator_model_id)
+    {
+        return format!(
+            "{agent} · {}",
+            OrchestratorConfig::format_summary(bot.orchestrator.as_ref())
+        );
+    }
     let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
     let (model_label, inferred_effort) = match raw_model {
         Some(m) => match extract_collapsed_model_effort(m, raw_models) {
@@ -1000,21 +1072,55 @@ pub fn thread_effective_reasoning_effort(
         })
 }
 
+pub fn thread_effective_orchestrator(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+) -> Option<OrchestratorConfig> {
+    let thread_orch = thread
+        .orchestrator
+        .as_ref()
+        .and_then(|o| o.clone().into_non_empty());
+    let bot_orch = bot
+        .and_then(|b| b.orchestrator.as_ref())
+        .and_then(|o| o.clone().into_non_empty());
+    match (thread_orch, bot_orch) {
+        (Some(child), Some(base)) => child.merge_fallback(&base).into_non_empty(),
+        (Some(child), None) => Some(child),
+        (None, Some(base)) => {
+            let switched_agent = thread
+                .acp_agent
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if switched_agent { None } else { Some(base) }
+        }
+        (None, None) => None,
+    }
+}
+
 pub fn thread_acp_pill_label(
     thread: &ChatThreadSummary,
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> String {
     let agent = thread_effective_acp_agent(thread, bot, runtimes);
-    let caps = runtimes
-        .runtime(&agent)
-        .and_then(|r| r.capabilities.as_ref());
+    let rt = runtimes.runtime(&agent);
+    let caps = rt.and_then(|r| r.capabilities.as_ref());
     let raw_model = thread_effective_acp_model(thread, bot).or_else(|| {
         caps.and_then(|c| c.current_model_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     });
+    if rt.is_some_and(|r| r.supports_orchestrator)
+        && raw_model.as_deref().is_some_and(is_orchestrator_model_id)
+    {
+        let eff_orch = thread_effective_orchestrator(thread, bot);
+        return format!(
+            "{agent} · {}",
+            OrchestratorConfig::format_summary(eff_orch.as_ref())
+        );
+    }
     let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
     let (model_label, inferred_effort) = match raw_model.as_deref() {
         Some(m) => match extract_collapsed_model_effort(m, raw_models) {
@@ -1398,31 +1504,252 @@ pub fn update_bot_acp_config(
     if bot_id.is_empty() {
         return;
     }
+    let existing_bot = ui
+        .snapshot
+        .with_untracked(|s| s.bots.iter().find(|b| b.id == bot_id).cloned());
+    let next_agent = acp_agent.clone().unwrap_or_else(|| {
+        ui.chats.acp_runtimes.with_untracked(|rt| {
+            existing_bot
+                .as_ref()
+                .map(|b| bot_effective_acp_agent(b, rt))
+                .unwrap_or_else(|| {
+                    if rt.default_acp_agent.trim().is_empty() {
+                        "agy".to_owned()
+                    } else {
+                        rt.default_acp_agent.clone()
+                    }
+                })
+        })
+    });
+    let next_model: Option<String> = if let Some(ref m) = model {
+        m.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else if acp_agent.is_some() {
+        None
+    } else {
+        existing_bot.as_ref().and_then(|b| b.model.clone())
+    };
+    let mut effective_effort_update = reasoning_effort.clone();
+    if effective_effort_update.is_none() && (acp_agent.is_some() || model.is_some()) {
+        let current_eff = existing_bot
+            .as_ref()
+            .and_then(|b| b.reasoning_effort.as_deref());
+        let supported = ui.chats.acp_runtimes.with_untracked(|rt_state| {
+            rt_state
+                .runtime(&next_agent)
+                .map(|r| supported_efforts_for_acp_model(r, next_model.as_deref()))
+                .unwrap_or_default()
+        });
+        if !is_effort_supported(&supported, current_eff) {
+            effective_effort_update = Some(None);
+        }
+    }
+    let clear_orchestrator = acp_agent.is_some()
+        || (model.is_some() && !next_model.as_deref().is_some_and(is_orchestrator_model_id));
+
     let mut params = json!({ "bot_id": bot_id });
-    if let Some(agent) = acp_agent {
+    if let Some(ref agent) = acp_agent {
         params["acp_agent"] = json!(agent);
         if model.is_none() {
             params["model"] = Value::Null;
         }
     }
-    if let Some(m) = model {
+    if let Some(ref m) = model {
         params["model"] = match m {
             Some(v) if !v.trim().is_empty() => json!(v.trim()),
             _ => Value::Null,
         };
     }
-    if let Some(eff) = reasoning_effort {
+    if let Some(ref eff) = effective_effort_update {
         params["reasoning_effort"] = match eff {
             Some(v) if !v.trim().is_empty() => json!(v.trim()),
             _ => Value::Null,
         };
     }
+    if clear_orchestrator {
+        params["orchestrator"] = Value::Null;
+    }
+
+    let bid_local = bot_id.clone();
+    let agent_local = acp_agent.clone();
+    let model_local = model.clone();
+    let eff_local = effective_effort_update.clone();
+    let apply_local = move || {
+        if let Some(mut snap) = ui.snapshot.try_get() {
+            if let Some(b) = snap.bots.iter_mut().find(|b| b.id == bid_local) {
+                if let Some(ref agent) = agent_local {
+                    b.acp_agent = agent.clone();
+                    b.profile_id = agent.clone();
+                    if model_local.is_none() {
+                        b.model = None;
+                    }
+                }
+                if let Some(ref m) = model_local {
+                    b.model = m
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+                if let Some(ref eff) = eff_local {
+                    b.reasoning_effort = eff
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+                if clear_orchestrator {
+                    b.orchestrator = None;
+                }
+            }
+            let _ = ui.snapshot.try_set(snap);
+        }
+        if let Some(mut s) = ui.chats.bot_settings.try_get()
+            && !s.create_mode
+            && s.bot_id == bid_local
+        {
+            if let Some(ref agent) = agent_local {
+                s.acp_agent = agent.clone();
+                if model_local.is_none() {
+                    s.model = None;
+                }
+            }
+            if let Some(ref m) = model_local {
+                s.model = m
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+            }
+            if let Some(ref eff) = eff_local {
+                s.reasoning_effort = eff
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+            }
+            if clear_orchestrator {
+                s.orchestrator = None;
+            }
+            let _ = ui.chats.bot_settings.try_set(s);
+        }
+    };
+    if !ui.has_rpc_dispatcher() {
+        apply_local();
+        ui.notify("Runtime updated");
+        return;
+    }
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
+            apply_local();
             ui.notify("Runtime updated");
             refresh_acp_runtimes(ui);
         }
         Err(err) => {
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
+}
+
+pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<OrchestratorConfig>) {
+    if bot_id.is_empty() {
+        return;
+    }
+    let normalized = orchestrator.and_then(OrchestratorConfig::into_non_empty);
+    let params = json!({
+        "bot_id": bot_id,
+        "orchestrator": match normalized.as_ref() {
+            Some(cfg) => json!(cfg),
+            None => Value::Null,
+        },
+    });
+    let prev_orch = ui.snapshot.with_untracked(|snap| {
+        snap.bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.orchestrator.clone())
+    });
+    let apply_orch = {
+        let bid = bot_id.clone();
+        move |val: Option<OrchestratorConfig>| {
+            if let Some(mut snap) = ui.snapshot.try_get() {
+                if let Some(b) = snap.bots.iter_mut().find(|b| b.id == bid) {
+                    b.orchestrator = val.clone();
+                }
+                let _ = ui.snapshot.try_set(snap);
+            }
+            if let Some(mut s) = ui.chats.bot_settings.try_get()
+                && !s.create_mode
+                && s.bot_id == bid
+            {
+                s.orchestrator = val;
+                let _ = ui.chats.bot_settings.try_set(s);
+            }
+        }
+    };
+    apply_orch(normalized.clone());
+    if !ui.has_rpc_dispatcher() {
+        ui.notify("Orchestrator updated");
+        return;
+    }
+    dispatch_complete(ui, "bot.update", params, move |res| match res {
+        Ok(_) => {
+            ui.notify("Orchestrator updated");
+        }
+        Err(err) => {
+            apply_orch(prev_orch);
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
+}
+
+pub fn update_conversation_orchestrator(
+    ui: Ui,
+    thread_id: String,
+    orchestrator: Option<OrchestratorConfig>,
+) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let normalized = orchestrator.and_then(OrchestratorConfig::into_non_empty);
+    let mut params = json!({
+        "thread_id": thread_id,
+        "orchestrator": match normalized.as_ref() {
+            Some(cfg) => json!(cfg),
+            None => Value::Null,
+        },
+    });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
+    let prev_orch = ui.snapshot.with_untracked(|snap| {
+        snap.chat_threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.orchestrator.clone())
+    });
+    let tid = thread_id.clone();
+    let apply_orch = move |val: Option<OrchestratorConfig>| {
+        if let Some(mut snap) = ui.snapshot.try_get() {
+            if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == tid) {
+                th.orchestrator = val;
+            }
+            let _ = ui.snapshot.try_set(snap);
+        }
+    };
+    apply_orch(normalized.clone());
+    if !ui.has_rpc_dispatcher() {
+        ui.notify("Orchestrator updated");
+        return;
+    }
+    dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
+        Ok(_) => {
+            ui.notify("Orchestrator updated");
+        }
+        Err(err) => {
+            apply_orch(prev_orch);
             let _ = ui.operation_error.try_set(err);
         }
     });
@@ -1718,6 +2045,72 @@ pub fn update_conversation(
         };
     }
 
+    let (reset_effort, clear_orchestrator) = if acp_agent.is_some() || acp_model.is_some() {
+        let (thread_snap, bot_snap) = ui.snapshot.with_untracked(|snap| {
+            let th = snap
+                .chat_threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .cloned();
+            let b = bot_for_thread(snap, &thread_id);
+            (th, b)
+        });
+        let next_agent = ui.chats.acp_runtimes.with_untracked(|rt_state| {
+            if let Some(ref agent_opt) = acp_agent {
+                agent_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        bot_snap
+                            .as_ref()
+                            .map(|b| bot_effective_acp_agent(b, rt_state))
+                            .unwrap_or_else(|| "agy".to_owned())
+                    })
+            } else if let Some(ref th) = thread_snap {
+                thread_effective_acp_agent(th, bot_snap.as_ref(), rt_state)
+            } else {
+                "agy".to_owned()
+            }
+        });
+        let next_model: Option<String> = if let Some(ref model_opt) = acp_model {
+            model_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else if acp_agent.is_some() {
+            None
+        } else {
+            thread_snap
+                .as_ref()
+                .and_then(|th| thread_effective_acp_model(th, bot_snap.as_ref()))
+        };
+        let current_eff = thread_snap
+            .as_ref()
+            .and_then(|th| th.reasoning_effort.as_deref());
+        let supported = ui.chats.acp_runtimes.with_untracked(|rt_state| {
+            rt_state
+                .runtime(&next_agent)
+                .map(|r| supported_efforts_for_acp_model(r, next_model.as_deref()))
+                .unwrap_or_default()
+        });
+        let reset_eff = !is_effort_supported(&supported, current_eff);
+        let clear_orch = acp_agent.is_some()
+            || (acp_model.is_some()
+                && !next_model.as_deref().is_some_and(is_orchestrator_model_id));
+        (reset_eff, clear_orch)
+    } else {
+        (false, false)
+    };
+    if reset_effort {
+        params["reasoning_effort"] = Value::Null;
+    }
+    if clear_orchestrator {
+        params["orchestrator"] = Value::Null;
+    }
+
     let apply_local = {
         let tid = thread_id.clone();
         let trimmed_title = trimmed_title.clone();
@@ -1748,6 +2141,12 @@ pub fn update_conversation(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
+                    }
+                    if reset_effort {
+                        th.reasoning_effort = None;
+                    }
+                    if clear_orchestrator {
+                        th.orchestrator = None;
                     }
                 }
                 let _ = ui.snapshot.try_set(snap);
@@ -3139,6 +3538,7 @@ pub fn open_create_bot_drawer(ui: Ui) {
             model: None,
             mode: None,
             reasoning_effort: None,
+            orchestrator: None,
             role_instruction: String::new(),
             permission_preset: PermissionPreset::Auto,
             permission_tier: super::channel_state::BotPermissionTier::Auto,
@@ -3237,6 +3637,7 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             model: draft_model,
             mode: bot.mode.clone(),
             reasoning_effort: draft_effort,
+            orchestrator: bot.orchestrator.clone(),
             role_instruction: bot.role_instruction.clone(),
             permission_preset: bot.permission_policy.preset(),
             permission_tier,
@@ -3286,6 +3687,7 @@ pub fn open_new_bot_modal(ui: Ui, host_id: Option<String>) {
             model: None,
             mode: None,
             reasoning_effort: None,
+            orchestrator: None,
             role_instruction: String::new(),
             permission_preset: PermissionPreset::Auto,
             saving: false,
@@ -3485,21 +3887,110 @@ pub fn load_bot_memory(ui: Ui, bot_id: String) {
     });
 }
 
+fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
+    let trimmed_name = draft.name.trim().to_owned();
+    if trimmed_name.is_empty() {
+        ui.chats.bot_settings.update(|s| {
+            s.error = "Bot name is required".to_owned();
+        });
+        return;
+    }
+    ui.chats.bot_settings.update(|s| {
+        s.saving = true;
+        s.error.clear();
+    });
+    let policy = draft.permission_tier.to_policy();
+    let mut params = json!({
+        "name": trimmed_name,
+        "scope": "global",
+        "acp_agent": draft.acp_agent,
+        "role_instruction": draft.role_instruction,
+        "permission_policy": policy,
+    });
+    let clean_model = draft
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref m) = clean_model {
+        params["model"] = json!(m);
+    }
+    let is_orch = clean_model.as_deref().is_some_and(is_orchestrator_model_id);
+    if is_orch {
+        if let Some(orch) = draft
+            .orchestrator
+            .and_then(OrchestratorConfig::into_non_empty)
+        {
+            params["orchestrator"] = json!(orch);
+        }
+    } else if let Some(e) = draft.reasoning_effort.filter(|s| !s.trim().is_empty()) {
+        params["reasoning_effort"] = json!(e);
+    }
+    let hosts = ui.hosts.get_untracked();
+    let operating = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+    let target_host = if !operating.is_empty() {
+        operating
+    } else {
+        "local".to_owned()
+    };
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async("bot.create", params, None).await;
+        match res {
+            Ok(val) => {
+                ui.record_committed_write("bot.create", &val, &target_host);
+                let bot_id = val["bot"]["id"].as_str().unwrap_or_default().to_owned();
+                let thread_id = val["thread"]["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if bot_id.is_empty() {
+                            MAIN_THREAD_ID.to_owned()
+                        } else {
+                            bot_thread_id(&bot_id)
+                        }
+                    });
+                crate::presenter::refresh(ui);
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.dirty = false;
+                    s.create_mode = false;
+                    s.bot_id = bot_id.clone();
+                    s.slug = val["bot"]["slug"].as_str().unwrap_or_default().to_owned();
+                    s.builtin = false;
+                    s.is_main = false;
+                    s.error.clear();
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+                let _ = ui.chats.drawer_tab.try_set(DrawerTab::Channels);
+                let _ = ui.chats.drawer_open.try_set(true);
+                if !thread_id.is_empty() {
+                    let _ = ui.chats.selected_thread.try_set(thread_id.clone());
+                    load_thread_messages(ui, thread_id, false);
+                }
+                ui.notify("Bot created");
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                    s.saving = false;
+                    s.error = msg.clone();
+                    let _ = ui.chats.bot_settings.try_set(s);
+                }
+                ui.notify_error(format!("Failed to create Bot: {msg}"));
+            }
+        }
+    });
+}
+
 pub fn save_bot_settings(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
     if draft.saving {
         return;
     }
     if draft.create_mode {
-        super::channel_state::create_bot(
-            ui,
-            draft.name,
-            draft.acp_agent,
-            draft.model,
-            draft.reasoning_effort,
-            draft.role_instruction,
-            draft.permission_tier,
-        );
+        create_bot_from_draft(ui, draft);
         return;
     }
     if draft.bot_id.is_empty() {
@@ -3509,9 +4000,25 @@ pub fn save_bot_settings(ui: Ui) {
         s.saving = true;
         s.error.clear();
     });
-    let effort_val = match draft.reasoning_effort.as_deref().map(str::trim) {
-        Some(v) if !v.is_empty() => json!(v),
-        _ => Value::Null,
+    let is_orch = draft.model.as_deref().is_some_and(is_orchestrator_model_id);
+    let effort_val = if is_orch {
+        Value::Null
+    } else {
+        match draft.reasoning_effort.as_deref().map(str::trim) {
+            Some(v) if !v.is_empty() => json!(v),
+            _ => Value::Null,
+        }
+    };
+    let orchestrator_val = if is_orch {
+        match draft
+            .orchestrator
+            .and_then(OrchestratorConfig::into_non_empty)
+        {
+            Some(cfg) => json!(cfg),
+            None => Value::Null,
+        }
+    } else {
+        Value::Null
     };
     let params = json!({
         "bot_id": draft.bot_id,
@@ -3519,6 +4026,7 @@ pub fn save_bot_settings(ui: Ui) {
         "role_instruction": draft.role_instruction,
         "permission_policy": draft.permission_tier.to_policy(),
         "reasoning_effort": effort_val,
+        "orchestrator": orchestrator_val,
     });
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
