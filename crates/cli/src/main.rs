@@ -155,7 +155,7 @@ enum Cmd {
         #[command(subcommand)]
         command: NoteCmd,
     },
-    /// Bind the actual provider conversation supplied by your profile integration.
+    /// Bind the actual provider conversation supplied by your runtime integration.
     BindSession {
         #[arg(long, env = "CANBAN_SESSION_ID")]
         session_id: String,
@@ -632,10 +632,10 @@ enum CardCmd {
         title: Option<String>,
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Assign an enabled Agent Profile ID (Card replies sync automatically).
+        /// Assign an enabled Bot or Runtime ID (Card replies sync automatically).
         #[arg(long, conflicts_with = "unassign")]
         assignee: Option<String>,
-        /// Clear the Card's assigned Agent Profile.
+        /// Clear the Card's assigned Bot or Runtime.
         #[arg(long, conflicts_with = "assignee")]
         unassign: bool,
         #[arg(long, env = "CANBAN_CARD")]

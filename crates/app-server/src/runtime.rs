@@ -2752,7 +2752,7 @@ impl AppServer {
             ("canban.terminal".into(), entry.id.clone()),
         ]);
         let prompt = std::fs::read_to_string(self.home.join(input))?;
-        let mut argv = canban_profiles::command(
+        let mut argv = canban_runtimes::command(
             &att.profile,
             context.provider_session_id.as_deref(),
             fresh,
@@ -2770,13 +2770,13 @@ impl AppServer {
             .as_deref()
             .is_some_and(|s| s.starts_with("herdr:"));
         if !is_herdr_template {
-            argv[0] = canban_profiles::executable_with_runner(
+            argv[0] = canban_runtimes::executable_with_runner(
                 &argv[0],
                 &client.config.hc_env,
                 self.exec_runner.as_ref(),
             );
         }
-        let spec = canban_profiles::prepare_launch(canban_profiles::LaunchRequest {
+        let spec = canban_runtimes::prepare_launch(canban_runtimes::LaunchRequest {
             profile: Some(&att.profile),
             argv,
             env,
@@ -3221,28 +3221,38 @@ impl AppServer {
             }
 
             let pending = &run.inputs["pending_agent"];
-            let requested_profile = pending["profile"]
+            let requested_profile = pending["bot_ref"]
                 .as_str()
+                .or_else(|| pending["profile"].as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let instruction = pending["instruction"].as_str().unwrap_or("");
-            let profile = requested_profile
-                .and_then(|pid| config.profiles.iter().find(|p| p.id == pid))
-                .or_else(|| {
-                    config
-                        .profiles
-                        .iter()
-                        .find(|p| p.id == config.default_agent)
-                })
-                .or_else(|| config.profiles.first())
-                .cloned();
+            let profile = {
+                let store = self.store.lock().unwrap();
+                let db = store.db();
+                requested_profile
+                    .and_then(|pid| {
+                        crate::sessions::resolve_agent_target(db, &config, None, &self.home, pid)
+                            .ok()
+                            .map(crate::sessions::ResolvedAgentTarget::into_runtime)
+                            .or_else(|| config.runtimes.iter().find(|p| p.id == pid).cloned())
+                    })
+                    .or_else(|| {
+                        config
+                            .runtimes
+                            .iter()
+                            .find(|p| p.id == config.default_agent)
+                            .cloned()
+                    })
+                    .or_else(|| config.runtimes.first().cloned())
+            };
             let Some(profile) = profile else {
                 let _ = self.store.lock().unwrap().write(|db| {
                     let mut current: WorkflowRun = db.get(&run.id)?;
                     canban_workflow_engine::runtime::complete_cardless_agent_at(
                         db,
                         &mut current,
-                        json!({"error": "No configured agent profile", "message": "No configured agent profile"}),
+                        json!({"error": "No configured agent runtime", "message": "No configured agent runtime"}),
                         "failed",
                         self.now_ms(),
                     )
@@ -3294,7 +3304,7 @@ impl AppServer {
             let env = resolved_env.env;
             let unset_keys = resolved_env.unset_keys;
 
-            let Ok(mut argv) = canban_profiles::command(
+            let Ok(mut argv) = canban_runtimes::command(
                 &profile,
                 None,
                 true,
@@ -3313,13 +3323,13 @@ impl AppServer {
                 .as_deref()
                 .is_some_and(|s| s.starts_with("herdr:"));
             if !is_herdr_template {
-                argv[0] = canban_profiles::executable_with_runner(
+                argv[0] = canban_runtimes::executable_with_runner(
                     &argv[0],
                     &config.hc_env,
                     self.exec_runner.as_ref(),
                 );
             }
-            let Ok(spec) = canban_profiles::prepare_launch(canban_profiles::LaunchRequest {
+            let Ok(spec) = canban_runtimes::prepare_launch(canban_runtimes::LaunchRequest {
                 profile: Some(&profile),
                 argv,
                 env,

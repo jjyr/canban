@@ -485,100 +485,141 @@ impl AppServer {
         }
 
         let now_ms = self.now_ms();
-        let (saved_msg, created, thread_bot_id, thread_scope_id, thread_owner) =
-            self.store.lock().unwrap().write_topic("chat", |db| {
-                let mut thread = match db.get_chat_thread(&thread_id)? {
-                    Some(th) => th,
-                    None => {
-                        if let Some(card_id) = thread_id.strip_prefix("thread:card:")
-                            && let Ok(card) = db.get::<Card>(card_id)
-                        {
-                            let created = canban_bots::ChatThread {
-                                id: thread_id.clone(),
-                                owner: ThreadOwner::Resource(canban_bots::ResourceRef::new(
-                                    "card",
-                                    card.id.clone(),
-                                    Some(card.project_id.clone()),
-                                )),
-                                scope_id: Some(card.project_id.clone()),
-                                bot_id: None,
-                                title: card.title.clone(),
-                                acp_agent: None,
-                                acp_model: None,
-                                reasoning_effort: None,
-                                orchestrator: None,
-                                pinned: false,
-                                last_message_at: now_ms,
-                                last_sequence: 0,
-                                archived: false,
-                                external_channel: None,
-                                created_at: now_ms,
-                            };
-                            db.save_chat_thread(&created)?;
-                            created
-                        } else {
-                            anyhow::bail!("Chat thread not found: {thread_id}");
-                        }
-                    }
-                };
-                if trigger_turn {
-                    let target_bid = bot_override
-                        .as_deref()
-                        .or(thread.bot_id.as_deref())
-                        .or(profile_override.as_deref());
-                    if let Some(bid) = target_bid {
-                        let cbid = crate::bots::canonical_bot_id(bid);
-                        if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
-                            anyhow::ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
-                        }
-                    }
-                }
-                let msg = ChatMessage {
-                    id: format!("msg-{}", self.next_id()),
-                    thread_id: thread.id.clone(),
-                    sequence: 0,
-                    client_request_key: client_request_key.clone(),
-                    sender_kind,
-                    sender_id: sender_id.clone(),
-                    profile_id: profile_override.clone(),
-                    external_sender: None,
-                    parts,
-                    status: ChatMessageStatus::Completed,
-                    created_at: now_ms,
-                    updated_at: now_ms,
-                };
-                let (inserted, created) = db.append_chat_message(&msg)?;
-                if created && sender_kind == ChatSenderKind::User {
-                    let _ = db.mark_chat_read(&thread.id, inserted.sequence, now_ms);
-                    if thread.owner.is_conversation()
-                        && (thread.title.trim().is_empty()
-                            || thread.title.trim() == "New conversation")
+        let config = self.config();
+        let (
+            saved_msg,
+            created,
+            thread_bot_id,
+            thread_scope_id,
+            thread_owner,
+            mention_bot_override,
+            mention_profile_override,
+        ) = self.store.lock().unwrap().write_topic("chat", |db| {
+            let mut thread = match db.get_chat_thread(&thread_id)? {
+                Some(th) => th,
+                None => {
+                    if let Some(card_id) = thread_id.strip_prefix("thread:card:")
+                        && let Ok(card) = db.get::<Card>(card_id)
                     {
-                        let title_source = if !text.trim().is_empty() {
-                            text.as_str()
-                        } else {
-                            ""
+                        let created = canban_bots::ChatThread {
+                            id: thread_id.clone(),
+                            owner: ThreadOwner::Resource(canban_bots::ResourceRef::new(
+                                "card",
+                                card.id.clone(),
+                                Some(card.project_id.clone()),
+                            )),
+                            scope_id: Some(card.project_id.clone()),
+                            bot_id: None,
+                            title: card.title.clone(),
+                            acp_agent: None,
+                            acp_model: None,
+                            reasoning_effort: None,
+                            orchestrator: None,
+                            pinned: false,
+                            last_message_at: now_ms,
+                            last_sequence: 0,
+                            archived: false,
+                            external_channel: None,
+                            created_at: now_ms,
                         };
-                        let derived = derive_conversation_title(title_source).or_else(|| {
-                            inserted
-                                .preview_text(120)
-                                .as_deref()
-                                .and_then(derive_conversation_title)
-                        });
-                        if let Some(new_title) = derived {
-                            thread.title = new_title;
-                            db.save_chat_thread(&thread)?;
+                        db.save_chat_thread(&created)?;
+                        created
+                    } else {
+                        anyhow::bail!("Chat thread not found: {thread_id}");
+                    }
+                }
+            };
+            let mut mention_bot_override = bot_override.clone();
+            let mut mention_profile_override = profile_override.clone();
+            if trigger_turn
+                && mention_bot_override.is_none()
+                && mention_profile_override.is_none()
+                && thread_id.starts_with("thread:card:")
+            {
+                let card_project = thread
+                    .scope_id
+                    .as_deref()
+                    .and_then(|pid| db.get::<Project>(pid).ok());
+                if let Some(first_mention) = crate::sessions::addressed_targets(db, &config, &text)
+                    .into_iter()
+                    .next()
+                    && let Ok(resolved) = crate::sessions::resolve_agent_target(
+                        db,
+                        &config,
+                        card_project.as_ref(),
+                        &self.home,
+                        &first_mention,
+                    )
+                {
+                    match resolved {
+                        crate::sessions::ResolvedAgentTarget::Bot { bot, .. } => {
+                            mention_bot_override = Some(bot.id);
+                        }
+                        crate::sessions::ResolvedAgentTarget::Runtime(runtime) => {
+                            mention_profile_override = Some(runtime.id);
                         }
                     }
                 }
-                Ok((
-                    inserted,
-                    created,
-                    thread.bot_id,
-                    thread.scope_id,
-                    thread.owner,
-                ))
-            })?;
+            }
+            if trigger_turn {
+                let target_bid = mention_bot_override
+                    .as_deref()
+                    .or(thread.bot_id.as_deref())
+                    .or(mention_profile_override.as_deref());
+                if let Some(bid) = target_bid {
+                    let cbid = crate::bots::canonical_bot_id(bid);
+                    if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
+                        anyhow::ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                    }
+                }
+            }
+            let msg = ChatMessage {
+                id: format!("msg-{}", self.next_id()),
+                thread_id: thread.id.clone(),
+                sequence: 0,
+                client_request_key: client_request_key.clone(),
+                sender_kind,
+                sender_id: sender_id.clone(),
+                profile_id: mention_profile_override.clone(),
+                external_sender: None,
+                parts,
+                status: ChatMessageStatus::Completed,
+                created_at: now_ms,
+                updated_at: now_ms,
+            };
+            let (inserted, created) = db.append_chat_message(&msg)?;
+            if created && sender_kind == ChatSenderKind::User {
+                let _ = db.mark_chat_read(&thread.id, inserted.sequence, now_ms);
+                if thread.owner.is_conversation()
+                    && (thread.title.trim().is_empty() || thread.title.trim() == "New conversation")
+                {
+                    let title_source = if !text.trim().is_empty() {
+                        text.as_str()
+                    } else {
+                        ""
+                    };
+                    let derived = derive_conversation_title(title_source).or_else(|| {
+                        inserted
+                            .preview_text(120)
+                            .as_deref()
+                            .and_then(derive_conversation_title)
+                    });
+                    if let Some(new_title) = derived {
+                        thread.title = new_title;
+                        db.save_chat_thread(&thread)?;
+                    }
+                }
+            }
+            Ok((
+                inserted,
+                created,
+                thread.bot_id,
+                thread.scope_id,
+                thread.owner,
+                mention_bot_override,
+                mention_profile_override,
+            ))
+        })?;
 
         let mut assistant_message_id: Option<String> = None;
         if created {
@@ -603,17 +644,20 @@ impl AppServer {
                 } else {
                     saved_msg.preview_text(4000).unwrap_or_default()
                 };
-                let bot_id_for_turn = bot_override.or(thread_bot_id).or(match thread_owner {
-                    ThreadOwner::Bot { bot_id } => Some(bot_id),
-                    ThreadOwner::Resource(_) => None,
-                });
+                let bot_id_for_turn =
+                    mention_bot_override
+                        .or(thread_bot_id)
+                        .or(match thread_owner {
+                            ThreadOwner::Bot { bot_id } => Some(bot_id),
+                            ThreadOwner::Resource(_) => None,
+                        });
                 let _ = thread_scope_id;
                 assistant_message_id = server_arc.spawn_acp_turn(AcpTurnRequest {
                     thread_id: thread_id.clone(),
                     prompt_text,
                     prompt_blocks,
                     bot_id: bot_id_for_turn,
-                    profile_id: profile_override,
+                    profile_id: mention_profile_override,
                     cwd: cwd_override,
                     source_trust,
                     force_new_context: false,

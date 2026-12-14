@@ -70,33 +70,33 @@ pub(crate) fn resolve_default_acp_agent(
     if let Some(explicit) = config
         .default_acp_agent
         .as_deref()
-        .and_then(canban_profiles::AcpBackendKind::parse)
+        .and_then(canban_runtimes::AcpBackendKind::parse)
     {
         return explicit.as_str().to_owned();
     }
     let empty_env = std::collections::BTreeMap::new();
-    let configured = canban_profiles::AcpBackendKind::parse(&config.default_agent).or_else(|| {
+    let configured = canban_runtimes::AcpBackendKind::parse(&config.default_agent).or_else(|| {
         config
-            .profiles
+            .runtimes
             .iter()
             .find(|p| p.id == config.default_agent)
-            .and_then(canban_profiles::acp_backend_for_profile)
+            .and_then(canban_runtimes::acp_backend_for_runtime)
     });
     if let Some(kind) = configured {
-        let bin = canban_profiles::acp_binary_for_backend(kind);
-        if canban_profiles::find_local_executable_with_runner(bin, &empty_env, exec_runner)
+        let bin = canban_runtimes::acp_binary_for_backend(kind);
+        if canban_runtimes::find_local_executable_with_runner(bin, &empty_env, exec_runner)
             .is_some()
         {
             return kind.as_str().to_owned();
         }
     }
     for kind in [
-        canban_profiles::AcpBackendKind::Agy,
-        canban_profiles::AcpBackendKind::Codex,
-        canban_profiles::AcpBackendKind::Pi,
+        canban_runtimes::AcpBackendKind::Agy,
+        canban_runtimes::AcpBackendKind::Codex,
+        canban_runtimes::AcpBackendKind::Pi,
     ] {
-        let bin = canban_profiles::acp_binary_for_backend(kind);
-        if canban_profiles::find_local_executable_with_runner(bin, &empty_env, exec_runner)
+        let bin = canban_runtimes::acp_binary_for_backend(kind);
+        if canban_runtimes::find_local_executable_with_runner(bin, &empty_env, exec_runner)
             .is_some()
         {
             return kind.as_str().to_owned();
@@ -112,11 +112,11 @@ pub(crate) fn normalize_acp_agent_from_input(raw: &str, config: &Config) -> Opti
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(kind) = canban_profiles::AcpBackendKind::parse(trimmed) {
+    if let Some(kind) = canban_runtimes::AcpBackendKind::parse(trimmed) {
         return Some(kind.as_str().to_owned());
     }
-    if let Some(profile) = config.profiles.iter().find(|p| p.id == trimmed)
-        && let Some(kind) = canban_profiles::acp_backend_for_profile(profile)
+    if let Some(profile) = config.runtimes.iter().find(|p| p.id == trimmed)
+        && let Some(kind) = canban_runtimes::acp_backend_for_runtime(profile)
     {
         return Some(kind.as_str().to_owned());
     }
@@ -1051,18 +1051,18 @@ impl AppServer {
         let empty_env = std::collections::BTreeMap::new();
         let default_agent = self.default_acp_agent();
         let cached_caps = self.acp_agent_capabilities();
-        let catalog = canban_profiles::builtin_catalog();
+        let catalog = canban_runtimes::builtin_catalog();
         let specs = [
-            (canban_profiles::AcpBackendKind::Agy, "Antigravity (agy)"),
-            (canban_profiles::AcpBackendKind::Codex, "Codex (codex)"),
-            (canban_profiles::AcpBackendKind::Pi, "Pi (pi)"),
+            (canban_runtimes::AcpBackendKind::Agy, "Antigravity (agy)"),
+            (canban_runtimes::AcpBackendKind::Codex, "Codex (codex)"),
+            (canban_runtimes::AcpBackendKind::Pi, "Pi (pi)"),
         ];
         let runtimes: Vec<Value> = specs
             .into_iter()
             .map(|(kind, label)| {
                 let id = kind.as_str();
-                let bin = canban_profiles::acp_binary_for_backend(kind);
-                let found_path = canban_profiles::find_local_executable_with_runner(
+                let bin = canban_runtimes::acp_binary_for_backend(kind);
+                let found_path = canban_runtimes::find_local_executable_with_runner(
                     bin,
                     &empty_env,
                     self.exec_runner.as_ref(),
@@ -1077,7 +1077,7 @@ impl AppServer {
                 }
                 // Populate catalog fallback models with per-model `supported_efforts` for Codex
                 // when `thread/start` does not return a dynamic model list.
-                if kind == canban_profiles::AcpBackendKind::Codex
+                if kind == canban_runtimes::AcpBackendKind::Codex
                     && installed
                     && caps.as_ref().is_none_or(|c| c.models.is_empty())
                 {
@@ -1087,7 +1087,7 @@ impl AppServer {
                             .default_models
                             .iter()
                             .map(|m| {
-                                let supported_efforts = canban_profiles::model_supported_efforts(
+                                let supported_efforts = canban_runtimes::model_supported_efforts(
                                     meta,
                                     &meta.default_models,
                                     Some(m.id.as_str()),
@@ -1110,9 +1110,9 @@ impl AppServer {
                     caps = Some(fallback);
                 }
                 let acp_backend = match kind {
-                    canban_profiles::AcpBackendKind::Agy => canban_acp::AcpBackendKind::Agy,
-                    canban_profiles::AcpBackendKind::Codex => canban_acp::AcpBackendKind::Codex,
-                    canban_profiles::AcpBackendKind::Pi => canban_acp::AcpBackendKind::Pi,
+                    canban_runtimes::AcpBackendKind::Agy => canban_acp::AcpBackendKind::Agy,
+                    canban_runtimes::AcpBackendKind::Codex => canban_acp::AcpBackendKind::Codex,
+                    canban_runtimes::AcpBackendKind::Pi => canban_acp::AcpBackendKind::Pi,
                 };
                 let caps =
                     caps.map(|c| canban_acp::normalize_capabilities_for_backend(acp_backend, &c));
@@ -1123,7 +1123,7 @@ impl AppServer {
                     "installed": installed,
                     "path": found_path.map(|p| p.to_string_lossy().into_owned()),
                     "is_default": default_agent == id,
-                    "supports_orchestrator": kind == canban_profiles::AcpBackendKind::Agy,
+                    "supports_orchestrator": kind == canban_runtimes::AcpBackendKind::Agy,
                     "capabilities": caps,
                 })
             })
@@ -1143,7 +1143,7 @@ impl AppServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("agent is required")?;
-        let kind = canban_profiles::AcpBackendKind::parse(raw).with_context(|| {
+        let kind = canban_runtimes::AcpBackendKind::parse(raw).with_context(|| {
             format!("Unsupported ACP runtime '{raw}'; expected agy, codex, or pi")
         })?;
         let agent = kind.as_str().to_owned();

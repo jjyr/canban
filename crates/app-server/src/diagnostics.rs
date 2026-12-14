@@ -7,7 +7,7 @@ fn probe_tool(
     env_map: &std::collections::BTreeMap<String, String>,
     runner: &dyn canban_exec::CommandRunner,
 ) -> Value {
-    let Some(resolved) = canban_profiles::find_local_executable_with_runner(name, env_map, runner)
+    let Some(resolved) = canban_runtimes::find_local_executable_with_runner(name, env_map, runner)
     else {
         return json!({
             "available": false,
@@ -193,7 +193,7 @@ impl AppServer {
         };
 
         let mut profile_checks = Vec::new();
-        for prof in config.profiles.iter().filter(|pr| pr.enabled) {
+        for prof in config.runtimes.iter().filter(|pr| pr.enabled) {
             let cmd_name = prof
                 .command()
                 .first()
@@ -203,7 +203,7 @@ impl AppServer {
             let resolved = if cmd_name.is_empty() {
                 None
             } else {
-                canban_profiles::find_local_executable_with_runner(
+                canban_runtimes::find_local_executable_with_runner(
                     &cmd_name,
                     &config.hc_env,
                     self.exec_runner.as_ref(),

@@ -1,7 +1,7 @@
 //! Herdr-backed Agent catalog probing, Onboarding quick setup, Global Identity &
 //! Agent management, and Project-level identity backend overrides.
 use super::*;
-use canban_profiles::ModelOption;
+use canban_runtimes::ModelOption;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -93,7 +93,7 @@ pub(super) fn parse_agy_models_output(text: &str) -> Vec<ModelOption> {
             }
         }
     }
-    canban_profiles::collapse_agy_models(parsed)
+    canban_runtimes::collapse_agy_models(parsed)
 }
 
 pub(super) const AGENT_MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -146,7 +146,7 @@ fn parse_orchestrator_param(val: &Value) -> Result<Option<canban_types::Orchestr
     Ok(parsed.into_non_empty())
 }
 
-fn profile_supports_orchestrator(profiles: &[Profile], prof: &Profile) -> bool {
+fn profile_supports_orchestrator(profiles: &[RuntimeConfig], prof: &RuntimeConfig) -> bool {
     prof.is_agy()
         || prof.preset.as_deref().is_some_and(|preset| {
             profiles
@@ -267,7 +267,7 @@ impl AppServer {
 
     fn models_for_entry(
         &self,
-        entry: &canban_profiles::CatalogEntry,
+        entry: &canban_runtimes::CatalogEntry,
         installed_path: Option<&str>,
         env_fingerprint: &str,
         extra_env: &BTreeMap<String, String>,
@@ -295,9 +295,9 @@ impl AppServer {
 
     fn probe_models_for_profile(
         &self,
-        entry: &canban_profiles::CatalogEntry,
+        entry: &canban_runtimes::CatalogEntry,
         installed_path: Option<&str>,
-        profile: Option<&Profile>,
+        profile: Option<&RuntimeConfig>,
     ) -> Vec<ModelOption> {
         if !self.exec_runner.is_system() {
             return entry.default_models.clone();
@@ -316,9 +316,9 @@ impl AppServer {
 
     pub(super) fn agent_catalog(&self, _p: Value) -> Result<Value> {
         let config = self.config();
-        let catalog = canban_profiles::builtin_catalog();
+        let catalog = canban_runtimes::builtin_catalog();
         let mut bins: Vec<&str> = catalog.iter().map(|e| e.binary.as_str()).collect();
-        for prof in &config.profiles {
+        for prof in &config.runtimes {
             if !prof.is_identity()
                 && let Some(cmd) = prof.command().first()
                 && !bins.contains(&cmd.as_str())
@@ -347,7 +347,7 @@ impl AppServer {
             })
             .unwrap_or_default();
 
-        let presets = canban_profiles::presets(&self.home).unwrap_or_default();
+        let presets = canban_runtimes::presets(&self.home).unwrap_or_default();
         let builtin_ids: BTreeSet<String> = catalog.iter().map(|e| e.id.clone()).collect();
         let raw_config = self
             .load_unmigrated_config()
@@ -356,7 +356,7 @@ impl AppServer {
         let mut agents = Vec::new();
         for entry in &catalog {
             let existing = config
-                .profiles
+                .runtimes
                 .iter()
                 .find(|prof| prof.id == entry.id && !prof.is_identity());
             let effective_bin = existing
@@ -396,7 +396,7 @@ impl AppServer {
                 continue;
             }
             let existing = config
-                .profiles
+                .runtimes
                 .iter()
                 .find(|prof| prof.id == *preset_id && !prof.is_identity());
             let bin = existing
@@ -404,7 +404,7 @@ impl AppServer {
                 .or_else(|| preset_prof.command().first().cloned())
                 .unwrap_or_else(|| preset_id.clone());
             let installed_path = probed.get(&bin).cloned();
-            let meta = canban_profiles::catalog_entry_for_profile(preset_prof);
+            let meta = canban_runtimes::catalog_entry_for_runtime(preset_prof);
             let models = meta
                 .as_ref()
                 .map(|m| self.probe_models_for_profile(m, installed_path.as_deref(), existing))
@@ -443,7 +443,7 @@ impl AppServer {
         }
 
         // Custom CLI direct profiles in `agents.json`
-        for prof in &config.profiles {
+        for prof in &config.runtimes {
             if prof.is_identity()
                 || builtin_ids.contains(&prof.id)
                 || presets.contains_key(&prof.id)
@@ -464,7 +464,7 @@ impl AppServer {
             } else {
                 probed.get(&bin).cloned()
             };
-            let meta = canban_profiles::catalog_entry_for_profile(prof);
+            let meta = canban_runtimes::catalog_entry_for_runtime(prof);
             let models = meta
                 .as_ref()
                 .map(|m| self.probe_models_for_profile(m, installed_path.as_deref(), Some(prof)))
@@ -515,12 +515,12 @@ impl AppServer {
             "agents": agents,
             "herdr_templates": herdr_templates,
             "config": config,
-            "raw_profiles": raw_config.profiles,
+            "raw_profiles": raw_config.runtimes,
         }))
     }
 
     fn save_raw_config(&self, mut raw: Config) -> Result<Config> {
-        let resolved = canban_profiles::resolve_with_runner(
+        let resolved = canban_runtimes::resolve_with_runner(
             raw.clone(),
             &self.home,
             self.exec_runner.as_ref(),
@@ -528,7 +528,7 @@ impl AppServer {
         Self::validate_config(&resolved)?;
         self.validate_references(&resolved)?;
         // Persist concise `raw` JSON while publishing resolved in-memory `Config`.
-        for prof in &mut raw.profiles {
+        for prof in &mut raw.runtimes {
             if prof.preset.is_some()
                 && prof.is_identity()
                 && prof.argv.is_none()
@@ -553,7 +553,7 @@ impl AppServer {
         let path = self.home.join("config/agents.json");
         let bytes = std::fs::read(&path)?;
         let mut value: Value = serde_json::from_slice(&bytes)?;
-        let _ = canban_profiles::migrate(&mut value)?;
+        let _ = canban_runtimes::migrate(&mut value)?;
         Ok(serde_json::from_value(value)?)
     }
 
@@ -590,19 +590,19 @@ impl AppServer {
             .unwrap_or_default();
 
         // 1. Update existing non-identity profiles' `enabled` flag.
-        for prof in &mut raw.profiles {
+        for prof in &mut raw.runtimes {
             if !prof.is_identity() {
                 prof.enabled = enabled_ids.contains(&prof.id);
             }
         }
 
-        // 2. Ensure every newly enabled agent exists in `raw.profiles`.
-        let catalog = canban_profiles::builtin_catalog();
-        let presets = canban_profiles::presets(&self.home).unwrap_or_default();
+        // 2. Ensure every newly enabled agent exists in `raw.runtimes`.
+        let catalog = canban_runtimes::builtin_catalog();
+        let presets = canban_runtimes::presets(&self.home).unwrap_or_default();
         for agent_id in &enabled_ids {
             validate_profile_id(agent_id)?;
             if let Some(existing) = raw
-                .profiles
+                .runtimes
                 .iter_mut()
                 .find(|prof| prof.id == *agent_id && !prof.is_identity())
             {
@@ -610,14 +610,14 @@ impl AppServer {
                 continue;
             }
             if raw
-                .profiles
+                .runtimes
                 .iter()
                 .any(|prof| prof.id == *agent_id && prof.is_identity())
             {
                 bail!("@{agent_id} is already used as a role identity");
             }
             if let Some(entry) = catalog.iter().find(|e| e.id == *agent_id) {
-                raw.profiles.push(Profile {
+                raw.runtimes.push(RuntimeConfig {
                     id: entry.id.clone(),
                     name: Some(entry.display_name.clone()),
                     enabled: true,
@@ -626,7 +626,7 @@ impl AppServer {
                     ..Default::default()
                 });
             } else if presets.contains_key(agent_id) {
-                raw.profiles.push(Profile {
+                raw.runtimes.push(RuntimeConfig {
                     id: agent_id.clone(),
                     enabled: true,
                     identity: false,
@@ -634,8 +634,8 @@ impl AppServer {
                     ..Default::default()
                 });
             } else if let Some(tpl) = agent_id.strip_prefix("herdr-") {
-                raw.profiles
-                    .push(canban_profiles::herdr_template_profile(tpl));
+                raw.runtimes
+                    .push(canban_runtimes::herdr_template_runtime(tpl));
             } else {
                 bail!("Unknown Agent '{agent_id}'");
             }
@@ -652,12 +652,12 @@ impl AppServer {
                 "Identity @{role_id} cannot use disabled Agent '{chosen_engine}'"
             );
             let preset_ref = raw
-                .profiles
+                .runtimes
                 .iter()
                 .find(|prof| prof.id == chosen_engine && !prof.is_identity())
                 .and_then(|prof| prof.preset.clone())
                 .unwrap_or(chosen_engine);
-            if let Some(existing) = raw.profiles.iter_mut().find(|prof| prof.id == role_id) {
+            if let Some(existing) = raw.runtimes.iter_mut().find(|prof| prof.id == role_id) {
                 let engine_changed = existing.preset.as_deref() != Some(preset_ref.as_str());
                 existing.identity = true;
                 existing.enabled = true;
@@ -675,7 +675,7 @@ impl AppServer {
                     existing.role_instruction = default_role_instruction(role_id).into();
                 }
             } else {
-                raw.profiles.push(Profile {
+                raw.runtimes.push(RuntimeConfig {
                     id: role_id.into(),
                     name: None,
                     enabled: true,
@@ -696,13 +696,13 @@ impl AppServer {
                 continue;
             }
             let preset_ref = raw
-                .profiles
+                .runtimes
                 .iter()
                 .find(|prof| prof.id == *engine_id && !prof.is_identity())
                 .and_then(|prof| prof.preset.clone())
                 .unwrap_or_else(|| engine_id.clone());
             if let Some(existing) = raw
-                .profiles
+                .runtimes
                 .iter_mut()
                 .find(|prof| prof.id == *role_id && prof.is_identity())
             {
@@ -732,7 +732,7 @@ impl AppServer {
             raw.default_agent = def.to_owned();
         } else if !raw.onboarded
             || !raw
-                .profiles
+                .runtimes
                 .iter()
                 .any(|prof| prof.id == raw.default_agent && prof.enabled && prof.is_identity())
         {
@@ -758,7 +758,7 @@ impl AppServer {
             "set_default" => {
                 let target = strp(&p, "default_agent")?.trim();
                 let prof = raw
-                    .profiles
+                    .runtimes
                     .iter()
                     .find(|x| x.id == target)
                     .with_context(|| format!("Unknown profile @{target}"))?;
@@ -772,13 +772,13 @@ impl AppServer {
                 let target = strp(&p, "id")?.trim();
                 validate_profile_id(target)?;
                 let enabled = p["enabled"].as_bool().unwrap_or(true);
-                if let Some(existing) = raw.profiles.iter_mut().find(|x| x.id == target) {
+                if let Some(existing) = raw.runtimes.iter_mut().find(|x| x.id == target) {
                     existing.enabled = enabled;
                 } else if enabled {
-                    let catalog = canban_profiles::builtin_catalog();
-                    let presets = canban_profiles::presets(&self.home).unwrap_or_default();
+                    let catalog = canban_runtimes::builtin_catalog();
+                    let presets = canban_runtimes::presets(&self.home).unwrap_or_default();
                     if let Some(entry) = catalog.iter().find(|e| e.id == target) {
-                        raw.profiles.push(Profile {
+                        raw.runtimes.push(RuntimeConfig {
                             id: entry.id.clone(),
                             name: Some(entry.display_name.clone()),
                             enabled: true,
@@ -787,7 +787,7 @@ impl AppServer {
                             ..Default::default()
                         });
                     } else if presets.contains_key(target) {
-                        raw.profiles.push(Profile {
+                        raw.runtimes.push(RuntimeConfig {
                             id: target.to_owned(),
                             enabled: true,
                             identity: false,
@@ -795,21 +795,21 @@ impl AppServer {
                             ..Default::default()
                         });
                     } else if let Some(tpl) = target.strip_prefix("herdr-") {
-                        raw.profiles
-                            .push(canban_profiles::herdr_template_profile(tpl));
+                        raw.runtimes
+                            .push(canban_runtimes::herdr_template_runtime(tpl));
                     } else {
                         bail!("Unknown Agent '{target}'");
                     }
                 }
                 if !raw
-                    .profiles
+                    .runtimes
                     .iter()
                     .any(|x| x.id == raw.default_agent && x.enabled)
                     && let Some(fallback) = raw
-                        .profiles
+                        .runtimes
                         .iter()
                         .find(|x| x.id == "developer" && x.enabled)
-                        .or_else(|| raw.profiles.iter().find(|x| x.enabled))
+                        .or_else(|| raw.runtimes.iter().find(|x| x.enabled))
                 {
                     raw.default_agent = fallback.id.clone();
                 }
@@ -817,7 +817,7 @@ impl AppServer {
             "upsert_custom_agent" => {
                 let id = strp(&p, "id")?.trim();
                 validate_profile_id(id)?;
-                if raw.profiles.iter().any(|x| x.id == id && x.is_identity()) {
+                if raw.runtimes.iter().any(|x| x.id == id && x.is_identity()) {
                     bail!("@{id} is already used as a role identity");
                 }
                 let argv = strings(&p, "argv");
@@ -841,7 +841,7 @@ impl AppServer {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let existing_opts = raw
-                    .profiles
+                    .runtimes
                     .iter()
                     .find(|x| x.id == id)
                     .map(|x| (x.model.clone(), x.effort.clone(), x.orchestrator.clone()));
@@ -870,7 +870,7 @@ impl AppServer {
                 let next_orch = parsed_orch
                     .clone()
                     .unwrap_or_else(|| existing_opts.and_then(|(_, _, o)| o));
-                let mut new_prof = Profile {
+                let mut new_prof = RuntimeConfig {
                     id: id.to_owned(),
                     name: display,
                     enabled: p["enabled"].as_bool().unwrap_or(true),
@@ -914,20 +914,20 @@ impl AppServer {
                     }
                     new_prof.orchestrator = None;
                 }
-                if let Some(existing) = raw.profiles.iter_mut().find(|x| x.id == id) {
+                if let Some(existing) = raw.runtimes.iter_mut().find(|x| x.id == id) {
                     *existing = new_prof;
                 } else {
-                    raw.profiles.push(new_prof);
+                    raw.runtimes.push(new_prof);
                 }
             }
             "set_profile_options" => {
                 let id = strp(&p, "id")?.trim().trim_start_matches('@');
                 validate_profile_id(id)?;
-                let catalog = canban_profiles::builtin_catalog();
-                let presets = canban_profiles::presets(&self.home).unwrap_or_default();
-                if !raw.profiles.iter().any(|x| x.id == id) {
+                let catalog = canban_runtimes::builtin_catalog();
+                let presets = canban_runtimes::presets(&self.home).unwrap_or_default();
+                if !raw.runtimes.iter().any(|x| x.id == id) {
                     if let Some(entry) = catalog.iter().find(|e| e.id == id) {
-                        raw.profiles.push(Profile {
+                        raw.runtimes.push(RuntimeConfig {
                             id: entry.id.clone(),
                             name: Some(entry.display_name.clone()),
                             enabled: true,
@@ -936,7 +936,7 @@ impl AppServer {
                             ..Default::default()
                         });
                     } else if presets.contains_key(id) {
-                        raw.profiles.push(Profile {
+                        raw.runtimes.push(RuntimeConfig {
                             id: id.to_owned(),
                             enabled: true,
                             identity: false,
@@ -948,16 +948,16 @@ impl AppServer {
                     }
                 }
                 let supports_orch = raw
-                    .profiles
+                    .runtimes
                     .iter()
                     .find(|x| x.id == id)
-                    .is_some_and(|x| profile_supports_orchestrator(&raw.profiles, x));
+                    .is_some_and(|x| profile_supports_orchestrator(&raw.runtimes, x));
                 let parsed_orch_param = p
                     .get("orchestrator")
                     .map(parse_orchestrator_param)
                     .transpose()?;
                 let prof = raw
-                    .profiles
+                    .runtimes
                     .iter_mut()
                     .find(|x| x.id == id)
                     .with_context(|| format!("Unknown profile @{id}"))?;
@@ -1056,7 +1056,7 @@ impl AppServer {
             "upsert_identity" => {
                 let id = strp(&p, "id")?.trim().trim_start_matches('@');
                 validate_profile_id(id)?;
-                if raw.profiles.iter().any(|x| x.id == id && !x.is_identity()) {
+                if raw.runtimes.iter().any(|x| x.id == id && !x.is_identity()) {
                     bail!("@{id} is already registered as a direct CLI Agent");
                 }
                 let engine = strp(&p, "engine")?.trim();
@@ -1089,14 +1089,14 @@ impl AppServer {
                     .map(parse_orchestrator_param)
                     .transpose()?;
                 // Ensure the chosen engine is resolved / present if built-in
-                let catalog = canban_profiles::builtin_catalog();
+                let catalog = canban_runtimes::builtin_catalog();
                 if !raw
-                    .profiles
+                    .runtimes
                     .iter()
                     .any(|x| x.id == engine && !x.is_identity())
                     && let Some(entry) = catalog.iter().find(|e| e.id == engine)
                 {
-                    raw.profiles.push(Profile {
+                    raw.runtimes.push(RuntimeConfig {
                         id: entry.id.clone(),
                         name: Some(entry.display_name.clone()),
                         enabled: true,
@@ -1106,14 +1106,14 @@ impl AppServer {
                     });
                 }
                 let preset_ref = raw
-                    .profiles
+                    .runtimes
                     .iter()
                     .find(|x| x.id == engine && !x.is_identity())
                     .and_then(|x| x.preset.clone())
                     .unwrap_or_else(|| engine.to_owned());
                 let supports_orch = preset_ref == "agy"
                     || raw
-                        .profiles
+                        .runtimes
                         .iter()
                         .any(|x| x.id == engine && !x.is_identity() && x.is_agy());
                 if explicit_model
@@ -1127,7 +1127,7 @@ impl AppServer {
                         "Orchestrator mode is only supported by Antigravity (agy)"
                     );
                 }
-                if let Some(existing) = raw.profiles.iter_mut().find(|x| x.id == id) {
+                if let Some(existing) = raw.runtimes.iter_mut().find(|x| x.id == id) {
                     let engine_changed = existing.preset.as_deref() != Some(preset_ref.as_str());
                     existing.identity = true;
                     existing.enabled = enabled;
@@ -1187,7 +1187,7 @@ impl AppServer {
                     } else if created_model.is_some() || !supports_orch {
                         created_orch = None;
                     }
-                    raw.profiles.push(Profile {
+                    raw.runtimes.push(RuntimeConfig {
                         id: id.to_owned(),
                         name: display,
                         enabled,
@@ -1211,9 +1211,9 @@ impl AppServer {
                     !matches!(id, "developer" | "reviewer" | "planner" | "merger"),
                     "Built-in identity @{id} cannot be deleted; disable it or change its backing Agent instead"
                 );
-                let before = raw.profiles.len();
-                raw.profiles.retain(|x| x.id != id);
-                ensure!(raw.profiles.len() < before, "Profile @{id} not found");
+                let before = raw.runtimes.len();
+                raw.runtimes.retain(|x| x.id != id);
+                ensure!(raw.runtimes.len() < before, "Runtime @{id} not found");
                 {
                     let mut store = self.store.lock().unwrap();
                     store.write(|db| {
@@ -1226,38 +1226,38 @@ impl AppServer {
                 }
                 if raw.default_agent == id {
                     raw.default_agent = raw
-                        .profiles
+                        .runtimes
                         .iter()
                         .find(|x| x.id == "developer" && x.enabled)
-                        .or_else(|| raw.profiles.iter().find(|x| x.enabled))
+                        .or_else(|| raw.runtimes.iter().find(|x| x.enabled))
                         .map(|x| x.id.clone())
                         .unwrap_or_else(|| "developer".into());
                 }
             }
             "replace_profiles" => {
-                let incoming: Vec<Profile> = serde_json::from_value(p["profiles"].clone())
+                let incoming: Vec<RuntimeConfig> = serde_json::from_value(p["profiles"].clone())
                     .context("Invalid profiles list")?;
                 ensure!(!incoming.is_empty(), "At least one profile is required");
                 for prof in &incoming {
                     validate_profile_id(&prof.id)?;
                 }
-                raw.profiles = incoming;
+                raw.runtimes = incoming;
                 if let Some(def) = p["default_agent"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    && raw.profiles.iter().any(|x| x.id == def && x.enabled)
+                    && raw.runtimes.iter().any(|x| x.id == def && x.enabled)
                 {
                     raw.default_agent = def.to_owned();
                 } else if !raw
-                    .profiles
+                    .runtimes
                     .iter()
                     .any(|x| x.id == raw.default_agent && x.enabled)
                     && let Some(fallback) = raw
-                        .profiles
+                        .runtimes
                         .iter()
                         .find(|x| x.id == "developer" && x.enabled)
-                        .or_else(|| raw.profiles.iter().find(|x| x.enabled))
+                        .or_else(|| raw.runtimes.iter().find(|x| x.enabled))
                 {
                     raw.default_agent = fallback.id.clone();
                 }
@@ -1294,7 +1294,7 @@ impl AppServer {
                 continue;
             }
             let role_prof = config
-                .profiles
+                .runtimes
                 .iter()
                 .find(|p| p.id == role_id)
                 .with_context(|| format!("Unknown identity @{role_id}"))?;
@@ -1304,9 +1304,9 @@ impl AppServer {
             );
             let effective_is_agy = if let Some(target) = parsed.agent.as_deref() {
                 let resolved_eng =
-                    canban_profiles::resolve_engine(config, target, Some(&self.home))?;
+                    canban_runtimes::resolve_engine(config, target, Some(&self.home))?;
                 if let Some(direct) = config
-                    .profiles
+                    .runtimes
                     .iter()
                     .find(|p| p.id == target && !p.is_identity())
                 {
@@ -1367,7 +1367,7 @@ mod model_probe_tests {
 
     #[test]
     fn static_agy_defaults_include_neon_and_codex_cache_overrides_removed_defaults() {
-        let agy_defaults = canban_profiles::builtin_catalog()
+        let agy_defaults = canban_runtimes::builtin_catalog()
             .into_iter()
             .find(|e| e.id == "agy")
             .unwrap()

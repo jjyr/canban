@@ -276,13 +276,13 @@ fn ephemeral_agent_terminal_launches_without_prompt_or_resume_and_records_origin
     core(&app, dir.path());
     {
         let mut cfg = app.config();
-        cfg.profiles.push(Profile {
+        cfg.runtimes.push(RuntimeConfig {
             id: "agy".into(),
             preset: Some("agy".into()),
             model: Some("gemini-4-carbon-high".into()),
             ..Default::default()
         });
-        let resolved = canban_profiles::resolve(cfg, &app.home).unwrap();
+        let resolved = canban_runtimes::resolve(cfg, &app.home).unwrap();
         *app.config.write().unwrap() = resolved;
     }
     app.call(

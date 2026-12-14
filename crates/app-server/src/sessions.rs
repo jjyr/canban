@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn conversation(
     db: Db<'_>,
     card: &Card,
-    profile: &Profile,
+    profile: &RuntimeConfig,
     now_ms: u64,
 ) -> Result<Conversation> {
     let key = Conversation::key(&card.id, &profile.id);
@@ -80,10 +80,225 @@ pub(super) fn render_card_mention_instruction(
     )
 }
 
-/// Resolve and validate an optional `assignee` RPC field (`null`/empty clears, string selects an enabled profile).
-pub(super) fn parse_assignee_param(
+/// Resolved Card/Workflow agent target: either a configured `Bot` or a role-free `RuntimeConfig`.
+#[derive(Clone, Debug)]
+pub(super) enum ResolvedAgentTarget {
+    Bot {
+        bot: Box<Bot>,
+        runtime: RuntimeConfig,
+    },
+    Runtime(RuntimeConfig),
+}
+
+impl ResolvedAgentTarget {
+    pub(super) fn runtime(&self) -> &RuntimeConfig {
+        match self {
+            Self::Bot { runtime, .. } | Self::Runtime(runtime) => runtime,
+        }
+    }
+
+    pub(super) fn into_runtime(self) -> RuntimeConfig {
+        match self {
+            Self::Bot { runtime, .. } | Self::Runtime(runtime) => runtime,
+        }
+    }
+}
+
+/// Look up a persisted `Bot` by `id` or `slug` (supporting leading `@` and canonical aliases).
+pub(super) fn find_bot_by_target(db: Db<'_>, target: &str) -> Result<Option<Bot>> {
+    let clean = target.trim().trim_start_matches('@');
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let cbid = crate::bots::canonical_bot_id(clean);
+    if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
+        return Ok(Some(bot));
+    }
+    if cbid != clean
+        && let Some(bot) = db.get_bot(clean)?.or(db.get_bot_by_slug(clean)?)
+    {
+        return Ok(Some(bot));
+    }
+    Ok(None)
+}
+
+/// Materialize an executable `RuntimeConfig` from a `Bot`'s `acp_agent`, `model`,
+/// `reasoning_effort`, `orchestrator`, and `role_instruction`.
+pub(super) fn runtime_from_bot(config: &Config, home: &Path, bot: &Bot) -> Result<RuntimeConfig> {
+    let engine_id = {
+        let acp = bot.acp_agent.trim();
+        if !acp.is_empty() {
+            acp
+        } else {
+            bot.profile_id.trim()
+        }
+    };
+    let effective_engine = if !engine_id.is_empty() {
+        engine_id
+    } else if let Some(def) = config
+        .default_acp_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        def
+    } else {
+        config.default_agent.as_str()
+    };
+    let mut runtime = if let Some(configured) = config
+        .runtimes
+        .iter()
+        .find(|r| r.id == effective_engine && !r.is_identity())
+    {
+        configured.clone()
+    } else {
+        canban_runtimes::resolve_engine(config, effective_engine, Some(home)).or_else(|_| {
+            config
+                .runtimes
+                .iter()
+                .find(|r| r.id == effective_engine)
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "Bot '{}' references unknown runtime '{}'",
+                        bot.name, effective_engine
+                    )
+                })
+        })?
+    };
+    runtime.id = if !bot.slug.trim().is_empty() {
+        bot.slug.trim().to_owned()
+    } else {
+        bot.id.clone()
+    };
+    runtime.name = Some(bot.name.clone());
+    runtime.identity = true;
+    runtime.enabled = bot.enabled;
+    if let Some(m) = bot
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        runtime.model = Some(m.to_owned());
+    }
+    if let Some(e) = bot
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        runtime.effort = Some(e.to_owned());
+    }
+    if let Some(orch) = bot.orchestrator.clone() {
+        runtime.orchestrator = Some(orch);
+    }
+    if runtime.is_orchestrator() {
+        runtime.effort = None;
+    }
+    runtime.role_instruction = bot.role_instruction.clone();
+    Ok(runtime)
+}
+
+/// Resolve an agent target (`@<bot-slug>`, `@<bot-id>`, or `@<runtime-id>`) against
+/// BOTH enabled `Bot`s and configured `RuntimeConfig`s.
+pub(super) fn resolve_agent_target(
+    db: Db<'_>,
     config: &Config,
     project: Option<&Project>,
+    home: &Path,
+    target: &str,
+) -> Result<ResolvedAgentTarget> {
+    let clean = target.trim().trim_start_matches('@');
+    ensure!(!clean.is_empty(), "Agent target cannot be empty");
+    if let Some(bot) = find_bot_by_target(db, clean)? {
+        ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+        let runtime = runtime_from_bot(config, home, &bot)?;
+        return Ok(ResolvedAgentTarget::Bot {
+            bot: Box::new(bot),
+            runtime,
+        });
+    }
+    let runtime = canban_scheduler::select_in_project(config, project, Some(clean))?;
+    Ok(ResolvedAgentTarget::Runtime(runtime))
+}
+
+/// Returns `true` if `target` refers to either an enabled `Bot` (by `slug`/`id`) or
+/// an enabled `RuntimeConfig` in `config.runtimes`.
+pub(super) fn is_enabled_agent_target(db: Db<'_>, config: &Config, target: &str) -> bool {
+    let clean = target.trim().trim_start_matches('@');
+    if clean.is_empty() {
+        return false;
+    }
+    if let Ok(Some(bot)) = find_bot_by_target(db, clean) {
+        return bot.enabled;
+    }
+    config.runtimes.iter().any(|r| r.id == clean && r.enabled)
+}
+
+/// Scan prose for standalone enabled `@<bot-slug>` / `@<bot-id>` / `@<runtime-id>` mentions,
+/// preserving Markdown code/quote exclusions and deduplicating Bot aliases.
+pub(super) fn addressed_targets(db: Db<'_>, config: &Config, body: &str) -> Vec<String> {
+    let mut candidates = config.runtimes.clone();
+    let bots = db.list_bots().unwrap_or_default();
+    for bot in bots.iter().filter(|b| b.enabled) {
+        for alias in [bot.slug.as_str(), bot.id.as_str()] {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty() && !candidates.iter().any(|c| c.id == trimmed) {
+                candidates.push(RuntimeConfig {
+                    id: trimmed.to_owned(),
+                    enabled: true,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let raw = canban_runtimes::addressed(body, &candidates);
+    let mut out = Vec::with_capacity(raw.len());
+    for token in raw {
+        let canonical = bots
+            .iter()
+            .find(|b| b.enabled && (b.slug == token || b.id == token))
+            .map(|b| {
+                if !b.slug.trim().is_empty() {
+                    b.slug.trim().to_owned()
+                } else {
+                    b.id.clone()
+                }
+            })
+            .unwrap_or(token);
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// Collect all valid workflow agent target IDs: configured `RuntimeConfig` IDs plus
+/// enabled `Bot` slugs and IDs.
+pub(super) fn valid_agent_target_ids(db: Option<Db<'_>>, config: &Config) -> Vec<String> {
+    let mut ids: Vec<String> = config.runtimes.iter().map(|r| r.id.clone()).collect();
+    if let Some(db) = db
+        && let Ok(bots) = db.list_bots()
+    {
+        for bot in bots.into_iter().filter(|b| b.enabled) {
+            for alias in [bot.slug, bot.id] {
+                let trimmed = alias.trim();
+                if !trimmed.is_empty() && !ids.iter().any(|existing| existing == trimmed) {
+                    ids.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Resolve and validate an optional `assignee` RPC field (`null`/empty clears, string selects an enabled Bot or Runtime).
+pub(super) fn parse_assignee_param(
+    db: Db<'_>,
+    config: &Config,
+    project: Option<&Project>,
+    home: &Path,
     p: &Value,
 ) -> Result<Option<Option<String>>> {
     let Some(raw) = p.get("assignee") else {
@@ -94,18 +309,20 @@ pub(super) fn parse_assignee_param(
     }
     let text = raw
         .as_str()
-        .context("assignee must be a profile ID string or null")?;
+        .context("assignee must be a Bot or Runtime ID string or null")?;
     let trimmed = text.trim().trim_start_matches('@');
     if trimmed.is_empty() {
         return Ok(Some(None));
     }
-    let profile = canban_scheduler::select_in_project(config, project, Some(trimmed))?;
-    Ok(Some(Some(profile.id)))
+    let resolved = resolve_agent_target(db, config, project, home, trimmed)?;
+    Ok(Some(Some(resolved.runtime().id.clone())))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn queue_card_mentions(
     db: Db<'_>,
     config: &Config,
+    home: &Path,
     card: &mut Card,
     project: &Project,
     p: &Value,
@@ -114,11 +331,11 @@ pub(super) fn queue_card_mentions(
 ) -> Result<()> {
     let mut mentions = strings(p, "mentions");
     // Explicit recipients distinguish addressing an Agent from discussing its name.
-    // When `mentions` is omitted, explicit `@profile` mentions in prose take precedence
+    // When `mentions` is omitted, explicit `@bot` / `@runtime` mentions in prose take precedence
     // and only fall back to `card.assignee` when no Agent was explicitly addressed.
     if p.get("mentions").is_none() {
         for source in prose_sources {
-            for name in canban_profiles::addressed(source, &config.profiles) {
+            for name in addressed_targets(db, config, source) {
                 if !mentions.contains(&name) {
                     mentions.push(name);
                 }
@@ -126,10 +343,7 @@ pub(super) fn queue_card_mentions(
         }
         if mentions.is_empty()
             && let Some(assignee) = card.assignee.as_deref()
-            && config
-                .profiles
-                .iter()
-                .any(|a| a.id == assignee && a.enabled)
+            && is_enabled_agent_target(db, config, assignee)
         {
             mentions.push(assignee.to_owned());
         }
@@ -155,16 +369,17 @@ pub(super) fn queue_card_mentions(
     };
     let created_at = now_ms;
     for agent in mentions {
-        let qid = format!("{anchor_event_id}:{agent}");
+        let resolved = resolve_agent_target(db, config, Some(project), home, &agent)?;
+        let runtime = resolved.into_runtime();
+        let qid = format!("{anchor_event_id}:{}", runtime.id);
         if db.get::<Question>(&qid).is_ok() {
             continue;
         }
-        let profile = canban_scheduler::select_in_project(config, Some(project), Some(&agent))?;
-        let context = conversation(db, card, &profile, now_ms)?;
+        let context = conversation(db, card, &runtime, now_ms)?;
         let active = db.get::<TerminalEntry>(&context.id).ok().filter(|t| {
             t.agent.as_ref().is_some_and(|a| {
                 a.card_id == card.id
-                    && a.profile.id == profile.id
+                    && a.profile.id == runtime.id
                     && (!(card.human_gate.is_some()
                         && a.state == "queued"
                         && canban_scheduler::automatic(a))
@@ -173,7 +388,7 @@ pub(super) fn queue_card_mentions(
                             "queued" | "starting" | "running" | "working" | "blocked"
                         )
                         || matches!(a.state.as_str(), "completed" | "backlog")
-                            && a.profile == profile
+                            && a.profile == runtime
                             && a.terminal.is_some()
                             && !a.finished())
             })
@@ -181,17 +396,17 @@ pub(super) fn queue_card_mentions(
         let entry = if let Some(entry) = active {
             entry
         } else {
-            let instruction = render_card_mention_instruction(&profile.id, None);
-            enqueue(
+            let instruction = render_card_mention_instruction(&runtime.id, None);
+            enqueue_runtime(
                 db,
-                config,
                 card,
                 project,
                 stage,
                 ExecutionTrigger::Comment {
                     comment_id: anchor_event_id.clone(),
                 },
-                Some(&profile.id),
+                runtime.clone(),
+                true,
                 Some(instruction),
                 now_ms,
             )?
@@ -201,7 +416,7 @@ pub(super) fn queue_card_mentions(
             id: qid,
             project_id: card.project_id.clone(),
             card_id: card.id.clone(),
-            profile_id: profile.id,
+            profile_id: runtime.id,
             comment_id: anchor_event_id.clone(),
             body: question_body.clone(),
             terminal_id: Some(entry.id),
@@ -415,15 +630,18 @@ impl AppServer {
                 .or_else(|| card.as_ref().and_then(|c| c.assignee.as_deref()));
             let (resolved_bot_id, resolved_profile_id, thread_id) = if let Some(ref c) = card {
                 let card_thread_id = format!("thread:card:{}", c.id);
-                let matched_bot = bot_ref.and_then(|raw| {
-                    let cbid = crate::bots::canonical_bot_id(raw);
-                    db.get_bot(cbid)
-                        .ok()
-                        .flatten()
-                        .or_else(|| db.get_bot_by_slug(cbid).ok().flatten())
-                });
+                let matched_bot =
+                    bot_ref.and_then(|raw| find_bot_by_target(db, raw).ok().flatten());
                 if let Some(ref bot) = matched_bot {
                     ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                } else if let Some(raw) = bot_ref
+                    && let Some(disabled_rt) = self
+                        .config()
+                        .runtimes
+                        .iter()
+                        .find(|r| r.id == raw && !r.enabled)
+                {
+                    anyhow::bail!("Runtime '{}' is disabled", disabled_rt.id);
                 }
                 if db.get_chat_thread(&card_thread_id)?.is_none() {
                     let created = canban_bots::ChatThread {

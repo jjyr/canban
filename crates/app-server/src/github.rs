@@ -546,9 +546,13 @@ impl AppServer {
                         instructions,
                         now_ms,
                     )?;
-                    if let Some(assignee) =
-                        crate::sessions::parse_assignee_param(&config, Some(&current), &p)?
-                    {
+                    if let Some(assignee) = crate::sessions::parse_assignee_param(
+                        db,
+                        &config,
+                        Some(&current),
+                        &self.home,
+                        &p,
+                    )? {
                         card.assignee = assignee;
                         db.save(&card)?;
                     }

@@ -208,7 +208,7 @@ fn resolve_effective_wire_model_id(
         }
         if let Some(preferred) = available_models.iter().find(|m| {
             m.id.trim()
-                .eq_ignore_ascii_case(canban_profiles::AGY_ORCHESTRATOR_CLI_MODEL)
+                .eq_ignore_ascii_case(canban_runtimes::AGY_ORCHESTRATOR_CLI_MODEL)
         }) {
             return Some(preferred.id.trim().to_owned());
         }
@@ -219,7 +219,7 @@ fn resolve_effective_wire_model_id(
         }) {
             return Some(any_orch.id.trim().to_owned());
         }
-        return Some(canban_profiles::AGY_ORCHESTRATOR_CLI_MODEL.to_owned());
+        return Some(canban_runtimes::AGY_ORCHESTRATOR_CLI_MODEL.to_owned());
     }
     canban_acp::resolve_backend_model_id(
         backend_kind,
@@ -243,21 +243,21 @@ fn build_agy_orchestrator_extra_args(
             ..AcpAgentCapabilities::default()
         },
     );
-    let mut catalog_models: Vec<canban_profiles::ModelOption> = normalized
+    let mut catalog_models: Vec<canban_runtimes::ModelOption> = normalized
         .models
         .into_iter()
-        .map(|m| canban_profiles::ModelOption {
+        .map(|m| canban_runtimes::ModelOption {
             id: m.id,
             label: m.name,
             supported_efforts: Some(m.supported_efforts),
             effort_labels: m.effort_labels,
         })
         .collect();
-    if let Some(agy_entry) = canban_profiles::builtin_catalog()
+    if let Some(agy_entry) = canban_runtimes::builtin_catalog()
         .into_iter()
         .find(|e| e.id == "agy")
     {
-        for bm in canban_profiles::collapse_agy_models(agy_entry.default_models) {
+        for bm in canban_runtimes::collapse_agy_models(agy_entry.default_models) {
             if !catalog_models.iter().any(|m| m.id == bm.id) {
                 catalog_models.push(bm);
             }
@@ -265,7 +265,7 @@ fn build_agy_orchestrator_extra_args(
     }
     let mut args = Vec::new();
     if let Some(ref planner_model) = cfg.planner_model
-        && let Some(label) = canban_profiles::resolve_agy_orchestrator_role_label(
+        && let Some(label) = canban_runtimes::resolve_agy_orchestrator_role_label(
             &catalog_models,
             planner_model,
             cfg.planner_effort.as_deref(),
@@ -274,7 +274,7 @@ fn build_agy_orchestrator_extra_args(
         args.push(format!("--settings.orchestrator.planner={label}"));
     }
     if let Some(ref worker_model) = cfg.worker_model
-        && let Some(label) = canban_profiles::resolve_agy_orchestrator_role_label(
+        && let Some(label) = canban_runtimes::resolve_agy_orchestrator_role_label(
             &catalog_models,
             worker_model,
             cfg.worker_effort.as_deref(),
@@ -732,11 +732,11 @@ pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileR
     })
 }
 
-fn map_profile_backend(kind: canban_profiles::AcpBackendKind) -> AcpBackendKind {
+fn map_profile_backend(kind: canban_runtimes::AcpBackendKind) -> AcpBackendKind {
     match kind {
-        canban_profiles::AcpBackendKind::Agy => AcpBackendKind::Agy,
-        canban_profiles::AcpBackendKind::Codex => AcpBackendKind::Codex,
-        canban_profiles::AcpBackendKind::Pi => AcpBackendKind::Pi,
+        canban_runtimes::AcpBackendKind::Agy => AcpBackendKind::Agy,
+        canban_runtimes::AcpBackendKind::Codex => AcpBackendKind::Codex,
+        canban_runtimes::AcpBackendKind::Pi => AcpBackendKind::Pi,
     }
 }
 
@@ -1453,7 +1453,7 @@ impl AppServer {
             return (cmds, "session");
         }
         if !acp_agent.is_empty() {
-            let norm_agent = canban_profiles::AcpBackendKind::parse(&acp_agent)
+            let norm_agent = canban_runtimes::AcpBackendKind::parse(&acp_agent)
                 .map(|k| k.as_str().to_owned())
                 .unwrap_or(acp_agent);
             if let Some(cmds) = self
@@ -1596,7 +1596,7 @@ impl AppServer {
 
     pub(crate) fn maybe_spawn_background_commands_probe(&self, raw_agent: &str) {
         const COMMANDS_REFRESH_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-        let Some(profile_kind) = canban_profiles::AcpBackendKind::parse(raw_agent) else {
+        let Some(profile_kind) = canban_runtimes::AcpBackendKind::parse(raw_agent) else {
             return;
         };
         let backend_kind = map_profile_backend(profile_kind);
@@ -1807,35 +1807,35 @@ impl AppServer {
         });
     }
 
-    /// Resolves a profile ID strictly against configured profiles and `canban_profiles::resolve_engine`,
-    /// without ever silently falling back to `config.default_agent` or `config.profiles.first()`.
-    fn resolve_acp_profile(&self, config: &Config, profile_id: &str) -> Result<Profile> {
-        let trimmed = profile_id.trim();
+    /// Resolves a runtime ID strictly against configured runtimes and `canban_runtimes::resolve_engine`,
+    /// without ever silently falling back to `config.default_agent` or `config.runtimes.first()`.
+    fn resolve_acp_runtime(&self, config: &Config, runtime_id: &str) -> Result<RuntimeConfig> {
+        let trimmed = runtime_id.trim();
         if trimmed.is_empty() {
-            anyhow::bail!("Profile not found: {profile_id}");
+            anyhow::bail!("Runtime not found: {runtime_id}");
         }
-        if let Some(profile) = config.profiles.iter().find(|p| p.id == trimmed) {
-            return Ok(profile.clone());
+        if let Some(runtime) = config.runtimes.iter().find(|p| p.id == trimmed) {
+            return Ok(runtime.clone());
         }
-        if let Ok(profile) = canban_profiles::resolve_engine(config, trimmed, Some(&self.home)) {
-            return Ok(profile);
+        if let Ok(runtime) = canban_runtimes::resolve_engine(config, trimmed, Some(&self.home)) {
+            return Ok(runtime);
         }
-        anyhow::bail!("Profile not found: {trimmed}");
+        anyhow::bail!("Runtime not found: {trimmed}");
     }
 
-    /// Resolves the ACP backend and launch configuration for a profile + cwd + optional MCP bridge.
+    /// Resolves the ACP backend and launch configuration for a runtime + cwd + optional MCP bridge.
     fn build_acp_launch_config(
         &self,
-        profile: &Profile,
+        profile: &RuntimeConfig,
         cwd: &str,
         mcp_bridge: McpBridgeConfig,
         compacted_context: Option<String>,
     ) -> Result<(AcpBackendKind, AcpLaunchConfig)> {
-        let backend = canban_profiles::acp_backend_for_profile(profile)
+        let backend = canban_runtimes::acp_backend_for_runtime(profile)
             .map(map_profile_backend)
             .with_context(|| {
                 format!(
-                    "Profile '{}' is not backed by a supported ACP engine",
+                    "Runtime '{}' is not backed by a supported ACP engine",
                     profile.id
                 )
             })?;
@@ -1846,7 +1846,7 @@ impl AppServer {
             && profile.command_name().eq_ignore_ascii_case("codex-acp")
         {
             launch.program_override = Some(profile.command_name());
-        } else if let Some(acp_cfg) = canban_profiles::resolve_acp_profile_config(profile)
+        } else if let Some(acp_cfg) = canban_runtimes::resolve_acp_runtime_config(profile)
             && !acp_cfg.binary.trim().is_empty()
             && acp_cfg.binary != backend.default_program()
         {
@@ -1854,7 +1854,7 @@ impl AppServer {
         }
         let program = launch.program().to_owned();
         let empty_env = BTreeMap::new();
-        if let Some(found) = canban_profiles::find_local_executable_with_runner(
+        if let Some(found) = canban_runtimes::find_local_executable_with_runner(
             &program,
             &empty_env,
             self.exec_runner.as_ref(),
@@ -2209,7 +2209,18 @@ impl AppServer {
             let thread = db
                 .get_chat_thread(canonical_tid)?
                 .with_context(|| format!("Chat thread not found: {}", req.thread_id))?;
-            let explicit_bot_id = req.bot_id.as_deref().or(thread.bot_id.as_deref());
+            let role_free_workflow_runtime = req.workflow_run_id.is_some()
+                && req.bot_id.is_none()
+                && req
+                    .profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+            let explicit_bot_id = if role_free_workflow_runtime {
+                None
+            } else {
+                req.bot_id.as_deref().or(thread.bot_id.as_deref())
+            };
             let (bot_opt, matched_via_role_alias) = match explicit_bot_id {
                 Some(bid) => {
                     let cbid = bots::canonical_bot_id(bid);
@@ -2287,12 +2298,12 @@ impl AppServer {
                         .map(str::to_owned)
                         .unwrap_or_else(|| config.default_agent.clone())
                 };
-            let profile = self.resolve_acp_profile(&config, &resolved_profile_id)?;
-            let backend_kind = canban_profiles::acp_backend_for_profile(&profile)
+            let profile = self.resolve_acp_runtime(&config, &resolved_profile_id)?;
+            let backend_kind = canban_runtimes::acp_backend_for_runtime(&profile)
                 .map(map_profile_backend)
                 .with_context(|| {
                     format!(
-                        "Profile '{}' is not backed by a supported ACP engine",
+                        "Runtime '{}' is not backed by a supported ACP engine",
                         profile.id
                     )
                 })?;
@@ -2724,7 +2735,7 @@ impl AppServer {
                 );
 
                 let config = self.config();
-                let profile = self.resolve_acp_profile(&config, &profile_id)?;
+                let profile = self.resolve_acp_runtime(&config, &profile_id)?;
                 let (_, mut launch_cfg) = self.build_acp_launch_config(
                     &profile,
                     &cwd,

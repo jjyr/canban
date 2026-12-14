@@ -1481,7 +1481,7 @@ impl AppServer {
 
         let configured_profiles: HashSet<String> = self
             .config()
-            .profiles
+            .runtimes
             .iter()
             .map(|prof| prof.id.clone())
             .collect();

@@ -251,19 +251,26 @@ pub(crate) fn resolve_effective_source_trust(
     }
 }
 
-/// Resolves a workflow `bot:` reference to `Bot` (`MAIN_BOT_ID`) and its target `ChatThread`.
+/// Resolves a workflow `bot:` reference to a configured `Bot` (by `id`/`slug`, or default `MAIN_BOT_ID`)
+/// and its target `ChatThread`.
 ///
 /// - When `card_id` is `Some` and the Card exists, routes to the Card's thread (`thread:card:<card_id>`).
-/// - Otherwise (cardless/global runs), routes cleanly to `MAIN_THREAD_ID` (`Bot`), even when
-///   `bot_ref` is omitted or refers to a retired custom bot.
+/// - Otherwise (cardless/global runs), routes to the matched Bot's thread or `MAIN_THREAD_ID`.
 pub(super) fn resolve_card_or_bot_thread(
     db: Db<'_>,
-    _bot_ref: Option<&str>,
+    bot_ref: Option<&str>,
     project_id: Option<&str>,
     card_id: Option<&str>,
     now_ms: u64,
 ) -> Result<(Bot, ChatThread)> {
-    let bot = resolve_default_project_or_main_bot(db, project_id, now_ms)?;
+    let matched_bot =
+        bot_ref.and_then(|raw| crate::sessions::find_bot_by_target(db, raw).ok().flatten());
+    let bot = if let Some(bot) = matched_bot {
+        ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+        bot
+    } else {
+        resolve_default_project_or_main_bot(db, project_id, now_ms)?
+    };
     if let Some(cid) = card_id.map(str::trim).filter(|s| !s.is_empty())
         && let Ok(card) = db.get::<Card>(cid)
     {
@@ -758,7 +765,8 @@ impl AppServer {
             workspace_config: WorkspaceSettings,
         }
 
-        let max_agents = self.config().scheduler.max_agents.max(1);
+        let config = self.config();
+        let max_agents = config.scheduler.max_agents.max(1);
         let dispatches: Vec<PendingBotDispatch> = self.store.lock().unwrap().write(|db| {
             let active_now = canban_scheduler::active_count_at(&db.admission_snapshot()?, now_ms);
             let mut out = Vec::new();
@@ -844,20 +852,22 @@ impl AppServer {
                             continue;
                         }
                         let matched_bot = bot_ref_owned.as_deref().and_then(|raw| {
-                            let clean = raw.trim().trim_start_matches('@');
-                            if clean.is_empty() {
-                                return None;
-                            }
-                            let cbid = crate::bots::canonical_bot_id(clean);
-                            db.get_bot(cbid)
-                                .ok()
-                                .flatten()
-                                .or_else(|| db.get_bot_by_slug(cbid).ok().flatten())
+                            crate::sessions::find_bot_by_target(db, raw).ok().flatten()
                         });
                         if let Some(ref bot) = matched_bot
                             && !bot.enabled
                         {
                             anyhow::bail!("Bot '{}' is disabled", bot.name);
+                        }
+                        if matched_bot.is_none()
+                            && let Some(raw) = bot_ref_owned
+                                .as_deref()
+                                .map(|s| s.trim().trim_start_matches('@'))
+                                .filter(|s| !s.is_empty())
+                            && let Some(disabled_rt) =
+                                config.runtimes.iter().find(|r| r.id == raw && !r.enabled)
+                        {
+                            anyhow::bail!("Runtime '{}' is disabled", disabled_rt.id);
                         }
                         if db.get_chat_thread(&card_thread_id)?.is_none() {
                             let created = canban_bots::ChatThread {
@@ -913,9 +923,43 @@ impl AppServer {
                         let (saved, created) = db.append_chat_message(&msg)?;
                         (bot_id_opt, profile_id_opt, card_thread_id, saved, created)
                     } else {
+                        let clean_target = bot_ref_owned
+                            .as_deref()
+                            .map(|s| s.trim().trim_start_matches('@'))
+                            .filter(|s| !s.is_empty());
+                        let matched_bot = clean_target.and_then(|raw| {
+                            crate::sessions::find_bot_by_target(db, raw).ok().flatten()
+                        });
+                        if let Some(ref bot) = matched_bot
+                            && !bot.enabled
+                        {
+                            anyhow::bail!("Bot '{}' is disabled", bot.name);
+                        }
+                        let role_free_runtime_id = if matched_bot.is_none() {
+                            if let Some(raw) = clean_target {
+                                if let Some(rt) = config.runtimes.iter().find(|r| r.id == raw) {
+                                    ensure!(rt.enabled, "Runtime '{}' is disabled", rt.id);
+                                    Some(rt.id.clone())
+                                } else if canban_runtimes::resolve_engine(
+                                    &config,
+                                    raw,
+                                    Some(&self.home),
+                                )
+                                .is_ok()
+                                {
+                                    Some(raw.to_owned())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let (bot, thread) = resolve_bot_and_thread(
                             db,
-                            bot_ref_owned.as_deref(),
+                            matched_bot.as_ref().map(|b| b.id.as_str()),
                             Some(run.project_id.as_str()),
                             now_ms,
                         )?;
@@ -942,7 +986,11 @@ impl AppServer {
                             Some(format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)),
                             now_ms,
                         )?;
-                        (Some(bot.id), None, thread.id, saved, true)
+                        if let Some(rt_id) = role_free_runtime_id {
+                            (None, Some(rt_id), thread.id, saved, true)
+                        } else {
+                            (Some(bot.id), None, thread.id, saved, true)
+                        }
                     };
 
                 let cwd = card

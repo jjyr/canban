@@ -146,15 +146,8 @@ fn validate(
             }
             let flow = doc.compile()?;
             source::validate_schedules(&doc, &flow, &effective_columns)?;
-            canban_workflow_engine::validate_definition(
-                &flow,
-                &effective_columns,
-                &config
-                    .profiles
-                    .iter()
-                    .map(|p| p.id.clone())
-                    .collect::<Vec<_>>(),
-            )?;
+            let valid_targets = crate::sessions::valid_agent_target_ids(Some(db), config);
+            canban_workflow_engine::validate_definition(&flow, &effective_columns, &valid_targets)?;
             Ok((doc, flow))
         })()
         .with_context(|| name.clone())?;
@@ -501,7 +494,11 @@ pub(super) fn effective_initial_remote(
     Ok(WorkspaceSettings::default().remote)
 }
 
-fn validate_template_files(config: &Config, inputs: &[Value]) -> Result<Vec<WorkflowTemplateFile>> {
+fn validate_template_files(
+    db: Db<'_>,
+    config: &Config,
+    inputs: &[Value],
+) -> Result<Vec<WorkflowTemplateFile>> {
     ensure!(
         !inputs.is_empty() && inputs.len() <= 64,
         "A workflow template needs 1..64 Workflow sources"
@@ -521,7 +518,7 @@ fn validate_template_files(config: &Config, inputs: &[Value]) -> Result<Vec<Work
             source: canonical,
         });
     }
-    let profiles: Vec<String> = config.profiles.iter().map(|p| p.id.clone()).collect();
+    let profiles = crate::sessions::valid_agent_target_ids(Some(db), config);
     let instantiated =
         source::instantiate_collection("templatecheck", &raw_files, &profiles, None)?;
     let mut declared_columns: Option<Vec<WorkflowColumn>> = None;
@@ -588,7 +585,7 @@ pub(super) fn initialize_new(
     explicit_workspace: Option<&WorkspaceSettings>,
     now_ms: u64,
 ) -> Result<()> {
-    let profiles: Vec<String> = config.profiles.iter().map(|p| p.id.clone()).collect();
+    let profiles = crate::sessions::valid_agent_target_ids(Some(db), config);
     let inputs: Vec<Value> = match mode {
         NewProjectWorkflow::ExplicitYaml(yaml) => {
             vec![json!({"filename":"development.yaml","source":yaml})]
@@ -796,7 +793,7 @@ impl AppServer {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    (validate_template_files(&config, arr)?, project_name)
+                    (validate_template_files(db, &config, arr)?, project_name)
                 } else {
                     let pid = super::resolve_project_id(db, strp(&p, "project_id")?)?;
                     let project: Project = db.get(&pid)?;
@@ -807,7 +804,7 @@ impl AppServer {
                         .map(|f| json!({"filename": f.filename, "source": f.source}))
                         .collect();
                     (
-                        validate_template_files(&config, &inputs)?,
+                        validate_template_files(db, &config, &inputs)?,
                         Some(project.name),
                     )
                 };

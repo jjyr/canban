@@ -34,7 +34,7 @@ pub struct ResolvedEnv {
 }
 
 pub(crate) struct HerdrLaunchRequest<'a> {
-    pub profile: Option<&'a Profile>,
+    pub profile: Option<&'a RuntimeConfig>,
     pub project: Option<&'a Project>,
     pub protected_context: &'a BTreeMap<String, String>,
     pub workflow_env: Option<&'a BTreeMap<String, String>>,
@@ -84,7 +84,7 @@ pub(crate) fn mask_secrets(text: &str, secrets: &[Zeroizing<String>]) -> String 
 fn resolve_backing_agent_id(
     resolved_config: &Config,
     project: Option<&Project>,
-    profile: Option<&Profile>,
+    profile: Option<&RuntimeConfig>,
 ) -> Option<String> {
     let prof = profile?;
     if !prof.is_identity() {
@@ -97,7 +97,7 @@ fn resolve_backing_agent_id(
             .map(ProjectAgentOverride::normalized)
         && let Some(target) = ov.agent
         && !resolved_config
-            .profiles
+            .runtimes
             .iter()
             .any(|p| p.id == target && !p.is_identity() && !p.enabled)
     {
@@ -116,7 +116,7 @@ struct EnvLayer {
 fn collect_env_layers(
     db: Db<'_>,
     resolved_config: &Config,
-    profile: Option<&Profile>,
+    profile: Option<&RuntimeConfig>,
     project: Option<&Project>,
 ) -> Result<Vec<EnvLayer>> {
     let mut layers = vec![EnvLayer {
@@ -191,7 +191,7 @@ pub(crate) fn resolve_effective_env(
     db: Db<'_>,
     home: &Path,
     resolved_config: &Config,
-    profile: Option<&Profile>,
+    profile: Option<&RuntimeConfig>,
     project: Option<&Project>,
     protected_context: &BTreeMap<String, String>,
     workflow_env: Option<&BTreeMap<String, String>>,
@@ -322,7 +322,7 @@ fn parse_incoming_write_entries(raw_entries: &Value) -> Result<BTreeMap<String, 
 fn build_preview_rows(
     db: Db<'_>,
     resolved_config: &Config,
-    profile: Option<&Profile>,
+    profile: Option<&RuntimeConfig>,
     project: Option<&Project>,
     runner: &dyn canban_exec::CommandRunner,
 ) -> Result<Vec<EnvPreviewRow>> {
@@ -439,7 +439,7 @@ fn build_preview_rows(
 impl AppServer {
     pub fn resolve_runtime_env(
         &self,
-        profile: Option<&Profile>,
+        profile: Option<&RuntimeConfig>,
         project: Option<&Project>,
         protected_context: &BTreeMap<String, String>,
         workflow_env: Option<&BTreeMap<String, String>>,
@@ -503,7 +503,7 @@ impl AppServer {
             req.source_trust,
         )?;
         let cfg = self.config();
-        let spec = canban_profiles::prepare_launch(canban_profiles::LaunchRequest {
+        let spec = canban_runtimes::prepare_launch(canban_runtimes::LaunchRequest {
             profile: req.profile,
             argv: req.argv,
             env: resolved.env.clone(),
@@ -563,7 +563,7 @@ impl AppServer {
                 env_store::SCOPE_AGENT => {
                     let pid = raw_target.trim_start_matches('@');
                     ensure!(
-                        !pid.is_empty() && config.profiles.iter().any(|prof| prof.id == pid),
+                        !pid.is_empty() && config.runtimes.iter().any(|prof| prof.id == pid),
                         "Unknown agent or identity @{pid}"
                     );
                     (pid.to_owned(), Snapshot::agent_env_key("local", pid))
@@ -656,7 +656,7 @@ impl AppServer {
         };
         let profile = profile_id.and_then(|pid| {
             resolved_config
-                .profiles
+                .runtimes
                 .iter()
                 .find(|prof| prof.id == pid)
                 .cloned()

@@ -138,7 +138,7 @@ fn build_agent_segment(
         .or_else(|| entry.origin_card_id.clone());
 
     if let Some(pid) = special_profile_id(snapshot, &entry.id)
-        && let Some(profile) = config.profiles.iter().find(|p| p.id == pid)
+        && let Some(profile) = config.runtimes.iter().find(|p| p.id == pid)
     {
         return Some(ActivitySegment {
             id: None,

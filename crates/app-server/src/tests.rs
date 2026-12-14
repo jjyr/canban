@@ -52,9 +52,9 @@ fn legacy_tags_are_ignored_and_unassigned_stages_use_the_global_default() {
     old_card["tags"] = json!(["claude", "unknown-agent"]);
     let loaded: Card = serde_json::from_value(old_card).unwrap();
     assert!(serde_json::to_value(&loaded).unwrap().get("tags").is_none());
-    let mut old_profile = serde_json::to_value(&app.config().profiles[0]).unwrap();
+    let mut old_profile = serde_json::to_value(&app.config().runtimes[0]).unwrap();
     old_profile["tags"] = json!(["unknown-agent"]);
-    let profile: Profile = serde_json::from_value(old_profile).unwrap();
+    let profile: RuntimeConfig = serde_json::from_value(old_profile).unwrap();
     assert!(
         serde_json::to_value(&profile)
             .unwrap()
@@ -97,7 +97,7 @@ fn resource_cannot_escape_card_directory() {
 fn ipc_preserves_large_context_and_report_frames() {
     let (_dir, app, project, initial_card) = setup();
     let body = "large context 中文\n".repeat(12000);
-    let profile = app.config().profiles[0].clone();
+    let profile = app.config().runtimes[0].clone();
     let run = canban_scheduler::agent_run(
         &project.id,
         &initial_card.id,
@@ -333,7 +333,7 @@ fn legacy_registry_and_workflow_are_preserved_without_starter_role_injection() {
         original
     );
     assert!(!home.join("config/workflows").exists());
-    assert_eq!(app.config().profiles.len(), 1);
+    assert_eq!(app.config().runtimes.len(), 1);
     let created: Project = serde_json::from_value(
         app.call(
             "project.create",
@@ -369,12 +369,12 @@ fn legacy_config_migration_keeps_original_and_preserves_conversation_records() {
     drop(app);
     let app = AppServer::open(dir.path().join("home"), PathBuf::from("/bin/echo")).unwrap();
     assert!(
-        !app.config().profiles[0]
+        !app.config().runtimes[0]
             .command()
             .iter()
             .any(|a| a == "exec")
     );
-    assert!(!app.config().profiles[0].resume_command().is_empty());
+    assert!(!app.config().runtimes[0].resume_command().is_empty());
     let backups = std::fs::read_dir(app.home.join("config"))
         .unwrap()
         .filter_map(|e| {
@@ -969,7 +969,7 @@ fn pr_card_worktree_tracks_pr_branch_and_review_drafts_roundtrip_with_fallback()
 
     // Disable @reviewer to verify fallback to default_agent when running Agent Review.
     let mut cfg = app.config();
-    for prof in &mut cfg.profiles {
+    for prof in &mut cfg.runtimes {
         if prof.id == "reviewer" {
             prof.enabled = false;
         }

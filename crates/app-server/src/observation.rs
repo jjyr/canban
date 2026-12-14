@@ -54,7 +54,7 @@ impl Inventory {
                 && Self::is_working(rec)
             {
                 if open.engine.is_none() {
-                    open.engine = canban_profiles::identify_herdr_agent(rec).map(str::to_owned);
+                    open.engine = canban_runtimes::identify_herdr_agent(rec).map(str::to_owned);
                 }
                 next_working.insert(addr, open);
             } else if ts.saturating_sub(open.since) >= MIN_AGENT_WORK_MS {
@@ -74,7 +74,7 @@ impl Inventory {
                     OpenAgentWork {
                         core: self.core.clone(),
                         since: ts,
-                        engine: canban_profiles::identify_herdr_agent(val).map(str::to_owned),
+                        engine: canban_runtimes::identify_herdr_agent(val).map(str::to_owned),
                     },
                 );
             }
@@ -86,7 +86,7 @@ impl Inventory {
         if let Some(rec) = self.records.get(key)
             && Self::is_working(rec)
         {
-            let engine = canban_profiles::identify_herdr_agent(rec).map(str::to_owned);
+            let engine = canban_runtimes::identify_herdr_agent(rec).map(str::to_owned);
             if let Some(existing) = self.working.get_mut(key) {
                 if existing.engine.is_none() {
                     existing.engine = engine;
@@ -172,11 +172,11 @@ impl Inventory {
         };
         let changed = match kind {
             "foreground" => {
-                let prev_agent = canban_profiles::identify_herdr_agent(value);
+                let prev_agent = canban_runtimes::identify_herdr_agent(value);
                 let prev_cwd = canban_pty::cwd(value).map(str::to_owned);
                 let prev_has_fg = value.get("foreground").is_some_and(Value::is_object);
                 value["foreground"] = data.clone();
-                let next_agent = canban_profiles::identify_herdr_agent(value);
+                let next_agent = canban_runtimes::identify_herdr_agent(value);
                 let next_cwd = canban_pty::cwd(value).map(str::to_owned);
                 let next_has_fg = value.get("foreground").is_some_and(Value::is_object);
                 prev_agent != next_agent || prev_cwd != next_cwd || prev_has_fg != next_has_fg

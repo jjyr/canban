@@ -54,7 +54,7 @@ fn deliver_config(run: &WorkflowRun, config: &Config) -> DeliverConfig {
             .and_then(|p| trimmed_opt(Some(p)))
             .or_else(|| {
                 config
-                    .profiles
+                    .runtimes
                     .iter()
                     .any(|p| p.id == "merger" && p.enabled)
                     .then(|| "merger".to_owned())
@@ -65,7 +65,7 @@ fn deliver_config(run: &WorkflowRun, config: &Config) -> DeliverConfig {
                     .and_then(|to| match run.definition.steps.get(to) {
                         Some(step @ WorkflowStep::Agent { .. }) => step
                             .agent_fallback_profile()
-                            .filter(|p| config.profiles.iter().any(|x| x.id == *p && x.enabled))
+                            .filter(|p| config.runtimes.iter().any(|x| x.id == *p && x.enabled))
                             .map(str::to_owned),
                         _ => None,
                     })
@@ -87,7 +87,7 @@ fn deliver_config(run: &WorkflowRun, config: &Config) -> DeliverConfig {
         .and_then(|s| serde_json::from_value::<MergeStrategy>(json!(s)).ok())
         .unwrap_or_default();
     let conflict_profile = if config
-        .profiles
+        .runtimes
         .iter()
         .any(|p| p.id == "merger" && p.enabled)
     {
@@ -150,7 +150,7 @@ fn same_batch_config(a: &DeliverConfig, b: &DeliverConfig) -> bool {
         && a.conflict_profile == b.conflict_profile
 }
 
-fn profile_agent_engine(prof: &canban_types::Profile) -> String {
+fn profile_agent_engine(prof: &canban_types::RuntimeConfig) -> String {
     let cmd = prof.command_name();
     match cmd.as_str() {
         "codex" | "claude" => cmd,
@@ -1121,7 +1121,7 @@ impl AppServer {
             .iter()
             .any(|s| s.contains("{session_id}"))
             .then(|| self.next_uuid());
-        let mut argv = canban_profiles::command(
+        let mut argv = canban_runtimes::command(
             &profile,
             session_id.as_deref(),
             true,
@@ -1139,7 +1139,7 @@ impl AppServer {
             .as_deref()
             .is_some_and(|s| s.starts_with("herdr:"));
         if !argv.is_empty() && !is_herdr_template {
-            argv[0] = canban_profiles::executable_with_runner(
+            argv[0] = canban_runtimes::executable_with_runner(
                 &argv[0],
                 &client.config.hc_env,
                 self.exec_runner.as_ref(),

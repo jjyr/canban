@@ -135,7 +135,7 @@ pub(super) fn bind(
         let profile =
             canban_scheduler::select_in_project(config, Some(&project), fallback_assignee)?;
         let engine = profile.command_name();
-        let observed_engine = canban_profiles::identify_herdr_agent(&prepared.observed);
+        let observed_engine = canban_runtimes::identify_herdr_agent(&prepared.observed);
         ensure!(
             source.agent_engine.as_deref() == Some(engine.as_str())
                 || source.agent_engine.as_deref() == profile.preset.as_deref()

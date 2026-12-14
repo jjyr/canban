@@ -640,9 +640,11 @@ impl AppServer {
                     } else {
                         doc.columns.iter().map(|c| c.id.clone()).collect()
                     };
-                    let profiles: Vec<String> =
-                        config.profiles.iter().map(|a| a.id.clone()).collect();
-                    canban_workflow_engine::validate_definition(&compiled, &cols, &profiles)?;
+                    let valid_targets = {
+                        let store = self.store.lock().unwrap();
+                        crate::sessions::valid_agent_target_ids(Some(store.db()), &config)
+                    };
+                    canban_workflow_engine::validate_definition(&compiled, &cols, &valid_targets)?;
                 }
                 let (resolved_source_pid, effective_remote) = {
                     let mut store = self.store.lock().unwrap();
@@ -845,7 +847,7 @@ impl AppServer {
                 let res = self.mutate(method, &p, |db| {
                     ensure!(
                         p.get("tags").is_none(),
-                        "Routing tags are no longer supported; use a workflow Profile or @profile"
+                        "Routing tags are no longer supported; use a workflow Bot/Runtime or @mention"
                     );
                     let project_id =
                         super::resolve_card_project_id(db, strp(&p, "project_id")?)?;
@@ -869,9 +871,13 @@ impl AppServer {
                     c.created_by = self
                         .active_github_login()
                         .unwrap_or_else(|| "Local".into());
-                    if let Some(assignee) =
-                        crate::sessions::parse_assignee_param(&config, Some(&project), &p)?
-                    {
+                    if let Some(assignee) = crate::sessions::parse_assignee_param(
+                        db,
+                        &config,
+                        Some(&project),
+                        &self.home,
+                        &p,
+                    )? {
                         c.assignee = assignee;
                     }
                     db.save(&c)?;
@@ -916,7 +922,7 @@ impl AppServer {
                 let res = self.mutate(method, &p, |db| {
                     ensure!(
                         p.get("tags").is_none(),
-                        "Routing tags are no longer supported; use a workflow Profile or @profile"
+                        "Routing tags are no longer supported; use a workflow Bot/Runtime or @mention"
                     );
                     let mut c = super::resolve_card(db, &p)?;
                     let has_revision = p.get("revision").is_some_and(|v| !v.is_null());
@@ -971,9 +977,13 @@ impl AppServer {
                     }
                     if p.get("assignee").is_some() {
                         let project = super::load_card_project(db, &self.home, &c.project_id)?;
-                        if let Some(assignee) =
-                            crate::sessions::parse_assignee_param(&config, Some(&project), &p)?
-                        {
+                        if let Some(assignee) = crate::sessions::parse_assignee_param(
+                            db,
+                            &config,
+                            Some(&project),
+                            &self.home,
+                            &p,
+                        )? {
                             c.assignee = assignee;
                         }
                     }
@@ -1077,7 +1087,7 @@ impl AppServer {
                     let live_id = live_entry.as_ref().map(|t| t.id.clone());
                     let backfilled_assignee = if c.assignee.is_none()
                         && config
-                            .profiles
+                            .runtimes
                             .iter()
                             .any(|a| a.id == profile_label && a.enabled)
                     {
@@ -1513,12 +1523,12 @@ impl AppServer {
                 let stage = canban_workflow_engine::stage(&project.workflow, &c.stage)?;
                 let mut mentions = strings(&p, "mentions");
                 // Explicit recipients distinguish addressing an Agent from discussing its name.
-                // When `mentions` is omitted, explicit `@profile` mentions take precedence;
+                // When `mentions` is omitted, explicit `@bot` / `@runtime` mentions take precedence;
                 // only fall back to `card.assignee` for human comments without explicit `@mentions`.
                 let is_agent_caller =
                     p.get("execution").is_some_and(|v| !v.is_null()) || p["agent"] == true;
                 if p.get("mentions").is_none() {
-                    for name in canban_profiles::addressed(body, &config.profiles) {
+                    for name in crate::sessions::addressed_targets(db, &config, body) {
                         if !mentions.contains(&name) {
                             mentions.push(name);
                         }
@@ -1526,7 +1536,7 @@ impl AppServer {
                     if mentions.is_empty()
                         && !is_agent_caller
                         && let Some(assignee) = c.assignee.as_deref()
-                        && config.profiles.iter().any(|a| a.id == assignee && a.enabled)
+                        && crate::sessions::is_enabled_agent_target(db, &config, assignee)
                     {
                         mentions.push(assignee.to_owned());
                     }
@@ -1534,13 +1544,19 @@ impl AppServer {
                 mentions.sort();
                 mentions.dedup();
                 for agent in mentions {
-                    let profile =
-                        canban_scheduler::select_in_project(&config, Some(&project), Some(&agent))?;
-                    let context = crate::sessions::conversation(db, &c, &profile, now_ms)?;
+                    let resolved = crate::sessions::resolve_agent_target(
+                        db,
+                        &config,
+                        Some(&project),
+                        &self.home,
+                        &agent,
+                    )?;
+                    let runtime = resolved.into_runtime();
+                    let context = crate::sessions::conversation(db, &c, &runtime, now_ms)?;
                     let active = db.get::<TerminalEntry>(&context.id).ok().filter(|t| {
                         t.agent.as_ref().is_some_and(|a| {
                             a.card_id == c.id
-                                && a.profile.id == agent
+                                && a.profile.id == runtime.id
                                 && (!(c.human_gate.is_some()
                                     && a.state == "queued"
                                     && canban_scheduler::automatic(a))
@@ -1549,7 +1565,7 @@ impl AppServer {
                                         "queued" | "starting" | "running" | "working" | "blocked"
                                     )
                                     || matches!(a.state.as_str(), "completed" | "backlog")
-                                        && a.profile == profile
+                                        && a.profile == runtime
                                         && a.terminal.is_some()
                                         && !a.finished())
                         })
@@ -1558,29 +1574,29 @@ impl AppServer {
                         entry
                     } else {
                         let instruction = crate::sessions::render_card_mention_instruction(
-                            &profile.id,
+                            &runtime.id,
                             Some(body),
                         );
-                        enqueue(
+                        enqueue_runtime(
                             db,
-                            &config,
                             &mut c,
                             &project,
                             stage,
                             ExecutionTrigger::Comment {
                                 comment_id: event.id.clone(),
                             },
-                            Some(&profile.id),
+                            runtime.clone(),
+                            true,
                             Some(instruction),
                             now_ms,
                         )?
                         .context("Question not queued")?
                     };
                     let question = Question {
-                        id: format!("{}:{}", event.id, profile.id),
+                        id: format!("{}:{}", event.id, runtime.id),
                         project_id: c.project_id.clone(),
                         card_id: c.id.clone(),
-                        profile_id: profile.id,
+                        profile_id: runtime.id,
                         comment_id: event.id.clone(),
                         body: body.into(),
                         terminal_id: Some(entry.id.clone()),
@@ -1680,20 +1696,23 @@ impl AppServer {
                     mentions.sort();
                     mentions.dedup();
                     for agent in mentions {
-                        let profile = canban_scheduler::select_in_project(
+                        let resolved = crate::sessions::resolve_agent_target(
+                            db,
                             &config,
                             Some(&project),
-                            Some(&agent),
+                            &self.home,
+                            &agent,
                         )?;
-                        let qid = format!("{}:{}", event.id, profile.id);
+                        let runtime = resolved.into_runtime();
+                        let qid = format!("{}:{}", event.id, runtime.id);
                         if db.get::<Question>(&qid).is_ok() {
                             continue;
                         }
-                        let context = crate::sessions::conversation(db, &c, &profile, edited_at)?;
+                        let context = crate::sessions::conversation(db, &c, &runtime, edited_at)?;
                         let active = db.get::<TerminalEntry>(&context.id).ok().filter(|t| {
                             t.agent.as_ref().is_some_and(|a| {
                                 a.card_id == c.id
-                                    && a.profile.id == profile.id
+                                    && a.profile.id == runtime.id
                                     && (!(c.human_gate.is_some()
                                         && a.state == "queued"
                                         && canban_scheduler::automatic(a))
@@ -1706,7 +1725,7 @@ impl AppServer {
                                                 | "blocked"
                                         )
                                         || matches!(a.state.as_str(), "completed" | "backlog")
-                                            && a.profile == profile
+                                            && a.profile == runtime
                                             && a.terminal.is_some()
                                             && !a.finished())
                             })
@@ -1715,19 +1734,19 @@ impl AppServer {
                             entry
                         } else {
                             let instruction = crate::sessions::render_card_mention_instruction(
-                                &profile.id,
+                                &runtime.id,
                                 Some(body),
                             );
-                            enqueue(
+                            enqueue_runtime(
                                 db,
-                                &config,
                                 &mut c,
                                 &project,
                                 stage,
                                 ExecutionTrigger::Comment {
                                     comment_id: event.id.clone(),
                                 },
-                                Some(&profile.id),
+                                runtime.clone(),
+                                true,
                                 Some(instruction),
                                 edited_at,
                             )?
@@ -1737,7 +1756,7 @@ impl AppServer {
                             id: qid,
                             project_id: c.project_id.clone(),
                             card_id: c.id.clone(),
-                            profile_id: profile.id,
+                            profile_id: runtime.id,
                             comment_id: event.id.clone(),
                             body: body.into(),
                             terminal_id: Some(entry.id.clone()),
@@ -1925,7 +1944,7 @@ impl AppServer {
             "agent.bind" => self.bind_session(p),
             // Old in-flight hook commands can finish, but never drive lifecycle.
             "agent.turn_ended" => Ok(json!({"deprecated":true,"recorded":false,"source":"herdr"})),
-            "profile.presets" => Ok(serde_json::to_value(canban_profiles::presets(&self.home)?)?),
+            "profile.presets" => Ok(serde_json::to_value(canban_runtimes::presets(&self.home)?)?),
             "agent.interrupt" => self.control_agent(p, false),
             "agent.end" => self.control_agent(p, true),
             "batch.bind" => self.batch_bind(p),
@@ -2205,7 +2224,16 @@ impl AppServer {
                 return Ok(true);
             }
         }
-        crate::sessions::queue_card_mentions(db, config, c, project, p, prose_sources, now_ms)?;
+        crate::sessions::queue_card_mentions(
+            db,
+            config,
+            &self.home,
+            c,
+            project,
+            p,
+            prose_sources,
+            now_ms,
+        )?;
         Ok(false)
     }
 }

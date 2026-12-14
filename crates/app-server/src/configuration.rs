@@ -243,7 +243,7 @@ impl AppServer {
                     .as_ref()
                     .map(|p| p.directory.as_str())
                     .unwrap_or(home_str.as_str());
-                let mut argv = canban_profiles::command(
+                let mut argv = canban_runtimes::command(
                     &profile,
                     session.provider_session_id.as_deref(),
                     fresh,
@@ -260,7 +260,7 @@ impl AppServer {
                     .as_deref()
                     .is_some_and(|s| s.starts_with("herdr:"));
                 if !is_herdr_template {
-                    argv[0] = canban_profiles::executable_with_runner(
+                    argv[0] = canban_runtimes::executable_with_runner(
                         &argv[0],
                         &client.config.hc_env,
                         self.exec_runner.as_ref(),

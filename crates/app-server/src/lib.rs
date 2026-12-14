@@ -226,9 +226,9 @@ pub struct AppServer {
     channel_runtime: Mutex<channels::ChannelRuntimeState>,
     mcp_registry: Arc<mcp::McpSessionRegistry>,
     mcp_dispatcher: Arc<canban_mcp::McpDispatcher>,
-    probed_agy_models: Mutex<Vec<canban_profiles::ModelOption>>,
+    probed_agy_models: Mutex<Vec<canban_runtimes::ModelOption>>,
     model_probe_cache:
-        Mutex<std::collections::BTreeMap<String, (u64, Vec<canban_profiles::ModelOption>)>>,
+        Mutex<std::collections::BTreeMap<String, (u64, Vec<canban_runtimes::ModelOption>)>>,
     #[cfg(test)]
     pub(crate) runtime_worker_ticks: AtomicU64,
     #[cfg(test)]
@@ -666,15 +666,50 @@ fn enqueue(
             return Ok(None);
         }
     };
+    enqueue_runtime(
+        db,
+        card,
+        project,
+        stage,
+        trigger,
+        profile,
+        explicit.is_some(),
+        instruction,
+        now_ms,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Transaction-scoped composition of resolved runtime, stage and optional mention task"
+)]
+fn enqueue_runtime(
+    db: Db<'_>,
+    card: &mut Card,
+    project: &Project,
+    stage: &Stage,
+    trigger: ExecutionTrigger,
+    profile: RuntimeConfig,
+    is_explicit: bool,
+    instruction: Option<String>,
+    now_ms: u64,
+) -> Result<Option<TerminalEntry>> {
+    ensure!(
+        card.removed_at.is_none(),
+        "Restore the removed Card before scheduling"
+    );
+    if !stage.execute && !is_explicit {
+        return Ok(None);
+    }
     let context = crate::sessions::conversation(db, card, &profile, now_ms)?;
     let mut entry: TerminalEntry = db.get(&context.id)?;
     let instruction_str = instruction.unwrap_or_else(|| stage.instruction.clone());
-    let on_completed = if explicit.is_some() {
+    let on_completed = if is_explicit {
         None
     } else {
         stage.on_completed.clone()
     };
-    let require_human_review = explicit.is_none() && stage.require_human_review;
+    let require_human_review = !is_explicit && stage.require_human_review;
     let has_live_pty = entry
         .agent
         .as_ref()
@@ -712,7 +747,7 @@ fn enqueue(
         run.card_number = card.number;
         run.require_human_review = require_human_review;
         if let Some(prev) = prior_agent
-            && explicit.is_some()
+            && is_explicit
             && context.provider_session_id.is_some()
             && prev.provider_session_id == context.provider_session_id
         {
@@ -866,7 +901,7 @@ impl AppServer {
         startup_progress.set(
             "config",
             "CONFIG",
-            "Loading agent profiles and configuration…",
+            "Loading agent runtimes and configuration…",
         );
         canban_context::materialize_skill_with_durability(&home, fs_durability)?;
         let (config, migration) = Self::read_config_with_runner(&home, exec_runner.as_ref())?;
@@ -1131,9 +1166,9 @@ impl AppServer {
     ) -> Result<(Config, Option<Vec<u8>>)> {
         let bytes = std::fs::read(home.join("config/agents.json"))?;
         let mut value: Value = serde_json::from_slice(&bytes)?;
-        let changed = canban_profiles::migrate(&mut value)?;
+        let changed = canban_runtimes::migrate(&mut value)?;
         let raw: Config = serde_json::from_value(value.clone())?;
-        let config = canban_profiles::resolve_with_runner(raw, home, runner)?;
+        let config = canban_runtimes::resolve_with_runner(raw, home, runner)?;
         Self::validate_config(&config)?;
         Ok((
             config,
@@ -1174,12 +1209,12 @@ impl AppServer {
             "idle_minutes must be at most one year"
         );
         let mut ids = std::collections::HashSet::new();
-        for p in &c.profiles {
+        for p in &c.runtimes {
             ensure!(
                 !p.id.is_empty() && ids.insert(&p.id),
-                "Profile IDs must be nonempty and unique"
+                "Runtime IDs must be nonempty and unique"
             );
-            ensure!(!p.command().is_empty(), "Profile needs a launch command");
+            ensure!(!p.command().is_empty(), "Runtime needs a launch command");
         }
         ensure!(
             ids.contains(&c.default_agent),
@@ -1193,7 +1228,10 @@ impl AppServer {
             canban_workflow_engine::validate(&project.workflow)
                 .with_context(|| format!("Project {} workflow", project.name))?;
         }
-        let valid_ids: Vec<String> = config.profiles.iter().map(|p| p.id.clone()).collect();
+        let valid_ids = {
+            let store = self.store.lock().unwrap();
+            crate::sessions::valid_agent_target_ids(Some(store.db()), config)
+        };
         for source in &snapshot.workflow_sources {
             let project = snapshot
                 .projects

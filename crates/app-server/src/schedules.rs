@@ -26,7 +26,7 @@ pub(super) fn schedule_state_id(project_id: &str, workflow_id: &str, rule_id: &s
     format!("schedule:{project_id}:{workflow_id}:{rule_id}")
 }
 
-fn profile_agent_engine(prof: &Profile) -> String {
+fn profile_agent_engine(prof: &RuntimeConfig) -> String {
     let cmd = prof.command_name();
     match cmd.as_str() {
         "codex" | "claude" => cmd,
@@ -1574,7 +1574,7 @@ impl AppServer {
                 .as_deref()
                 .and_then(|pid| {
                     self.config()
-                        .profiles
+                        .runtimes
                         .into_iter()
                         .find(|p| p.id == pid)
                         .and_then(|p| p.exit)
@@ -2441,7 +2441,7 @@ impl AppServer {
             }))?,
         )?;
 
-        let mut argv = canban_profiles::command(
+        let mut argv = canban_runtimes::command(
             &prof,
             session_id.as_deref(),
             true,
@@ -2458,7 +2458,7 @@ impl AppServer {
             .as_deref()
             .is_some_and(|s| s.starts_with("herdr:"));
         if !is_herdr_template {
-            argv[0] = canban_profiles::executable_with_runner(
+            argv[0] = canban_runtimes::executable_with_runner(
                 &argv[0],
                 &config.hc_env,
                 self.exec_runner.as_ref(),
@@ -2650,7 +2650,7 @@ impl AppServer {
         project: Option<&Project>,
         directory: &str,
         run: &ScheduledRun,
-        profile: &Profile,
+        profile: &RuntimeConfig,
         step_id: &str,
         instruction: Option<&str>,
         script_notes: &[String],

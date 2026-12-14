@@ -58,25 +58,25 @@ pub(super) fn resolve_review_profile(
     config: &Config,
     project: Option<&Project>,
     explicit: Option<&str>,
-) -> Result<Profile> {
+) -> Result<RuntimeConfig> {
     if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return canban_scheduler::select_in_project(config, project, Some(id));
     }
     if config
-        .profiles
+        .runtimes
         .iter()
         .any(|p| p.id == "reviewer" && p.enabled)
     {
         return canban_scheduler::select_in_project(config, project, Some("reviewer"));
     }
     if config
-        .profiles
+        .runtimes
         .iter()
         .any(|p| p.id == config.default_agent && p.enabled)
     {
         return canban_scheduler::select_in_project(config, project, Some(&config.default_agent));
     }
-    if let Some(first) = config.profiles.iter().find(|p| p.enabled) {
+    if let Some(first) = config.runtimes.iter().find(|p| p.enabled) {
         return canban_scheduler::select_in_project(config, project, Some(&first.id));
     }
     anyhow::bail!("No enabled Agent profile is available; enable one in Settings");
@@ -1492,7 +1492,7 @@ impl AppServer {
         let result = (|| -> Result<()> {
             let core = self.fresh_core_id()?;
             runtime.core_id = Some(core.clone());
-            let mut argv = canban_profiles::command(
+            let mut argv = canban_runtimes::command(
                 &profile,
                 session_id.as_deref(),
                 true,
@@ -1509,7 +1509,7 @@ impl AppServer {
                 .as_deref()
                 .is_some_and(|s| s.starts_with("herdr:"));
             if !argv.is_empty() && !is_herdr_template {
-                argv[0] = canban_profiles::executable_with_runner(
+                argv[0] = canban_runtimes::executable_with_runner(
                     &argv[0],
                     &client.config.hc_env,
                     self.exec_runner.as_ref(),

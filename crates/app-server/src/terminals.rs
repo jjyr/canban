@@ -1181,7 +1181,7 @@ impl AppServer {
                 }
                 let mut argv = if let Some(prompt) = p["prompt"].as_str().filter(|s| !s.is_empty())
                 {
-                    canban_profiles::command(
+                    canban_runtimes::command(
                         profile,
                         session_id.as_deref(),
                         true,
@@ -1194,7 +1194,7 @@ impl AppServer {
                         ],
                     )?
                 } else {
-                    canban_profiles::interactive_command(
+                    canban_runtimes::interactive_command(
                         profile,
                         session_id.as_deref(),
                         &[
@@ -1210,7 +1210,7 @@ impl AppServer {
                     .as_deref()
                     .is_some_and(|s| s.starts_with("herdr:"));
                 if !argv.is_empty() && !is_herdr_template {
-                    argv[0] = canban_profiles::executable_with_runner(
+                    argv[0] = canban_runtimes::executable_with_runner(
                         &argv[0],
                         &client.config.hc_env,
                         self.exec_runner.as_ref(),
@@ -1239,7 +1239,7 @@ impl AppServer {
                 }
             };
             let receipt = if is_setup {
-                let spec = canban_profiles::prepare_launch(canban_profiles::LaunchRequest {
+                let spec = canban_runtimes::prepare_launch(canban_runtimes::LaunchRequest {
                     profile: agent_profile.as_ref(),
                     argv,
                     env,
@@ -1584,7 +1584,7 @@ impl AppServer {
                             runtime.command =
                                 shell_command_from_record(v, runtime.command.as_ref());
                             let observed_agent =
-                                canban_profiles::identify_herdr_agent(v).map(str::to_owned);
+                                canban_runtimes::identify_herdr_agent(v).map(str::to_owned);
                             runtime.observed_agent = observed_agent.clone();
                             let has_agent = item.agent_engine.is_some()
                                 || observed_agent.is_some()
@@ -1956,7 +1956,7 @@ mod tests {
             "created_at": 1
         }))
         .unwrap();
-        let profile = Config::default().profiles[0].clone();
+        let profile = Config::default().runtimes[0].clone();
         let mut run = canban_scheduler::agent_run(
             "p1",
             "c1",
