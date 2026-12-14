@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 33;
+pub const CURRENT: u32 = 34;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -138,6 +138,11 @@ const STEPS: &[Migration] = &[
         version: 33,
         up: bots_effort_and_channels_v2_up,
         down: bots_effort_and_channels_v2_down,
+    },
+    Migration {
+        version: 34,
+        up: bots_and_threads_orchestrator_up,
+        down: bots_and_threads_orchestrator_down,
     },
 ];
 
@@ -1292,6 +1297,29 @@ fn bots_effort_and_channels_v2_down(tx: &Transaction<'_>) -> Result<()> {
     }
     if has_column(tx, "bots", "reasoning_effort")? {
         tx.execute("ALTER TABLE bots DROP COLUMN reasoning_effort", [])?;
+    }
+    Ok(())
+}
+
+fn bots_and_threads_orchestrator_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "bots", "orchestrator_json")? {
+        tx.execute("ALTER TABLE bots ADD COLUMN orchestrator_json TEXT", [])?;
+    }
+    if !has_column(tx, "chat_threads", "orchestrator_json")? {
+        tx.execute(
+            "ALTER TABLE chat_threads ADD COLUMN orchestrator_json TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn bots_and_threads_orchestrator_down(tx: &Transaction<'_>) -> Result<()> {
+    if has_column(tx, "chat_threads", "orchestrator_json")? {
+        tx.execute("ALTER TABLE chat_threads DROP COLUMN orchestrator_json", [])?;
+    }
+    if has_column(tx, "bots", "orchestrator_json")? {
+        tx.execute("ALTER TABLE bots DROP COLUMN orchestrator_json", [])?;
     }
     Ok(())
 }

@@ -29,6 +29,18 @@ pub(crate) fn parse_reasoning_effort_param(v: &Value) -> Result<Option<String>> 
     Ok(Some(normalized.to_owned()))
 }
 
+/// Normalizes an optional JSON `orchestrator` parameter (`null` or empty object clears to `None`).
+pub(crate) fn parse_orchestrator_param(
+    v: &Value,
+) -> Result<Option<canban_bots::OrchestratorConfig>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let cfg: canban_bots::OrchestratorConfig =
+        serde_json::from_value(v.clone()).context("Invalid orchestrator config")?;
+    Ok(cfg.into_non_empty())
+}
+
 /// Canonicalizes legacy `"chief"` bot ID / slug references to `"main"`.
 pub(crate) fn canonical_bot_id(raw: &str) -> &str {
     let trimmed = raw.trim();
@@ -172,6 +184,7 @@ pub(crate) fn ensure_main_bot_in_tx(
             acp_agent: None,
             acp_model: None,
             reasoning_effort: None,
+            orchestrator: None,
             pinned: true,
             last_message_at: now_ms,
             last_sequence: 0,
@@ -296,6 +309,19 @@ impl AppServer {
             Some(v) => parse_reasoning_effort_param(v)?,
             None => None,
         };
+        let orchestrator = match p.get("orchestrator") {
+            Some(v) => parse_orchestrator_param(v)?,
+            None => None,
+        };
+        let orchestrator = if p.get("orchestrator").is_none()
+            && !model
+                .as_deref()
+                .is_some_and(canban_bots::is_orchestrator_model_id)
+        {
+            None
+        } else {
+            orchestrator
+        };
         let role_instruction = p
             .get("role_instruction")
             .and_then(Value::as_str)
@@ -364,6 +390,7 @@ impl AppServer {
                 model: model.clone(),
                 mode: mode.clone(),
                 reasoning_effort: reasoning_effort.clone(),
+                orchestrator: orchestrator.clone(),
                 role_instruction: role_instruction.clone(),
                 enabled_toolsets: enabled_toolsets.clone(),
                 permission_policy: permission_policy.clone(),
@@ -391,6 +418,7 @@ impl AppServer {
                 acp_agent: None,
                 acp_model: None,
                 reasoning_effort: None,
+                orchestrator: None,
                 pinned: false,
                 last_message_at: now_ms,
                 last_sequence: 0,
@@ -504,6 +532,16 @@ impl AppServer {
             }
             if let Some(effort_val) = p.get("reasoning_effort") {
                 bot.reasoning_effort = parse_reasoning_effort_param(effort_val)?;
+            }
+            if let Some(orch_val) = p.get("orchestrator") {
+                bot.orchestrator = parse_orchestrator_param(orch_val)?;
+            } else if p.get("model").is_some()
+                && !bot
+                    .model
+                    .as_deref()
+                    .is_some_and(canban_bots::is_orchestrator_model_id)
+            {
+                bot.orchestrator = None;
             }
             if let Some(role) = p.get("role_instruction").and_then(Value::as_str) {
                 bot.role_instruction = role.to_owned();
@@ -1037,8 +1075,8 @@ impl AppServer {
                 {
                     self.maybe_spawn_background_commands_probe(id);
                 }
-                // Populate catalog fallback models/efforts for Codex when `thread/start` does not
-                // return a dynamic model list.
+                // Populate catalog fallback models with per-model `supported_efforts` for Codex
+                // when `thread/start` does not return a dynamic model list.
                 if kind == canban_profiles::AcpBackendKind::Codex
                     && installed
                     && caps.as_ref().is_none_or(|c| c.models.is_empty())
@@ -1048,25 +1086,32 @@ impl AppServer {
                         fallback.models = meta
                             .default_models
                             .iter()
-                            .map(|m| canban_acp::AcpModelOption {
-                                id: m.id.clone(),
-                                name: m.label.clone(),
-                                description: None,
-                            })
-                            .collect();
-                    }
-                    if fallback.modes.is_empty() {
-                        fallback.modes = ["low", "medium", "high", "xhigh"]
-                            .into_iter()
-                            .map(|lvl| canban_acp::AcpModeOption {
-                                id: lvl.to_owned(),
-                                name: format!("Effort: {lvl}"),
-                                description: None,
+                            .map(|m| {
+                                let supported_efforts = canban_profiles::model_supported_efforts(
+                                    meta,
+                                    &meta.default_models,
+                                    Some(m.id.as_str()),
+                                )
+                                .unwrap_or_default();
+                                canban_acp::AcpModelOption {
+                                    id: m.id.clone(),
+                                    name: m.label.clone(),
+                                    description: None,
+                                    supported_efforts,
+                                    effort_labels: m.effort_labels.clone(),
+                                }
                             })
                             .collect();
                     }
                     caps = Some(fallback);
                 }
+                let acp_backend = match kind {
+                    canban_profiles::AcpBackendKind::Agy => canban_acp::AcpBackendKind::Agy,
+                    canban_profiles::AcpBackendKind::Codex => canban_acp::AcpBackendKind::Codex,
+                    canban_profiles::AcpBackendKind::Pi => canban_acp::AcpBackendKind::Pi,
+                };
+                let caps =
+                    caps.map(|c| canban_acp::normalize_capabilities_for_backend(acp_backend, &c));
                 json!({
                     "id": id,
                     "name": label,
@@ -1074,6 +1119,7 @@ impl AppServer {
                     "installed": installed,
                     "path": found_path.map(|p| p.to_string_lossy().into_owned()),
                     "is_default": default_agent == id,
+                    "supports_orchestrator": kind == canban_profiles::AcpBackendKind::Agy,
                     "capabilities": caps,
                 })
             })

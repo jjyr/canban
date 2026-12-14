@@ -342,6 +342,9 @@ pub struct Bot {
     /// Optional reasoning effort selected for this Bot (`low` / `medium` / `high` / `xhigh`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Optional dual-model orchestrator configuration (used by `agy` when model is `"orchestrator"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<OrchestratorConfig>,
     #[serde(default)]
     pub role_instruction: String,
     #[serde(default)]
@@ -385,6 +388,7 @@ impl Bot {
             model: None,
             mode: None,
             reasoning_effort: None,
+            orchestrator: None,
             role_instruction: "You are Bot, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, manage work across projects, surface decisions cleanly, and respect approval gates.".to_owned(),
             enabled_toolsets: DEFAULT_MAIN_TOOLSETS.iter().map(|s| (*s).to_owned()).collect(),
             permission_policy: PermissionPolicy::auto(),

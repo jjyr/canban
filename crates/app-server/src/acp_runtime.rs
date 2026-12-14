@@ -129,6 +129,158 @@ fn resolve_effective_reasoning_effort(
         .map(str::to_owned)
 }
 
+fn resolve_effective_orchestrator(
+    thread: &ChatThread,
+    bot_opt: Option<&Bot>,
+    raw_desired_model: Option<&str>,
+) -> Option<canban_bots::OrchestratorConfig> {
+    if !raw_desired_model.is_some_and(canban_bots::is_orchestrator_model_id) {
+        return None;
+    }
+    let mut base = canban_bots::OrchestratorConfig::default();
+    if let Some(bot) = bot_opt {
+        if let Some(ref bot_orch) = bot.orchestrator {
+            base = bot_orch.merge_fallback(&base);
+        } else if let Some(preset) = bot
+            .model
+            .as_deref()
+            .and_then(canban_bots::legacy_agy_orchestrator_preset)
+        {
+            base = preset.merge_fallback(&base);
+        }
+    }
+    if let Some(ref thread_orch) = thread.orchestrator {
+        base = thread_orch.merge_fallback(&base);
+    } else if let Some(preset) = thread
+        .acp_model
+        .as_deref()
+        .and_then(canban_bots::legacy_agy_orchestrator_preset)
+    {
+        base = preset.merge_fallback(&base);
+    }
+    base.into_non_empty()
+}
+
+fn clamp_desired_effort(
+    backend_kind: AcpBackendKind,
+    raw_desired_model: Option<&str>,
+    desired_effort: Option<String>,
+    available_models: &[canban_acp::AcpModelOption],
+) -> Option<String> {
+    if backend_kind == AcpBackendKind::Agy
+        && raw_desired_model.is_some_and(canban_bots::is_orchestrator_model_id)
+    {
+        return None;
+    }
+    let eff = desired_effort?;
+    if available_models.is_empty() {
+        return Some(eff);
+    }
+    let supported =
+        canban_acp::supported_efforts_for_model(backend_kind, raw_desired_model, available_models);
+    if supported.iter().any(|s| s == &eff) {
+        Some(eff)
+    } else {
+        None
+    }
+}
+
+fn resolve_effective_wire_model_id(
+    backend_kind: AcpBackendKind,
+    raw_desired_model: Option<&str>,
+    desired_effort: Option<&str>,
+    available_models: &[canban_acp::AcpModelOption],
+) -> Option<String> {
+    if backend_kind == AcpBackendKind::Agy
+        && raw_desired_model.is_some_and(canban_bots::is_orchestrator_model_id)
+    {
+        let raw = raw_desired_model.unwrap_or_default().trim();
+        if !raw.eq_ignore_ascii_case(canban_bots::ORCHESTRATOR_MODEL_ID)
+            && let Some(exact) = available_models
+                .iter()
+                .find(|m| m.id.trim().eq_ignore_ascii_case(raw))
+        {
+            return Some(exact.id.trim().to_owned());
+        }
+        if let Some(preferred) = available_models.iter().find(|m| {
+            m.id.trim()
+                .eq_ignore_ascii_case(canban_profiles::AGY_ORCHESTRATOR_CLI_MODEL)
+        }) {
+            return Some(preferred.id.trim().to_owned());
+        }
+        if let Some(any_orch) = available_models.iter().find(|m| {
+            let id = m.id.trim();
+            !id.eq_ignore_ascii_case(canban_bots::ORCHESTRATOR_MODEL_ID)
+                && id.to_ascii_lowercase().contains("orchestrator")
+        }) {
+            return Some(any_orch.id.trim().to_owned());
+        }
+        return Some(canban_profiles::AGY_ORCHESTRATOR_CLI_MODEL.to_owned());
+    }
+    canban_acp::resolve_backend_model_id(
+        backend_kind,
+        raw_desired_model,
+        desired_effort,
+        available_models,
+    )
+}
+
+fn build_agy_orchestrator_extra_args(
+    orchestrator: Option<&canban_bots::OrchestratorConfig>,
+    available_models: &[canban_acp::AcpModelOption],
+) -> Vec<String> {
+    let Some(cfg) = orchestrator else {
+        return Vec::new();
+    };
+    let normalized = canban_acp::normalize_capabilities_for_backend(
+        AcpBackendKind::Agy,
+        &AcpAgentCapabilities {
+            models: available_models.to_vec(),
+            ..AcpAgentCapabilities::default()
+        },
+    );
+    let mut catalog_models: Vec<canban_profiles::ModelOption> = normalized
+        .models
+        .into_iter()
+        .map(|m| canban_profiles::ModelOption {
+            id: m.id,
+            label: m.name,
+            supported_efforts: Some(m.supported_efforts),
+            effort_labels: m.effort_labels,
+        })
+        .collect();
+    if let Some(agy_entry) = canban_profiles::builtin_catalog()
+        .into_iter()
+        .find(|e| e.id == "agy")
+    {
+        for bm in canban_profiles::collapse_agy_models(agy_entry.default_models) {
+            if !catalog_models.iter().any(|m| m.id == bm.id) {
+                catalog_models.push(bm);
+            }
+        }
+    }
+    let mut args = Vec::new();
+    if let Some(ref planner_model) = cfg.planner_model
+        && let Some(label) = canban_profiles::resolve_agy_orchestrator_role_label(
+            &catalog_models,
+            planner_model,
+            cfg.planner_effort.as_deref(),
+        )
+    {
+        args.push(format!("--settings.orchestrator.planner={label}"));
+    }
+    if let Some(ref worker_model) = cfg.worker_model
+        && let Some(label) = canban_profiles::resolve_agy_orchestrator_role_label(
+            &catalog_models,
+            worker_model,
+            cfg.worker_effort.as_deref(),
+        )
+    {
+        args.push(format!("--settings.orchestrator.executor={label}"));
+    }
+    args
+}
+
 struct LiveAcpSession {
     acp_session_id: String,
     provider_session_id: String,
@@ -141,6 +293,7 @@ struct LiveAcpSession {
     active_model: Option<String>,
     active_mode: Option<String>,
     active_reasoning_effort: Option<String>,
+    active_orchestrator: Option<canban_bots::OrchestratorConfig>,
     session: Arc<dyn StructuredSession>,
     active_turn: bool,
     invalidated: bool,
@@ -2347,14 +2500,25 @@ impl AppServer {
                     .filter(|s| !s.is_empty())
             })
             .map(str::to_owned);
-        let desired_effort = resolve_effective_reasoning_effort(&thread, bot_opt.as_ref());
+        let raw_desired_effort = resolve_effective_reasoning_effort(&thread, bot_opt.as_ref());
+        let effective_orchestrator = if backend_kind == AcpBackendKind::Agy {
+            resolve_effective_orchestrator(&thread, bot_opt.as_ref(), raw_desired_model.as_deref())
+        } else {
+            None
+        };
         let cached_caps = self.acp_runtime.cached_capabilities(backend_kind.as_str());
         let cached_available_models = cached_caps
             .as_ref()
             .map(|c| c.models.clone())
             .unwrap_or_default();
         let cached_available_modes = cached_caps.map(|c| c.modes).unwrap_or_default();
-        let desired_model = canban_acp::resolve_backend_model_id(
+        let desired_effort = clamp_desired_effort(
+            backend_kind,
+            raw_desired_model.as_deref(),
+            raw_desired_effort.clone(),
+            &cached_available_models,
+        );
+        let desired_model = resolve_effective_wire_model_id(
             backend_kind,
             raw_desired_model.as_deref(),
             desired_effort.as_deref(),
@@ -2382,6 +2546,8 @@ impl AppServer {
                     && existing.bot_id == turn_bot_id
                     && existing.cwd == cwd
                     && existing.source_trust == req.source_trust
+                    && (backend_kind != AcpBackendKind::Agy
+                        || existing.active_orchestrator == effective_orchestrator)
                     && !existing.active_turn
             });
             if can_reuse {
@@ -2564,6 +2730,17 @@ impl AppServer {
                 launch_cfg.model = desired_model.clone();
                 launch_cfg.mode = desired_mode.clone();
                 launch_cfg.reasoning_effort = desired_effort.clone();
+                if backend_kind == AcpBackendKind::Agy
+                    && raw_desired_model
+                        .as_deref()
+                        .is_some_and(canban_bots::is_orchestrator_model_id)
+                {
+                    let orch_args = build_agy_orchestrator_extra_args(
+                        effective_orchestrator.as_ref(),
+                        &cached_available_models,
+                    );
+                    launch_cfg.extra_args.extend(orch_args);
+                }
 
                 let transport = self.acp_runtime.transport();
                 let sess = transport.connect(&launch_cfg).await?;
@@ -2661,10 +2838,16 @@ impl AppServer {
                     .map(|c| c.models.clone())
                     .unwrap_or_default();
                 let available_modes = fresh_caps.map(|c| c.modes).unwrap_or_default();
-                let resolved_model_id = canban_acp::resolve_backend_model_id(
+                let resolved_effort = clamp_desired_effort(
                     backend_kind,
                     raw_desired_model.as_deref(),
-                    desired_effort.as_deref(),
+                    raw_desired_effort,
+                    &available_models,
+                );
+                let resolved_model_id = resolve_effective_wire_model_id(
+                    backend_kind,
+                    raw_desired_model.as_deref(),
+                    resolved_effort.as_deref(),
                     &available_models,
                 );
                 if let Some(ref model_id) = resolved_model_id {
@@ -2689,7 +2872,7 @@ impl AppServer {
                         })
                         .await;
                 }
-                let _ = sess.set_reasoning_effort(desired_effort.clone()).await;
+                let _ = sess.set_reasoning_effort(resolved_effort.clone()).await;
 
                 let generation = if force_fresh_session {
                     prev_session
@@ -2712,7 +2895,8 @@ impl AppServer {
                         source_trust: req.source_trust,
                         active_model: resolved_model_id,
                         active_mode: resolved_mode_id,
-                        active_reasoning_effort: desired_effort,
+                        active_reasoning_effort: resolved_effort,
+                        active_orchestrator: effective_orchestrator,
                         session: Arc::clone(&sess),
                         active_turn: true,
                         invalidated: false,

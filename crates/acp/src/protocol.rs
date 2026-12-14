@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -287,6 +287,18 @@ pub struct AcpModelOption {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "supported_efforts"
+    )]
+    pub supported_efforts: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        alias = "effort_labels"
+    )]
+    pub effort_labels: BTreeMap<String, String>,
 }
 
 /// Session mode option advertised by an ACP agent in `session/new`.
@@ -500,6 +512,332 @@ pub fn resolve_backend_model_id(
     Some(raw.to_owned())
 }
 
+const EFFORT_TIER_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const CODEX_DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+
+fn normalize_effort_tier(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn sort_and_dedup_efforts(efforts: Vec<String>) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::with_capacity(efforts.len());
+    for raw in efforts {
+        let Some(canon) = normalize_effort_tier(&raw) else {
+            continue;
+        };
+        if !normalized.iter().any(|e| e == canon) {
+            normalized.push(canon.to_owned());
+        }
+    }
+    normalized.sort_by_key(|eff| {
+        EFFORT_TIER_ORDER
+            .iter()
+            .position(|candidate| candidate == eff)
+            .unwrap_or(usize::MAX)
+    });
+    normalized
+}
+
+fn split_raw_effort_suffix(model_id: &str) -> Option<(&str, &'static str)> {
+    let trimmed = model_id.trim();
+    for (suffix, eff) in [
+        ("-xhigh", "xhigh"),
+        ("/xhigh", "xhigh"),
+        ("-medium", "medium"),
+        ("/medium", "medium"),
+        ("-high", "high"),
+        ("/high", "high"),
+        ("-low", "low"),
+        ("/low", "low"),
+        ("-max", "max"),
+        ("/max", "max"),
+    ] {
+        if let Some(base) = trimmed.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return Some((base, eff));
+        }
+    }
+    None
+}
+
+fn strip_effort_name_suffix(name: &str, eff: &str) -> String {
+    let trimmed = name.trim();
+    if let Some(prefix) = trimmed.strip_suffix(')')
+        && let Some((base, inner)) = prefix.rsplit_once(" (")
+        && inner.trim().eq_ignore_ascii_case(eff)
+        && !base.trim().is_empty()
+    {
+        return base.trim().to_owned();
+    }
+    if let Some((base, tail)) = trimmed.rsplit_once(' ')
+        && tail.trim().eq_ignore_ascii_case(eff)
+        && !base.trim().is_empty()
+    {
+        return base.trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn is_acp_orchestrator_model_id(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    lower == "orchestrator" || lower.contains("orchestrator")
+}
+
+fn is_codex_fake_effort_mode(mode: &AcpModeOption) -> bool {
+    normalize_effort_tier(&mode.id).is_some()
+        || mode.name.trim().to_ascii_lowercase().starts_with("effort:")
+}
+
+/// Normalizes raw ACP agent capabilities for a specific backend:
+/// - Collapses multi-variant effort-suffixed model families (`-low`/`-medium`/`-high`/`-xhigh`/`-max`,
+///   `/...`) into one base [`AcpModelOption`] with sorted `supported_efforts` and preserved exact
+///   `effort_labels`.
+/// - For [`AcpBackendKind::Agy`], collapses all `orchestrator` / `gemini-pro-orchestrator*` entries
+///   into one unified `orchestrator` option with empty `supported_efforts`, while keeping single
+///   fixed-tier models (e.g. `gpt-oss-120b-medium`) standalone with empty `supported_efforts`.
+/// - For [`AcpBackendKind::Codex`], preserves per-model `supported_efforts` (defaulting to
+///   `["low", "medium", "high", "xhigh"]` when omitted on the wire) and strips fake effort entries
+///   from `modes`.
+/// - For [`AcpBackendKind::Pi`], only populates `supported_efforts` when advertised on the wire or
+///   derived from effort-suffixed siblings.
+pub fn normalize_capabilities_for_backend(
+    backend: AcpBackendKind,
+    caps: &AcpAgentCapabilities,
+) -> AcpAgentCapabilities {
+    let mut family_efforts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut family_effort_labels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut unsuffixed_labels: BTreeMap<String, String> = BTreeMap::new();
+
+    for opt in &caps.models {
+        let id = opt.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if backend == AcpBackendKind::Agy && is_acp_orchestrator_model_id(id) {
+            continue;
+        }
+        if let Some((base, eff)) = split_raw_effort_suffix(id) {
+            let entry = family_efforts.entry(base.to_owned()).or_default();
+            if !entry.iter().any(|e| e == eff) {
+                entry.push(eff.to_owned());
+            }
+            if !opt.name.trim().is_empty() {
+                family_effort_labels
+                    .entry(base.to_owned())
+                    .or_default()
+                    .insert(eff.to_owned(), opt.name.trim().to_owned());
+            }
+        } else {
+            if !opt.name.trim().is_empty() {
+                unsuffixed_labels
+                    .entry(id.to_owned())
+                    .or_insert_with(|| opt.name.trim().to_owned());
+            }
+            if !opt.effort_labels.is_empty() {
+                let map = family_effort_labels.entry(id.to_owned()).or_default();
+                for (eff, label) in &opt.effort_labels {
+                    if let Some(canon) = normalize_effort_tier(eff) {
+                        map.entry(canon.to_owned())
+                            .or_insert_with(|| label.trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    for list in family_efforts.values_mut() {
+        *list = sort_and_dedup_efforts(std::mem::take(list));
+    }
+
+    let mut normalized_models = Vec::with_capacity(caps.models.len());
+    let mut seen_families = BTreeSet::new();
+    let mut seen_orchestrator = false;
+
+    for opt in &caps.models {
+        let id = opt.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if backend == AcpBackendKind::Agy && is_acp_orchestrator_model_id(id) {
+            if !seen_orchestrator {
+                seen_orchestrator = true;
+                normalized_models.push(AcpModelOption {
+                    id: "orchestrator".to_owned(),
+                    name: "Orchestrator".to_owned(),
+                    description: None,
+                    supported_efforts: Vec::new(),
+                    effort_labels: BTreeMap::new(),
+                });
+            }
+            continue;
+        }
+
+        if let Some((base, eff)) = split_raw_effort_suffix(id) {
+            let siblings = family_efforts.get(base).map(Vec::as_slice).unwrap_or(&[]);
+            if siblings.len() > 1 {
+                if seen_families.insert(base.to_owned()) {
+                    let name = unsuffixed_labels
+                        .get(base)
+                        .cloned()
+                        .unwrap_or_else(|| strip_effort_name_suffix(&opt.name, eff));
+                    normalized_models.push(AcpModelOption {
+                        id: base.to_owned(),
+                        name,
+                        description: opt.description.clone(),
+                        supported_efforts: siblings.to_vec(),
+                        effort_labels: family_effort_labels.remove(base).unwrap_or_default(),
+                    });
+                }
+            } else if seen_families.insert(id.to_owned()) {
+                normalized_models.push(AcpModelOption {
+                    id: id.to_owned(),
+                    name: opt.name.trim().to_owned(),
+                    description: opt.description.clone(),
+                    supported_efforts: Vec::new(),
+                    effort_labels: BTreeMap::new(),
+                });
+            }
+        } else if let Some(siblings) = family_efforts.get(id)
+            && siblings.len() > 1
+        {
+            if seen_families.insert(id.to_owned()) {
+                let mut combined = siblings.clone();
+                combined.extend(opt.supported_efforts.iter().cloned());
+                let supported_efforts = sort_and_dedup_efforts(combined);
+                normalized_models.push(AcpModelOption {
+                    id: id.to_owned(),
+                    name: opt.name.trim().to_owned(),
+                    description: opt.description.clone(),
+                    supported_efforts,
+                    effort_labels: family_effort_labels
+                        .remove(id)
+                        .unwrap_or_else(|| opt.effort_labels.clone()),
+                });
+            }
+        } else if seen_families.insert(id.to_owned()) {
+            let mut supported_efforts = sort_and_dedup_efforts(opt.supported_efforts.clone());
+            if backend == AcpBackendKind::Codex && supported_efforts.is_empty() {
+                supported_efforts = CODEX_DEFAULT_EFFORTS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect();
+            }
+            let effort_labels = family_effort_labels
+                .remove(id)
+                .unwrap_or_else(|| opt.effort_labels.clone());
+            normalized_models.push(AcpModelOption {
+                id: id.to_owned(),
+                name: opt.name.trim().to_owned(),
+                description: opt.description.clone(),
+                supported_efforts,
+                effort_labels,
+            });
+        }
+    }
+
+    let current_model_id = caps.current_model_id.as_deref().and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if backend == AcpBackendKind::Agy && is_acp_orchestrator_model_id(trimmed) {
+            return Some("orchestrator".to_owned());
+        }
+        if let Some((base, _)) = split_raw_effort_suffix(trimmed)
+            && normalized_models.iter().any(|m| m.id == base)
+        {
+            return Some(base.to_owned());
+        }
+        Some(trimmed.to_owned())
+    });
+
+    let (modes, current_mode_id) = if backend == AcpBackendKind::Codex {
+        let filtered: Vec<AcpModeOption> = caps
+            .modes
+            .iter()
+            .filter(|m| !is_codex_fake_effort_mode(m))
+            .cloned()
+            .collect();
+        let current_mode = caps
+            .current_mode_id
+            .clone()
+            .filter(|id| normalize_effort_tier(id).is_none());
+        (filtered, current_mode)
+    } else {
+        (caps.modes.clone(), caps.current_mode_id.clone())
+    };
+
+    AcpAgentCapabilities {
+        models: normalized_models,
+        current_model_id,
+        modes,
+        current_mode_id,
+        supports_image: caps.supports_image,
+        supports_load: caps.supports_load,
+    }
+}
+
+/// Returns the sorted reasoning effort tiers supported by `model_id` on `backend`, working on
+/// either raw or already-normalized `available_models`.
+///
+/// Returns an empty `Vec` for `orchestrator`, fixed-tier models (e.g. `gpt-oss-120b-medium`),
+/// or models/backends that do not advertise reasoning effort support.
+pub fn supported_efforts_for_model(
+    backend: AcpBackendKind,
+    model_id: Option<&str>,
+    available_models: &[AcpModelOption],
+) -> Vec<String> {
+    let normalized = normalize_capabilities_for_backend(
+        backend,
+        &AcpAgentCapabilities {
+            models: available_models.to_vec(),
+            ..AcpAgentCapabilities::default()
+        },
+    );
+
+    let Some(raw) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        if backend == AcpBackendKind::Codex {
+            return CODEX_DEFAULT_EFFORTS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+        }
+        return Vec::new();
+    };
+
+    if backend == AcpBackendKind::Agy && is_acp_orchestrator_model_id(raw) {
+        return Vec::new();
+    }
+
+    if let Some(opt) = normalized.models.iter().find(|m| m.id == raw) {
+        return opt.supported_efforts.clone();
+    }
+
+    if let Some((base, _)) = split_raw_effort_suffix(raw) {
+        if let Some(opt) = normalized.models.iter().find(|m| m.id == base) {
+            return opt.supported_efforts.clone();
+        }
+        return Vec::new();
+    }
+
+    if backend == AcpBackendKind::Codex {
+        return CODEX_DEFAULT_EFFORTS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+    }
+
+    Vec::new()
+}
+
 /// Normalized ACP agent capabilities extracted from `initialize` and `session/new`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -556,6 +894,50 @@ impl AcpAgentCapabilities {
     }
 }
 
+fn parse_supported_efforts_field(item: &Value) -> Vec<String> {
+    let arr = item
+        .get("supportedReasoningEfforts")
+        .or_else(|| item.get("supported_efforts"))
+        .or_else(|| item.get("supportedEfforts"))
+        .and_then(Value::as_array);
+    let Some(entries) = arr else {
+        return Vec::new();
+    };
+    let raw: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .as_str()
+                .or_else(|| entry.get("reasoningEffort").and_then(Value::as_str))
+                .or_else(|| entry.get("reasoning_effort").and_then(Value::as_str))
+                .or_else(|| entry.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    sort_and_dedup_efforts(raw)
+}
+
+fn parse_effort_labels_field(item: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = item
+        .get("effortLabels")
+        .or_else(|| item.get("effort_labels"))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (k, v) in obj {
+        if let Some(canon) = normalize_effort_tier(k)
+            && let Some(label) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            out.insert(canon.to_owned(), label.to_owned());
+        }
+    }
+    out
+}
+
 fn parse_models_value(val: &Value) -> (Vec<AcpModelOption>, Option<String>) {
     let current = val
         .get("currentModelId")
@@ -580,6 +962,8 @@ fn parse_models_value(val: &Value) -> (Vec<AcpModelOption>, Option<String>) {
                             id: s.to_owned(),
                             name: s.to_owned(),
                             description: None,
+                            supported_efforts: Vec::new(),
+                            effort_labels: BTreeMap::new(),
                         });
                     }
                     let id = item
@@ -603,10 +987,14 @@ fn parse_models_value(val: &Value) -> (Vec<AcpModelOption>, Option<String>) {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
+                    let supported_efforts = parse_supported_efforts_field(item);
+                    let effort_labels = parse_effort_labels_field(item);
                     Some(AcpModelOption {
                         id,
                         name,
                         description,
+                        supported_efforts,
+                        effort_labels,
                     })
                 })
                 .collect()

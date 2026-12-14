@@ -205,6 +205,19 @@ impl AppServer {
             Some(v) => crate::bots::parse_reasoning_effort_param(v)?,
             None => None,
         };
+        let orchestrator = match p.get("orchestrator") {
+            Some(v) => crate::bots::parse_orchestrator_param(v)?,
+            None => None,
+        };
+        let orchestrator = if p.get("orchestrator").is_none()
+            && !acp_model
+                .as_deref()
+                .is_some_and(canban_bots::is_orchestrator_model_id)
+        {
+            None
+        } else {
+            orchestrator
+        };
         let now_ms = self.now_ms();
         let thread = self.store.lock().unwrap().write_topic("chat", |db| {
             let project_id = match raw_project_id.as_deref() {
@@ -222,6 +235,7 @@ impl AppServer {
                 acp_agent,
                 acp_model,
                 reasoning_effort,
+                orchestrator,
                 pinned: false,
                 last_message_at: now_ms,
                 last_sequence: 0,
@@ -272,6 +286,16 @@ impl AppServer {
             }
             if let Some(effort_val) = p.get("reasoning_effort") {
                 thread.reasoning_effort = crate::bots::parse_reasoning_effort_param(effort_val)?;
+            }
+            if let Some(orch_val) = p.get("orchestrator") {
+                thread.orchestrator = crate::bots::parse_orchestrator_param(orch_val)?;
+            } else if p.get("acp_model").is_some()
+                && !thread
+                    .acp_model
+                    .as_deref()
+                    .is_some_and(canban_bots::is_orchestrator_model_id)
+            {
+                thread.orchestrator = None;
             }
             db.save_chat_thread(&thread)?;
             Ok(thread)
@@ -482,6 +506,7 @@ impl AppServer {
                                 acp_agent: None,
                                 acp_model: None,
                                 reasoning_effort: None,
+                                orchestrator: None,
                                 pinned: false,
                                 last_message_at: now_ms,
                                 last_sequence: 0,
