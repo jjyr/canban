@@ -43,11 +43,7 @@ Native terminal regression scenarios also cover hidden cursor/null cursor metada
 
 Terminal reconnection keeps the immutable Core/terminal identity, waits for native layout before initial attach, reapplies current size/focus after handshake and drops disconnected/uncertain input. Precise wheel deltas accumulate and are converted to libghostty's negative-up direction. The 12,000-line Model regression and native upward/downward scroll checks cover the shared behavior.
 
-## Standalone Gallery ownership
-
-The development Gallery and its sample records/VT data live exclusively in `examples/gallery`. `canban-ui` exports reusable production modules as a library; its small binary calls the desktop host. Main-app navigation contains no Gallery entry/route, and its startup does not select a development Gallery mode. `mise run gallery` builds a separate Cargo example and `.local/CanbanGallery.app`, with its own bundle ID and no bundled Canban CLI. Component development and regression scenes are checked there; see [example instructions](../examples/README.md).
-
-The native Terminal's optional `content` property replaces a static VT preview when there is no runtime binding; repeated identical content is idempotent. Live bindings still use Herdr. Sample VT bytes are supplied by the example rather than embedded as a production `fixture` branch.
+The native Terminal's optional `content` property replaces a static VT preview when there is no runtime binding; repeated identical content is idempotent. Live bindings use Herdr.
 
 
 ## Kanban workspace and Notes components (2026-11-07)

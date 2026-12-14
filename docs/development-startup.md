@@ -154,10 +154,6 @@ main window before mounting `<Canban />`:
    resolved `config.hc`). Once `herdr.check` reports `ready: true`, the window
    transitions directly into the `<Canban />` workspace without restarting the App.
 
-The standalone Gallery includes `CANBAN_GALLERY_SCENE=startup-error`,
-`backend-older`, `herdr-missing`, `herdr-installing` and `herdr-error` scenes
-using the exact production startup surfaces.
-
 Starting an isolated dev instance does not upgrade or repair an older service
 already running for installed `~/.canban`. Ordinary local Apps now offer
 **Update backend** for an older service, using their installed binaries without

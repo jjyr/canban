@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Isolated Desktop Native UI evaluation harness for Canban.
 
-Captures PNG screenshots and Accessibility Tree diagnostics for Canban Gallery
-scenes (and an optional isolated CanbanDev bundle) via `cua-driver`, strips
-inherited `HC_*` and `CANBAN_*` environment variables, and writes a structured
+Captures PNG screenshots and Accessibility Tree diagnostics for an isolated
+`mise run dev` (`CanbanDev`) instance via `cua-driver`, strips inherited
+`HC_*` and `CANBAN_*` environment variables, and writes a structured
 `report.json` without ever touching `~/.canban`.
 """
 
@@ -16,32 +16,19 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-DEFAULT_GALLERY_BIN = ".local/CanbanGallery.app/Contents/MacOS/gallery"
-DEFAULT_SCENES = (
-    "settings,settings-diagnostics,review-working-tree,notifications,"
-    "schedules,card-local,workbench-open,theme-popover"
-)
 
-
-def sanitized_env(isolated_root: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Return an environment stripped of inherited HC_* and CANBAN_* variables."""
     env = {
         k: v
         for k, v in os.environ.items()
         if not k.startswith("HC_") and not k.startswith("CANBAN_")
     }
-    xdg_state = isolated_root / "xdg-state"
-    xdg_config = isolated_root / "xdg-config"
-    xdg_state.mkdir(parents=True, exist_ok=True)
-    xdg_config.mkdir(parents=True, exist_ok=True)
-    env["XDG_STATE_HOME"] = str(xdg_state)
-    env["XDG_CONFIG_HOME"] = str(xdg_config)
     if extra:
         env.update(extra)
     return env
@@ -96,6 +83,27 @@ def start_caffeinate() -> subprocess.Popen[Any] | None:
         )
     except OSError:
         return None
+
+
+def discover_dev_app_id(repo_root: Path) -> str | None:
+    """Find the most recently written isolated CanbanDev app_id under `.local/dev`."""
+    dev_root = repo_root / ".local" / "dev"
+    if not dev_root.is_dir():
+        return None
+    candidates = sorted(
+        dev_root.glob("*/instance.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        app_id = data.get("app_id")
+        if isinstance(app_id, str) and app_id.strip():
+            return app_id.strip()
+    return None
 
 
 def run_cua_call(
@@ -169,53 +177,6 @@ def extract_windows(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
     return []
 
 
-def pick_primary_window(windows: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Select the primary top-level window (layer 0, largest/frontmost)."""
-    if not windows:
-        return None
-
-    def score(win: dict[str, Any]) -> tuple[int, int, float, int]:
-        layer = win.get("layer")
-        layer_ok = 1 if (layer is None or layer == 0) else 0
-        bounds = win.get("bounds") or {}
-        width = float(bounds.get("width") or bounds.get("w") or 0.0)
-        height = float(bounds.get("height") or bounds.get("h") or 0.0)
-        area = width * height
-        non_empty = 1 if (width >= 100.0 and height >= 100.0) else 0
-        z_index = win.get("z_index")
-        z_val = int(z_index) if isinstance(z_index, int) else -1
-        return (layer_ok, non_empty, area, z_val)
-
-    return max(windows, key=score)
-
-
-def wait_for_window(
-    cua_bin: str,
-    pid: int,
-    proc: subprocess.Popen[Any],
-    timeout_s: float,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Poll `list_windows` for the spawned gallery process until a window appears."""
-    deadline = time.monotonic() + timeout_s
-    last_error: str | None = None
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return None, f"gallery process exited early with code {proc.returncode}"
-        resp, err = run_cua_call(cua_bin, "list_windows", {"pid": pid}, timeout_s=10.0)
-        if err:
-            last_error = err
-        else:
-            win = pick_primary_window(extract_windows(resp))
-            if win and win.get("window_id") is not None:
-                bounds = win.get("bounds") or {}
-                w = float(bounds.get("width") or bounds.get("w") or 0.0)
-                h = float(bounds.get("height") or bounds.get("h") or 0.0)
-                if w > 0.0 and h > 0.0:
-                    return win, None
-        time.sleep(0.25)
-    return None, last_error or f"timed out waiting for window (pid={pid})"
-
-
 def extract_structured_state(resp: dict[str, Any]) -> dict[str, Any]:
     """Return the structured state dict from `get_window_state`."""
     structured = resp.get("structuredContent")
@@ -265,7 +226,7 @@ def capture_window(
     pid: int,
     window_id: int,
     screenshot_path: Path,
-    max_elements: int = 1000,
+    max_elements: int = 2000,
 ) -> dict[str, Any]:
     """Capture a window screenshot and AX tree via `cua-driver call get_window_state`."""
     screenshot_path.parent.mkdir(parents=True, exist_ok=True)
@@ -334,110 +295,53 @@ def capture_window(
     return result
 
 
-def evaluate_scene(
-    scene: str,
-    index: int,
-    gallery_bin: Path,
-    out_dir: Path,
-    isolated_root: Path,
+def wait_for_dev_windows(
     cua_bin: str,
-    window_timeout_s: float,
-    settle_ms: int,
-    active_procs: list[subprocess.Popen[Any]],
-) -> dict[str, Any]:
-    """Launch a single CANBAN_GALLERY_SCENE, capture screenshot + AX audit, then terminate."""
-    slug = scene.replace("/", "_").replace(" ", "_")
-    screenshot_path = out_dir / f"{index:02d}_{slug}.png"
-    scene_root = isolated_root / f"scene-{index:02d}-{slug}"
-    env = sanitized_env(scene_root, {"CANBAN_GALLERY_SCENE": scene})
-
-    record: dict[str, Any] = {
-        "scene": scene,
-        "status": "error",
-        "screenshot_path": str(screenshot_path),
-        "screenshot_exists": False,
-        "screenshot_bytes": 0,
-        "degraded_reason": None,
-        "error": None,
-    }
-
-    proc: subprocess.Popen[Any] | None = None
-    try:
-        proc = subprocess.Popen(
-            [str(gallery_bin)],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        active_procs.append(proc)
-
-        win, win_err = wait_for_window(cua_bin, proc.pid, proc, window_timeout_s)
-        if win is None:
-            record["error"] = win_err or "window not found"
-            return record
-
-        if settle_ms > 0:
-            time.sleep(settle_ms / 1000.0)
-
-        window_id = int(win["window_id"])
-        capture = capture_window(cua_bin, proc.pid, window_id, screenshot_path)
-        record.update(capture)
-        record["window_title"] = win.get("title")
-        record["window_bounds"] = win.get("bounds")
-
-        if capture.get("degraded_reason"):
-            record["status"] = "degraded"
-        elif capture.get("error"):
-            record["status"] = "error"
-        elif capture.get("screenshot_exists"):
-            record["status"] = "ok"
+    dev_app_id: str,
+    timeout_s: float,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Poll `list_windows` until at least one window for `dev_app_id` appears."""
+    deadline = time.monotonic() + timeout_s
+    last_error: str | None = None
+    while time.monotonic() < deadline:
+        resp, err = run_cua_call(cua_bin, "list_windows", {"app": dev_app_id}, timeout_s=15.0)
+        if err and not resp:
+            last_error = err
         else:
-            record["status"] = "error"
-            record["error"] = record.get("error") or "screenshot file missing or empty"
-        return record
-    except OSError as exc:
-        record["error"] = f"failed to launch gallery binary: {exc}"
-        return record
-    finally:
-        terminate_process(proc)
-        if proc is not None:
-            try:
-                active_procs.remove(proc)
-            except ValueError:
-                pass
-            if proc.stderr is not None:
-                try:
-                    proc.stderr.close()
-                except OSError:
-                    pass
+            windows = extract_windows(resp)
+            if windows:
+                return windows, None
+        time.sleep(0.35)
+    return [], last_error or f"no windows found for app '{dev_app_id}' within {timeout_s}s"
 
 
 def audit_dev_app(
     dev_app_id: str,
     out_dir: Path,
     cua_bin: str,
+    window_timeout_s: float,
+    settle_ms: int,
 ) -> dict[str, Any]:
-    """Audit an already-running isolated CanbanDev instance via its bundle id."""
-    resp, err = run_cua_call(cua_bin, "list_windows", {"app": dev_app_id}, timeout_s=15.0)
+    """Audit an isolated CanbanDev instance via its bundle id."""
     audit: dict[str, Any] = {
         "app_id": dev_app_id,
         "status": "error",
         "windows": [],
         "total_unlabeled_buttons": 0,
         "degraded_reasons": [],
-        "error": err,
+        "error": None,
     }
-    if err and not resp:
+
+    windows, err = wait_for_dev_windows(cua_bin, dev_app_id, window_timeout_s)
+    if not windows:
+        audit["error"] = err or f"no windows found for app '{dev_app_id}'"
         return audit
 
-    windows = extract_windows(resp)
+    if settle_ms > 0:
+        time.sleep(settle_ms / 1000.0)
+
     layer0 = [w for w in windows if w.get("layer") in (None, 0)]
     targets = layer0 if layer0 else windows
-    if not targets:
-        audit["error"] = f"no windows found for app '{dev_app_id}'"
-        return audit
 
     degraded_reasons: list[str] = []
     total_unlabeled = 0
@@ -459,7 +363,9 @@ def audit_dev_app(
     audit["degraded_reasons"] = sorted(set(degraded_reasons))
     if degraded_reasons:
         audit["status"] = "degraded"
-    elif audit["windows"] and all(not w.get("error") for w in audit["windows"]):
+    elif audit["windows"] and all(
+        not w.get("error") and w.get("screenshot_exists") for w in audit["windows"]
+    ):
         audit["status"] = "ok"
     else:
         audit["status"] = "error"
@@ -469,7 +375,7 @@ def audit_dev_app(
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Capture isolated Canban Desktop Gallery scene screenshots and "
+            "Capture isolated CanbanDev Desktop UI screenshots and "
             "Accessibility Tree diagnostics via cua-driver."
         )
     )
@@ -480,22 +386,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Output directory for PNG screenshots and report.json (default: ./desktop-eval-out).",
     )
     parser.add_argument(
-        "--gallery-bin",
-        type=Path,
-        default=Path(DEFAULT_GALLERY_BIN),
-        help=f"Path to the Canban Gallery binary (default: {DEFAULT_GALLERY_BIN}).",
-    )
-    parser.add_argument(
-        "--scenes",
-        type=str,
-        default=DEFAULT_SCENES,
-        help=f"Comma-separated CANBAN_GALLERY_SCENE list (default: {DEFAULT_SCENES}).",
-    )
-    parser.add_argument(
         "--dev-app-id",
         type=str,
         default=None,
-        help="Optional isolated CanbanDev bundle id to audit AX tree and unlabeled buttons.",
+        help="Isolated CanbanDev bundle id to audit (auto-discovered from .local/dev/*/instance.json if omitted).",
+    )
+    parser.add_argument(
+        "--launch-dev",
+        action="store_true",
+        help="Start an isolated instance via `mise run dev` before auditing and stop it with `mise run dev-stop` on exit.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path.cwd(),
+        help="Repository root containing `.local/dev` (default: current working directory).",
     )
     parser.add_argument(
         "--no-caffeinate",
@@ -511,13 +416,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--window-timeout-s",
         type=float,
-        default=15.0,
-        help="Seconds to wait for each gallery window to appear (default: 15.0).",
-    )
-    parser.add_argument(
-        "--no-build",
-        action="store_true",
-        help="Skip refreshing the gallery binary via `mise run build-gallery` before capturing.",
+        default=20.0,
+        help="Seconds to wait for the CanbanDev window to appear (default: 20.0).",
     )
     parser.add_argument(
         "--settle-ms",
@@ -532,14 +432,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     out_dir = args.out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    gallery_bin = args.gallery_bin.expanduser().resolve()
-    scenes = [s.strip() for s in args.scenes.split(",") if s.strip()]
+    repo_root = args.repo_root.expanduser().resolve()
 
     caffeinate_proc: subprocess.Popen[Any] | None = None
-    active_procs: list[subprocess.Popen[Any]] = []
-    temp_dir = Path(tempfile.mkdtemp(prefix="canban-desktop-eval-"))
-
-    scene_results: list[dict[str, Any]] = []
+    launched_dev = False
     dev_audit: dict[str, Any] | None = None
     fatal_error: str | None = None
 
@@ -547,78 +443,65 @@ def main(argv: list[str] | None = None) -> int:
         if not args.no_caffeinate:
             caffeinate_proc = start_caffeinate()
 
-        if scenes:
-            if not args.no_build and args.gallery_bin == Path(DEFAULT_GALLERY_BIN):
-                build_res = subprocess.run(
-                    ["mise", "run", "build-gallery"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if build_res.returncode != 0:
-                    fatal_error = (
-                        f"mise run build-gallery failed (rc={build_res.returncode}): "
-                        f"{(build_res.stderr or build_res.stdout).strip()[-400:]}"
-                    )
-            if fatal_error is None and not gallery_bin.is_file():
-                fatal_error = f"gallery binary not found: {gallery_bin}"
-            elif fatal_error is None:
-                for idx, scene in enumerate(scenes, start=1):
-                    res = evaluate_scene(
-                        scene=scene,
-                        index=idx,
-                        gallery_bin=gallery_bin,
-                        out_dir=out_dir,
-                        isolated_root=temp_dir,
-                        cua_bin=args.cua_bin,
-                        window_timeout_s=args.window_timeout_s,
-                        settle_ms=args.settle_ms,
-                        active_procs=active_procs,
-                    )
-                    scene_results.append(res)
-
-        if args.dev_app_id:
-            dev_audit = audit_dev_app(
-                dev_app_id=args.dev_app_id,
-                out_dir=out_dir,
-                cua_bin=args.cua_bin,
+        if args.launch_dev:
+            start_res = subprocess.run(
+                ["mise", "run", "dev"],
+                cwd=repo_root,
+                env=sanitized_env(),
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            if start_res.returncode != 0:
+                fatal_error = (
+                    f"mise run dev failed (rc={start_res.returncode}): "
+                    f"{(start_res.stderr or start_res.stdout).strip()[-400:]}"
+                )
+            else:
+                launched_dev = True
+
+        if fatal_error is None:
+            dev_app_id = args.dev_app_id or discover_dev_app_id(repo_root)
+            if not dev_app_id:
+                fatal_error = (
+                    "no CanbanDev app id provided or discovered under .local/dev/*/instance.json; "
+                    "pass --dev-app-id or --launch-dev"
+                )
+            else:
+                dev_audit = audit_dev_app(
+                    dev_app_id=dev_app_id,
+                    out_dir=out_dir,
+                    cua_bin=args.cua_bin,
+                    window_timeout_s=args.window_timeout_s,
+                    settle_ms=args.settle_ms,
+                )
     finally:
-        for proc in list(active_procs):
-            terminate_process(proc)
+        if launched_dev:
+            subprocess.run(
+                ["mise", "run", "dev-stop"],
+                cwd=repo_root,
+                env=sanitized_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
         terminate_process(caffeinate_proc)
-        shutil.rmtree(temp_dir, ignore_errors=True)
 
     degraded_reasons = sorted(
-        {
-            str(r["degraded_reason"])
-            for r in scene_results
-            if r.get("degraded_reason")
-        }
-        | (set(dev_audit.get("degraded_reasons", [])) if dev_audit else set())
+        set(dev_audit.get("degraded_reasons", [])) if dev_audit else set()
     )
-    total_unlabeled = sum(
-        int(r.get("unlabeled_button_count") or 0) for r in scene_results
-    ) + (int(dev_audit.get("total_unlabeled_buttons") or 0) if dev_audit else 0)
-
-    captured_scenes = sum(1 for r in scene_results if r.get("screenshot_exists"))
-    degraded_scenes = sum(1 for r in scene_results if r.get("status") == "degraded")
-    failed_scenes = sum(1 for r in scene_results if r.get("status") == "error")
+    windows = dev_audit.get("windows", []) if dev_audit else []
+    windows_captured = sum(1 for w in windows if w.get("screenshot_exists"))
+    total_unlabeled = int(dev_audit.get("total_unlabeled_buttons") or 0) if dev_audit else 0
 
     report: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "platform": sys.platform,
-        "gallery_bin": str(gallery_bin),
         "caffeinate_active": caffeinate_proc is not None,
-        "scenes_requested": scenes,
         "fatal_error": fatal_error,
-        "scenes": scene_results,
         "dev_app_audit": dev_audit,
         "summary": {
-            "total_scenes": len(scenes),
-            "captured_scenes": captured_scenes,
-            "degraded_scenes": degraded_scenes,
-            "failed_scenes": failed_scenes,
+            "windows_captured": windows_captured,
             "total_unlabeled_buttons": total_unlabeled,
             "degraded_reasons": degraded_reasons,
         },
@@ -628,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote desktop UI evaluation report to {report_path}")
 
-    if fatal_error or failed_scenes > 0:
+    if fatal_error:
         return 1
     if dev_audit and dev_audit.get("status") == "error":
         return 1

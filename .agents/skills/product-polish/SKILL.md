@@ -7,7 +7,7 @@ description: End-to-end full-stack product polish workflow for Canban (Desktop N
 
 Use this skill to run structured, high-signal product quality, UX, resilience, and performance optimization loops across Canban:
 - **Mobile WebUI** (`crates/web`, `crates/web-app`, `crates/ui/src/mobile`)
-- **Desktop Native UI** (`crates/ui`, `crates/ui-kit`, `examples/gallery`)
+- **Desktop Native UI** (`crates/ui`, `crates/ui-kit`)
 - **Async Optimism, Multi-Host Routing & 3s–30s WAN Resilience** (`crates/client`, `crates/types`, `crates/ui/src/presenter`, `crates/ui/src/hosts.rs`)
 - **End-to-End Product Flows, External Channels & CLI/Update Hygiene** (`crates/app-server`, `crates/bots`, `crates/bot-connector`, `crates/cli`, `crates/updater`)
 - **Deterministic Simulation Testing (DST) Lock-In** (`crates/sim`)
@@ -47,12 +47,12 @@ Select one track or run multiple tracks in parallel with strict disjoint file ow
   ```bash
   python3 .agents/skills/product-polish/scripts/eval_desktop_ui.py --out-dir <out-dir>
   ```
-  - Runs `caffeinate -d -i` scoped to the run on macOS to prevent `screen_locked` (and always terminates `caffeinate` and gallery child processes in `finally`; supports `--no-caffeinate`).
-  - Strips inherited `HC_*` and `CANBAN_*` env vars (never touches `~/.canban`), launches deterministic `CANBAN_GALLERY_SCENE` scenes (including `workbench-open` and `theme-popover`), captures PNG screenshots via `cua-driver`, optionally audits a live isolated `CanbanDev` window (`--dev-app-id`) via `cua-driver`, records any `degraded_reason` honestly, and writes `<out-dir>/report.json`.
-  - Supports `--out-dir`, `--gallery-bin`, `--scenes`, `--dev-app-id`, `--no-caffeinate`.
-- **Isolated app & gallery verification**:
+  - Runs `caffeinate -d -i` scoped to the run on macOS to prevent `screen_locked` (and always terminates `caffeinate` and stops any launched dev instance in `finally`; supports `--no-caffeinate`).
+  - Strips inherited `HC_*` and `CANBAN_*` env vars (never touches `~/.canban`), audits an isolated `CanbanDev` window (`--dev-app-id`, auto-discovered from `.local/dev/*/instance.json`, or started/stopped via `--launch-dev`) via `cua-driver`, captures PNG screenshots and Accessibility Tree diagnostics, records any `degraded_reason` honestly, and writes `<out-dir>/report.json`.
+  - Supports `--out-dir`, `--dev-app-id`, `--launch-dev`, `--repo-root`, `--no-caffeinate`, `--window-timeout-s`, `--settle-ms`.
+- **Isolated app verification**:
   - Launch isolated dev instance with `mise run dev` and always tear down with `mise run dev-stop` (never touch `~/.canban` or live Herdr core).
-  - Verify shared components via `mise run gallery` (`examples/gallery`) using fixed-dark native controls + the 17 named Terminal palettes (`Canban` default + 16 additional palettes per `docs/ui-architecture.md:136`; compare e.g. `Canban` vs `Nord`; there is no System/Light/Dark selector).
+  - Verify shared components in the isolated app using fixed-dark native controls + the 17 named Terminal palettes (`Canban` default + 16 additional palettes per `docs/ui-architecture.md`; compare e.g. `Canban` vs `Nord`; there is no System/Light/Dark selector).
 - **Automated GUI inspection (`cua-driver`)**:
   - Load the `cua-driver` skill to inspect the native Accessibility Tree, capture screenshots of key screens (`Chats`, `Board`, `Card`, `Git`, `Schedules`, `Insights`, `Settings`, `Quick Open`, `Activity & Notifications`, `Right Workbench`), and exercise real keyboard shortcuts (`Cmd+K`, `Cmd+I`, `Cmd+J`, `Cmd+\`, `Cmd+[`/`]`, `Escape`), clicks, drag/drop, and modals.
 - **Guardrails**:
@@ -167,7 +167,7 @@ Score each dimension on a `0.0–10.0` scale (equal weight per dimension; overal
 5. **Stability & Resource Hygiene (20%)**: Zero console/page errors or WASM panics, bounded DOM nodes and WASM linear memory after 10× rapid-navigation stress test.
 
 ### Track B — Desktop Native UI Rubric (5 × 20%)
-1. **Visual Craft & Flat Hierarchy (20%)**: Unified 42-point chrome stability, unified 240px sidebar, 1px hairlines, zero nested borders, zero explanatory UI copy, fixed-dark native controls + named Terminal palette parity in Gallery and App.
+1. **Visual Craft & Flat Hierarchy (20%)**: Unified 42-point chrome stability, unified 240px sidebar, 1px hairlines, zero nested borders, zero explanatory UI copy, fixed-dark native controls + named Terminal palette parity across the App.
 2. **Navigation & Keyboard Ergonomics (20%)**: `Cmd+K` Quick Open, `Cmd+I` Activity popover, `Cmd+J` Right Workbench focus handoff (without collapsing left sidebar on wide windows), `Cmd+\` sidebar toggle, Back/Forward history, Escape dismissal, dual-pane resizing.
 3. **Responsiveness & State Fidelity (20%)**: Instant cache-first conversation switching, preserved drafts/scroll/selection, single active Workbench `>_` Shell PTY without spurious remounts.
 4. **Accessibility & Component Consistency (20%)**: Clean `cua-driver` Accessibility Tree labels/roles, truncation with full-value disclosure, proper empty/loading/error states.
@@ -220,7 +220,7 @@ Respect every rule below during implementation and Red-Team review:
 /goal Polish Canban end-to-end (Desktop Native UI, Mobile WebUI, Async Optimistic UX & 3s-30s WAN Resilience, Product Flows & External Channels, CLI/Update Hygiene, and DST Lock-In) to >= 9.0/10 using the `product-polish` skill (`.agents/skills/product-polish/SKILL.md`).
 
 Execution requirements:
-1. Stage 1 (Full Baseline): Run `node .agents/skills/product-polish/scripts/eval_mobile_webui.mjs --out-dir <tmp>/mobile-baseline` AND `python3 .agents/skills/product-polish/scripts/eval_desktop_ui.py --out-dir <tmp>/desktop-baseline` (plus isolated `mise run dev` / `mise run gallery` via `cua-driver`). Fan out read-only UI auditors (`@wasm-auditor`, `@ux-auditor`, `@perf-auditor`, `@layout-auditor`, `@interaction-auditor`, `@state-perf-auditor`) AND Product/System auditors (`@journey-auditor`, `@mutation-auditor`, `@dst-gap-auditor`) to produce a ranked P0/P1/P2 backlog with disjoint file ownership.
+1. Stage 1 (Full Baseline): Run `node .agents/skills/product-polish/scripts/eval_mobile_webui.mjs --out-dir <tmp>/mobile-baseline` AND `python3 .agents/skills/product-polish/scripts/eval_desktop_ui.py --out-dir <tmp>/desktop-baseline --launch-dev` (plus isolated `mise run dev` via `cua-driver`). Fan out read-only UI auditors (`@wasm-auditor`, `@ux-auditor`, `@perf-auditor`, `@layout-auditor`, `@interaction-auditor`, `@state-perf-auditor`) AND Product/System auditors (`@journey-auditor`, `@mutation-auditor`, `@dst-gap-auditor`) to produce a ranked P0/P1/P2 backlog with disjoint file ownership.
 2. Stage 2 (Waves + Dual Red-Team): Implement P0 -> P1 -> P2 in parallel `workspace: "share"` workers with strict non-overlapping file lists. Run fast checks (`RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --locked -p canban-web-app --target wasm32-unknown-unknown`, `mise run check`, `mise run lint`, `mise run test -- -E 'package(canban-ui)'`) and pass BOTH independent read-only `@red-team-impl` AND `@red-team-dst` reviews (`VERDICT: PASS`) BEFORE running `mise run build-web-wasm` or full eval passes.
 3. Stage 3 (Persistent Evaluator Gate): Reuse one persistent `@evaluator` subagent across rounds scoring Mobile WebUI, Desktop Native UI, and Product Flow / Async Resilience / DST against all 10-point rubrics and Hard Objective Caps (including 0ms TTFF, rollback + failure notices, 1-RTT 3s-30s WAN fast-path, and full `canban-sim` `corpus` + `run --assert-coverage` + `chaos --seeds 12 --assert-coverage`). Exit only when all active tracks reach >= 9.0/10 with zero Hard Cap violations and `mise run dev-stop` has cleaned up.
 4. Stage 4 (Retrospective): Before emitting `<!-- GOAL_COMPLETE -->`, launch read-only `@retro-auditor` to audit wave efficiency, redundant rebuilds, `@red-team-impl` vs `@red-team-dst` catches, score deltas, and DST coverage delta, and fold concrete improvements back into `.agents/skills/product-polish/SKILL.md`.
@@ -246,7 +246,7 @@ Guardrails: English-only, zero new unit tests, strict isolation (`--home <tmp>`,
 /goal Polish Canban Desktop Native UI to >= 9.0/10 using the `product-polish` skill (`.agents/skills/product-polish/SKILL.md`, Track B + Track C/E).
 
 Execution requirements:
-1. Stage 1 (Baseline): Run `python3 .agents/skills/product-polish/scripts/eval_desktop_ui.py --out-dir <tmp>/baseline` (with isolated `mise run dev` and `mise run gallery`), capture baseline screenshots and Accessibility Tree snapshots via `cua-driver`, and run parallel read-only `@layout-auditor`, `@interaction-auditor`, `@state-perf-auditor`, and `@mutation-auditor` workers to build a P0/P1/P2 backlog.
+1. Stage 1 (Baseline): Run `python3 .agents/skills/product-polish/scripts/eval_desktop_ui.py --out-dir <tmp>/baseline --launch-dev` (with isolated `mise run dev`), capture baseline screenshots and Accessibility Tree snapshots via `cua-driver`, and run parallel read-only `@layout-auditor`, `@interaction-auditor`, `@state-perf-auditor`, and `@mutation-auditor` workers to build a P0/P1/P2 backlog.
 2. Stage 2 (Waves + Dual Red-Team): Implement P0 -> P1 -> P2 with disjoint file ownership (`workspace: "share"`). Verify `mise run check && mise run lint`, `mise run test -- -E 'package(canban-ui)'`, and pass independent read-only `@red-team-impl` (+ `@red-team-dst` for DST changes) with `PASS` before running full `canban-sim` + `cua-driver` evaluation.
 3. Stage 3 (Evaluator Gate): Reuse a single persistent `@evaluator` subagent comparing baseline vs current screenshots, `cua-driver` traces, and `canban-sim` gates against Track B + Hard Objective Caps. Iterate until >= 9.0/10 with zero Hard Cap violations. Always run `mise run dev-stop`.
 4. Stage 4 (Retrospective): Before emitting `<!-- GOAL_COMPLETE -->`, launch read-only `@retro-auditor` and report concrete improvements for the next `/goal` prompt and `.agents/skills/product-polish/SKILL.md`.

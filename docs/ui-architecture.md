@@ -1,8 +1,8 @@
 # UI architecture and design system
 
-Status: user-approved architecture and development direction, 2026-11-06, now applied in the first native MVP. The approved UI Kit/product UI separation, suitable NSH reuse, component contracts, native gallery and component-level regression workflow guide implementation. Further components and visual refinements can extend the initial system.
+Status: user-approved architecture and development direction, 2026-11-06, now applied in the first native MVP. The approved UI Kit/product UI separation, suitable NSH reuse, component contracts, and component-level regression workflow guide implementation. Further components and visual refinements can extend the initial system.
 
-Current contract, reconciled 2026-12-10: the native UI, shared UI Kit and production-component Gallery exist. This document governs component ownership, interaction design and UI data/resource costs; [implementation](implementation.md), the [component inventory](ui-components.md) and feature documents identify actual behavior and acceptance. Feasibility/research examples below do not establish runtime coverage.
+Current contract, reconciled 2026-12-10: the native UI and shared UI Kit exist. This document governs component ownership, interaction design and UI data/resource costs; [implementation](implementation.md), the [component inventory](ui-components.md) and feature documents identify actual behavior and acceptance. Feasibility/research examples below do not establish runtime coverage.
 
 ## Architecture
 
@@ -131,7 +131,7 @@ Availability in source is not acceptance in Canban. RichEditor is not automatica
 
 ## Design system scope
 
-Treat the design system as visual and behavioral contracts implemented by reusable components, demonstrated in a live gallery, and maintained by regression scenarios.
+Treat the design system as visual and behavioral contracts implemented by reusable components and maintained by regression scenarios.
 
 Semantic tokens cover surfaces, text emphasis, border, accent, focus and feedback tones; typography; spacing; control sizes; radii; icons; density; and motion preferences. Components consume those names. Canban uses fixed-dark native controls, defaults to Canban and offers 16 additional named Terminal palettes. Hover previews temporarily; activation confirms. There is no System/Light/Dark selector. The [desktop utilities contract](desktop-utilities.md) owns the catalog, persistence and preview rules; components consume its shared semantic tokens. Product screens should not invent independent button colors or input heights. Feature-specific layout is allowed within the common scale; a real new semantic need should extend the system explicitly.
 
@@ -143,7 +143,7 @@ Cross-cutting focus/overlay/command conventions belong in shared UI facilities o
 
 ## Component contracts and UI state
 
-Each independently reusable component gets a module and a short contract: purpose, NSH dependency, typed inputs/intents, supported variants/states, controlled versus local state, layout/overflow behavior, focus/keyboard/accessibility behavior, and gallery/regression cases. Define only useful variants, rather than a universal component with arbitrary flags or unrestricted styles that bypass its contract.
+Each independently reusable component gets a module and a short contract: purpose, NSH dependency, typed inputs/intents, supported variants/states, controlled versus local state, layout/overflow behavior, focus/keyboard/accessibility behavior, and regression cases. Define only useful variants, rather than a universal component with arbitrary flags or unrestricted styles that bypass its contract.
 
 For example, a Button owns its appearance and interaction contract; a CardTile owns title/metadata/status presentation and emits open/move intents. The screen/presenter performs an AppServer operation. Neither the tile nor generic Button launches an Agent or writes SQLite. Parent screens control placement; shared components control their own semantic styling and behavior.
 
@@ -293,25 +293,17 @@ add no runtime acceptance and do not require repeating an unrelated test suite.
 - **Drag and motion consistency:** Keep dragged Board cards mounted/visible until the drag ghost mounts, and route both drag drops and non-drag Card moves/exits through one unified flight-motion path. All clickable targets use pointer cursors consistently. See [Native UI motion](ui-motion.md) for shared overlay, split-reveal, and control-transition patterns.
 - **Version-scoped NSH workarounds:** Track NSH-specific runtime quirks (reactive theme tracking, macOS CoreText system-monospace CJK spacing, and native terminal IME buffers) in [NSH integration notes](nsh-notes.md) pinned to the current NSH version/revision so upgrades can audit and retire obsolete workarounds.
 
-## Native component gallery
-
-Create a Rust/NSH gallery using the exact components imported by production screens. NSH's [Rust gallery](https://github.com/longbridge/nsh/blob/b7a69186d3c20a59690f2ac834dc527bee7f8438/examples/gallery-rs/README.md) demonstrates a Rust-only native entry. Canban's Gallery is a standalone Cargo example at `examples/gallery`, importing production components from the `canban-ui` library with local fixtures. Run it with `mise run gallery`; it opens `.local/CanbanGallery.app` without an AppServer, database or Agent. The production desktop has no Gallery route or startup mode. This allows both UI Kit and product scenarios without making UI Kit depend on product types. It is not a new production service or a parallel implementation of the controls.
-
-Show variants and meaningful states, including named-theme preview/confirmation, keyboard focus, disabled/pending/error, long and Chinese text, narrow/large windows, empty and populated lists, long reports, and archive-loading/failure. Add combined scenes for menu inside Card detail, composer inside a scrollable Timeline, and Board movement. Isolated buttons alone will not reveal focus, clipping and scrolling defects caused by composition.
-
-Gallery fixtures are deterministic and do not start real Agents. UI component changes are checked through this standalone example; add a scene for a new component or regression. Business-operation changes use the relevant integration acceptance separately. Gallery checks establish the exercised component behavior, not AppServer integration. See [example development instructions](../examples/README.md).
-
 ## Development and regression loop
 
 1. Describe the product interaction and its states; look up the component inventory and NSH reuse route.
 2. Reuse an existing component, add a focused variant, or introduce a component with a documented reason. Do not copy its implementation into a screen.
-3. Develop the shared component and a realistic gallery scene, then compose the screen using it.
-4. Verify the actual affected behavior. Use targeted Rust tests for meaningful state/intent logic; deterministic interaction tests where the harness supports them; visual comparisons for layout/theme; and native acceptance for focus, IME, drag/scroll and platform behavior.
-5. When a defect appears, locate its owning layer. Fix generic NSH behavior in an NSH patch/upstream route or one isolated adapter; fix shared Canban behavior in UI Kit/product components; fix screen composition in the screen. Add the original failing scenario where useful, and check other known consumers of the changed component.
+3. Develop the shared component and compose the screen using it, then verify it in an isolated `mise run dev` / `mise run dev-stop` instance.
+4. Verify the actual affected behavior. Use DST (`crates/sim`) for state/intent/projection invariants; visual comparisons for layout/theme; and isolated native acceptance for focus, IME, drag/scroll and platform behavior.
+5. When a defect appears, locate its owning layer. Fix generic NSH behavior in an NSH patch/upstream route or one isolated adapter; fix shared Canban behavior in UI Kit/product components; fix screen composition in the screen. Check other known consumers of the changed component.
 
 Do not claim visual/interaction acceptance from compilation or screenshots alone. Verify the running build/process before taking native evidence; historical desktop work exposed stale-process screenshot mistakes. Use changed-scope checks rather than testing every static leaf or running a huge matrix for each cosmetic edit. Shared control, NSH version and global-token changes justify checking representative consumers and compositions.
 
-The component inventory should name its owner module, reuse route, consumers, and gallery/verification coverage, with gaps visible. A development review asks whether shared controls were reused, whether a new variant is justified, and whether the changed behavior was verified. These criteria are backed by targeted structural tests (such as the `dynamic(...)` granularity guardrail in `canban-ui`) alongside component/interaction checks rather than a broad grep blacklist.
+The component inventory should name its owner module, reuse route, consumers, and verification coverage, with gaps visible. A development review asks whether shared controls were reused, whether a new variant is justified, and whether the changed behavior was verified. These criteria are backed by targeted structural tests (such as the `dynamic(...)` granularity guardrail in `canban-ui`) alongside component/interaction checks rather than a broad grep blacklist.
 
 ## Build order
 
@@ -321,4 +313,4 @@ Do not build an exhaustive speculative widget library before the first useful fl
 
 ## Selected direction and implementation refinements
 
-The user approved separating UI Kit from product UI, defaulting to suitable NSH behavior reuse, maintaining a native shared-component gallery, and treating component-level fixes plus meaningful regression scenarios as part of feature completion. The crate names follow canban-ui-kit/crates/ui-kit and canban-ui/crates/ui. The named-theme contract and current component inventory now record the implemented choices. Further density, component and tooling refinements follow concrete product needs. Architecture guidance alone does not establish runtime acceptance or expand product scope.
+The user approved separating UI Kit from product UI, defaulting to suitable NSH behavior reuse, and treating component-level fixes plus meaningful regression scenarios as part of feature completion. The crate names follow canban-ui-kit/crates/ui-kit and canban-ui/crates/ui. The named-theme contract and current component inventory now record the implemented choices. Further density, component and tooling refinements follow concrete product needs. Architecture guidance alone does not establish runtime acceptance or expand product scope.

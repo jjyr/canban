@@ -30,8 +30,8 @@ def main():
         ["ps", "-ww", "-p", str(args.pid), "-o", "pid=,comm="], text=True,
     ).strip()
     executable = process.split(None, 1)[1] if process else ""
-    if Path(executable).name not in ("canban-ui", "canban", "gallery"):
-        parser.error("The selected PID is not a Canban UI, AppServer or Gallery process")
+    if Path(executable).name not in ("canban-ui", "canban"):
+        parser.error("The selected PID is not a Canban UI or AppServer process")
     output = args.output
     if output:
         output.mkdir(parents=True, exist_ok=False)

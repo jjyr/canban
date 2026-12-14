@@ -109,9 +109,9 @@ canban-ui-kit (tokens and styled controls)
 nsh-base -> nsh-core -> macOS platform
 ```
 
-UI Kit has no domain/server dependency. Native Gallery imports production
-components with deterministic fixtures; application acceptance uses an isolated
-real Core. Compilation and screenshots alone do not establish interaction
+UI Kit has no domain/server dependency. Application and UI acceptance use an
+isolated `mise run dev` instance with a real Core. Compilation and screenshots
+alone do not establish interaction
 correctness. See [UI architecture](ui-architecture.md) and
 [implementation/acceptance](implementation.md).
 

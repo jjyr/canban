@@ -109,14 +109,6 @@ run = "cargo build -p canban-ui -p canban-cli -p canban-updater"
 depends = ["build-binaries"]
 run = "python3 scripts/package.py"
 
-[tasks.build-gallery]
-depends = ["terminal-deps"]
-run = ["cargo build -p canban-ui --example gallery", "python3 scripts/package.py --gallery"]
-
-[tasks.gallery]
-depends = ["build-gallery"]
-run = 'if [ "$(uname -s)" = "Darwin" ]; then exec .local/CanbanGallery.app/Contents/MacOS/gallery; else exec .local/canban-gallery/bin/canban-gallery; fi'
-
 [tasks.acceptance-dev]
 depends = ["build"]
 run = "python3 scripts/acceptance-dev.py"

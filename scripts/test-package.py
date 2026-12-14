@@ -62,8 +62,8 @@ class MacOSPackaging(unittest.TestCase):
         (self.root / "THIRD_PARTY_NOTICES.md").symlink_to(REPO / "THIRD_PARTY_NOTICES.md")
         for profile in ("debug", "release", "profiling"):
             target = self.root / "target" / profile
-            (target / "examples").mkdir(parents=True)
-            for binary in ("canban-ui", "canban", "canban-updater", "examples/gallery"):
+            target.mkdir(parents=True)
+            for binary in ("canban-ui", "canban", "canban-updater"):
                 shutil.copy2(self.executable, target / binary)
 
     def package(self, *args):
@@ -109,7 +109,7 @@ class MacOSPackaging(unittest.TestCase):
         return bundle
 
     def test_clean_local_bundles_have_valid_resource_signatures(self):
-        for args, name in (((), "Canban"), (("--dev",), "CanbanDev"), (("--gallery",), "CanbanGallery"), (("--profile", "profiling"), "Canban")):
+        for args, name in (((), "Canban"), (("--dev",), "CanbanDev"), (("--profile", "profiling"), "Canban")):
             with self.subTest(name=name):
                 self.package(*args)
                 bundle = self.verify(name)
@@ -242,8 +242,8 @@ class LinuxPackaging(unittest.TestCase):
         (self.root / "THIRD_PARTY_NOTICES.md").symlink_to(REPO / "THIRD_PARTY_NOTICES.md")
         for profile in ("debug", "release", "profiling"):
             target = self.root / "target" / profile
-            (target / "examples").mkdir(parents=True)
-            for binary in ("canban-ui", "canban", "canban-updater", "examples/gallery"):
+            target.mkdir(parents=True)
+            for binary in ("canban-ui", "canban", "canban-updater"):
                 shutil.copy2(self.executable, target / binary)
 
     def linux_env(self, extra=None):
@@ -284,7 +284,7 @@ class LinuxPackaging(unittest.TestCase):
         )
         return Path(res.stdout.strip())
 
-    def test_linux_desktop_dev_and_gallery_bundles_match_contract(self):
+    def test_linux_desktop_and_dev_bundles_match_contract(self):
         desktop = self.package("--release", extra_env={"CANBAN_RELEASE_VERSION": "20261116-1", "CANBAN_RELEASE_COMMIT": "a" * 40})
         self.assertEqual(desktop, self.root / ".local/canban")
         for b in ("canban", "canban-ui", "canban-updater"):
@@ -312,11 +312,6 @@ class LinuxPackaging(unittest.TestCase):
         self.assertEqual(dev_meta["app_id"], "com.canban.dev.test")
         dev_inst = json.loads((dev_bundle / "share/dev-instance.json").read_text())
         self.assertEqual(dev_inst["branch"], "feature/linux")
-
-        gallery = self.package("--gallery")
-        self.assertEqual(gallery, self.root / ".local/canban-gallery")
-        self.assertTrue((gallery / "bin/canban-gallery").is_file())
-        subprocess.run([str(gallery / "bin/canban-gallery")], check=True)
 
     def test_linux_install_app_installs_opt_bundle_symlinks_and_xdg_entries_isolated(self):
         self.package("--release")

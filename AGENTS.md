@@ -14,7 +14,7 @@
 ## Architecture & compatibility
 
 - Read [docs/README.md](docs/README.md), [development conventions](docs/development-conventions.md), [UI architecture](docs/ui-architecture.md), and [implementation status](docs/implementation.md) (historical specs are not acceptance evidence).
-- **English-only UI & docs**: Keep all product UI copy (labels, buttons, statuses, empty states, toasts, tooltips, and Gallery fixtures), project docs, prompts, role/session instructions, `prompts/`, and `skills/` strictly in English; get explicit user approval before modifying any prompt.
+- **English-only UI & docs**: Keep all product UI copy (labels, buttons, statuses, empty states, toasts, tooltips), project docs, prompts, role/session instructions, `prompts/`, and `skills/` strictly in English; get explicit user approval before modifying any prompt.
 - **UI design rules**: **No explanatory UI copy** (show data, state, and actions directly; never explain UI rules or mechanics on screen) and **flat hierarchy, no nested borders** (use 1px hairline dividers on the canvas instead of bordered containers inside bordered containers; see [UI architecture](docs/ui-architecture.md)).
 - **Crate boundaries & license**: Use `canban-xxx` in `crates/xxx` (omitting `canban-` in module/file names), separating AppServer, Kanban, Workflow Engine, Scheduler, UI (`canban-ui-kit` vs product UI), and supporting crates. Apache-2.0 (`JJy <jjyruby@gmail.com>, 2026`, `license.workspace = true`; preserve third-party notices).
 - **Runtime contracts**:
@@ -28,6 +28,6 @@
 ## Verification, dev & release
 
 - **Checks & DST**: Run `mise run check` (fmt + compile), `mise run lint` (Clippy `-D warnings`), and `canban-sim` (`corpus`, `run --seeds 1 --assert-coverage`, `random --scenario chaos --seeds 12 --jobs 4 --master-seed 2026 --assert-coverage`). Use `mise run test` only to ensure existing tests do not regress (`mise run test -- -E 'package(...)'`).
-- **UI & app validation**: Verify UI components in `mise run gallery` (`examples/gallery`) and end-to-end app flows in an isolated `mise run dev` / `mise run dev-stop` instance (compilation alone is not acceptance).
+- **UI & app validation**: Verify UI components and end-to-end app flows in an isolated `mise run dev` / `mise run dev-stop` instance (compilation alone is not acceptance).
 - **Strict isolation**: Never touch `~/.canban` or the user's live Herdr core (`hc server stop`/`restart`). Strip inherited `HC_*` and set isolated `HC_SESSION`, `HC_SOCKET`, `XDG_STATE_HOME`, and `XDG_CONFIG_HOME` for any Herdr/DST run ([development startup](docs/development-startup.md), [isolation gaps](docs/instance-isolation.md)).
 - **Install, release & machines**: Use `mise run install-app` for `/Applications/Canban.app`, `mise run release` to dispatch a GitHub Release, and keep machine-specific connection/deployment knowledge in `~/Workspace/Machines`.
