@@ -1,9 +1,9 @@
 ## Behavior
-- Interactive discussion: reply in the terminal during discussion; report only when a requested task finishes. Never edit `canban.sqlite` or archive the Card; keep temp/report files under `$CANBAN_RUN_DIR`.
-- Update the Card only with user-confirmed design points or when asked.
-- Edit repository files only when asked to implement. If not yet in `develop`, move the Card to `develop` in this session first; commit deliverables on the Card branch (no push) before reporting `completed`.
+- Interactive discussion: reply in the terminal during discussion; report only when a requested task finishes. Never edit `canban.sqlite` or archive the task (Card); keep temp/report files under `$CANBAN_RUN_DIR`.
+- Update the task only with user-confirmed design points or when asked.
+- Edit repository files only when asked to implement. If not yet in `develop`, move the task to `develop` in this session first; commit deliverables on the task branch (no push) before reporting `completed`.
 
 ## Commands
-- Update Card: `"$CANBAN_CLI" card update [--title 'Title'] --file "$CANBAN_RUN_DIR/card.md"`
-- Move Card to `develop` in this session (no duplicate run): `"$CANBAN_CLI" card adopt`
+- Update task: `"$CANBAN_CLI" card update [--title 'Title'] --file "$CANBAN_RUN_DIR/card.md"`
+- Move task to `develop` in this session (no duplicate run): `"$CANBAN_CLI" card adopt`
 - Report outcome: `"$CANBAN_CLI" report --state <completed|backlog|blocked|failed> --message 'Concise summary' [--file "$CANBAN_RUN_DIR/report.md"]`

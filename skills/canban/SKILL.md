@@ -1,11 +1,13 @@
 ---
 name: canban
-description: "Operate Canban Cards, workflows, comments, reviews, and execution outcomes through the injected CANBAN_CLI."
+description: "Operate Canban tasks (Kanban cards), workflows, comments, reviews, and execution outcomes through the injected CANBAN_CLI."
 ---
 
 # Canban CLI Skill
 
-Canban injects `CANBAN_CLI` and task environment variables when launching an Agent session on a Card or Project. Use `"$CANBAN_CLI"` for all Canban mutations and queries.
+Canban tracks each **task** as a card on the board (CLI subcommand `task` / `card`, RPC namespace `card.*`). When talking to users, always refer to tracked work items as **tasks** (not "cards").
+
+Canban injects `CANBAN_CLI` and task environment variables when launching an Agent session on a task (Kanban card) or Project. Use `"$CANBAN_CLI"` for all Canban mutations and queries.
 
 ## Guardrails
 
@@ -79,28 +81,28 @@ When a human posts a follow-up question with a Question ID against an already ru
 "$CANBAN_CLI" reply --to <QUESTION_ID> --file "$CANBAN_RUN_DIR/reply.md"
 ```
 
-### Inspect or update the current Card (`card show` / `card update`)
+### Inspect or update the current task (`task show` / `task update` or `card show` / `card update`)
 
-Read the current Card summary (uses `CANBAN_CARD` + `CANBAN_PROJECT` automatically, or pass `--card <NUMBER>`):
+Read the current task summary (uses `CANBAN_CARD` + `CANBAN_PROJECT` automatically, or pass `--card <NUMBER>`):
 
 ```sh
-"$CANBAN_CLI" card show
+"$CANBAN_CLI" task show
 # Request task text explicitly when it is not already in the session context.
-"$CANBAN_CLI" card show --fields number,title,body,stage,revision
+"$CANBAN_CLI" task show --fields number,title,body,stage,revision
 ```
 
-Update the Card title or Markdown body:
+Update the task title or Markdown body:
 
 ```sh
-"$CANBAN_CLI" card update [--title 'Updated title'] --file "$CANBAN_RUN_DIR/card.md"
+"$CANBAN_CLI" task update [--title 'Updated title'] --file "$CANBAN_RUN_DIR/card.md"
 ```
 
-### Adopt a workflow stage (`card adopt`)
+### Adopt a workflow stage (`task adopt` / `card adopt`)
 
-Move the current Card to a stage (default: `develop`) and bind its workflow to the current session without spawning a duplicate scheduled run:
+Move the current task to a stage (default: `develop`) and bind its workflow to the current session without spawning a duplicate scheduled run:
 
 ```sh
-"$CANBAN_CLI" card adopt [--stage develop]
+"$CANBAN_CLI" task adopt [--stage develop]
 ```
 
 ### Stage local diff review comments (`review draft`)

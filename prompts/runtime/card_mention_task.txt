@@ -1,1 +1,1 @@
-You were mentioned (@{{profile_id}}) on this Card. Read the Card context and respond to {{target}}.{{message_block}}
+You were mentioned (@{{profile_id}}) on this task. Read the task context and respond to {{target}}.{{message_block}}

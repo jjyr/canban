@@ -144,7 +144,8 @@ enum Cmd {
     },
     Snapshot,
     Status,
-    /// Update or adopt a workflow stage on the current Card from an Agent session.
+    /// Inspect, update, resolve, or adopt a workflow stage on the current task (Kanban card) from an Agent session.
+    #[command(visible_alias = "task")]
     Card {
         #[command(subcommand)]
         command: CardCmd,
@@ -170,7 +171,7 @@ enum Cmd {
         provider: String,
         payload: Option<String>,
     },
-    /// Report your own outcome for the Card or Scheduled Run injected by Canban.
+    /// Report your own outcome for the task (Kanban card) or Scheduled Run injected by Canban.
     Report {
         /// Outcome state: completed | backlog | blocked | failed | working
         #[arg(long)]
@@ -208,7 +209,7 @@ enum Cmd {
         #[command(subcommand)]
         command: ProjectCmd,
     },
-    /// Stage or clear local unpublished PR/diff review drafts for the current Card.
+    /// Stage or clear local unpublished PR/diff review drafts for the current task (Kanban card).
     Review {
         #[command(subcommand)]
         command: ReviewCmd,
@@ -619,23 +620,23 @@ enum ReviewCmd {
 }
 #[derive(Subcommand)]
 enum CardCmd {
-    /// Show the current Card's details and discussion.
+    /// Show the current task's (Kanban card's) details and discussion.
     Show {
         #[arg(long, env = "CANBAN_CARD")]
         card: u64,
         #[arg(long, env = "CANBAN_PROJECT")]
         project: Option<String>,
     },
-    /// Update the current Card's title, Markdown body, and/or Agent assignee.
+    /// Update the current task's (Kanban card's) title, Markdown body, and/or Agent assignee.
     Update {
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Assign an enabled Bot or Runtime ID (Card replies sync automatically).
+        /// Assign an enabled Bot or Runtime ID (task replies sync automatically).
         #[arg(long, conflicts_with = "unassign")]
         assignee: Option<String>,
-        /// Clear the Card's assigned Bot or Runtime.
+        /// Clear the task's assigned Bot or Runtime.
         #[arg(long, conflicts_with = "assignee")]
         unassign: bool,
         #[arg(long, env = "CANBAN_CARD")]
@@ -645,7 +646,7 @@ enum CardCmd {
         #[arg(long)]
         request_key: Option<String>,
     },
-    /// Move the current Card to a stage and adopt its workflow in this session without re-triggering scheduling.
+    /// Move the current task (Kanban card) to a stage and adopt its workflow in this session without re-triggering scheduling.
     Adopt {
         #[arg(long, default_value = "develop")]
         stage: String,
@@ -656,7 +657,7 @@ enum CardCmd {
         #[arg(long)]
         request_key: Option<String>,
     },
-    /// Mark the Card as resolved (stops active runs and schedules next-day auto-archive).
+    /// Mark the task (Kanban card) as resolved (stops active runs and schedules next-day auto-archive).
     Resolve {
         /// Optional resolution reason or summary message.
         #[arg(long, alias = "reason")]
@@ -668,7 +669,7 @@ enum CardCmd {
         #[arg(long)]
         request_key: Option<String>,
     },
-    /// Reopen a manually resolved Card (cannot reopen Cards with merged code).
+    /// Reopen a manually resolved task (Kanban card) (cannot reopen tasks with merged code).
     Reopen {
         #[arg(long, env = "CANBAN_CARD")]
         card: u64,

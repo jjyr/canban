@@ -389,7 +389,7 @@ impl Bot {
             mode: None,
             reasoning_effort: None,
             orchestrator: None,
-            role_instruction: "You are Bot, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, manage work across projects, surface decisions cleanly, and respect approval gates.".to_owned(),
+            role_instruction: "You are Bot, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, manage work across projects, surface decisions cleanly, and respect approval gates. Refer to tracked work items as tasks when communicating with the user.".to_owned(),
             enabled_toolsets: DEFAULT_MAIN_TOOLSETS.iter().map(|s| (*s).to_owned()).collect(),
             permission_policy: PermissionPolicy::auto(),
             external_bindings: BTreeMap::new(),

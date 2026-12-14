@@ -258,7 +258,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_approve_gate".into(),
             toolset: "workflow".into(),
             domain: McpCapabilityDomain::Decision,
-            description: "Approve a pending review or workflow gate on a Card.".into(),
+            description: "Approve a pending review or workflow gate on a task (Kanban card).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -273,7 +273,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_rework_gate".into(),
             toolset: "workflow".into(),
             domain: McpCapabilityDomain::Decision,
-            description: "Request rework on a Card review gate with feedback.".into(),
+            description: "Request rework on a task (Kanban card) review gate with feedback.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -320,7 +320,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_report_outcome".into(),
             toolset: "workflow".into(),
             domain: McpCapabilityDomain::Dispatch,
-            description: "Report an agent execution outcome for a Card or workflow step.".into(),
+            description: "Report an agent execution outcome for a task (Kanban card) or workflow step.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -345,7 +345,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_list_cards".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Read,
-            description: "List Cards in a project or stage.".into(),
+            description: "List tasks (Kanban cards) in a project or stage.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -360,7 +360,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_get_card".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Read,
-            description: "Get full details for a single Card.".into(),
+            description: "Get full details for a single task (Kanban card).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -375,7 +375,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_dispatch_card".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Dispatch,
-            description: "Create and optionally start a Card on the Kanban board. Omit project_id for a general (repo-less) task Card.".into(),
+            description: "Create and optionally start a task on the board (stored as a Kanban card). Omit project_id for a general (repo-less) task.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -392,7 +392,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_update_card".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Dispatch,
-            description: "Update a Card's title, body, or stage.".into(),
+            description: "Update a task's (Kanban card's) title, body, or stage.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -409,7 +409,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_deliver_card".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Decision,
-            description: "Trigger delivery/merge for an approved Card.".into(),
+            description: "Trigger delivery/merge for an approved task (Kanban card).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -423,7 +423,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_batch_report".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Dispatch,
-            description: "Report merge-batch outcome for a Card merge queue run.".into(),
+            description: "Report merge-batch outcome for a task (Kanban card) merge queue run.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -440,7 +440,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_get_diff".into(),
             toolset: "git".into(),
             domain: McpCapabilityDomain::Read,
-            description: "Inspect the Git diff summary for a Card worktree.".into(),
+            description: "Inspect the Git diff summary for a task (Kanban card) worktree.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
