@@ -233,7 +233,35 @@ pub(crate) struct OutboundReplyTarget {
 
 const MAX_ACKED_DELIVERIES: usize = 1024;
 
-/// In-memory per-server runtime state for channel rate-limiting and outbound reply tracking.
+pub(crate) struct CachedChannelTransport {
+    pub platform: ChannelPlatform,
+    pub fingerprint: u64,
+    pub transport: Arc<dyn ChannelTransport>,
+}
+
+fn account_transport_fingerprint(account: &ChannelAccountSummary) -> u64 {
+    // Deterministic FNV-1a 64-bit hash over non-secret identity/credential hints so
+    // any credential rotation or identity update invalidates the cached WS transport.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(account.platform.as_str().as_bytes());
+    mix(account.token_hint.as_deref().unwrap_or("").as_bytes());
+    mix(account.app_id.as_deref().unwrap_or("").as_bytes());
+    mix(account.app_token_hint.as_deref().unwrap_or("").as_bytes());
+    mix(account.app_secret_hint.as_deref().unwrap_or("").as_bytes());
+    mix(account.bot_user_id.as_deref().unwrap_or("").as_bytes());
+    mix(account.bot_username.as_deref().unwrap_or("").as_bytes());
+    hash
+}
+
+/// In-memory per-server runtime state for channel rate-limiting, live transports, and outbound reply tracking.
 #[derive(Default)]
 pub(crate) struct ChannelRuntimeState {
     /// `(account_id, peer_user_id) -> last_sent_ms` for pairing prompt rate-limiting.
@@ -243,6 +271,9 @@ pub(crate) struct ChannelRuntimeState {
     /// Bounded FIFO set of `assistant_message_id`s already acked after outbound delivery.
     pub acked_deliveries: std::collections::BTreeSet<String>,
     acked_deliveries_order: std::collections::VecDeque<String>,
+    /// Live per-account [`ChannelTransport`] cache preserving persistent WebSockets
+    /// (Discord Gateway resume state, Slack Socket Mode, Feishu Long-Connection + token cache).
+    pub cached_transports: BTreeMap<String, CachedChannelTransport>,
 }
 
 impl ChannelRuntimeState {
@@ -690,6 +721,7 @@ impl AppServer {
             db.save_channel_account(&account)?;
             Ok(json!({ "account": account }))
         })?;
+        self.invalidate_cached_channel_transport(&account_id);
         self.emit("chat", None);
         self.emit("application", None);
         self.channel_poll_notify.notify_one();
@@ -713,6 +745,7 @@ impl AppServer {
                 "account_id": account_id,
             }))
         })?;
+        self.invalidate_cached_channel_transport(&account_id);
         self.emit("chat", None);
         self.emit("application", None);
         Ok(result)
@@ -1081,12 +1114,9 @@ impl AppServer {
                 let creds = secrets.as_credentials(account.app_id.as_deref());
                 validate_platform_credentials(account.platform, creds).is_ok()
             }
-            && let Ok(transport) = self.channel_transport_factory.build(
-                &account.id,
-                account.platform,
+            && let Ok(transport) = self.get_or_build_channel_transport(
+                &account,
                 secrets.as_credentials(account.app_id.as_deref()),
-                account.bot_user_id.as_deref(),
-                account.bot_username.as_deref(),
             )
         {
             let _ = transport.send_message(&OutboundSend {
@@ -1104,6 +1134,51 @@ impl AppServer {
             "pairing": pairing,
             "account": account,
         }))
+    }
+
+    fn invalidate_cached_channel_transport(&self, account_id: &str) {
+        self.channel_runtime
+            .lock()
+            .unwrap()
+            .cached_transports
+            .remove(account_id);
+    }
+
+    fn get_or_build_channel_transport(
+        &self,
+        account: &ChannelAccountSummary,
+        creds: ChannelTransportCredentials<'_>,
+    ) -> Result<Arc<dyn ChannelTransport>> {
+        let fingerprint = account_transport_fingerprint(account);
+        {
+            let rt = self.channel_runtime.lock().unwrap();
+            if let Some(entry) = rt.cached_transports.get(&account.id)
+                && entry.platform == account.platform
+                && entry.fingerprint == fingerprint
+            {
+                return Ok(Arc::clone(&entry.transport));
+            }
+        }
+        let transport = self.channel_transport_factory.build(
+            &account.id,
+            account.platform,
+            creds,
+            account.bot_user_id.as_deref(),
+            account.bot_username.as_deref(),
+        )?;
+        self.channel_runtime
+            .lock()
+            .unwrap()
+            .cached_transports
+            .insert(
+                account.id.clone(),
+                CachedChannelTransport {
+                    platform: account.platform,
+                    fingerprint,
+                    transport: Arc::clone(&transport),
+                },
+            );
+        Ok(transport)
     }
 
     // --- Inbound Polling & Routing ---
@@ -1170,19 +1245,16 @@ impl AppServer {
             return Ok(0);
         }
 
-        let transport = self.channel_transport_factory.build(
-            &account.id,
-            account.platform,
-            creds,
-            account.bot_user_id.as_deref(),
-            account.bot_username.as_deref(),
-        )?;
+        let transport = self.get_or_build_channel_transport(account, creds)?;
 
         let poll_offset = last_offset.map(|id| id.saturating_add(1));
         let mut events = match transport.poll_updates(poll_offset, timeout_secs) {
             Ok(evs) => evs,
             Err(err) => {
                 let (st, msg) = classify_transport_error(&err);
+                if st == ChannelAccountStatus::AuthError {
+                    self.invalidate_cached_channel_transport(&account.id);
+                }
                 let now_ms = self.now_ms();
                 let _ = self.store.lock().unwrap().write_topic("chat", |db| {
                     if let Some(mut acc) = db.get_channel_account(&account.id)? {
@@ -1658,13 +1730,7 @@ impl AppServer {
             return Ok(false);
         }
 
-        let transport = self.channel_transport_factory.build(
-            &account.id,
-            account.platform,
-            creds,
-            account.bot_user_id.as_deref(),
-            account.bot_username.as_deref(),
-        )?;
+        let transport = self.get_or_build_channel_transport(&account, creds)?;
 
         let outbound_parts: Vec<(String, Option<String>)> = match account.platform {
             ChannelPlatform::Telegram => {

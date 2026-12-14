@@ -77,8 +77,15 @@ pub struct AcpTurnRequest {
 fn resolve_effective_mode_id(
     backend_kind: AcpBackendKind,
     bot_opt: Option<&Bot>,
+    source_trust: SourceTrust,
     available_modes: &[AcpModeOption],
 ) -> Option<String> {
+    // Hard security boundary: untrusted external channel senders ALWAYS clamp to Strict
+    // regardless of the Bot's owner-facing default Mode (e.g. Auto).
+    if source_trust == SourceTrust::UntrustedExternal {
+        return resolve_backend_mode_id(backend_kind, AcpExecutionMode::Strict, available_modes);
+    }
+
     if let Some(raw_mode) = bot_opt
         .and_then(|b| b.mode.as_deref())
         .map(str::trim)
@@ -2345,8 +2352,12 @@ impl AppServer {
             .cached_capabilities(backend_kind.as_str())
             .map(|c| c.modes)
             .unwrap_or_default();
-        let desired_mode =
-            resolve_effective_mode_id(backend_kind, bot_opt.as_ref(), &cached_available_modes);
+        let desired_mode = resolve_effective_mode_id(
+            backend_kind,
+            bot_opt.as_ref(),
+            req.source_trust,
+            &cached_available_modes,
+        );
         let desired_effort = resolve_effective_reasoning_effort(&thread, bot_opt.as_ref());
 
         // 1. Warm reuse -> 2. session/load -> 3. fallback session/new
@@ -2650,8 +2661,12 @@ impl AppServer {
                     .cached_capabilities(backend_kind.as_str())
                     .map(|c| c.modes)
                     .unwrap_or_default();
-                let resolved_mode_id =
-                    resolve_effective_mode_id(backend_kind, bot_opt.as_ref(), &available_modes);
+                let resolved_mode_id = resolve_effective_mode_id(
+                    backend_kind,
+                    bot_opt.as_ref(),
+                    req.source_trust,
+                    &available_modes,
+                );
                 if let Some(ref mode_id) = resolved_mode_id {
                     let _ = sess
                         .session_set_mode(AcpSessionSetModeParams {
