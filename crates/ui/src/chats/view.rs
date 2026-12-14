@@ -1067,7 +1067,7 @@ fn dropdown_option_row(
 
 fn chrome_title_label(title: String) -> View {
     view()
-        .flex_1()
+        .flex_shrink(1.0)
         .min_w(px(0.))
         .overflow_hidden()
         .flex_row()
@@ -1077,7 +1077,7 @@ fn chrome_title_label(title: String) -> View {
             label(title)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(13.5))
-                .flex_1()
+                .flex_shrink(1.0)
                 .min_w(px(0.))
                 .truncate(),
         )
@@ -1116,7 +1116,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
         .window_drag(true)
         .child(
             view()
-                .flex_1()
+                .flex_shrink(1.0)
                 .min_w(px(0.))
                 .overflow_hidden()
                 .flex_row()
@@ -1124,7 +1124,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 .child(dynamic(move || {
                     let h = header.get();
                     let mut left = view()
-                        .flex_1()
+                        .flex_shrink(1.0)
                         .min_w(px(0.))
                         .overflow_hidden()
                         .flex_row()
@@ -1212,6 +1212,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 }))
                 .into_element()
         })))
+        .child(view().flex_1().min_w(px(0.)).h_full().window_drag(true))
         .child(view().flex_shrink_0().child(dynamic(move || {
             let h = header.get();
             if let Some(task) = h.task_context {

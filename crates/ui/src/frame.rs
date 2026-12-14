@@ -127,7 +127,7 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                     .window_drag(true)
                     .child(
                         view()
-                            .flex_1()
+                            .flex_shrink(1.0)
                             .min_w(px(0.))
                             .overflow_hidden()
                             .flex_row()
@@ -143,7 +143,7 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                             )))
                             .child(
                                 view()
-                                    .flex_1()
+                                    .flex_shrink(1.0)
                                     .min_w(px(0.))
                                     .overflow_hidden()
                                     .flex_row()
@@ -158,12 +158,13 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                                         label(move || full_card_title.get())
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_size(px(13.5))
-                                            .flex_1()
+                                            .flex_shrink(1.0)
                                             .min_w(px(0.))
                                             .truncate(),
                                     ),
                             ),
                     )
+                    .child(view().flex_1().min_w(px(0.)).h_full().window_drag(true))
                     .into_element()
             }
             ChromeMode::Subpage(p) => match p.as_str() {
