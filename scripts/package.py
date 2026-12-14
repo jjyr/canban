@@ -51,7 +51,22 @@ def bundle_web_wasm(root: Path, dest: Path, enforce_budget: bool):
             ):
                 shutil.copy2(br_src, br_dest)
             else:
-                br_dest.unlink(missing_ok=True)
+                brotli_bin = shutil.which("brotli")
+                if brotli_bin is not None:
+                    subprocess.run(
+                        [brotli_bin, "-f", "-q", "11", "-o", str(br_dest), str(wasm_src)],
+                        check=True,
+                    )
+                else:
+                    br_dest.unlink(missing_ok=True)
+            if enforce_budget and br_dest.is_file():
+                br_size = br_dest.stat().st_size
+                br_limit = int(3.5 * 1024 * 1024)
+                if br_size == 0 or br_size > br_limit:
+                    br_mib = br_size / (1024 * 1024)
+                    raise SystemExit(
+                        f"canban_web.wasm.br exceeded wire size budget (brotli={br_mib:.2f} MiB > 3.50 MiB)"
+                    )
             break
 
 

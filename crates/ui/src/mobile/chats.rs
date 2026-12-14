@@ -2742,20 +2742,26 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     };
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
     #[cfg(target_arch = "wasm32")]
-    let visible_limit = signal(2_usize);
+    let visible_limit = signal(1_usize);
     #[cfg(not(target_arch = "wasm32"))]
     let visible_limit = signal(10_usize);
     let hydrated = signal(initially_hydrated);
     if !initially_hydrated {
-        let hydrate_timer = set_timeout(Duration::from_millis(16), move || {
+        #[cfg(target_arch = "wasm32")]
+        let hydrate_delay_ms = 50_u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let hydrate_delay_ms = 16_u64;
+        let hydrate_timer = set_timeout(Duration::from_millis(hydrate_delay_ms), move || {
             let _ = hydrated.try_set(true);
         });
         #[cfg(target_arch = "wasm32")]
         let expand_timers = [
-            (56_u64, 4_usize),
-            (96_u64, 6_usize),
-            (136_u64, 8_usize),
-            (176_u64, 10_usize),
+            (115_u64, 2_usize),
+            (180_u64, 3_usize),
+            (245_u64, 4_usize),
+            (315_u64, 6_usize),
+            (385_u64, 8_usize),
+            (455_u64, 10_usize),
         ]
         .map(|(delay_ms, target)| {
             set_timeout(Duration::from_millis(delay_ms), move || {
@@ -2827,10 +2833,16 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         stored(Option::<(String, u64, u64, u64, Option<AcpSessionState>, usize)>::None);
 
     #[cfg(target_arch = "wasm32")]
+    let mark_read_timer = stored(None);
+    #[cfg(target_arch = "wasm32")]
     {
         crate::backend_web::init_chat_outbox();
         crate::backend_web::init_chat_cache();
-        let mut delta_rx = crate::backend_web::subscribe_chat_deltas();
+        let (mut delta_rx, delta_sub) = crate::backend_web::subscribe_chat_deltas();
+        cleanup(move || {
+            drop(delta_sub);
+            mark_read_timer.replace(None);
+        });
         let tid_delta = thread_id.clone();
         ui.spawn(async move {
             while let Some(first) = delta_rx.recv().await {
@@ -2974,13 +2986,18 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
 
         #[cfg(target_arch = "wasm32")]
         if matches!(sync_plan, ChatSyncPlan::UpToDate) {
-            let cached = crate::backend_web::cached_chat_messages(&tid);
-            if !cached.is_empty() && messages.with_untracked(Vec::is_empty) {
-                messages.set(cached.clone());
-            }
+            let last_seq = if messages.with_untracked(Vec::is_empty) {
+                let cached = crate::backend_web::cached_chat_messages(&tid);
+                let cached_last = cached.last().map(|msg| msg.sequence).unwrap_or(seq);
+                if !cached.is_empty() {
+                    messages.set(cached);
+                }
+                cached_last
+            } else {
+                messages.with_untracked(|list| list.last().map(|msg| msg.sequence).unwrap_or(seq))
+            };
             loading.set(false);
             load_error.set(String::new());
-            let last_seq = cached.last().map(|msg| msg.sequence).unwrap_or(seq);
             let already_marked =
                 last_marked_read
                     .get_untracked()
@@ -2988,23 +3005,35 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         marked_tid == tid && marked_seq >= last_seq
                     });
             if last_seq > 0 && !already_marked {
-                last_marked_read.set(Some((tid.clone(), last_seq)));
-                let op_id = ui.begin_in_flight(tid.clone(), InFlightMutationKind::ThreadMarkRead);
-                ui.spawn(async move {
-                    let res = crate::backend::call_routed_async(
-                        "chat.mark_read",
-                        json!({ "thread_id": tid, "sequence": last_seq }),
-                        None,
-                    )
-                    .await;
-                    match res {
-                        Ok(val) => {
-                            ui.record_committed_write("chat.mark_read", &val, "");
-                            ui.finish_in_flight(op_id, true, None);
-                        }
-                        Err(_) => ui.finish_in_flight(op_id, false, None),
+                let tid_mark = tid.clone();
+                mark_read_timer.replace(Some(set_timeout(Duration::from_millis(250), move || {
+                    let still_needed = last_marked_read.try_get().flatten().is_none_or(
+                        |(marked_tid, marked_seq)| marked_tid != tid_mark || marked_seq < last_seq,
+                    );
+                    if !still_needed {
+                        return;
                     }
-                });
+                    if !last_marked_read.try_set(Some((tid_mark.clone(), last_seq))) {
+                        return;
+                    }
+                    let op_id =
+                        ui.begin_in_flight(tid_mark.clone(), InFlightMutationKind::ThreadMarkRead);
+                    ui.spawn(async move {
+                        let res = crate::backend::call_routed_async(
+                            "chat.mark_read",
+                            json!({ "thread_id": tid_mark, "sequence": last_seq }),
+                            None,
+                        )
+                        .await;
+                        match res {
+                            Ok(val) => {
+                                ui.record_committed_write("chat.mark_read", &val, "");
+                                ui.finish_in_flight(op_id, true, None);
+                            }
+                            Err(_) => ui.finish_in_flight(op_id, false, None),
+                        }
+                    });
+                })));
             }
             return;
         }
@@ -3120,6 +3149,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                     if !messages.try_set(parsed) {
                         return;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
                     let _ = hydrated.try_set(true);
                     let _ = load_error.try_set(String::new());
                     let already_marked = last_marked_read.try_get().flatten().is_some_and(
@@ -3208,6 +3238,10 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
 
     // Fetch `bot.commands.list` whenever the active Bot or its ACP runtime changes, or on event.
     effect(move || {
+        #[cfg(target_arch = "wasm32")]
+        if !hydrated.get() {
+            return;
+        }
         let m = model.get();
         let next_key = m.bot_id.map(|bid| (bid, m.bot_acp_agent));
         let ev_tick = commands_event_tick.get();
@@ -3712,7 +3746,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                         .py_3()
                         .gap_3()
                         .on_layout(move |_: &Bounds<Points>| {
-                            if follow.get_untracked() {
+                            if hydrated.get_untracked() && follow.get_untracked() {
                                 scroll_ref.scroll_to_end(false);
                             }
                         })

@@ -105,7 +105,8 @@ struct WebState {
     last_state_hash: Option<String>,
     cached_snapshot: Option<Snapshot>,
     subscribers: Vec<UnboundedSender<BackendEvent>>,
-    chat_delta_subscribers: Vec<UnboundedSender<WebChatDeltaEvent>>,
+    next_chat_delta_sub_id: u64,
+    chat_delta_subscribers: Vec<(u64, UnboundedSender<WebChatDeltaEvent>)>,
     ws_installed: bool,
     ws_connected: bool,
     ws_had_open: bool,
@@ -155,6 +156,7 @@ impl Default for WebState {
             last_state_hash: None,
             cached_snapshot: None,
             subscribers: Vec::new(),
+            next_chat_delta_sub_id: 0,
             chat_delta_subscribers: Vec::new(),
             ws_installed: false,
             ws_connected: false,
@@ -407,10 +409,34 @@ pub fn subscribe() -> Option<UnboundedReceiver<BackendEvent>> {
     Some(rx)
 }
 
-pub fn subscribe_chat_deltas() -> UnboundedReceiver<WebChatDeltaEvent> {
+/// Drop-scoped subscription guard that removes the subscriber sender from `STATE`
+/// on drop, immediately closing its channel and waking any parked receiver task.
+pub struct ChatDeltaSubscription {
+    id: u64,
+}
+
+impl Drop for ChatDeltaSubscription {
+    fn drop(&mut self) {
+        let id = self.id;
+        let _ = STATE.try_with(|s| {
+            if let Ok(mut st) = s.try_borrow_mut() {
+                st.chat_delta_subscribers
+                    .retain(|(sub_id, _)| *sub_id != id);
+            }
+        });
+    }
+}
+
+pub fn subscribe_chat_deltas() -> (UnboundedReceiver<WebChatDeltaEvent>, ChatDeltaSubscription) {
     let (tx, rx) = unbounded_channel();
-    STATE.with(|s| s.borrow_mut().chat_delta_subscribers.push(tx));
-    rx
+    let id = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.next_chat_delta_sub_id = st.next_chat_delta_sub_id.wrapping_add(1);
+        let id = st.next_chat_delta_sub_id;
+        st.chat_delta_subscribers.push((id, tx));
+        id
+    });
+    (rx, ChatDeltaSubscription { id })
 }
 
 fn broadcast_event(ev: BackendEvent) {
@@ -424,7 +450,7 @@ fn broadcast_chat_delta(ev: WebChatDeltaEvent) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.chat_delta_subscribers
-            .retain(|tx| tx.send(ev.clone()).is_ok());
+            .retain(|(_, tx)| tx.send(ev.clone()).is_ok());
     });
 }
 

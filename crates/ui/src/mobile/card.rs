@@ -756,13 +756,13 @@ fn conversation_view(
         let body_sig = signal(false);
         let tl_sig = signal(false);
         let count_sig = signal(3_usize);
-        let body_timer = set_timeout(std::time::Duration::from_millis(16), move || {
+        let body_timer = set_timeout(std::time::Duration::from_millis(50), move || {
             let _ = body_sig.try_set(true);
         });
-        let tl_timer = set_timeout(std::time::Duration::from_millis(48), move || {
+        let tl_timer = set_timeout(std::time::Duration::from_millis(100), move || {
             let _ = tl_sig.try_set(true);
         });
-        let slice_timers = [(84_u64, 6_usize), (120_u64, 9_usize), (156_u64, 12_usize)].map(
+        let slice_timers = [(160_u64, 6_usize), (220_u64, 9_usize), (280_u64, 12_usize)].map(
             |(delay_ms, target)| {
                 set_timeout(std::time::Duration::from_millis(delay_ms), move || {
                     if let Some(n) = count_sig.try_get()
@@ -786,6 +786,9 @@ fn conversation_view(
     let events_memo = computed({
         let cid = card_id.clone();
         move || {
+            if !timeline_hydrated.get() {
+                return Vec::new();
+            }
             let raw = card_events(ui, &cid);
             timeline_entries(&raw)
         }
@@ -813,7 +816,8 @@ fn conversation_view(
 
     let details_open = computed(move || {
         user_toggled_details.get().unwrap_or_else(|| {
-            !events_memo.with(|entries| entries.iter().any(|(_, narrative)| *narrative))
+            timeline_hydrated.get()
+                && !events_memo.with(|entries| entries.iter().any(|(_, narrative)| *narrative))
                 && model.get().is_some_and(|m| !m.body.trim().is_empty())
         })
     });
@@ -1615,6 +1619,17 @@ pub(crate) fn pushed_page(
         initial_segment
     };
     let segment_sig = signal(initial_segment);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let cid_tl = card_id.clone();
+        let tl_fetch_timer = set_timeout(std::time::Duration::from_millis(80), move || {
+            ui.ensure_card_timeline(cid_tl.clone());
+        });
+        cleanup(move || {
+            drop(tl_fetch_timer);
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     ui.ensure_card_timeline(card_id.clone());
 
     let cid_model = card_id.clone();

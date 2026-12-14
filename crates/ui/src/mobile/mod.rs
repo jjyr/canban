@@ -1013,6 +1013,12 @@ fn ios_retained_tab_stack(
 
 #[cfg(target_arch = "wasm32")]
 fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
+    let mounted = signal(state.tab.get_untracked() == tab);
+    effect(move || {
+        if !mounted.get_untracked() && state.tab.get() == tab {
+            mounted.set(true);
+        }
+    });
     view()
         .absolute()
         .top_0()
@@ -1021,11 +1027,11 @@ fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
         .bottom(px(58.))
         .flex_col()
         .min_h(px(0.))
-        .style_when(
-            move || state.tab.get() != tab,
-            |s| s.invisible().pointer_events(PointerEvents::None),
-        )
-        .child(tab_root_content(ui, state, tab))
+        .style_when(move || state.tab.get() != tab, |s| s.hidden())
+        .child(when(
+            move || mounted.get(),
+            move || tab_root_content(ui, state, tab),
+        ))
 }
 
 #[cfg(target_arch = "wasm32")]
