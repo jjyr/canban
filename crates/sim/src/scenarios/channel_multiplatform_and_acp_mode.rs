@@ -9,12 +9,17 @@
 //! - `channel.untrusted_external_guardrail_under_default_auto_verified`
 //! - `acp.mode_and_reasoning_effort_verified`
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use canban_acp::{
-    AcpBackendKind, AcpExecutionMode, AcpModeOption, normalize_reasoning_effort,
-    resolve_backend_mode_id,
+    ACP_PROTOCOL_VERSION, AcpBackendKind, AcpExecutionMode, AcpLaunchConfig, AcpModeOption,
+    AcpModelOption, AcpStdioClient, AgentTransport, BoxFuture, JSONRPC_VERSION, StructuredSession,
+    normalize_reasoning_effort, resolve_backend_mode_id, resolve_backend_model_id,
+    split_model_effort_suffix,
 };
 use canban_bot_connector::{
     FeishuWsFrame, InboundEvent, channel_thread_id, decode_pbbp2_frame, encode_pbbp2_frame,
@@ -26,6 +31,7 @@ use canban_bots::{
 };
 use canban_mcp::{JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpSourceTrust};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
     acp_fake::SimAcpScriptedTurn,
@@ -395,6 +401,181 @@ fn verify_pure_parsers_and_feishu_proto3() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// Wire-level deterministic ACP transport advertising effort-suffixed `gemini-4-neon-*` variants
+/// and recording every `session/set_model` `modelId` received by the fake Agy agent.
+#[derive(Clone, Default)]
+struct AgyEffortVariantsTransport {
+    set_model_calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl AgyEffortVariantsTransport {
+    fn set_model_calls(&self) -> Vec<String> {
+        self.set_model_calls.lock().unwrap().clone()
+    }
+}
+
+impl AgentTransport for AgyEffortVariantsTransport {
+    fn backend_name(&self) -> &str {
+        "sim-agy-effort-variants"
+    }
+
+    fn connect(
+        &self,
+        _config: &AcpLaunchConfig,
+    ) -> BoxFuture<'_, Result<Arc<dyn StructuredSession>>> {
+        let (client_rx, mut agent_tx) = tokio::io::duplex(4096);
+        let (agent_rx, client_tx) = tokio::io::duplex(4096);
+        let recorded = Arc::clone(&self.set_model_calls);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(agent_rx);
+            let mut line = String::new();
+            let mut turn_idx: u64 = 0;
+
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = msg.get("id").cloned();
+                let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                let mut frames: Vec<Value> = Vec::new();
+                match method {
+                    "initialize" => {
+                        if let Some(req_id) = id {
+                            frames.push(json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "id": req_id,
+                                "result": {
+                                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "promptCapabilities": { "image": true },
+                                    },
+                                    "agentInfo": {
+                                        "name": "sim-agy-effort-variants",
+                                        "version": "sim-1.0",
+                                    },
+                                    "authMethods": [],
+                                }
+                            }));
+                        }
+                    }
+                    "session/new" => {
+                        if let Some(req_id) = id {
+                            frames.push(json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "id": req_id,
+                                "result": {
+                                    "sessionId": "sim-agy-effort-sess-1",
+                                    "models": {
+                                        "currentModelId": "gemini-4-neon-medium",
+                                        "availableModels": [
+                                            { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                                            { "modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)" },
+                                            { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                                            { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": "default",
+                                        "availableModes": [
+                                            { "id": "default", "name": "Default" },
+                                            { "id": "plan", "name": "Plan" }
+                                        ]
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                    "session/set_model" => {
+                        if let Some(model_id) = params.get("modelId").and_then(Value::as_str) {
+                            recorded.lock().unwrap().push(model_id.to_owned());
+                        }
+                        if let Some(req_id) = id {
+                            frames.push(json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "id": req_id,
+                                "result": {}
+                            }));
+                        }
+                    }
+                    "session/set_mode" => {
+                        if let Some(req_id) = id {
+                            frames.push(json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "id": req_id,
+                                "result": {}
+                            }));
+                        }
+                    }
+                    "session/prompt" => {
+                        turn_idx += 1;
+                        let sid = params
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("sim-agy-effort-sess-1");
+                        frames.push(json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {
+                                        "type": "text",
+                                        "text": format!("Agy effort-resolved reply #{turn_idx}.")
+                                    }
+                                }
+                            }
+                        }));
+                        if let Some(req_id) = id {
+                            frames.push(json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "id": req_id,
+                                "result": { "stopReason": "end_turn" }
+                            }));
+                        }
+                    }
+                    _ => {
+                        if let Some(req_id) = id {
+                            frames.push(json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "id": req_id,
+                                "result": {}
+                            }));
+                        }
+                    }
+                }
+
+                for frame in frames {
+                    let Ok(mut bytes) = serde_json::to_vec(&frame) else {
+                        break;
+                    };
+                    bytes.push(b'\n');
+                    if agent_tx.write_all(&bytes).await.is_err() || agent_tx.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let client = Arc::new(AcpStdioClient::new(client_rx, client_tx));
+        Box::pin(async move { Ok(client as Arc<dyn StructuredSession>) })
+    }
 }
 
 pub fn run(seed: u64) -> Result<u64> {
@@ -1026,6 +1207,103 @@ pub fn run(seed: u64) -> Result<u64> {
             "Pi resolve_backend_mode_id keyword matching mismatch"
         );
 
+        // 4a-bis. Pure `split_model_effort_suffix` + `resolve_backend_model_id` checks
+        ensure!(
+            split_model_effort_suffix("gemini-4-neon-low") == Some(("gemini-4-neon", "low"))
+                && split_model_effort_suffix("gemini-4-neon-medium")
+                    == Some(("gemini-4-neon", "medium"))
+                && split_model_effort_suffix("gemini-4-neon-high")
+                    == Some(("gemini-4-neon", "high"))
+                && split_model_effort_suffix("gemini-4-neon-xhigh")
+                    == Some(("gemini-4-neon", "xhigh"))
+                && split_model_effort_suffix("gemini-4-neon-max")
+                    == Some(("gemini-4-neon", "xhigh"))
+                && split_model_effort_suffix("gpt-5.4/high") == Some(("gpt-5.4", "high"))
+                && split_model_effort_suffix("gpt-5.4").is_none(),
+            "split_model_effort_suffix mismatch"
+        );
+        let agy_effort_models = vec![
+            AcpModelOption {
+                id: "gemini-4-neon-low".to_owned(),
+                name: "Gemini 4 Neon (Low)".to_owned(),
+                description: None,
+            },
+            AcpModelOption {
+                id: "gemini-4-neon-medium".to_owned(),
+                name: "Gemini 4 Neon (Medium)".to_owned(),
+                description: None,
+            },
+            AcpModelOption {
+                id: "gemini-4-neon-high".to_owned(),
+                name: "Gemini 4 Neon (High)".to_owned(),
+                description: None,
+            },
+            AcpModelOption {
+                id: "gemini-4-neon-xhigh".to_owned(),
+                name: "Gemini 4 Neon (XHigh)".to_owned(),
+                description: None,
+            },
+        ];
+        ensure!(
+            resolve_backend_model_id(
+                AcpBackendKind::Agy,
+                Some("gemini-4-neon"),
+                Some("high"),
+                &agy_effort_models,
+            )
+            .as_deref()
+                == Some("gemini-4-neon-high")
+                && resolve_backend_model_id(
+                    AcpBackendKind::Agy,
+                    Some("gemini-4-neon"),
+                    Some("max"),
+                    &agy_effort_models,
+                )
+                .as_deref()
+                    == Some("gemini-4-neon-xhigh")
+                && resolve_backend_model_id(
+                    AcpBackendKind::Agy,
+                    Some("gemini-4-neon"),
+                    None,
+                    &agy_effort_models,
+                )
+                .as_deref()
+                    == Some("gemini-4-neon-medium")
+                && resolve_backend_model_id(
+                    AcpBackendKind::Agy,
+                    Some("gemini-4-neon-low"),
+                    Some("high"),
+                    &agy_effort_models,
+                )
+                .as_deref()
+                    == Some("gemini-4-neon-high"),
+            "Agy resolve_backend_model_id mismatch"
+        );
+        let codex_base_models = vec![AcpModelOption {
+            id: "gpt-5.4".to_owned(),
+            name: "GPT-5.4".to_owned(),
+            description: None,
+        }];
+        ensure!(
+            resolve_backend_model_id(
+                AcpBackendKind::Codex,
+                Some("gpt-5.4"),
+                Some("high"),
+                &codex_base_models,
+            )
+            .as_deref()
+                == Some("gpt-5.4")
+                && resolve_backend_model_id(
+                    AcpBackendKind::Codex,
+                    Some("gpt-5.4-high"),
+                    Some("high"),
+                    &codex_base_models,
+                )
+                .as_deref()
+                    == Some("gpt-5.4"),
+            "Codex resolve_backend_model_id mismatch"
+        );
+
         // 4b. `bot.create` / `bot.update` / `chat.thread.update` reasoning_effort persistence,
         //     normalization (`max` -> `xhigh`), invalid rejection, and clear (`""` / `null`).
         let codex_bot_res = world.server_call(
@@ -1304,6 +1582,110 @@ pub fn run(seed: u64) -> Result<u64> {
                 &st.received_requests[reqs_before_agy..]
             );
         }
+
+        // 4d. End-to-end AppServer `acp_runtime` base model + reasoning_effort resolution:
+        //     Swap in a wire-level Agy fake advertising `gemini-4-neon-{low,medium,high,xhigh}`
+        //     and verify that configuring base `model = "gemini-4-neon"` + `reasoning_effort = "high"`
+        //     dispatches `session/set_model("gemini-4-neon-high")` (and warm thread override
+        //     `reasoning_effort = "max"` dispatches `session/set_model("gemini-4-neon-xhigh")`).
+        let effort_transport = Arc::new(AgyEffortVariantsTransport::default());
+        world
+            .server("local-server")
+            .unwrap()
+            .set_acp_transport(Arc::clone(&effort_transport) as Arc<dyn AgentTransport>);
+
+        let agy_effort_bot_res = world.server_call(
+            "local-server",
+            "bot.create",
+            json!({
+                "name": "Agy Base Model Effort Bot",
+                "slug": format!("agy-base-effort-bot-{seed}"),
+                "scope": "specialist",
+                "acp_agent": "agy",
+                "model": "gemini-4-neon",
+                "mode": "balanced",
+                "reasoning_effort": "high",
+            }),
+        )?;
+        let agy_effort_bot_id = agy_effort_bot_res["bot"]["id"]
+            .as_str()
+            .context("agy effort bot id missing")?
+            .to_owned();
+        let agy_effort_thread_id = format!("thread:bot:{agy_effort_bot_id}");
+
+        let send_high = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": agy_effort_thread_id,
+                "client_request_key": format!("agy-effort-high-{seed}"),
+                "text": "Resolve base model + high effort",
+                "trigger_turn": true,
+            }),
+        )?;
+        let high_aid = send_high["assistant_message_id"]
+            .as_str()
+            .context("agy effort high assistant_message_id missing")?
+            .to_owned();
+        {
+            let tid = agy_effort_thread_id.clone();
+            world.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == high_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+        }
+        let set_models_after_high = effort_transport.set_model_calls();
+        ensure!(
+            set_models_after_high
+                .iter()
+                .any(|m| m == "gemini-4-neon-high"),
+            "expected Agy ACP session to receive session/set_model(\"gemini-4-neon-high\"), got: {set_models_after_high:?}"
+        );
+
+        // Warm session override: thread reasoning_effort = "max" -> session/set_model("gemini-4-neon-xhigh")
+        world.server_call(
+            "local-server",
+            "chat.thread.update",
+            json!({
+                "thread_id": agy_effort_thread_id,
+                "reasoning_effort": "max",
+            }),
+        )?;
+        let send_max = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": agy_effort_thread_id,
+                "client_request_key": format!("agy-effort-max-{seed}"),
+                "text": "Resolve base model + max effort on warm session",
+                "trigger_turn": true,
+            }),
+        )?;
+        let max_aid = send_max["assistant_message_id"]
+            .as_str()
+            .context("agy effort max assistant_message_id missing")?
+            .to_owned();
+        {
+            let tid = agy_effort_thread_id.clone();
+            world.wait_until(10_000, move |w| {
+                let msgs = list_thread_messages(w, &tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == max_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+        }
+        let set_models_after_max = effort_transport.set_model_calls();
+        ensure!(
+            set_models_after_max
+                .iter()
+                .any(|m| m == "gemini-4-neon-xhigh"),
+            "expected warm Agy ACP session to receive session/set_model(\"gemini-4-neon-xhigh\"), got: {set_models_after_max:?}"
+        );
+
+        // Restore default SimAcpTransport on local-server before final quiesce.
+        world.server("local-server").unwrap().set_acp_transport(acp);
 
         oracle.check_step_invariants(world)?;
         world.hit("acp.mode_and_reasoning_effort_verified");
