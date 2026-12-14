@@ -20,13 +20,7 @@ ORIGIN = "https://canban.dev"
 REPOSITORY = "https://github.com/jjyr/canban"
 DESKTOP = "curl -fsSL https://canban.dev/install.sh | bash"
 HEADLESS = "curl -fsSL https://canban.dev/install.sh | bash -s -- --headless"
-ANDROID_APK_URL = f"{REPOSITORY}/releases/latest/download/Canban-android-arm64-v8a.apk"
-OBTAINIUM_URL = (
-    "https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/"
-    "%7B%22id%22%3A%22dev.canban.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fjjyr%2Fcanban%22%2C"
-    "%22author%22%3A%22jjyr%22%2C%22name%22%3A%22Canban%22%7D"
-)
-IOS_ISSUE_URL = f"{REPOSITORY}/issues/2"
+WEBUI_PAIR = "canban webui && canban webui pair"
 ALLOWED_RELEASE_IMAGE_PREFIXES = (
     ORIGIN + "/",
     "https://raw.githubusercontent.com/jjyr/canban/",
@@ -82,7 +76,7 @@ LANGUAGES = (
 LANGUAGE_CODES = tuple(item["code"] for item in LANGUAGES)
 LANGUAGE_BY_CODE = {item["code"]: item for item in LANGUAGES}
 
-DOC_PAGES = ("docs", "docs/workflows", "docs/agents", "docs/cli", "docs/remote-hosts")
+DOC_PAGES = ("docs", "docs/bots-and-channels", "docs/workflows", "docs/agents", "docs/cli", "docs/remote-hosts")
 GUIDE_PAGES = (
     "guides/parallel-coding-agents",
     "guides/native-terminal-and-multi-machine",
@@ -738,14 +732,12 @@ def localize_home(lang, strings):
         "workflows_url": route(lang, "docs/workflows"),
         "cli_url": route(lang, "docs/cli"),
         "agents_url": route(lang, "docs/agents"),
+        "bots_channels_url": route(lang, "docs/bots-and-channels"),
         "guide_parallel_url": route(lang, "guides/parallel-coding-agents"),
         "guide_native_url": route(lang, "guides/native-terminal-and-multi-machine"),
         "guide_worktree_gc_url": route(lang, "guides/scheduled-worktree-cleanup"),
         "changelog_url": route(lang, "changelog"),
         "md_url": md_route(lang, ""),
-        "android_apk_url": html.escape(ANDROID_APK_URL, quote=True),
-        "obtainium_url": html.escape(OBTAINIUM_URL, quote=True),
-        "ios_issue_url": html.escape(IOS_ISSUE_URL, quote=True),
         "cli_ecosystem_items": render_cli_ecosystem(),
         "tab_briefing_caption": html.escape(strings["tab_briefing_desc"], quote=True),
         "tab_board_caption": html.escape(strings["tab_board_desc"], quote=True),
@@ -814,6 +806,7 @@ def footer(lang, page, labels):
     return f'''<footer class="site-footer"><span>Apache-2.0 · © 2026 JJy</span><nav class="footer-links">
       <a href="{route(lang, 'install')}">{html.escape(labels['install'])}</a>
       <a href="{route(lang, 'docs')}">{html.escape(labels['docs'])}</a>
+      <a href="{route(lang, 'docs/bots-and-channels')}">{html.escape(labels['bots_channels'])}</a>
       <a href="{route(lang, 'docs/workflows')}">{html.escape(labels['workflows'])}</a>
       <a href="{route(lang, 'docs/cli')}">{html.escape(labels['cli'])}</a>
       <a href="{route(lang, 'guides/parallel-coding-agents')}">{html.escape(labels['guide_parallel'])}</a>
@@ -861,14 +854,12 @@ def install_body(lang, labels):
       <article><h3>{t('linux')}</h3><p>{t('linux_text')}</p></article></div>
       <details><summary>{t('linux_deps')}</summary>{dependencies}</details></section>
     <section id="headless"><h2>{t('headless')}</h2><p>{t('headless_text')}</p>{command(HEADLESS, labels)}</section>
-    <section id="mobile"><h2>{t('mobile')}</h2><h3>{t('android')}</h3><p>{t('android_text')}</p>
+    <section id="mobile"><h2>{t('mobile')}</h2><h3>{t('pwa_title')}</h3><p>{t('pwa_text')}</p>{command(WEBUI_PAIR, labels)}
       {mobile_gallery}
       <div class="action-row">
-        <a class="action-btn is-primary" href="{ANDROID_APK_URL}" target="_blank" rel="noopener noreferrer">{t('android_download')}</a>
-        <a class="action-btn" href="{OBTAINIUM_URL}" target="_blank" rel="noopener noreferrer">{t('android_obtainium')}</a>
-        <a class="action-btn" href="{IOS_ISSUE_URL}" target="_blank" rel="noopener noreferrer">{t('need_ios')} →</a>
-      </div>
-      <a class="text-link" href="{REPOSITORY}/releases/latest" target="_blank" rel="noopener noreferrer">{t('android_releases_link')} →</a></section>
+        <a class="action-btn is-primary" href="{route(lang, 'docs/bots-and-channels')}">{t('bots_channels')} →</a>
+        <a class="action-btn" href="{route(lang, 'docs/remote-hosts')}">{t('remote_hosts_link')} →</a>
+      </div></section>
     <section id="updates"><h2>{t('updates')}</h2><p>{t('updates_text')}</p>
       <a class="text-link" href="{route(lang, 'changelog')}">{t('releases_link')} →</a></section>
     <section><h2>{t('source')}</h2><p>{t('source_text')}</p>
@@ -1133,7 +1124,7 @@ def document(lang, page, body, strings, labels, docs_spec=None, latest_release=N
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/pages.css">
-<noscript><style>.showcase-bar,.showcase-caption{{display:none}}.showcase-panel[hidden]{{display:block!important;border-top:1px solid var(--border)}}.showcase-panel figcaption{{display:block;padding:10px 14px;background:var(--bg-surface);color:var(--fg-sec);font-size:13px}}.install-shell-android[hidden]{{display:flex!important;margin-top:8px}}</style></noscript>
+<noscript><style>.showcase-bar,.showcase-caption{{display:none}}.showcase-panel[hidden]{{display:block!important;border-top:1px solid var(--border)}}.showcase-panel figcaption{{display:block;padding:10px 14px;background:var(--bg-surface);color:var(--fg-sec);font-size:13px}}.install-shell-mobile[hidden]{{display:flex!important;margin-top:8px}}</style></noscript>
 </head><body class="{'home-page' if not page else 'document-page'}">
 {body}<script type="application/json" id="page-copy">{script_json({key: strings[key] for key in ('copy_label', 'copied_label')})}</script>
 <script src="/app.js" defer></script></body></html>
@@ -1144,7 +1135,7 @@ def render_home_markdown(lang, strings):
     lines = [
         f"# {strings['meta_title']}",
         "",
-        "> Canban = Kanban + Workflow + Herdr",
+        "> Canban · Bots + Kanban + Worktrees",
         "",
         strings["hero_title"],
         "",
@@ -1169,12 +1160,13 @@ def render_home_markdown(lang, strings):
         HEADLESS,
         "```",
         "",
-        f"- **{strings['tab_android']} ({strings['android_meta']})**: [{strings['android_download_short']}]({ANDROID_APK_URL}) · [{strings['android_obtainium_short']}]({OBTAINIUM_URL}) · [{strings['android_guide_short']}]({ORIGIN + route(lang, 'install') + '#mobile'})",
+        f"- **{strings['tab_mobile']} ({strings['mobile_meta']})**: `{WEBUI_PAIR}` · [{strings['mobile_setup_short']}]({ORIGIN + route(lang, 'install') + '#mobile'}) · [{strings['mobile_channels_short']}]({ORIGIN + route(lang, 'docs/bots-and-channels')})",
         "",
         "## Navigation",
         "",
         f"- {strings['nav_install']}: {ORIGIN + route(lang, 'install')}",
         f"- {strings['nav_docs']}: {ORIGIN + route(lang, 'docs')}",
+        f"- {strings['nav_bots_channels']}: {ORIGIN + route(lang, 'docs/bots-and-channels')}",
         f"- {strings['nav_workflows']}: {ORIGIN + route(lang, 'docs/workflows')}",
         f"- {strings['nav_cli']}: {ORIGIN + route(lang, 'docs/cli')}",
         f"- {strings['nav_guide_parallel']}: {ORIGIN + route(lang, 'guides/parallel-coding-agents')}",
@@ -1235,13 +1227,16 @@ def render_install_markdown(lang, labels):
         "",
         f"## {labels['mobile']}",
         "",
-        f"### {labels['android']}",
+        f"### {labels['pwa_title']}",
         "",
-        labels["android_text"],
+        labels["pwa_text"],
         "",
-        f"- {labels['android_download']}: {ANDROID_APK_URL}",
-        f"- {labels['android_obtainium']}: {OBTAINIUM_URL}",
-        f"- {labels['android_releases_link']}: {REPOSITORY}/releases/latest",
+        "```sh",
+        WEBUI_PAIR,
+        "```",
+        "",
+        f"- {labels['bots_channels']}: {ORIGIN + route(lang, 'docs/bots-and-channels')}",
+        f"- {labels['remote_hosts_link']}: {ORIGIN + route(lang, 'docs/remote-hosts')}",
         "",
         f"## {labels['updates']}",
         "",
@@ -1312,7 +1307,7 @@ def render_llms_full(locales, pages, docs, releases):
     parts = [
         "# Canban (`canban.dev`) — Complete Reference for LLMs",
         "",
-        "> Canban (`canban.dev`, GitHub: `jjyr/canban`, Rust + NSH + `libghostty-vt` + `herdr-core`) — Organize with Kanban. Work with native agent CLIs. A lightweight, open-source native macOS and Linux app for AI coding agents. Formula: `Canban = Kanban + Workflow + Herdr`.",
+        "> Canban (`canban.dev`, GitHub: `jjyr/canban`, Rust + NSH + 100% ACP + embedded `canban-pty` / `libghostty-vt`) — Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines. A lightweight, open-source native macOS and Linux app plus self-hosted Mobile Web App (PWA) for AI coding agents.",
         "",
         "**Disambiguation**: Canban (`https://canban.dev/`) is a Rust desktop application and daemon (`canband`), distinct from generic Kanban boards or SaaS issue trackers.",
         "",

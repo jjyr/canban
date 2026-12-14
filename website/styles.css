@@ -493,11 +493,11 @@ code, pre {
   color: var(--ok);
 }
 
-.install-shell-android {
+.install-shell-mobile {
   border-color: var(--border-strong);
 }
 
-.install-android-meta {
+.install-mobile-meta {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -507,14 +507,14 @@ code, pre {
   white-space: nowrap;
 }
 
-.android-icon {
+.mobile-icon {
   width: 15px;
   height: 15px;
   color: var(--ok);
   flex-shrink: 0;
 }
 
-.install-android-actions {
+.install-mobile-actions {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1136,12 +1136,12 @@ code, pre {
   .install-shell {
     padding: 8px 10px 8px 12px;
   }
-  .install-shell-android {
+  .install-shell-mobile {
     flex-direction: column;
     align-items: flex-start;
     padding: 12px;
   }
-  .install-android-actions {
+  .install-mobile-actions {
     width: 100%;
   }
   .showcase-section {

@@ -127,12 +127,15 @@ class WebsiteTest(unittest.TestCase):
                     self.assertEqual(md_alts[0]["href"], website.ORIGIN + website.md_route(lang, section))
                     self.assertEqual(page.attrs("meta", property="og:url")[0]["content"], website.ORIGIN + route)
                     self.assertEqual(page.attrs("meta", property="og:locale")[0]["content"], info["og_locale"])
-                    self.assertIsNone(re.search(r"\{\{(?:lang_switcher|(?:en|zh|install|docs|workflows|cli|guide_parallel|guide_native|guide_worktree_gc|changelog|android_apk|obtainium)_url)\}\}", text))
+                    self.assertIsNone(re.search(r"\{\{(?:lang_switcher|(?:en|zh|install|docs|workflows|cli|bots_channels|guide_parallel|guide_native|guide_worktree_gc|changelog)_url)\}\}", text))
                     if section not in ("docs/workflows", "guides/scheduled-worktree-cleanup"):
                         self.assertNotIn("{{", text)
                     self.assertNotIn("localStorage", text)
                     self.assertNotIn("schema v11", text.lower())
                     self.assertNotIn("schema: 10", text.lower())
+                    self.assertNotIn("schema: 13", text.lower())
+                    self.assertNotIn("obtainium", text.lower())
+                    self.assertNotIn("canban-android-arm64-v8a.apk", text.lower())
                     self.assertNotIn("--allow-insecure-bind", text)
                     self.assertNotIn("enc:v1:", text)
                     self.assertNotIn("remove-legacy-token", text)
@@ -219,13 +222,14 @@ class WebsiteTest(unittest.TestCase):
                         for question, answer in pages_json[lang]["faq_items"]:
                             self.assertIn(question, visible)
                             self.assertIn(answer, visible)
-                        self.assertIn("Herdr", visible)
+                        self.assertIn("7421", visible)
+                        self.assertIn("PWA", visible)
                         self.assertIn(website.HEADLESS, visible)
+                        self.assertIn(website.WEBUI_PAIR, visible)
                         self.assertTrue(page.attrs("section", id="mobile"), (lang, section))
                         hrefs = {attrs.get("href") for tag, attrs in page.elements if tag == "a"}
-                        self.assertIn(website.ANDROID_APK_URL, hrefs, (lang, section))
-                        self.assertIn(website.OBTAINIUM_URL, hrefs, (lang, section))
-                        self.assertIn(website.IOS_ISSUE_URL, hrefs, (lang, section))
+                        self.assertIn(website.route(lang, "docs/bots-and-channels"), hrefs, (lang, section))
+                        self.assertIn(website.route(lang, "docs/remote-hosts"), hrefs, (lang, section))
                     if section in website.ARTICLE_PAGES and docs_by_lang[lang][section].get("faq_items"):
                         for question, answer in docs_by_lang[lang][section]["faq_items"]:
                             self.assertIn(question, visible)
@@ -235,8 +239,13 @@ class WebsiteTest(unittest.TestCase):
                         self.assertNotIn("24", title_text)
                     if not section:
                         self.assertIn(locales_json[lang]["hero_title"], visible)
+                        if lang == "en":
+                            self.assertIn(
+                                "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.",
+                                visible,
+                            )
                         self.assertEqual(len(page.attrs("title")), 1)
-                        self.assertIn("Kanban + Workflow + Herdr", text)
+                        self.assertIn("Canban · Bots + Kanban + Worktrees", text)
                         expected_nav = {
                             website.route(lang, hub)
                             for hub in ("install", "docs", "docs/workflows", "docs/cli", "changelog")
@@ -244,19 +253,17 @@ class WebsiteTest(unittest.TestCase):
                         self.assertEqual(set(page.header_nav_links), expected_nav)
                         hrefs = {attrs.get("href") for tag, attrs in page.elements if tag == "a"}
                         self.assertIn(f"{website.route(lang, 'install')}#mobile", hrefs, lang)
-                        self.assertIn(website.ANDROID_APK_URL, hrefs, lang)
-                        self.assertIn(website.OBTAINIUM_URL, hrefs, lang)
-                        self.assertIn(website.IOS_ISSUE_URL, hrefs, lang)
+                        self.assertIn(website.route(lang, "docs/bots-and-channels"), hrefs, lang)
                         install_tabs = [
                             attrs.get("data-install-tab")
                             for tag, attrs in page.elements
                             if tag == "button" and attrs.get("data-install-tab")
                         ]
-                        self.assertEqual(install_tabs, ["desktop", "headless", "android"], lang)
+                        self.assertEqual(install_tabs, ["desktop", "headless", "mobile"], lang)
                         self.assertNotIn("mobile-pill", text, lang)
-                        android_panel = page.attrs("div", id="closing-install-android")
-                        self.assertEqual(len(android_panel), 1, lang)
-                        self.assertIn("hidden", android_panel[0], lang)
+                        mobile_panel = page.attrs("div", id="closing-install-mobile")
+                        self.assertEqual(len(mobile_panel), 1, lang)
+                        self.assertIn("hidden", mobile_panel[0], lang)
                         home_shots = [img.get("src") for img in page.attrs("img") if img.get("src", "").startswith("/screenshots/")]
                         self.assertEqual(
                             home_shots,
@@ -313,7 +320,7 @@ class WebsiteTest(unittest.TestCase):
                             self.assertNotIn("loading", shot_imgs[0], (lang, section))
 
     def test_removed_routes_are_not_generated(self):
-        self.assertEqual(len(website.PAGES), 11)
+        self.assertEqual(len(website.PAGES), 12)
         self.assertEqual(len(website.LANGUAGES), 5)
         sitemap = (self.output / "sitemap.xml").read_text()
         for info in website.LANGUAGES:
@@ -348,9 +355,22 @@ class WebsiteTest(unittest.TestCase):
         for term in ("viewer.presence", "Reclaiming soon", "Orchestrator"):
             self.assertIn(term, agents_md)
 
+        bots_md = (self.output / "docs/bots-and-channels.md").read_text()
+        for term in (
+            "Telegram", "Discord", "Message Content Intent", "Slack", "Socket Mode",
+            "xapp-", "xoxb-", "Feishu", "open.feishu.cn", "XXXX-XX",
+            "canban pairing list", "canban pairing approve", "canban pairing reject",
+            "XChaCha20-Poly1305", "canban-sim",
+        ):
+            self.assertIn(term, bots_md)
+        for lang in ("zh", "zh-tw", "ja", "ko"):
+            localized_bots_md = (self.output / website.md_route(lang, "docs/bots-and-channels").lstrip("/")).read_text()
+            for term in ("Telegram", "Discord", "Slack", "Feishu", "canban pairing approve", "XXXX-XX"):
+                self.assertIn(term, localized_bots_md, (lang, term))
+
         workflows_doc_md = (self.output / "docs/workflows.md").read_text()
         for term in (
-            "schema: 13", "development.yaml", "default_agent", "admit", "script", "deliver",
+            "schema: 14", "development.yaml", "default_agent", "admit", "script", "deliver",
             "condition", "approval", "card.move", "notify", "complete",
             "external_pr", "on_changes_requested", "on_failure", "_merge_queue",
             "cardless", "exclude_self", "secrets.", "vars.", "XChaCha20-Poly1305",
@@ -362,6 +382,7 @@ class WebsiteTest(unittest.TestCase):
             "snapshot", "status", "call", "card show", "card adopt", "resolve", "reopen", "report",
             "reply", "bind-session", "review draft", "publish", "workflow sources", "schedule",
             "worktree gc", "batch report", "serve", "pair", "service", "device", "skill",
+            "canban pairing list", "canban webui",
             "build-info", "--fields", "--full", "--client-pubkey", "authorize", "Noise_XX", "request_key", "CANBAN_CLI",
             "CANBAN_RUN_DIR", "canban skill",
             "npx skills add ~/.canban/skills --skill canban -g",
@@ -400,12 +421,12 @@ class WebsiteTest(unittest.TestCase):
             self.assertIn(term, parallel_md)
 
         native_md = (self.output / "guides/native-terminal-and-multi-machine.md").read_text()
-        for term in ("libghostty-vt", "herdr-core", "tmux", "Noise_XX", "Tailscale", "canband", "yamux/1", "canban-sync"):
+        for term in ("libghostty-vt", "canban-pty", "tmux", "Noise_XX", "Tailscale", "canband", "yamux/1", "canban-sync"):
             self.assertIn(term, native_md)
 
         gc_md = (self.output / "guides/scheduled-worktree-cleanup.md").read_text()
         for term in (
-            "schema: 13", "scope: global", "worktree gc", "merge-base",
+            "schema: 14", "scope: global", "worktree gc", "merge-base",
             "_merge_queue", "DRY_RUN", "project.list", "card.create",
             "card resolve", "create_worktree: false",
             "workflow sources --global", "--revision", "Settings → Environment & Secrets",
@@ -416,24 +437,28 @@ class WebsiteTest(unittest.TestCase):
         self.assertIn('class="code-block code-block-prompt"', gc_html)
         self.assertIn('<details class="doc-details">', gc_html)
         self.assertIn('<span class="tok-key">schema</span>', gc_html)
-        self.assertIn('<span class="tok-num">13</span>', gc_html)
+        self.assertIn('<span class="tok-num">14</span>', gc_html)
         for lang in website.LANGUAGE_CODES:
             localized_gc_md = (self.output / website.md_route(lang, "guides/scheduled-worktree-cleanup").lstrip("/")).read_text()
             self.assertNotIn("canban snapshot", localized_gc_md, lang)
 
         for lang in website.LANGUAGE_CODES:
             install_md = (self.output / website.md_route(lang, "install").lstrip("/")).read_text()
-            self.assertIn(website.ANDROID_APK_URL, install_md, lang)
-            self.assertIn(website.OBTAINIUM_URL, install_md, lang)
+            self.assertIn(website.WEBUI_PAIR, install_md, lang)
+            self.assertIn("7421", install_md, lang)
+            self.assertNotIn("Obtainium", install_md, lang)
 
         llms_txt = (self.output / "llms.txt").read_text()
         self.assertIn("https://canban.dev/llms-full.txt", llms_txt)
-        self.assertIn(website.ANDROID_APK_URL, llms_txt)
-        self.assertIn(website.OBTAINIUM_URL, llms_txt)
-        self.assertIn("Canban = Kanban + Workflow + Herdr", llms_txt)
+        self.assertIn("canban webui", llms_txt)
+        self.assertIn("7421", llms_txt)
+        self.assertIn("Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.", llms_txt)
+        self.assertNotIn("Obtainium", llms_txt)
+        self.assertNotIn("Canban-android-arm64-v8a.apk", llms_txt)
         for slug in (
             "install",
             "docs",
+            "docs/bots-and-channels",
             "docs/workflows",
             "docs/cli",
             "docs/agents",
@@ -450,9 +475,11 @@ class WebsiteTest(unittest.TestCase):
         self.assertNotIn("https://canban.dev/compare.md", llms_txt)
 
         llms_full = (self.output / "llms-full.txt").read_text()
-        self.assertIn("Canban = Kanban + Workflow + Herdr", llms_full)
-        self.assertIn(website.ANDROID_APK_URL, llms_full)
-        self.assertIn(website.OBTAINIUM_URL, llms_full)
+        self.assertIn("Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.", llms_full)
+        self.assertIn("canban webui", llms_full)
+        self.assertIn("canban pairing approve", llms_full)
+        self.assertIn("schema: 14", llms_full)
+        self.assertNotIn("Obtainium", llms_full)
         self.assertIn("canban --human snapshot", llms_full)
         self.assertIn("canban card adopt", llms_full)
         self.assertIn("batch report", llms_full)
@@ -521,7 +548,7 @@ class WebsiteTest(unittest.TestCase):
             for page in website.PAGES
             if website.is_indexable(lang, page)
         }
-        self.assertEqual(len(expected), 51)
+        self.assertEqual(len(expected), 56)
         self.assertEqual({entry.find("s:loc", ns).text for entry in entries}, expected)
 
         for lang in ("zh", "zh-tw", "ja", "ko"):
@@ -546,11 +573,12 @@ class WebsiteTest(unittest.TestCase):
                 # Page-scoped lastmod must reflect content metadata, not blindly mirror latest release date.
                 self.assertNotEqual(lastmod, self.releases[0]["published_at"][:10], loc)
                 self.assertEqual(lastmod, expected_lastmod[loc], loc)
-        self.assertEqual(pages_json["en"]["install_updated"], "2026-11-27")
-        self.assertEqual(locales_json["en"]["updated"], "2026-11-27")
-        self.assertEqual(docs_by_lang["en"]["docs/workflows"]["updated"], "2026-11-27")
-        self.assertEqual(docs_by_lang["en"]["guides/parallel-coding-agents"]["updated"], "2026-11-24")
-        self.assertEqual(docs_by_lang["en"]["guides/scheduled-worktree-cleanup"]["updated"], "2026-11-27")
+        self.assertEqual(pages_json["en"]["install_updated"], "2026-12-15")
+        self.assertEqual(locales_json["en"]["updated"], "2026-12-15")
+        self.assertEqual(docs_by_lang["en"]["docs/bots-and-channels"]["updated"], "2026-12-15")
+        self.assertEqual(docs_by_lang["en"]["docs/workflows"]["updated"], "2026-12-15")
+        self.assertEqual(docs_by_lang["en"]["guides/parallel-coding-agents"]["updated"], "2026-12-15")
+        self.assertEqual(docs_by_lang["en"]["guides/scheduled-worktree-cleanup"]["updated"], "2026-12-15")
 
     def test_unpublished_release_exclusion_and_safe_markdown(self):
         release = {"tag_name": "20261118-1", "published_at": "2026-11-18T01:00:00Z", "html_url": website.REPOSITORY + "/releases/tag/20261118-1", "draft": False}
@@ -608,7 +636,7 @@ class WebsiteTest(unittest.TestCase):
                          ["20261118-10", "20261118-2", "20261117-99"])
 
     def test_catalog_24_matches_rust_source(self):
-        catalog_src = (website.ROOT / "crates/profiles/src/catalog.rs").read_text()
+        catalog_src = (website.ROOT / "crates/runtimes/src/catalog.rs").read_text()
         found = re.findall(r'CatalogEntry\s*\{\s*id:\s*"([^"]+)"', catalog_src)
         self.assertEqual(tuple(found), BUILTIN_24_CLI_IDS)
 

@@ -3,14 +3,14 @@
 </h1>
 
 <p align="center">
-  <strong>Organize with Kanban. Work with native agent CLIs.</strong><br/>
-  A lightweight, native <strong>Rust + <code>libghostty</code></strong> app for <strong>Claude Code, Codex, Cursor CLI, Antigravity (<code>agy</code>), and more</strong> — zero Electron, zero chat wrapper, with a noise-filtered Daily Briefing Inbox, restart-safe PTYs, and per-card Git worktree review.
+  <strong>Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.</strong><br/>
+  A lightweight, local-first <strong>Rust + NSH + <code>libghostty-vt</code></strong> workbench for <strong>100% ACP coding agents</strong> (<code>agy</code>, <code>codex</code>, <code>pi</code>, and custom ACP runtimes) — zero Electron, multi-platform Bot Channels, a Unified Right Workbench, per-task Git worktree review, and a self-hosted Mobile Web App (PWA).
 </p>
 
 <p align="center">
   <a href="https://github.com/jjyr/canban/releases"><img src="https://img.shields.io/github/v/release/jjyr/canban?label=release" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/jjyr/canban" alt="Apache-2.0 License" /></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Android-blue" alt="macOS, Linux, and Android" />
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Mobile%20Web%20App%20(PWA)-blue" alt="macOS, Linux, and Mobile Web App (PWA)" />
   <img src="https://img.shields.io/badge/built%20with-Rust-orange" alt="Built with Rust" />
 </p>
 
@@ -24,64 +24,75 @@
 
 ## Why Canban?
 
-- **Start from one Daily Briefing**: One noise-filtered Inbox across all projects, GitHub PRs, scheduled runs, and remote hosts — unblock waiting agents inline, merge green PRs in one click, and keep passive noise folded out of sight.
-- **Organize with Kanban**: One board per local directory or Git repo (`Backlog → Develop → Review`). Keep task specs, comments, worktrees, and inline diffs together on one card with zero setup ceremony.
-- **Work with native agent CLIs**: Run your real `claude`, `codex`, `agy`, `cursor-agent`, or `pi` CLI inside restart-safe persistent PTYs. Full native TUI, permissions, MCPs, skills, and session resume.
-- **Lightweight & native**: Built in Rust + NSH + `libghostty-vt`. No Electron, no Chromium, no cloud account — just a fast local app backed by SQLite that scales directly to remote Linux `canband` hosts and Android.
+- **Chat with bots everywhere**: Converse with role-free `@bot` / `@engine` assistants inside Canban's single collapsible 240px `Machine -> Project` sidebar (`⌘\`) or remotely through outbound-only **Telegram, Discord, Slack, and Feishu** channels — with Vault-encrypted tokens and DM pairing (`XXXX-XX`).
+- **Turn work into Kanban Tasks**: Promote any conversation or issue into a structured `Backlog → Develop → Review` **Task** with an isolated Git worktree, inline `#N` Task conversations, collapsible **Task Start Summary**, and structured **Outcome Report**.
+- **100% ACP execution & Unified Right Workbench**: Run `agy`, `codex`, `pi`, and custom ACP runtimes with separated Model, per-model Effort, Agy dual-model Orchestrator, and unified Execution Mode. Inspect `[Tasks | Diff | Files | >_]` inside one **Unified Right Workbench** (`⌘J`) with an embedded `canban-pty` (`libghostty-vt`) manual shell.
+- **Native Rust, multi-machine & Mobile Web App (PWA)**: Zero Electron, zero cloud account, backed by local SQLite WAL and direct `Noise_XX` end-to-end encrypted Linux `canband` hosts, plus a self-hosted Brotli-compressed WASM PWA for iOS Safari and Android Chrome.
 
 ## Features
 
-### Daily Briefing Inbox
+### Bot Chats, Task Outcomes &amp; Unified Right Workbench
 
-Start every session from one calm, noise-filtered briefing across all projects, worktrees, GitHub PRs, scheduled runs, and remote hosts. Triage with clickable decision filters (`Waiting On You`, `Ready to Merge`, `Agents`, `Shipped Today`), reply to blocked agents or PRs inline, read PR descriptions and CI checks without leaving the app, and jump straight into any Card or live terminal.
-
-<p align="center">
-  <img src="docs/assets/daily-briefing.webp" alt="Canban Daily Briefing Inbox triaging waiting agents, active sessions across local and remote hosts, and GitHub PRs" width="100%" />
-</p>
-
-### Kanban Board &amp; Card Context
-
-Organize work around any local directory or Git repo across local and remote hosts with a fast `Backlog → Develop → Review` board. Keep Markdown specs, screenshots, `#Card` and GitHub Issue/PR links, and `@Agent` discussions together in one place.
+Navigate every machine, project, bot, channel badge, and inline `#N` Task conversation from a single collapsible 240px `Machine -> Project` sidebar (`⌘\`). Each Task stream presents a collapsible **Task Start Summary** and structured **Outcome Report**, paired with the **Unified Right Workbench** (`[Tasks | Diff | Files | >_]`, `⌘J`) so you never fight stacked drawers.
 
 <p align="center">
-  <img src="docs/assets/board.webp" alt="Canban Kanban board organizing Backlog, Develop, and Review columns across local and remote projects" width="100%" />
+  <img src="docs/assets/daily-briefing.webp" alt="Canban Bot Chats with collapsible Machine to Project sidebar, Task Outcome Report, and Unified Right Workbench" width="100%" />
 </p>
 
-### Native Agent CLIs &amp; Persistent Terminals
+### Kanban Board &amp; Isolated Task Worktrees
 
-No dumbed-down chat wrapper. Run Claude Code, Codex, Antigravity (`agy`), Cursor CLI, Pi, or custom CLIs inside persistent, restart-safe PTYs powered by Rust, NSH, and `libghostty-vt` across local and remote machines — preserving native TUIs, interactive permissions, MCPs, skills, and session resume. [Docs →](https://canban.dev/docs/agents/)
+Organize work around any local directory or Git repo across local and remote machines with a fast `Backlog → Develop → Review` board. Keep Markdown specs, screenshots, `#N` Task references, GitHub Issue/PR links, and role-free `@bot` / `@engine` discussions together with an isolated per-task Git worktree.
 
 <p align="center">
-  <img src="docs/assets/terminals.webp" alt="Canban Terminals workspace running native Agent CLIs across local macOS and remote Linux hosts" width="100%" />
+  <img src="docs/assets/board.webp" alt="Canban Kanban board organizing Backlog, Develop, and Review Tasks across local and remote projects" width="100%" />
 </p>
 
-### Per-Card Worktrees &amp; Inline Diff Review
+### 100% ACP Runtimes &amp; Embedded Workbench Shell (`>_`)
 
-Inspect commits and isolated per-card worktree diffs without switching to an external editor. Leave inline review comments directly on changed lines and send focused revision requests straight back to `@Agent`. [Docs →](https://canban.dev/docs/)
+Agents execute over **100% ACP** (`agy`, `codex`, `pi`, and custom ACP runtimes via `crates/runtimes/src/catalog.rs`) with separated Model selection, per-model Effort detection, Agy dual-model Orchestrator (independent Planner + Worker), and unified Execution Mode. When you want direct terminal access inside a Task's worktree, open the `>_ Shell` tab in the Right Workbench — powered by embedded `canban-pty` (`libghostty-vt`) with zero external PTY daemon required. [Docs →](https://canban.dev/docs/agents/)
 
 <p align="center">
-  <img src="docs/assets/git-review.webp" alt="Canban built-in Git workbench showing commit history, changed files, and inline diff review" width="100%" />
+  <img src="docs/assets/terminals.webp" alt="Canban Unified Right Workbench manual Shell powered by embedded canban-pty and libghostty-vt" width="100%" />
 </p>
 
-### Scheduled Runs &amp; Workflows
+### Per-Task Worktrees &amp; Inline Diff Review
 
-Run recurring agent tasks on a cron schedule and inspect results or retry failures straight from your Inbox. Build GitHub Actions-like local YAML workflows visually or in source mode — combining shell scripts, `agent` + prompt steps, and a serialized merge queue. [Docs →](https://canban.dev/docs/workflows/)
+Inspect commits, browse files, and review isolated per-task worktree diffs right inside the Right Workbench (`Diff` & `Files` tabs) without switching to an external editor. Leave inline review comments directly on changed lines and route focused revision requests straight back to `@bot`. [Docs →](https://canban.dev/docs/)
 
 <p align="center">
-  <img src="docs/assets/workflows.webp" alt="Canban Workflows Visual Studio showing Backlog, Develop, and Review automation stages and merge queue" width="100%" />
+  <img src="docs/assets/git-review.webp" alt="Canban built-in Git Review inside the Right Workbench showing commit history, changed files, and inline diff review" width="100%" />
 </p>
 
-### Multi-Machine &amp; Mobile (Direct E2E)
+### Workflows (`schema: 14`), FIFO Queue Merge &amp; Schedules
 
-Offload heavy builds and agent runs to remote Linux boxes. Connect your lightweight desktop or mobile app directly to headless `canband` hosts with mandatory end-to-end encryption and zero relay servers — optionally paired with **Tailscale** or **SSH** — to control remote boards, Inbox triage, workflows, and live 120Hz terminals seamlessly. [Docs →](https://canban.dev/docs/remote-hosts/)
+Automate Task delivery with GitHub Actions-like local YAML workflows (`schema: 14`) visually or in source mode — combining shell scripts, ACP agent steps, cron schedules, `XChaCha20-Poly1305` Vault secrets, and a serialized **FIFO Queue Merge** (`_merge_queue`). [Docs →](https://canban.dev/docs/workflows/)
+
+<p align="center">
+  <img src="docs/assets/workflows.webp" alt="Canban Workflows Visual Studio showing schema 14 Backlog, Develop, and Review automation stages and FIFO Queue Merge" width="100%" />
+</p>
+
+### Multi-Platform Bot Channels (Outbound-Only)
+
+Bind any Canban Bot to external messaging platforms via `crates/bot-connector` — with **zero public webhooks** and **zero plaintext env vars** (all tokens encrypted at rest in the local Vault):
+
+- **Telegram**: Long-polling bot connection (`getUpdates`).
+- **Discord**: Gateway WebSocket with Message Content Intent.
+- **Slack**: Socket Mode (`xapp-` app-level token + `xoxb-` bot token).
+- **Feishu**: Long Connection (`open.feishu.cn` WebSocket).
+- **DM Pairing & Turn-Complete Replies**: Unknown DMs receive a 6-character pairing code (`XXXX-XX`) approved via `canban pairing list|approve|reject`. Replies are dispatched cleanly on turn completion. [Docs →](https://canban.dev/docs/bots-and-channels/)
+
+### Multi-Machine Direct E2EE &amp; Deterministic Simulation Testing
+
+- **Direct E2EE Multi-Machine (`canband`)**: Offload heavy builds and overnight agent runs to remote Linux `canband` hosts over mandatory `Noise_XX` end-to-end encrypted `yamux/1` TCP with zero relay servers — optionally paired with **Tailscale** (`WhoIs` auto-auth) or **SSH**, plus offline 3-way sync (`canban-sync`). [Docs →](https://canban.dev/docs/remote-hosts/)
+- **Deterministic Simulation Testing (`canban-sim`)**: Backend state machines, multi-host `Noise_XX` sync, multi-platform bot channels, desktop UI projections, and the Mobile Web App (PWA) are continuously verified under deterministic fault injection and 3s–30s WAN latency chaos (`mise run sim`).
 
 ## Privacy &amp; Security
 
-- **Zero data collection**: No cloud account, no telemetry, no analytics, and no tracking. Your boards, cards, workflows, and credentials stay on your own machines in local SQLite (with secrets encrypted at rest).
-- **Direct end-to-end encrypted (no relay servers)**: Desktop, mobile, and remote `canband` hosts connect directly to each other with mandatory end-to-end encryption and public-key verification — traffic never passes through any third-party relay or Canban server.
-- **Optional Tailscale or SSH**: Works over direct LAN/VPN connections out of the box, or optionally pair with **Tailscale** (for private mesh networking and same-account auto-auth) or **SSH**.
+- **Zero data collection**: No cloud account, no telemetry, no analytics, and no tracking. Your boards, tasks, workflows, and credentials stay on your own machines in local SQLite WAL.
+- **Vault-encrypted secrets (`XChaCha20-Poly1305`)**: Workflow secrets and Bot Channel tokens are encrypted at rest under a host-local 256-bit `vault.key` (`0600`) — never stored in plaintext environment variables or snapshots.
+- **Direct end-to-end encrypted (no relay servers)**: Desktop and remote `canband` hosts connect directly with mandatory `Noise_XX` E2EE and X25519 host-key pinning — optionally paired with **Tailscale** or **SSH**.
 
-For cryptographic details (Noise protocol, host key pinning, and secret vault encryption), see [Privacy &amp; Security Docs →](https://canban.dev/docs/#privacy-security).
+For cryptographic details, see [Privacy &amp; Security Docs →](https://canban.dev/docs/#privacy-security).
 
 ## Installation
 
@@ -91,28 +102,36 @@ Install on **macOS 13+** (Apple Silicon) or **Linux Desktop** (`x86_64` / `arm64
 curl -fsSL https://canban.dev/install.sh | bash
 ```
 
-Works out of the box with `git` and your existing Agent CLIs (`claude`, `codex`, `agy`, `cursor-agent`, etc.). On first launch, Canban automatically guides one-click setup for the persistent PTY daemon (`hc`) if not already installed.
+For headless Linux `canband` servers (no GTK4/GUI required):
 
-### Android Companion (`arm64-v8a`)
+```bash
+curl -fsSL https://canban.dev/install.sh | bash -s -- --headless
+```
 
-<p>
-  <a href="https://github.com/jjyr/canban/releases/latest"><img src="https://img.shields.io/badge/Android-Download%20APK-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK" /></a>
-  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22dev.canban.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fjjyr%2Fcanban%22%2C%22author%22%3A%22jjyr%22%2C%22name%22%3A%22Canban%22%7D"><img src="https://img.shields.io/badge/Get_it_on-Obtainium-3A7AFE?style=for-the-badge&logo=android&logoColor=white" alt="Get it on Obtainium" /></a>
-  <a href="https://github.com/jjyr/canban/issues/2"><img src="https://img.shields.io/badge/Need_iOS%3F-GitHub_Issue_%232-111111?style=for-the-badge&logo=apple&logoColor=white" alt="Need iOS?" /></a>
-</p>
+Works out of the box with `git` and your existing ACP coding agents (`agy`, `codex`, `pi`, and custom ACP runtimes). No external PTY daemon setup is required.
 
-Connects directly to your macOS or headless Linux `canband` host with end-to-end encryption and zero relay servers — using single-use `canban://` QR pairing or optionally **Tailscale** (zero-QR WhoIs auto-auth) — for live Daily Briefing triage with native swipe gestures, Kanban boards, Git diffs, and persistent `libghostty-vt` terminals.
+### Mobile Web App (PWA) — iOS Safari &amp; Android Chrome
+
+Canban serves a self-hosted, Brotli-compressed **WASM Progressive Web App (PWA)** directly from `canband` (default port `7421`) — no app store, no APK sideloading, and no cloud relay:
+
+```bash
+# Start the local Web App gateway (default port 7421) and print a QR pairing code
+canban webui
+canban webui pair
+```
+
+Scan the QR code (or connect over **Tailscale Serve HTTPS**) from **iOS Safari** or **Android Chrome**, tap **Add to Home Screen**, and manage Bot Chats, Kanban Tasks, Diffs, and Manual Shells on the go — built with async optimism for offline and 3s–30s WAN links.
 
 <p align="center">
-  <img src="docs/assets/mobile-inbox.webp" alt="Canban mobile Daily Briefing Inbox with swipe triage and active agents" width="31%" />
+  <img src="docs/assets/mobile-inbox.webp" alt="Canban Mobile Web App (PWA) Bot Chats and Task updates on mobile" width="31%" />
   &nbsp;
-  <img src="docs/assets/mobile-board.webp" alt="Canban mobile Kanban board showing active cards and worktree branches" width="31%" />
+  <img src="docs/assets/mobile-board.webp" alt="Canban Mobile Web App (PWA) Kanban Board showing active Tasks and worktree branches" width="31%" />
   &nbsp;
-  <img src="docs/assets/mobile-terminal.webp" alt="Canban mobile live libghostty-vt terminal running Claude Code" width="31%" />
+  <img src="docs/assets/mobile-terminal.webp" alt="Canban Mobile Web App (PWA) Workbench Shell and Diff view" width="31%" />
 </p>
 
 <details>
-<summary><strong>Linux runtime dependencies &amp; building from source</strong></summary>
+<summary><strong>Linux runtime dependencies, development &amp; building from source</strong></summary>
 
 <br/>
 
@@ -127,7 +146,17 @@ Connects directly to your macOS or headless Linux `canband` host with end-to-end
 - **Fedora**: `sudo dnf install pkgconf-pkg-config gtk4-devel gstreamer1-devel gstreamer1-plugins-base-devel librsvg2-tools zstd`
 
 ```bash
-git clone https://github.com/jjyr/canban.git && cd canban && mise run install-app
+git clone https://github.com/jjyr/canban.git && cd canban
+
+# Build and install Canban.app
+mise run install-app
+
+# Run an isolated local development instance (and stop it cleanly)
+mise run dev
+mise run dev-stop
+
+# Run the Deterministic Simulation Testing (DST) suite
+mise run sim
 ```
 
 </details>
@@ -136,10 +165,9 @@ git clone https://github.com/jjyr/canban.git && cd canban && mise run install-ap
 
 Canban builds on these open-source projects (full attributions in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):
 
-- **[Herdr](https://github.com/herdrdev/herdr-core)** - Persistent PTY session supervisor for native Agent CLIs
 - **[Sheprd](https://github.com/sheprd-labs/sheprd)** - Terminal VT and subscription patterns
 - **[NSH](https://github.com/longbridge/nsh)** - Native macOS and Linux Rust UI framework
-- **[Ghostty](https://github.com/ghostty-org/ghostty)** - `libghostty-vt` terminal emulation engine
+- **[Ghostty](https://github.com/ghostty-org/ghostty)** - `libghostty-vt` terminal emulation engine powering embedded `canban-pty`
 - **[iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes)** - Built-in terminal color palettes
 - **[Lucide](https://lucide.dev)**, **[Lobe Icons](https://github.com/lobehub/lobe-icons)**, **[Primer Octicons](https://github.com/primer/octicons)** - UI and provider icons
 

@@ -89,11 +89,11 @@
   }
 
   /* ------------------------------------------------------------------------ */
-  /* Install Tabs (Desktop / Headless / Android) — Synced Across Page         */
+  /* Install Tabs (Desktop / Headless / Mobile PWA) — Synced Across Page      */
   /* ------------------------------------------------------------------------ */
   function setInstallTab(mode) {
-    const valid = mode === "headless" || mode === "android" ? mode : "desktop";
-    const isAndroid = valid === "android";
+    const valid = mode === "headless" || mode === "mobile" ? mode : "desktop";
+    const isMobile = valid === "mobile";
 
     document.querySelectorAll("[data-install-tab]").forEach((btn) => {
       const isMatch = btn.getAttribute("data-install-tab") === valid;
@@ -102,8 +102,8 @@
     });
 
     document.querySelectorAll("[data-install-shell]").forEach((shell) => {
-      shell.hidden = isAndroid;
-      if (!isAndroid) {
+      shell.hidden = isMobile;
+      if (!isMobile) {
         const cmdEl = shell.querySelector("[data-install-cmd]");
         const copyEl = shell.querySelector("[data-copy-btn]");
         const cmd = INSTALL_COMMANDS[valid];
@@ -112,8 +112,8 @@
       }
     });
 
-    document.querySelectorAll("[data-install-android]").forEach((panel) => {
-      panel.hidden = !isAndroid;
+    document.querySelectorAll("[data-install-mobile]").forEach((panel) => {
+      panel.hidden = !isMobile;
     });
   }
 

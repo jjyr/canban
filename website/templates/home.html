@@ -39,20 +39,20 @@
     <section class="hero" id="hero">
       <div class="hero-eyebrow">
         <span class="hero-eyebrow-dot" aria-hidden="true"></span>
-        <span>Canban = Kanban + Workflow + Herdr</span>
+        <span>Canban · Bots + Kanban + Worktrees</span>
       </div>
 
-      <h1 class="hero-title" data-i18n="hero_title">Organize with Kanban. Work with native agent CLIs.</h1>
+      <h1 class="hero-title" data-i18n="hero_title">Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.</h1>
 
       <p class="hero-description" data-i18n="hero_description">
-        Local-first, zero data collection, direct end-to-end encrypted — a lightweight Rust + libghostty app (zero Electron) pairing Kanban with Claude Code, Codex, Cursor CLI, persistent terminals, an attention inbox (⌘I), diff review, and optional workflows.
+        Local-first, zero data collection, direct end-to-end encrypted — a lightweight Rust + NSH + libghostty-vt app (zero Electron) for 100% ACP coding agents, outbound-only Bot Channels, a Unified Right Workbench (⌘J), isolated Git worktrees, and a self-hosted Mobile Web App (PWA).
       </p>
 
       <div class="install-widget" id="hero-install">
         <div class="install-tabs" role="tablist" aria-label="Installation target">
           <button type="button" class="install-tab is-active" role="tab" aria-selected="true" data-install-tab="desktop" data-i18n="tab_desktop">Desktop</button>
           <button type="button" class="install-tab" role="tab" aria-selected="false" data-install-tab="headless" data-i18n="tab_headless">Headless</button>
-          <button type="button" class="install-tab" role="tab" aria-selected="false" data-install-tab="android" data-i18n="tab_android">Android</button>
+          <button type="button" class="install-tab" role="tab" aria-selected="false" data-install-tab="mobile" data-i18n="tab_mobile">Web App (PWA)</button>
         </div>
 
         <div class="install-shell" data-install-shell>
@@ -70,23 +70,23 @@
           </button>
         </div>
 
-        <div class="install-shell install-shell-android" id="hero-install-android" data-install-android hidden>
-          <span class="install-android-meta">
-            <svg class="android-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M17.523 15.3414c-.5511 0-.9993-.4486-.9993-.9997s.4482-.9993.9993-.9993c.5511 0 .9993.4482.9993.9993.0001.5511-.4482.9997-.9993.9997m-11.046 0c-.5511 0-.9993-.4486-.9993-.9997s.4482-.9993.9993-.9993c.5511 0 .9993.4482.9993.9993 0 .5511-.4482.9997-.9993.9997m11.4045-6.02 1.9973-3.4592a.416.416 0 0 0-.1521-.5676.416.416 0 0 0-.5676.1521l-2.0223 3.503C15.5902 8.2439 13.8533 7.8508 12 7.8508s-3.5902.3931-5.1367 1.0989L4.841 5.4467a.4161.4161 0 0 0-.5677-.1521.4157.4157 0 0 0-.1521.5676l1.9973 3.4592C2.6889 11.1867.3432 14.6589 0 18.761h24c-.3435-4.1021-2.6892-7.5743-6.1185-9.4396"/>
+        <div class="install-shell install-shell-mobile" id="hero-install-mobile" data-install-mobile hidden>
+          <span class="install-mobile-meta">
+            <svg class="mobile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect>
+              <line x1="12" y1="18" x2="12.01" y2="18"></line>
             </svg>
-            <span data-i18n="android_meta">Android · arm64-v8a</span>
+            <span data-i18n="mobile_meta">iOS Safari · Android Chrome · Port 7421</span>
           </span>
-          <div class="install-android-actions">
-            <a class="install-action-btn is-primary" href="{{android_apk_url}}" target="_blank" rel="noopener noreferrer" data-i18n="android_download_short">Download APK</a>
-            <a class="install-action-btn" href="{{obtainium_url}}" target="_blank" rel="noopener noreferrer" data-i18n="android_obtainium_short">Obtainium</a>
-            <a class="install-guide-link" href="{{install_url}}#mobile" data-i18n="android_guide_short">Guide →</a>
+          <div class="install-mobile-actions">
+            <a class="install-action-btn is-primary" href="{{install_url}}#mobile" data-i18n="mobile_setup_short">PWA Setup</a>
+            <a class="install-action-btn" href="{{bots_channels_url}}" data-i18n="mobile_channels_short">Bot Channels</a>
           </div>
         </div>
       </div>
 
       <div class="hero-meta-row">
-        <span>macOS 13+ · Linux · Android</span>
+        <span>macOS 13+ · Linux · Web App (PWA)</span>
         <span aria-hidden="true">·</span>
         <a href="{{install_url}}" data-i18n="install_guide">Installation guide</a>
         <span aria-hidden="true">·</span>
@@ -109,7 +109,7 @@
           data-showcase-tab="daily-briefing"
           data-caption="{{tab_briefing_caption}}"
           data-i18n="tab_briefing"
-        >Daily Briefing</button>
+        >Chats &amp; Outcome</button>
         <button
           type="button"
           class="showcase-tab"
@@ -133,7 +133,7 @@
           data-showcase-tab="terminals"
           data-caption="{{tab_terminals_caption}}"
           data-i18n="tab_terminals"
-        >Terminals</button>
+        >Workbench Shell</button>
         <button
           type="button"
           class="showcase-tab"
@@ -161,82 +161,80 @@
       </div>
 
       <p class="showcase-caption" id="showcase-caption" data-i18n="tab_briefing_desc">
-        One calm daily briefing across every project, waiting agent, PR, and scheduled run.
+        Chat with bots, inspect collapsible Task Start Summaries and structured Outcome Reports, and work in one Unified Right Workbench.
       </p>
 
       <div class="showcase-stage">
         <figure class="showcase-panel" id="panel-daily-briefing" role="tabpanel" aria-labelledby="tab-daily-briefing" data-showcase-panel="daily-briefing">
           <img src="/screenshots/daily-briefing.webp" alt="{{alt_daily_briefing}}" width="2880" height="1800" decoding="async" fetchpriority="high">
-          <figcaption data-i18n="tab_briefing_desc">One calm daily briefing across every project, waiting agent, PR, and scheduled run.</figcaption>
+          <figcaption data-i18n="tab_briefing_desc">Chat with bots, inspect collapsible Task Start Summaries and structured Outcome Reports, and work in one Unified Right Workbench.</figcaption>
         </figure>
         <figure class="showcase-panel" id="panel-board" role="tabpanel" aria-labelledby="tab-board" data-showcase-panel="board" hidden>
           <img src="/screenshots/board.webp" alt="{{alt_board}}" width="2880" height="1800" decoding="async" loading="lazy">
-          <figcaption data-i18n="tab_board_desc">Backlog, Develop, and Review cards with per-card Git worktrees, live agents, and PR badges.</figcaption>
+          <figcaption data-i18n="tab_board_desc">Backlog, Develop, and Review Tasks with isolated per-task Git worktrees, live ACP agents, and PR badges.</figcaption>
         </figure>
         <figure class="showcase-panel" id="panel-terminals" role="tabpanel" aria-labelledby="tab-terminals" data-showcase-panel="terminals" hidden>
           <img src="/screenshots/terminals.webp" alt="{{alt_terminals}}" width="2880" height="1800" decoding="async" loading="lazy">
-          <figcaption data-i18n="tab_terminals_desc">Persistent Herdr PTYs rendered by libghostty-vt — native agent TUIs that survive restarts.</figcaption>
+          <figcaption data-i18n="tab_terminals_desc">Embedded canban-pty (libghostty-vt) manual Shell inside the Unified Right Workbench — zero external PTY daemon.</figcaption>
         </figure>
         <figure class="showcase-panel" id="panel-git-review" role="tabpanel" aria-labelledby="tab-git-review" data-showcase-panel="git-review" hidden>
           <img src="/screenshots/git-review.webp" alt="{{alt_git_review}}" width="2880" height="1800" decoding="async" loading="lazy">
-          <figcaption data-i18n="tab_review_desc">Inspect isolated worktree commits, stage files, and send inline diff comments back to @Agent.</figcaption>
+          <figcaption data-i18n="tab_review_desc">Inspect isolated worktree commits, browse files, and send inline diff comments back to @bot.</figcaption>
         </figure>
         <figure class="showcase-panel" id="panel-workflows" role="tabpanel" aria-labelledby="tab-workflows" data-showcase-panel="workflows" hidden>
           <img src="/screenshots/workflows.webp" alt="{{alt_workflows}}" width="2880" height="1800" decoding="async" loading="lazy">
-          <figcaption data-i18n="tab_workflows_desc">GitHub Actions-like local YAML workflows with shell scripts, agent steps, cron schedules, and FIFO Queue Merge.</figcaption>
+          <figcaption data-i18n="tab_workflows_desc">Declarative schema 14 YAML workflows with shell scripts, ACP agent steps, cron schedules, and FIFO Queue Merge.</figcaption>
         </figure>
       </div>
     </section>
 
-    <!-- Mobile Companion (Above Core Workbench) -->
+    <!-- Mobile Web App (PWA) (Above Core Workbench) -->
     <section class="band mobile-section" id="mobile-companion">
       <div class="mobile-grid">
         <div class="mobile-copy">
-          <p class="band-eyebrow" data-i18n="mob_eyebrow">Mobile companion</p>
-          <h2 class="band-title" data-i18n="mob_title">Triage agents and live terminals from your phone.</h2>
-          <p class="band-sub" data-i18n="mob_sub">Connect directly to your macOS or Linux canband hosts with mandatory Noise_XX end-to-end encryption — zero cloud relays.</p>
+          <p class="band-eyebrow" data-i18n="mob_eyebrow">Mobile Web App (PWA)</p>
+          <h2 class="band-title" data-i18n="mob_title">Chat with bots and ship Tasks from iOS or Android.</h2>
+          <p class="band-sub" data-i18n="mob_sub">Self-hosted Brotli-compressed WASM PWA served directly by canband (default port 7421) — zero app stores, zero cloud relays.</p>
 
           <ul class="mobile-points">
             <li>
-              <strong data-i18n="mob_p1_title">Daily Briefing &amp; swipe triage</strong>
-              <span data-i18n="mob_p1_desc">Swipe Done or Defer, approve merge-ready PRs, and track running agents across projects.</span>
+              <strong data-i18n="mob_p1_title">Bot Chats &amp; Task Outcomes</strong>
+              <span data-i18n="mob_p1_desc">Follow inline #N Task threads, read structured Outcome Reports, and unblock agents on the go.</span>
             </li>
             <li>
-              <strong data-i18n="mob_p2_title">Board &amp; live libghostty-vt terminals</strong>
-              <span data-i18n="mob_p2_desc">Inspect cards, diffs, and attach directly to live Claude Code or Codex PTY sessions.</span>
+              <strong data-i18n="mob_p2_title">Board, Diff &amp; Manual Shell</strong>
+              <span data-i18n="mob_p2_desc">Move Kanban Tasks, review isolated worktree diffs, and open embedded libghostty-vt shells.</span>
             </li>
             <li>
-              <strong data-i18n="mob_p3_title">QR or Tailscale WhoIs + offline sync</strong>
-              <span data-i18n="mob_p3_desc">One-time QR pairing or zero-QR Tailscale auto-auth, with offline edits and 3-way sync.</span>
+              <strong data-i18n="mob_p3_title">QR / Tailscale pairing + 3s–30s WAN optimism</strong>
+              <span data-i18n="mob_p3_desc">Pair via canban webui pair or Tailscale Serve HTTPS on iOS Safari and Android Chrome with offline optimism.</span>
             </li>
           </ul>
 
           <div class="mobile-actions">
-            <a class="install-action-btn is-primary" href="{{android_apk_url}}" target="_blank" rel="noopener noreferrer" data-i18n="android_download_short">Download APK</a>
-            <a class="install-action-btn" href="{{obtainium_url}}" target="_blank" rel="noopener noreferrer" data-i18n="android_obtainium_short">Obtainium</a>
-            <a class="install-action-btn" href="{{ios_issue_url}}" target="_blank" rel="noopener noreferrer" data-i18n="need_ios">Need iOS?</a>
-            <a class="install-guide-link" href="{{install_url}}#mobile" data-i18n="android_guide_short">Guide →</a>
+            <a class="install-action-btn is-primary" href="{{install_url}}#mobile" data-i18n="mobile_setup_short">PWA Setup</a>
+            <a class="install-action-btn" href="{{bots_channels_url}}" data-i18n="mobile_channels_short">Bot Channels</a>
           </div>
         </div>
 
-        <div class="mobile-phones" aria-label="Mobile companion screenshots">
+        <div class="mobile-phones" aria-label="Mobile Web App screenshots">
           <figure class="phone-card">
             <div class="phone-frame">
               <img src="/screenshots/mobile-inbox.webp" alt="{{alt_mobile_inbox}}" width="780" height="1688" decoding="async" loading="lazy">
             </div>
-            <figcaption class="phone-label" data-i18n="mob_shot_inbox">Daily Inbox</figcaption>
+            <figcaption class="phone-label" data-i18n="mob_shot_inbox">Mobile Chats</figcaption>
           </figure>
           <figure class="phone-card is-featured">
             <div class="phone-frame">
               <img src="/screenshots/mobile-board.webp" alt="{{alt_mobile_board}}" width="780" height="1688" decoding="async" loading="lazy">
             </div>
-            <figcaption class="phone-label" data-i18n="mob_shot_board">Board</figcaption>
+            <figcaption class="phone-label" data-i18n="mob_shot_board">Mobile Board</figcaption>
           </figure>
           <figure class="phone-card">
             <div class="phone-frame">
               <img src="/screenshots/mobile-terminal.webp" alt="{{alt_mobile_terminal}}" width="780" height="1688" decoding="async" loading="lazy">
             </div>
-            <figcaption class="phone-label" data-i18n="mob_shot_terminal">Live Terminal</figcaption>
+            <figcaption class="phone-label" data-i18n="mob_shot_terminal">Shell &amp; Diff</figcaption>
           </figure>
         </div>
       </div>
@@ -246,67 +244,67 @@
     <section class="band" id="capabilities">
       <div class="band-head">
         <p class="band-eyebrow" data-i18n="cap_eyebrow">Core workbench</p>
-        <h2 class="band-title" data-i18n="cap_title">Built for parallel agents, without giving up your CLI.</h2>
-        <p class="band-sub" data-i18n="cap_sub">Every project, card, worktree, diff, and persistent terminal stays synchronized in one fast native app.</p>
+        <h2 class="band-title" data-i18n="cap_title">Built for bots, Kanban Tasks, and parallel worktrees.</h2>
+        <p class="band-sub" data-i18n="cap_sub">Every machine, project, bot, channel, Task, diff, and manual shell stays synchronized in one fast native app.</p>
       </div>
 
       <div class="cap-grid">
         <article class="cap-item">
           <div class="cap-head">
-            <h3 data-i18n="cap_1_title">Daily Briefing Inbox</h3>
-            <span class="cap-tag">⌘I</span>
+            <h3 data-i18n="cap_1_title">Multi-Platform Bot Channels</h3>
+            <span class="cap-tag">IM</span>
           </div>
-          <p data-i18n="cap_1_desc">Catch waiting agents, green PRs, and scheduled runs across local and remote hosts in one noise-filtered view.</p>
+          <p data-i18n="cap_1_desc">Connect outbound-only Telegram, Discord, Slack Socket Mode, and Feishu Long Connection with Vault-encrypted tokens and DM pairing.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
-            <h3 data-i18n="cap_2_title">Kanban &amp; Worktrees</h3>
+            <h3 data-i18n="cap_2_title">Kanban Tasks &amp; Worktrees</h3>
             <span class="cap-tag">git</span>
           </div>
-          <p data-i18n="cap_2_desc">Organize specs, screenshots, #Card references, and GitHub Issues per repo with isolated per-card Git worktrees.</p>
+          <p data-i18n="cap_2_desc">Turn bot chats into Backlog → Develop → Review Tasks with isolated per-task Git worktrees and structured Outcome Reports.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
-            <h3 data-i18n="cap_3_title">Restart-Safe Terminals</h3>
-            <span class="cap-tag">PTY</span>
+            <h3 data-i18n="cap_3_title">Unified Right Workbench</h3>
+            <span class="cap-tag">⌘J</span>
           </div>
-          <p data-i18n="cap_3_desc">Herdr supervises real agent CLIs in libghostty-vt terminals so closing or updating Canban never kills running work.</p>
+          <p data-i18n="cap_3_desc">One clean [Tasks | Diff | Files | &gt;_] workbench alongside the collapsible 240px sidebar (⌘\) — zero stacked drawers.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
             <h3 data-i18n="cap_4_title">Inline Git Review</h3>
             <span class="cap-tag">diff</span>
           </div>
-          <p data-i18n="cap_4_desc">Review worktree diffs, stage and commit changes, and route line-level feedback directly back to @Agent.</p>
+          <p data-i18n="cap_4_desc">Review worktree diffs, browse files, stage and commit changes, and route line-level feedback directly back to @bot.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
-            <h3 data-i18n="cap_5_title">YAML Workflows &amp; Schedules</h3>
+            <h3 data-i18n="cap_5_title">Workflows (schema: 14) &amp; Schedules</h3>
             <span class="cap-tag">YAML</span>
           </div>
-          <p data-i18n="cap_5_desc">Combine shell scripts, agent steps, cron schedules, and serialized FIFO Queue Merge visually or in YAML source.</p>
+          <p data-i18n="cap_5_desc">Combine shell scripts, ACP agent steps, cron schedules, Vault secrets, and serialized FIFO Queue Merge visually or in YAML.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
-            <h3 data-i18n="cap_6_title">Instant Quick Open</h3>
-            <span class="cap-tag">⌘O</span>
+            <h3 data-i18n="cap_6_title">Deterministic Simulation (DST)</h3>
+            <span class="cap-tag">sim</span>
           </div>
-          <p data-i18n="cap_6_desc">Switch projects, open cards, attach live terminals, or run commands from the keyboard without losing context.</p>
+          <p data-i18n="cap_6_desc">Backend, Noise_XX multi-host sync, bot channels, desktop UI, and Mobile Web App verified under fault injection by canban-sim.</p>
         </article>
       </div>
     </section>
 
-    <!-- Native Agent CLI Ecosystem -->
+    <!-- 100% ACP Agent Ecosystem -->
     <section class="band" id="agents">
       <div class="band-head">
-        <p class="band-eyebrow" data-i18n="eco_eyebrow">Native CLI ecosystem</p>
-        <h2 class="band-title" data-i18n="ch3_title">Zero-wrapper native terminals that survive app restarts.</h2>
-        <p class="band-sub" data-i18n="ch3_sub">Run Claude Code, Codex, Antigravity (agy), Pi, Cursor CLI, Gemini CLI, OpenCode, and 24 built-in native CLIs in persistent Herdr PTYs — with inline Git diff review, Attention Inbox (⌘I), and direct E2E remote Linux hosts (optional Tailscale or SSH).</p>
+        <p class="band-eyebrow" data-i18n="eco_eyebrow">100% ACP runtime ecosystem</p>
+        <h2 class="band-title" data-i18n="ch3_title">Role-free bots over 100% ACP, with separated Model &amp; Effort.</h2>
+        <p class="band-sub" data-i18n="ch3_sub">Run agy (with dual-model Orchestrator), codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode, and custom ACP runtimes via crates/runtimes/src/catalog.rs — paired with embedded canban-pty manual shells and direct E2E remote Linux hosts.</p>
       </div>
 
-      <div class="cli-strip" aria-label="Supported native Agent CLIs">
+      <div class="cli-strip" aria-label="Supported ACP agent runtimes">
         {{cli_ecosystem_items}}
-        <a class="cli-chip cli-chip-more" href="{{agents_url}}" data-i18n="hero_agents_more">Custom CLIs &amp; docs →</a>
+        <a class="cli-chip cli-chip-more" href="{{agents_url}}" data-i18n="hero_agents_more">Custom ACP runtimes &amp; docs →</a>
       </div>
     </section>
 
@@ -323,23 +321,23 @@
           <p class="arch-desc" data-i18n="arch_1">Zero Electron. Native macOS Metal and Linux GTK4 UI backed by local SQLite WAL storage.</p>
         </div>
         <div class="arch-item">
-          <span class="arch-label">libghostty-vt + Herdr</span>
-          <p class="arch-desc" data-i18n="arch_2">High-speed VT rendering over persistent PTY sessions with zstd streaming for remote hosts.</p>
+          <span class="arch-label">100% ACP + canban-pty</span>
+          <p class="arch-desc" data-i18n="arch_2">Structured ACP agent execution paired with embedded libghostty-vt manual shells — no external PTY daemon.</p>
         </div>
         <div class="arch-item">
-          <span class="arch-label">Noise_XX Direct E2EE</span>
-          <p class="arch-desc" data-i18n="arch_3">Mandatory peer-to-peer encryption to headless Linux canband hosts and Android — zero relay servers.</p>
+          <span class="arch-label">Noise_XX E2EE + PWA</span>
+          <p class="arch-desc" data-i18n="arch_3">Mandatory peer-to-peer encryption to headless Linux canband hosts plus a self-hosted Brotli WASM Web App — zero relay servers.</p>
         </div>
         <div class="arch-item">
           <span class="arch-label" data-i18n="arch_4_label">Zero Data Collection</span>
-          <p class="arch-desc" data-i18n="arch_4">No cloud account, no telemetry, and XChaCha20-Poly1305 encrypted local secret vaults.</p>
+          <p class="arch-desc" data-i18n="arch_4">No cloud account, no telemetry, XChaCha20-Poly1305 Vault-encrypted secrets &amp; channel tokens, and canban-sim DST.</p>
         </div>
       </div>
     </section>
 
     <!-- Closing Install & Guides -->
     <section class="closing-section" id="install">
-      <h2 class="closing-title" data-i18n="closing_title">Organize with Kanban. Keep your native agent CLI.</h2>
+      <h2 class="closing-title" data-i18n="closing_title">Chat with bots. Ship Tasks from isolated worktrees.</h2>
 
       <div class="install-widget" id="closing-install">
         <div class="install-shell" data-install-shell>
@@ -357,17 +355,17 @@
           </button>
         </div>
 
-        <div class="install-shell install-shell-android" id="closing-install-android" data-install-android hidden>
-          <span class="install-android-meta">
-            <svg class="android-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M17.523 15.3414c-.5511 0-.9993-.4486-.9993-.9997s.4482-.9993.9993-.9993c.5511 0 .9993.4482.9993.9993.0001.5511-.4482.9997-.9993.9997m-11.046 0c-.5511 0-.9993-.4486-.9993-.9997s.4482-.9993.9993-.9993c.5511 0 .9993.4482.9993.9993 0 .5511-.4482.9997-.9993.9997m11.4045-6.02 1.9973-3.4592a.416.416 0 0 0-.1521-.5676.416.416 0 0 0-.5676.1521l-2.0223 3.503C15.5902 8.2439 13.8533 7.8508 12 7.8508s-3.5902.3931-5.1367 1.0989L4.841 5.4467a.4161.4161 0 0 0-.5677-.1521.4157.4157 0 0 0-.1521.5676l1.9973 3.4592C2.6889 11.1867.3432 14.6589 0 18.761h24c-.3435-4.1021-2.6892-7.5743-6.1185-9.4396"/>
+        <div class="install-shell install-shell-mobile" id="closing-install-mobile" data-install-mobile hidden>
+          <span class="install-mobile-meta">
+            <svg class="mobile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect>
+              <line x1="12" y1="18" x2="12.01" y2="18"></line>
             </svg>
-            <span data-i18n="android_meta">Android · arm64-v8a</span>
+            <span data-i18n="mobile_meta">iOS Safari · Android Chrome · Port 7421</span>
           </span>
-          <div class="install-android-actions">
-            <a class="install-action-btn is-primary" href="{{android_apk_url}}" target="_blank" rel="noopener noreferrer" data-i18n="android_download_short">Download APK</a>
-            <a class="install-action-btn" href="{{obtainium_url}}" target="_blank" rel="noopener noreferrer" data-i18n="android_obtainium_short">Obtainium</a>
-            <a class="install-guide-link" href="{{install_url}}#mobile" data-i18n="android_guide_short">Guide →</a>
+          <div class="install-mobile-actions">
+            <a class="install-action-btn is-primary" href="{{install_url}}#mobile" data-i18n="mobile_setup_short">PWA Setup</a>
+            <a class="install-action-btn" href="{{bots_channels_url}}" data-i18n="mobile_channels_short">Bot Channels</a>
           </div>
         </div>
       </div>
@@ -388,11 +386,14 @@
       </div>
 
       <nav class="closing-guides" aria-label="Guides">
+        <a class="guide-link-item" href="{{bots_channels_url}}">
+          <span class="guide-link-title"><span data-i18n="nav_bots_channels">Bots &amp; Channels</span> <span class="guide-link-arrow">→</span></span>
+        </a>
         <a class="guide-link-item" href="{{guide_parallel_url}}">
           <span class="guide-link-title"><span data-i18n="nav_guide_parallel">Parallel Agents Guide</span> <span class="guide-link-arrow">→</span></span>
         </a>
         <a class="guide-link-item" href="{{guide_native_url}}">
-          <span class="guide-link-title"><span data-i18n="nav_guide_native">Native Terminal &amp; Multi-Machine</span> <span class="guide-link-arrow">→</span></span>
+          <span class="guide-link-title"><span data-i18n="nav_guide_native">Workbench &amp; Multi-Machine</span> <span class="guide-link-arrow">→</span></span>
         </a>
         <a class="guide-link-item" href="{{guide_worktree_gc_url}}">
           <span class="guide-link-title"><span data-i18n="nav_guide_worktree_gc">Scheduled Worktree Cleanup</span> <span class="guide-link-arrow">→</span></span>
@@ -400,7 +401,7 @@
       </nav>
 
       <p class="closing-seo-note" data-i18n="closing_seo_note">
-        Canban = Kanban + Workflow + Herdr — Lightweight native Rust Kanban and persistent libghostty terminals for Claude Code, Codex, Antigravity (agy), Pi, Cursor CLI, Gemini CLI, OpenCode, and 24 built-in Agent CLIs.
+        Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines — local-first Rust + NSH + 100% ACP + embedded canban-pty + Mobile Web App (PWA).
       </p>
     </section>
   </main>

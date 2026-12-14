@@ -13,7 +13,7 @@
       ],
       "url": "https://canban.dev/",
       "inLanguage": "en",
-      "description": "Official website for Canban — Organize with Kanban. Work with native agent CLIs. A lightweight, open-source native macOS and Linux Rust app (Canban = Kanban + Workflow + Herdr)."
+      "description": "Official website for Canban — Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines."
     },
     {
       "@type": "SoftwareApplication",
@@ -39,9 +39,9 @@
         "https://canban.dev/screenshots/mobile-terminal.webp"
       ],
       "applicationCategory": "DeveloperApplication",
-      "applicationSubCategory": "Lightweight Kanban & Native Agent CLI App",
-      "operatingSystem": "macOS 13.0+, Linux (x86_64, arm64), Android (arm64-v8a)",
-      "softwareRequirements": "git, Herdr Core (hc), GTK4 runtime on Linux desktop, and any native Agent CLI (Claude Code, Codex, Antigravity agy, Pi, Cursor CLI, Gemini CLI, OpenCode)",
+      "applicationSubCategory": "Local-First Bot Workbench, Kanban & ACP Agent App",
+      "operatingSystem": "macOS 13.0+, Linux (x86_64, arm64), Mobile Web App (PWA on iOS Safari & Android Chrome)",
+      "softwareRequirements": "git, GTK4 runtime on Linux desktop, and any ACP coding agent runtime (agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode, or custom ACP runtimes)",
       "license": "https://www.apache.org/licenses/LICENSE-2.0",
       "isAccessibleForFree": true,
       "offers": {
@@ -54,87 +54,87 @@
         "name": "JJy",
         "url": "https://github.com/jjyr"
       },
-      "description": "Organize with Kanban. Work with native agent CLIs. Canban is a local-first, zero-telemetry, direct end-to-end encrypted native macOS and Linux Rust app (zero Electron) pairing local Kanban cards, a global Attention Inbox, isolated Git worktree diff review, optional local workflows, and Herdr persistent PTY terminals across local and remote Linux canband hosts.",
+      "description": "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines. Canban is a local-first, zero-telemetry, direct end-to-end encrypted native macOS and Linux Rust app (zero Electron) plus self-hosted Mobile Web App (PWA) for 100% ACP coding agents, outbound-only Bot Channels, a Unified Right Workbench, and schema 14 workflows.",
       "featureList": [
-        "Flexible Kanban board with Markdown specs, #Card links, screenshots, @Agent discussions, card agent assignees, isolated per-card Git worktrees, and GitHub Issue/PR sync",
-        "GitHub Actions-like YAML workflows & Visual Studio with shell scripts, agent + prompt steps, cron schedules, and serialized FIFO Queue Merge",
-        "Global Attention Inbox (⌘I) across all projects, terminals, and remote hosts with one-click jump to Card and live TTY",
-        "Native Agent CLI support in persistent Herdr PTY terminals (Claude Code, Codex, Antigravity agy, Pi, Cursor CLI, Gemini CLI, OpenCode, and 20+ CLIs) powered by Rust, longbridge/nsh, and libghostty-vt",
-        "Zero data collection, no relay servers, XChaCha20-Poly1305 encrypted local secret vaults, and direct Noise_XX end-to-end encrypted multi-host Linux canband connections with X25519 public-key auth, host key pinning, optional Tailscale WhoIs auto-auth & Tailnet discovery, SSH tunnels, and offline editing with 3-way sync"
+        "Role-free @bot / @engine chats and inline #N Task conversations in a single collapsible 240px Machine -> Project sidebar (⌘\\) with outbound-only Telegram, Discord, Slack, and Feishu Bot Channels",
+        "Flexible Kanban Tasks with Markdown specs, collapsible Task Start Summary, structured Outcome Report, isolated per-task Git worktrees, and GitHub Issue/PR sync",
+        "Unified Right Workbench ([Tasks | Diff | Files | >_], ⌘J) with inline diff review and embedded canban-pty (libghostty-vt) manual shell — zero external PTY daemon",
+        "100% ACP agent execution (agy with dual-model Orchestrator, codex, pi, and custom ACP runtimes) with separated Model, per-model Effort, and unified Execution Mode, plus schema 14 YAML workflows and FIFO Queue Merge",
+        "Zero data collection, XChaCha20-Poly1305 Vault-encrypted secrets & channel tokens, direct Noise_XX E2EE multi-host Linux canband connections, self-hosted Brotli WASM Mobile Web App (PWA, port 7421), and Deterministic Simulation Testing (canban-sim)"
       ],
-      "keywords": "Canban, Kanban, canban.dev, AI coding agent kanban, coding agents workbench, Claude Code, Codex, Antigravity, agy, Pi, Cursor CLI, Gemini CLI, OpenCode, Herdr, Git worktree, Attention Inbox, libghostty, Tailscale, SSH, macOS Rust app, Linux GTK4 Rust app"
+      "keywords": "Canban, Kanban, canban.dev, AI coding bots, ACP agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack Socket Mode, Feishu Long Connection, Git worktree, Unified Right Workbench, libghostty-vt, Mobile Web App PWA, Noise_XX, E2EE, Tailscale, SSH, Deterministic Simulation Testing, macOS Rust app, Linux GTK4 Rust app"
     }
   ],
   "localized": {
     "en": {
-      "website_desc": "Official website for Canban — Organize with Kanban. Work with native agent CLIs. A local-first, zero-telemetry, direct end-to-end encrypted open-source native Rust app (Canban = Kanban + Workflow + Herdr).",
-      "software_desc": "Organize with Kanban. Work with native agent CLIs. Canban is a local-first, zero-telemetry, direct end-to-end encrypted native macOS and Linux Rust app (zero Electron) pairing local Kanban cards, a global Attention Inbox, isolated Git worktree diff review, optional local workflows, and Herdr persistent PTY terminals across local and remote Linux canband hosts.",
-      "application_sub_category": "Lightweight Kanban & Native Agent CLI App",
-      "software_requirements": "git, Herdr Core (hc), GTK4 runtime on Linux desktop, and any native Agent CLI (Claude Code, Codex, Antigravity agy, Pi, Cursor CLI, Gemini CLI, OpenCode)",
+      "website_desc": "Official website for Canban — Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.",
+      "software_desc": "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines. Canban is a local-first, zero-telemetry, direct end-to-end encrypted native macOS and Linux Rust app (zero Electron) plus self-hosted Mobile Web App (PWA) for 100% ACP coding agents, outbound-only Bot Channels, a Unified Right Workbench, and schema 14 workflows.",
+      "application_sub_category": "Local-First Bot Workbench, Kanban & ACP Agent App",
+      "software_requirements": "git, GTK4 runtime on Linux desktop, and any ACP coding agent runtime (agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode, or custom ACP runtimes)",
       "feature_list": [
-        "Flexible Kanban board with Markdown specs, #Card links, screenshots, @Agent discussions, card agent assignees, isolated per-card Git worktrees, and GitHub Issue/PR sync",
-        "GitHub Actions-like YAML workflows & Visual Studio with shell scripts, agent + prompt steps, cron schedules, and serialized FIFO Queue Merge",
-        "Global Attention Inbox (⌘I) across all projects, terminals, and remote hosts with one-click jump to Card and live TTY",
-        "Native Agent CLI support in persistent Herdr PTY terminals (Claude Code, Codex, Antigravity agy, Pi, Cursor CLI, Gemini CLI, OpenCode, and 20+ CLIs) powered by Rust, longbridge/nsh, and libghostty-vt",
-        "Zero data collection, no relay servers, XChaCha20-Poly1305 encrypted local secret vaults, and direct Noise_XX end-to-end encrypted multi-host Linux canband connections with X25519 public-key auth, host key pinning, optional Tailscale WhoIs auto-auth & Tailnet discovery, SSH tunnels, and offline editing with 3-way sync"
+        "Role-free @bot / @engine chats and inline #N Task conversations in a single collapsible 240px Machine -> Project sidebar (⌘\\) with outbound-only Telegram, Discord, Slack, and Feishu Bot Channels",
+        "Flexible Kanban Tasks with Markdown specs, collapsible Task Start Summary, structured Outcome Report, isolated per-task Git worktrees, and GitHub Issue/PR sync",
+        "Unified Right Workbench ([Tasks | Diff | Files | >_], ⌘J) with inline diff review and embedded canban-pty (libghostty-vt) manual shell — zero external PTY daemon",
+        "100% ACP agent execution (agy with dual-model Orchestrator, codex, pi, and custom ACP runtimes) with separated Model, per-model Effort, and unified Execution Mode, plus schema 14 YAML workflows and FIFO Queue Merge",
+        "Zero data collection, XChaCha20-Poly1305 Vault-encrypted secrets & channel tokens, direct Noise_XX E2EE multi-host Linux canband connections, self-hosted Brotli WASM Mobile Web App (PWA, port 7421), and Deterministic Simulation Testing (canban-sim)"
       ],
-      "keywords": "Canban, Kanban, canban.dev, AI coding agent kanban, coding agents workbench, Claude Code, Codex, Antigravity, agy, Pi, Cursor CLI, Gemini CLI, OpenCode, Herdr, Git worktree, Attention Inbox, libghostty, Noise_XX, E2EE, Tailscale, SSH, macOS Rust app, Linux GTK4 Rust app"
+      "keywords": "Canban, Kanban, canban.dev, AI coding bots, ACP agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack Socket Mode, Feishu Long Connection, Git worktree, Unified Right Workbench, libghostty-vt, Mobile Web App PWA, Noise_XX, E2EE, Tailscale, SSH, Deterministic Simulation Testing, macOS Rust app, Linux GTK4 Rust app"
     },
     "zh": {
-      "website_desc": "Canban（canban.dev）官方网站 — 用看板理清任务，用原生 Agent CLI 完成开发。本地优先、零资料收集、无中转全程端到端加密的开源原生 Rust 应用（Canban = Kanban + Workflow + Herdr）。",
-      "software_desc": "用看板理清任务，用原生 Agent CLI 完成开发。Canban 是基于 Rust 与 libghostty-vt 构建的本地优先、零资料收集、无中转全程端到端加密的开源原生 macOS 和 Linux 应用（零 Electron），将本地 Kanban 卡片、全局注意力收件箱（⌘I）、隔离 Git Worktree Diff 审查、按需启用的本地工作流以及支持本机与远程 Linux canband 主机的 Herdr 持久化 PTY 终端融为一体。",
-      "application_sub_category": "轻量级看板与原生 Agent CLI 应用",
-      "software_requirements": "git、Herdr Core (hc)、Linux 桌面需 GTK4 运行库，以及任意原生 Agent CLI（Claude Code、Codex、Antigravity agy、Pi、Cursor CLI、Gemini CLI、OpenCode 等）",
+      "website_desc": "Canban（canban.dev）官方网站 — 与机器人对话，将工作转化为看板任务，在多台机器的隔离 Worktree 中高效交付代码。",
+      "software_desc": "与机器人对话，将工作转化为看板任务，在多台机器的隔离 Worktree 中高效交付代码。Canban 是本地优先、零资料收集、无中转端到端加密的开源原生 macOS 和 Linux Rust 应用（零 Electron），提供 100% ACP 编程 Agent、纯出站多平台机器人频道、统一右侧工作台、schema 14 工作流与自托管移动端 Web App（PWA）。",
+      "application_sub_category": "本地优先机器人工作台、看板与 ACP Agent 应用",
+      "software_requirements": "git、Linux 桌面需 GTK4 运行库，以及任意 ACP 编程 Agent 运行时（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode 等）",
       "feature_list": [
-        "灵活的 Kanban 看板：集成 Markdown 规格、#Card 关联、截图、@Agent 讨论、卡片 Agent 指派、单卡隔离 Git Worktree 与 GitHub Issue/PR 同步",
-        "类 GitHub Actions 的 YAML 工作流与 Visual Studio：支持 Shell 脚本、Agent 步骤、Cron 定时任务与串行 FIFO Queue Merge",
-        "全局注意力收件箱（⌘I）：跨项目、本地与远程主机捕获等待输入、审批或审查的 Agent 并一键直达卡片与实时 TTY",
-        "基于 Rust、longbridge/nsh、libghostty-vt 与 Herdr 持久 PTY 原生运行 Claude Code、Codex、Antigravity agy、Pi、Cursor CLI、Gemini CLI、OpenCode 等 24 种内置 CLI",
-        "零资料收集、无中转服务器、XChaCha20-Poly1305 本地加密密钥库，以及基于 Noise_XX 强制端到端加密与 X25519 公钥认证、主机公钥固定、可选 Tailscale WhoIs 自动认证与按需 Tailnet 发现、SSH 隧道和离线三方同步的多主机直连"
+        "单一可折叠 240px Machine -> Project 侧边栏（⌘\\）中的无角色 @bot / @engine 对话与行内 #N 任务线程，支持纯出站 Telegram、Discord、Slack 与飞书机器人频道",
+        "灵活的看板任务（Task）：集成 Markdown 规格、可折叠 Task Start Summary、结构化 Outcome Report、按任务隔离的 Git Worktree 与 GitHub Issue/PR 同步",
+        "统一右侧工作台（[Tasks | Diff | Files | >_]，⌘J）：内置行级 Diff 审查与内嵌 canban-pty（libghostty-vt）手动 Shell，无需外部 PTY 守护进程",
+        "100% ACP 执行（支持 agy 双模型 Orchestrator、codex、pi 及自定义 ACP 运行时）搭配分离模型/推理强度配置、schema 14 YAML 工作流与串行 FIFO Queue Merge",
+        "零资料收集、XChaCha20-Poly1305 Vault 加密密钥与频道令牌、强制 Noise_XX E2EE 多主机 canband 直连、自托管 Brotli WASM 移动端 Web App（PWA，默认端口 7421）以及 canban-sim 确定性仿真测试"
       ],
-      "keywords": "Canban, Kanban, 看板, AI 编程 Agent 工作台, Claude Code, Codex, Antigravity, agy, Pi, Cursor CLI, Gemini CLI, OpenCode, Herdr, Git worktree, 注意力收件箱, libghostty, Noise_XX, E2EE, Tailscale, SSH, Rust 桌面应用"
+      "keywords": "Canban, Kanban, 看板, AI 编程机器人, ACP Agent, agy, codex, pi, Claude Code, Telegram 机器人, Discord 机器人, Slack Socket Mode, 飞书长连接, Git worktree, 统一右侧工作台, libghostty-vt, 移动端 Web App PWA, Noise_XX, E2EE, Tailscale, SSH, 确定性仿真测试, Rust 桌面应用"
     },
     "zh-tw": {
-      "website_desc": "Canban（canban.dev）官方網站 — 用看板理清任務，用原生 Agent CLI 完成開發。本地優先、零資料收集、無中轉全程端對端加密的開源原生 Rust 應用（Canban = Kanban + Workflow + Herdr）。",
-      "software_desc": "用看板理清任務，用原生 Agent CLI 完成開發。Canban 是基於 Rust 與 libghostty-vt 建置的本地優先、零資料收集、無中轉全程端對端加密的開源原生 macOS 與 Linux 應用（零 Electron），整合本地 Kanban 卡片、全域注意力收件匣（⌘I）、隔離 Git Worktree Diff 審查、可選本地工作流，以及支援本機與遠端 Linux canband 主機的 Herdr 持久化 PTY 終端機。",
-      "application_sub_category": "輕量級看板與原生 Agent CLI 應用",
-      "software_requirements": "git、Herdr Core (hc)、Linux 桌面需 GTK4 執行庫，以及任意原生 Agent CLI（Claude Code、Codex、Antigravity agy、Pi、Cursor CLI、Gemini CLI、OpenCode 等）",
+      "website_desc": "Canban（canban.dev）官方網站 — 與機器人對話，將工作轉化為看板任務，在多台機器的隔離 Worktree 中高效交付程式碼。",
+      "software_desc": "與機器人對話，將工作轉化為看板任務，在多台機器的隔離 Worktree 中高效交付程式碼。Canban 是本地優先、零資料收集、無中轉端對端加密的開源原生 macOS 與 Linux Rust 應用（零 Electron），提供 100% ACP 程式設計 Agent、純出站多平台機器人頻道、統一右側工作台、schema 14 工作流與自託管行動端 Web App（PWA）。",
+      "application_sub_category": "本地優先機器人工作台、看板與 ACP Agent 應用",
+      "software_requirements": "git、Linux 桌面需 GTK4 執行庫，以及任意 ACP 程式設計 Agent 執行環境（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode 等）",
       "feature_list": [
-        "靈活的 Kanban 看板：整合 Markdown 規格、#Card 關聯、截圖、@Agent 討論、卡片 Agent 指派、單卡隔離 Git Worktree 與 GitHub Issue/PR 同步",
-        "類 GitHub Actions 的 YAML 工作流與 Visual Studio：支援 Shell 腳本、Agent 步驟、Cron 排程與序列 FIFO Queue Merge",
-        "全域注意力收件匣（⌘I）：跨專案、本機與遠端主機即時捕捉等待輸入或審核的 Agent 並一鍵跳轉卡片與即時 TTY",
-        "透過 Rust、longbridge/nsh、libghostty-vt 與 Herdr 持久 PTY 原生執行 Claude Code、Codex、Antigravity agy、Pi、Cursor CLI、Gemini CLI、OpenCode 等 24 種內建 CLI",
-        "零資料收集、無中轉伺服器、XChaCha20-Poly1305 本地加密金鑰庫，以及基於 Noise_XX 強制端對端加密與 X25519 公鑰驗證、主機公鑰固定、可選 Tailscale WhoIs 自動驗證與按需 Tailnet 探索、SSH 通道和離線三方同步的多主機直連"
+        "單一可折疊 240px Machine -> Project 側邊欄（⌘\\）中的無角色 @bot / @engine 對話與行內 #N 任務討論串，支援純出站 Telegram、Discord、Slack 與飛書機器人頻道",
+        "靈活的看板任務（Task）：整合 Markdown 規格、可折疊 Task Start Summary、結構化 Outcome Report、按任務隔離的 Git Worktree 與 GitHub Issue/PR 同步",
+        "統一右側工作台（[Tasks | Diff | Files | >_]，⌘J）：內建行級 Diff 審查與內嵌 canban-pty（libghostty-vt）手動 Shell，無需外部 PTY 背景服務",
+        "100% ACP 執行（支援 agy 雙模型 Orchestrator、codex、pi 及自訂 ACP 執行環境）搭配分離模型/推理強度設定、schema 14 YAML 工作流與序列 FIFO Queue Merge",
+        "零資料收集、XChaCha20-Poly1305 Vault 加密金鑰與頻道權杖、強制 Noise_XX E2EE 多主機 canband 直連、自託管 Brotli WASM 行動端 Web App（PWA，預設連接埠 7421）以及 canban-sim 確定性模擬測試"
       ],
-      "keywords": "Canban, Kanban, 看板, AI 程式設計 Agent 工作台, Claude Code, Codex, Antigravity, agy, Pi, Cursor CLI, Gemini CLI, OpenCode, Herdr, Git worktree, libghostty, Noise_XX, E2EE, Tailscale, SSH, Rust 桌面應用"
+      "keywords": "Canban, Kanban, 看板, AI 程式設計機器人, ACP Agent, agy, codex, pi, Claude Code, Telegram, Discord, Slack Socket Mode, 飛書長連線, Git worktree, 統一右側工作台, libghostty-vt, 行動端 Web App PWA, Noise_XX, E2EE, Tailscale, SSH, Rust 桌面應用"
     },
     "ja": {
-      "website_desc": "Canban（canban.dev）公式サイト — カンバンで整理し、ネイティブ Agent CLI で開発する。ローカル優先・データ収集ゼロ・リレーなしの完全 E2E 暗号化を備えたオープンソース Rust アプリ（Canban = Kanban + Workflow + Herdr）。",
-      "software_desc": "カンバンで整理し、ネイティブ Agent CLI で開発する。Canban は Rust と libghostty-vt で構築された、ローカル優先・データ収集ゼロ・リレーなしの完全 E2E 暗号化を備える Electron 不使用の軽量オープンソース macOS・Linux アプリです。ローカル Kanban カード、グローバル通知インボックス（⌘I）、独立 Git Worktree Diff レビュー、オプションのローカルワークフロー、ローカルおよびリモート Linux canband ホストの永続 Herdr PTY ターミナルを統合します。",
-      "application_sub_category": "軽量カンバン＆ネイティブ Agent CLI アプリ",
-      "software_requirements": "git、Herdr Core (hc)、Linux デスクトップでは GTK4 ランタイム、および任意のネイティブ Agent CLI（Claude Code、Codex、Antigravity agy、Pi、Cursor CLI、Gemini CLI、OpenCode など）",
+      "website_desc": "Canban（canban.dev）公式サイト — ボットとチャットし、作業をカンバンタスクに変え、複数マシンの隔離ワークツリーからコードを届ける。",
+      "software_desc": "ボットとチャットし、作業をカンバンタスクに変え、複数マシンの隔離ワークツリーからコードを届ける。Canban はローカル優先・データ収集ゼロ・リレーなしの E2E 暗号化を備えた Electron 不使用の Rust 製 macOS・Linux アプリ兼セルフホスト型モバイル Web App（PWA）です。100% ACP エージェント、アウトバウンド専用ボットチャネル、統合ライトワークベンチ、schema 14 ワークフローを統合します。",
+      "application_sub_category": "ローカル優先ボットワークベンチ・カンバン＆ACP エージェントアプリ",
+      "software_requirements": "git、Linux デスクトップでは GTK4 ランタイム、および任意の ACP コーディングエージェント（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode など）",
       "feature_list": [
-        "柔軟な Kanban ボード：Markdown 仕様、#Card リンク、スクリーンショット、@Agent 議論、カード担当 Agent 指定、カード単位の隔離 Git Worktree、GitHub Issue/PR 同期を一元管理",
-        "GitHub Actions 風 YAML ワークフロー＆ Visual Studio：シェルスクリプト、Agent ステップ、Cron スケジュール、直列 FIFO Queue Merge を自動化",
-        "グローバル Attention Inbox（⌘I）：複数プロジェクト・ターミナル・リモートホストを横断して入力待ちや承認待ちの Agent を検知しワンクリックで移動",
-        "Rust・longbridge/nsh・libghostty-vt と永続 Herdr PTY により Claude Code、Codex、Antigravity agy、Pi、Cursor CLI、Gemini CLI、OpenCode など 24 種のネイティブ CLI をそのまま実行",
-        "データ収集ゼロ・リレーサーバーなし・XChaCha20-Poly1305 ローカル暗号化シークレット Vault、さらに Noise_XX 強制 E2E 暗号化と X25519 公開鍵認証・ホスト鍵ピン留め・任意の Tailscale WhoIs 自動認証と Tailnet 検出・SSH トンネル・オフライン編集＆3-way 同期による複数リモート Linux canband ホスト直接接続"
+        "折りたたみ可能な単一 240px Machine -> Project サイドバー（⌘\\）でのロール不要 @bot / @engine チャットとインライン #N タスクスレッド、およびアウトバウンド専用 Telegram・Discord・Slack・Feishu チャネル",
+        "柔軟なカンバンタスク：Markdown 仕様、折りたたみ式 Task Start Summary、構造化 Outcome Report、タスク単位の隔離 Git Worktree、GitHub Issue/PR 同期",
+        "統合ライトワークベンチ（[Tasks | Diff | Files | >_]、⌘J）：インライン Diff レビューと組み込み canban-pty（libghostty-vt）手動シェルを外部 PTY デーモンなしで提供",
+        "100% ACP 実行（agy デュアルモデル Orchestrator、codex、pi、カスタム ACP ランタイム）、モデル/Effort 分離設定、schema 14 YAML ワークフロー、直列 FIFO Queue Merge",
+        "データ収集ゼロ、XChaCha20-Poly1305 Vault 暗号化シークレット＆チャネルトークン、強制 Noise_XX E2EE リモート Linux canband 接続、セルフホスト Brotli WASM モバイル Web App（PWA、ポート 7421）、決定論的シミュレーションテスト（canban-sim）"
       ],
-      "keywords": "Canban, Kanban, カンバン, AI コーディングエージェント, Claude Code, Codex, Antigravity, agy, Pi, Cursor CLI, Gemini CLI, OpenCode, Herdr, Git worktree, libghostty, Noise_XX, E2EE, Tailscale, SSH, Rust デスクトップアプリ"
+      "keywords": "Canban, Kanban, カンバン, AI コーディングボット, ACP エージェント, agy, codex, pi, Claude Code, Telegram, Discord, Slack Socket Mode, Feishu, Git worktree, 統合ライトワークベンチ, libghostty-vt, モバイル Web App PWA, Noise_XX, E2EE, Tailscale, SSH, Rust デスクトップアプリ"
     },
     "ko": {
-      "website_desc": "Canban(canban.dev) 공식 웹사이트 — 칸반으로 정리하고 네이티브 Agent CLI로 개발하세요. 로컬 우선·데이터 수집 제로·릴레이 없는 직접 E2E 암호화를 지원하는 오픈소스 네이티브 Rust 앱 (Canban = Kanban + Workflow + Herdr).",
-      "software_desc": "칸반으로 정리하고 네이티브 Agent CLI로 개발하세요. Canban은 Rust와 libghostty-vt로 구축된 로컬 우선·데이터 수집 제로·릴레이 없는 직접 E2E 암호화 오픈소스 macOS 및 Linux 앱(Electron 없음)입니다. 로컬 Kanban 카드, 전역 주의 인박스(⌘I), 독립 Git Worktree Diff 리뷰, 선택적 로컬 워크플로우, 로컬 및 원격 Linux canband 호스트의 Herdr 영구 PTY 터미널을 하나로 통합합니다.",
-      "application_sub_category": "경량 칸반 및 네이티브 Agent CLI 앱",
-      "software_requirements": "git, Herdr Core (hc), Linux 데스크톱용 GTK4 런타임 및 네이티브 Agent CLI (Claude Code, Codex, Antigravity agy, Pi, Cursor CLI, Gemini CLI, OpenCode 등)",
+      "website_desc": "Canban(canban.dev) 공식 웹사이트 — 봇과 대화하고, 작업을 칸반 태스크로 전환하며, 여러 머신의 격리된 워크트리에서 코드를 배포하세요.",
+      "software_desc": "봇과 대화하고, 작업을 칸반 태스크로 전환하며, 여러 머신의 격리된 워크트리에서 코드를 배포하세요. Canban은 로컬 우선·데이터 수집 제로·릴레이 없는 직접 E2E 암호화를 지원하는 오픈소스 네이티브 macOS·Linux Rust 앱(Electron 없음) 및 자체 호스팅 모바일 웹 앱(PWA)입니다. 100% ACP 에이전트, 아웃바운드 전용 봇 채널, 통합 우측 워크벤치, schema 14 워크플로우를 하나로 제공합니다.",
+      "application_sub_category": "로컬 우선 봇 워크벤치, 칸반 및 ACP 에이전트 앱",
+      "software_requirements": "git, Linux 데스크톱용 GTK4 런타임 및 ACP 코딩 에이전트 런타임(agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode 등)",
       "feature_list": [
-        "유연한 Kanban 보드: Markdown 명세, #Card 링크, 스크린샷, @Agent 대화, 카드 담당 Agent 지정, 카드별 격리 Git Worktree, GitHub Issue/PR 동기화 통합",
-        "GitHub Actions 스타일 YAML 워크플로우 및 Visual Studio: 셸 스크립트, Agent 단계, Cron 스케줄, 직렬 FIFO Queue Merge 자동화",
-        "전역 Attention Inbox (⌘I): 모든 프로젝트와 원격 호스트에서 승인·입력 대기 중인 에이전트를 즉시 감지하고 카드 및 실시간 TTY로 바로 이동",
-        "Rust, longbridge/nsh, libghostty-vt 및 영구 Herdr PTY로 Claude Code, Codex, Antigravity agy, Pi, Cursor CLI, Gemini CLI, OpenCode 등 24종의 네이티브 CLI 무손실 실행",
-        "데이터 수집 제로·릴레이 서버 없음·XChaCha20-Poly1305 로컬 암호화 시크릿 Vault, 그리고 Noise_XX 필수 종단간 암호화(E2EE)와 X25519 공개키 인증·호스트 키 고정·선택적 Tailscale WhoIs 자동 인증 및 Tailnet 탐색·SSH 터널·오프라인 편집 및 3-way 동기화를 통한 다중 원격 Linux canband 호스트 직접 연결"
+        "접이식 단일 240px Machine -> Project 사이드바(⌘\\)의 역할 없는 @bot / @engine 채팅과 인라인 #N 태스크 스레드, 그리고 아웃바운드 전용 Telegram·Discord·Slack·Feishu 봇 채널",
+        "유연한 칸반 태스크(Task): Markdown 명세, 접이식 Task Start Summary, 구조화된 Outcome Report, 태스크별 격리 Git Worktree 및 GitHub Issue/PR 동기화",
+        "통합 우측 워크벤치([Tasks | Diff | Files | >_], ⌘J): 인라인 Diff 리뷰와 외부 PTY 데몬 없는 내장 canban-pty(libghostty-vt) 수동 셸",
+        "100% ACP 실행(agy 듀얼 모델 Orchestrator, codex, pi, 커스텀 ACP 런타임), 분리된 모델/Effort 설정, schema 14 YAML 워크플로우 및 직렬 FIFO Queue Merge",
+        "데이터 수집 제로, XChaCha20-Poly1305 Vault 암호화 시크릿 및 채널 토큰, 필수 Noise_XX E2EE 원격 Linux canband 연결, 자체 호스팅 Brotli WASM 모바일 웹 앱(PWA, 포트 7421) 및 결정론적 시뮬레이션 테스트(canban-sim)"
       ],
-      "keywords": "Canban, Kanban, 칸반, AI 코딩 에이전트 워크벤치, Claude Code, Codex, Antigravity, agy, Pi, Cursor CLI, Gemini CLI, OpenCode, Herdr, Git worktree, libghostty, Noise_XX, E2EE, Tailscale, SSH, Rust 데스크톱 앱"
+      "keywords": "Canban, Kanban, 칸반, AI 코딩 봇, ACP 에이전트, agy, codex, pi, Claude Code, Telegram, Discord, Slack Socket Mode, Feishu, Git worktree, 통합 우측 워크벤치, libghostty-vt, 모바일 웹 앱 PWA, Noise_XX, E2EE, Tailscale, SSH, Rust 데스크톱 앱"
     }
   }
 }
