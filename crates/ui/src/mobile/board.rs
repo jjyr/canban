@@ -862,11 +862,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             let hydration_timers = stored(Vec::new());
             #[cfg(target_arch = "wasm32")]
             let restore_timer = stored(None);
-            #[cfg(target_arch = "wasm32")]
-            cleanup(move || {
-                hydration_timers.replace(Vec::new());
-                restore_timer.replace(None);
-            });
             effect(move || {
                 let visible = board_root_visible.get();
                 if !visible {

@@ -2841,7 +2841,6 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         let (mut delta_rx, delta_sub) = crate::backend_web::subscribe_chat_deltas();
         cleanup(move || {
             drop(delta_sub);
-            mark_read_timer.replace(None);
         });
         let tid_delta = thread_id.clone();
         ui.spawn(async move {
