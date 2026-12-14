@@ -2613,23 +2613,20 @@ pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
             trim_thread_messages(entry);
         }
         while map.len() > DESKTOP_CHAT_CACHE_MAX_THREADS {
+            let can_evict = |id: &str| {
+                id != selected_tid.as_str()
+                    && map.get(id).is_some_and(|st| {
+                        !st.loading && !st.messages.iter().any(|m| m.id.starts_with("optimistic:"))
+                    })
+            };
             let mut victim: Option<String> = None;
             let _ = ui.chats.thread_lru.try_with(|lru| {
-                while let Some(candidate) = lru.pop_front() {
-                    if candidate == selected_tid {
-                        continue;
-                    }
-                    if map.contains_key(&candidate) {
-                        victim = Some(candidate);
-                        break;
-                    }
+                if let Some(pos) = lru.iter().position(|id| can_evict(id.as_str())) {
+                    victim = lru.remove(pos);
                 }
             });
             if victim.is_none() {
-                victim = map
-                    .keys()
-                    .find(|k| k.as_str() != selected_tid.as_str())
-                    .cloned();
+                victim = map.keys().find(|k| can_evict(k.as_str())).cloned();
             }
             let Some(evict_id) = victim else {
                 break;
@@ -3435,44 +3432,48 @@ fn send_payload_with_queue_restore(
                 let _ = ui.chats.queued_messages.try_set(q);
             }
             if clear_composer {
-                let mut restored_composer = false;
-                if ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())
-                    && ui
-                        .chats
-                        .draft
-                        .try_get()
-                        .is_some_and(|d| d.trim().is_empty())
-                {
+                let is_selected =
+                    ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str());
+                let active_draft_empty = ui
+                    .chats
+                    .draft
+                    .try_get()
+                    .is_some_and(|d| d.trim().is_empty());
+                let mut restored_selected_composer = false;
+                if is_selected && active_draft_empty {
                     let _ = ui.chats.draft.try_set(saved_text.clone());
-                    restored_composer = true;
+                    restored_selected_composer = true;
                 }
-                if let Some(mut m) = ui.chats.drafts_by_thread.try_get() {
+                // Only update `drafts_by_thread` when this thread is not actively being typed
+                // into with a new unrelated draft, preventing stale text or idempotency keys
+                // from overwriting/colliding with new user input.
+                if (!is_selected || active_draft_empty)
+                    && let Some(mut m) = ui.chats.drafts_by_thread.try_get()
+                {
                     m.entry(tid_cb.clone())
                         .and_modify(|d| {
                             if d.trim().is_empty() {
                                 *d = saved_text.clone();
-                                restored_composer = true;
                             }
                         })
-                        .or_insert_with(|| {
-                            restored_composer = true;
-                            saved_text
-                        });
+                        .or_insert_with(|| saved_text);
                     let _ = ui.chats.drafts_by_thread.try_set(m);
                 }
                 if !saved_images.is_empty()
+                    && (!is_selected || active_draft_empty)
                     && let Some(mut m) = ui.chats.images_by_thread.try_get()
                 {
                     let imgs = m.entry(tid_cb.clone()).or_default();
                     if imgs.is_empty() {
                         *imgs = saved_images;
-                        restored_composer = true;
+                        if is_selected {
+                            restored_selected_composer = true;
+                        }
                     }
                     let _ = ui.chats.images_by_thread.try_set(m);
                 }
-                if restored_composer
+                if restored_selected_composer
                     && let Some(key) = saved_pending_send_key
-                    && ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())
                     && ui.chats.pending_send_key.try_get().flatten().is_none()
                 {
                     let _ = ui.chats.pending_send_key.try_set(Some(key));

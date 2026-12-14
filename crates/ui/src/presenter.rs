@@ -1656,15 +1656,19 @@ impl Ui {
             lru.push(card_id.to_owned());
             lru.retain(|id| timelines.contains_key(id));
             while timelines.len() > DESKTOP_CARD_TIMELINE_MAX_ENTRIES {
-                let evict_idx = lru.iter().position(|id| id != &pinned && id != card_id);
+                let can_evict = |id: &str| {
+                    id != pinned.as_str()
+                        && id != card_id
+                        && timelines
+                            .get(id)
+                            .is_some_and(|st| !st.loading && !st.loading_older)
+                };
+                let evict_idx = lru.iter().position(|id| can_evict(id));
                 if let Some(idx) = evict_idx {
                     let evict_id = lru.remove(idx);
                     timelines.remove(&evict_id);
                 } else {
-                    let fallback = timelines
-                        .keys()
-                        .find(|id| id.as_str() != pinned.as_str() && id.as_str() != card_id)
-                        .cloned();
+                    let fallback = timelines.keys().find(|id| can_evict(id.as_str())).cloned();
                     if let Some(evict_id) = fallback {
                         timelines.remove(&evict_id);
                     } else {
@@ -3252,7 +3256,6 @@ pub fn apply_older_page(
     }
     .or_else(|| state.events.first().map(|e| e.sequence));
     state.has_more_before = has_more_before;
-    cap_card_timeline_events(state);
     state.loading_older = false;
 }
 
@@ -3268,7 +3271,6 @@ pub fn apply_around_page(
     writes.overlay_card_events(card_id, &mut state.events);
     state.oldest_seq = state.events.first().map(|e| e.sequence);
     state.has_more_before = has_more_before;
-    cap_card_timeline_events(state);
     state.loading_older = false;
 }
 
