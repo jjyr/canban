@@ -611,19 +611,6 @@ fn chat_thread_loading_skeleton() -> View {
         .child(assistant_block_two)
 }
 
-fn mobile_chip(
-    title: impl Into<String>,
-    mark: Option<Icon>,
-    selected: impl Fn() -> bool + 'static,
-    press: impl Fn(&()) + 'static,
-) -> nsh_base::ButtonElement {
-    compact_segment(title, mark, selected, press)
-        .min_h(px(44.))
-        .px_3()
-        .rounded(px(8.))
-        .active(|s| s.opacity(0.72))
-}
-
 fn images_json(images: &[MobileImageAttachment]) -> Vec<Value> {
     images
         .iter()
@@ -1256,94 +1243,6 @@ fn acp_runtime_picker_list(
             .child(manage_row)
             .into_element()
     }))
-}
-
-fn acp_capability_selectors(
-    ui: Ui,
-    agent_sig: Signal<String>,
-    model_sig: Signal<String>,
-    mode_sig: Signal<String>,
-    show_modes: bool,
-) -> impl IntoElement {
-    dynamic(move || {
-        let cur_agent = agent_sig.get();
-        let raw_rt = ui.chats.acp_runtimes.get();
-        let rt_state = if raw_rt.loaded {
-            raw_rt
-        } else {
-            AcpRuntimesState::fallback_preview()
-        };
-        let caps = rt_state
-            .runtime(&cur_agent)
-            .and_then(|r| r.capabilities.as_ref());
-        let Some(c) = caps else {
-            return view().into_element();
-        };
-        let mut sec = view().w_full().gap_3();
-        if !c.models.is_empty() {
-            let mut chips = view().flex_row().flex_wrap().gap_1p5();
-            chips = chips.child(mobile_chip(
-                "Default",
-                None,
-                move || model_sig.with(String::is_empty),
-                move |_| model_sig.set(String::new()),
-            ));
-            for opt in &c.models {
-                let id = opt.id.clone();
-                let id_cmp = opt.id.clone();
-                let lbl = if opt.name.trim().is_empty() {
-                    opt.id.clone()
-                } else {
-                    opt.name.clone()
-                };
-                chips = chips.child(mobile_chip(
-                    lbl,
-                    None,
-                    move || model_sig.with(|v| v == &id_cmp),
-                    move |_| model_sig.set(id.clone()),
-                ));
-            }
-            sec = sec.child(
-                view()
-                    .w_full()
-                    .gap_1p5()
-                    .child(section_header("MODEL", None))
-                    .child(chips),
-            );
-        }
-        if show_modes && !c.modes.is_empty() {
-            let mut chips = view().flex_row().flex_wrap().gap_1p5();
-            chips = chips.child(mobile_chip(
-                "Default",
-                None,
-                move || mode_sig.with(String::is_empty),
-                move |_| mode_sig.set(String::new()),
-            ));
-            for opt in &c.modes {
-                let id = opt.id.clone();
-                let id_cmp = opt.id.clone();
-                let lbl = if opt.name.trim().is_empty() {
-                    opt.id.clone()
-                } else {
-                    opt.name.clone()
-                };
-                chips = chips.child(mobile_chip(
-                    lbl,
-                    None,
-                    move || mode_sig.with(|v| v == &id_cmp),
-                    move |_| mode_sig.set(id.clone()),
-                ));
-            }
-            sec = sec.child(
-                view()
-                    .w_full()
-                    .gap_1p5()
-                    .child(section_header("MODE", None))
-                    .child(chips),
-            );
-        }
-        sec.into_element()
-    })
 }
 
 fn restore_archived_conversation(ui: Ui, thread_id: String) {
@@ -2019,7 +1918,7 @@ struct ChatThreadViewModel {
     bot_id: Option<String>,
     bot_acp_agent: String,
     bot_model: Option<String>,
-    bot_mode: Option<String>,
+    reasoning_effort: Option<String>,
     bot_enabled: bool,
     title: String,
     subtitle: Option<String>,
@@ -2204,10 +2103,14 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         } else {
             bot.and_then(|b| b.model.clone())
         };
-        let bot_mode = if is_conversation {
-            None
+        let reasoning_effort = if is_conversation {
+            thread
+                .and_then(|t| t.reasoning_effort.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
         } else {
-            bot.and_then(|b| b.mode.clone())
+            bot.and_then(|b| b.reasoning_effort.clone())
         };
         let acp_label = if is_conversation {
             format_thread_acp_label(&bot_acp_agent, bot_model.as_deref(), &runtimes)
@@ -2270,7 +2173,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                 .or_else(|| thread_bot_id.map(str::to_owned)),
             bot_acp_agent,
             bot_model,
-            bot_mode,
+            reasoning_effort,
             bot_enabled,
             title,
             subtitle,
@@ -2362,7 +2265,9 @@ fn thread_settings_sheet_body(
     let title_sig = signal(m.title.clone());
     let agent_sig = signal(m.bot_acp_agent.clone());
     let model_sig = signal(m.bot_model.clone().unwrap_or_default());
-    let mode_sig = signal(m.bot_mode.clone().unwrap_or_default());
+    let effort_sig = signal(super::bots::effort_index_from_str(
+        m.reasoning_effort.as_deref(),
+    ));
     let saving = signal(false);
     let err_sig = signal(String::new());
     let confirm_delete = signal(false);
@@ -2392,6 +2297,7 @@ fn thread_settings_sheet_body(
         }
         let new_agent = agent_sig.get_untracked().trim().to_owned();
         let new_model = model_sig.get_untracked().trim().to_owned();
+        let new_effort = super::bots::effort_value_for_index(effort_sig.get_untracked());
         trigger_haptic(Haptic::Selection);
         err_sig.set(String::new());
 
@@ -2402,6 +2308,7 @@ fn thread_settings_sheet_body(
                     t.title = new_title.clone();
                     t.acp_agent = (!new_agent.is_empty()).then_some(new_agent.clone());
                     t.acp_model = (!new_model.is_empty()).then_some(new_model.clone());
+                    t.reasoning_effort = new_effort.map(str::to_owned);
                 }
             });
             close_save();
@@ -2422,6 +2329,10 @@ fn thread_settings_sheet_body(
             "thread_id": tid_save,
             "title": new_title,
             "acp_model": if new_model.is_empty() { Value::Null } else { json!(new_model) },
+            "reasoning_effort": match new_effort {
+                Some(v) => json!(v),
+                None => Value::Null,
+            },
         });
         if !new_agent.is_empty() {
             params["acp_agent"] = json!(new_agent);
@@ -2481,9 +2392,24 @@ fn thread_settings_sheet_body(
                     Some(close_for_rt),
                 )),
         )
-        .child(acp_capability_selectors(
-            ui, agent_sig, model_sig, mode_sig, false,
-        ))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .gap_1p5()
+                .child(section_header("MODEL", None))
+                .child(super::bots::searchable_model_dropdown(
+                    ui, agent_sig, model_sig,
+                )),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .gap_1p5()
+                .child(section_header("EFFORT", None))
+                .child(super::bots::effort_segmented_control(effort_sig)),
+        )
         .child(
             mobile_button("Save", Variant::Primary, move |_| save_conv())
                 .disabled(move || saving.get() || title_sig.with(|s| s.trim().is_empty())),

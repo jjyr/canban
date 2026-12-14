@@ -2,7 +2,7 @@
 //! and 1-step `BindChannel` bottom sheet (`MobileSheet::BindChannel`).
 use super::{
     MobileSheet, MobileState,
-    bots::{account_status_color, platform_short_code},
+    bots::account_status_color,
     chrome::{
         MOBILE_BODY, MOBILE_SUBHEAD, confirm_destructive, empty_state, hairline_divider,
         hairline_list_inset, is_android, is_ios, mobile_button, mobile_footnote,
@@ -13,13 +13,14 @@ use super::{
 use crate::InFlightMutationKind;
 use crate::presenter::Ui;
 use canban_types::{
-    ChannelAccountStatus, ChannelAccountSummary, ChannelPolicyConfig, DmPolicy, DmScope,
-    GroupPolicy, GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, PairingRequest, PairingStatus,
+    ChannelAccountStatus, ChannelAccountSummary, ChannelPlatform, ChannelPolicyConfig, DmPolicy,
+    DmScope, GroupPolicy, GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, PairingRequest,
+    PairingStatus,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
 use nsh_core::{Haptic, element::header::HeaderItem, prelude::*};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 fn status_label(status: ChannelAccountStatus) -> &'static str {
@@ -56,19 +57,175 @@ fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
     })
 }
 
-fn masked_token_row(token: Signal<String>, revealed: Signal<bool>) -> View {
+fn platform_index(platform: ChannelPlatform) -> usize {
+    match platform {
+        ChannelPlatform::Telegram => 0,
+        ChannelPlatform::Discord => 1,
+        ChannelPlatform::Slack => 2,
+        ChannelPlatform::Feishu => 3,
+    }
+}
+
+fn platform_for_index(idx: usize) -> ChannelPlatform {
+    match idx {
+        1 => ChannelPlatform::Discord,
+        2 => ChannelPlatform::Slack,
+        3 => ChannelPlatform::Feishu,
+        _ => ChannelPlatform::Telegram,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChannelCredSignals {
+    bot_token: Signal<String>,
+    bot_token_revealed: Signal<bool>,
+    app_id: Signal<String>,
+    app_token: Signal<String>,
+    app_token_revealed: Signal<bool>,
+    app_secret: Signal<String>,
+    app_secret_revealed: Signal<bool>,
+}
+
+impl ChannelCredSignals {
+    fn new() -> Self {
+        Self {
+            bot_token: signal(String::new()),
+            bot_token_revealed: signal(false),
+            app_id: signal(String::new()),
+            app_token: signal(String::new()),
+            app_token_revealed: signal(false),
+            app_secret: signal(String::new()),
+            app_secret_revealed: signal(false),
+        }
+    }
+
+    fn scrub(self) {
+        let _ = self.bot_token.try_set(String::new());
+        let _ = self.bot_token_revealed.try_set(false);
+        let _ = self.app_id.try_set(String::new());
+        let _ = self.app_token.try_set(String::new());
+        let _ = self.app_token_revealed.try_set(false);
+        let _ = self.app_secret.try_set(String::new());
+        let _ = self.app_secret_revealed.try_set(false);
+    }
+
+    fn build_required_params(
+        self,
+        platform: ChannelPlatform,
+    ) -> Result<Map<String, Value>, &'static str> {
+        let mut map = Map::new();
+        map.insert("platform".to_owned(), json!(platform.as_str()));
+        match platform {
+            ChannelPlatform::Telegram | ChannelPlatform::Discord => {
+                let tok = self.bot_token.get_untracked().trim().to_owned();
+                if tok.is_empty() {
+                    return Err("Bot token is required");
+                }
+                map.insert("bot_token".to_owned(), json!(tok));
+            }
+            ChannelPlatform::Slack => {
+                let tok = self.bot_token.get_untracked().trim().to_owned();
+                let app_tok = self.app_token.get_untracked().trim().to_owned();
+                if tok.is_empty() {
+                    return Err("Slack bot token (xoxb-…) is required");
+                }
+                if app_tok.is_empty() {
+                    return Err("Slack app token (xapp-…) is required");
+                }
+                map.insert("bot_token".to_owned(), json!(tok));
+                map.insert("app_token".to_owned(), json!(app_tok));
+            }
+            ChannelPlatform::Feishu => {
+                let aid = self.app_id.get_untracked().trim().to_owned();
+                let sec = self.app_secret.get_untracked().trim().to_owned();
+                if aid.is_empty() {
+                    return Err("Feishu App ID (cli_…) is required");
+                }
+                if sec.is_empty() {
+                    return Err("Feishu App Secret is required");
+                }
+                map.insert("app_id".to_owned(), json!(aid));
+                map.insert("app_secret".to_owned(), json!(sec));
+            }
+        }
+        Ok(map)
+    }
+
+    fn build_update_params(
+        self,
+        account_id: &str,
+        platform: ChannelPlatform,
+    ) -> Result<Map<String, Value>, &'static str> {
+        let mut map = Map::new();
+        map.insert("account_id".to_owned(), json!(account_id));
+        map.insert("platform".to_owned(), json!(platform.as_str()));
+        let mut any = false;
+        match platform {
+            ChannelPlatform::Telegram | ChannelPlatform::Discord => {
+                let tok = self.bot_token.get_untracked().trim().to_owned();
+                if !tok.is_empty() {
+                    map.insert("bot_token".to_owned(), json!(tok));
+                    any = true;
+                }
+            }
+            ChannelPlatform::Slack => {
+                let tok = self.bot_token.get_untracked().trim().to_owned();
+                if !tok.is_empty() {
+                    map.insert("bot_token".to_owned(), json!(tok));
+                    any = true;
+                }
+                let app_tok = self.app_token.get_untracked().trim().to_owned();
+                if !app_tok.is_empty() {
+                    map.insert("app_token".to_owned(), json!(app_tok));
+                    any = true;
+                }
+            }
+            ChannelPlatform::Feishu => {
+                let aid = self.app_id.get_untracked().trim().to_owned();
+                if !aid.is_empty() {
+                    map.insert("app_id".to_owned(), json!(aid));
+                    any = true;
+                }
+                let sec = self.app_secret.get_untracked().trim().to_owned();
+                if !sec.is_empty() {
+                    map.insert("app_secret".to_owned(), json!(sec));
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return Err("Enter at least one credential field to update");
+        }
+        Ok(map)
+    }
+}
+
+fn cred_label(label_text: &'static str) -> Text {
+    text(label_text)
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(MUTED)
+}
+
+fn masked_secret_row(
+    value: Signal<String>,
+    revealed: Signal<bool>,
+    placeholder: &'static str,
+    a11y_toggle: &'static str,
+) -> View {
     view()
         .w_full()
         .min_w(px(0.))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .gap_1p5()
         .child(
             nsh_base::input()
-                .value(move || token.get())
-                .on_change(move |v: &str| token.set(v.to_owned()))
+                .value(move || value.get())
+                .on_change(move |v: &str| value.set(v.to_owned()))
                 .masked(move || !revealed.get())
-                .placeholder("BotFather token…")
+                .placeholder(placeholder)
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(46.))
@@ -95,13 +252,148 @@ fn masked_token_row(token: Signal<String>, revealed: Signal<bool>) -> View {
                 .justify_center()
                 .flex_shrink_0()
                 .active(|s| s.opacity(0.72))
-                .accessibility_label(Some(SharedString::from("Toggle token visibility")))
-                .child(icon_tinted(Icon::Eye, MUTED).w(px(18.)).h(px(18.)))
+                .accessibility_label(Some(SharedString::from(a11y_toggle)))
+                .child(dynamic(move || {
+                    let color = if revealed.get() { ACCENT } else { MUTED };
+                    icon_tinted(Icon::Eye, color).w(px(18.)).h(px(18.))
+                }))
                 .on_press(move |_: &()| {
                     trigger_haptic(Haptic::Selection);
                     revealed.update(|r| *r = !*r);
                 }),
         )
+}
+
+fn plain_cred_row(value: Signal<String>, placeholder: &'static str) -> View {
+    view().w_full().min_w(px(0.)).overflow_hidden().child(
+        nsh_base::input()
+            .value(move || value.get())
+            .on_change(move |v: &str| value.set(v.to_owned()))
+            .placeholder(placeholder)
+            .w_full()
+            .min_w(px(0.))
+            .min_h(px(46.))
+            .px_3p5()
+            .py_0()
+            .rounded(px(12.))
+            .bg(INSET)
+            .border_1()
+            .border_color(BORDER)
+            .font_family(MONO_FONT)
+            .text_size(px(MOBILE_BODY))
+            .text_color(TEXT)
+            .focus(|s| s.border_color(ACCENT)),
+    )
+}
+
+fn platform_selector(
+    platform: Signal<ChannelPlatform>,
+    on_switch: impl Fn() + Copy + 'static,
+) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(mobile_segmented_control(
+            &["Telegram", "Discord", "Slack", "Feishu"],
+            move || platform_index(platform.get()),
+            move |idx| {
+                let next = platform_for_index(idx);
+                if platform.get_untracked() != next {
+                    platform.set(next);
+                    on_switch();
+                }
+            },
+        ))
+}
+
+fn platform_cred_fields(
+    platform: Signal<ChannelPlatform>,
+    creds: ChannelCredSignals,
+) -> impl IntoElement {
+    dynamic(move || match platform.get() {
+        ChannelPlatform::Telegram => view()
+            .w_full()
+            .min_w(px(0.))
+            .gap_1p5()
+            .child(cred_label("Bot Token"))
+            .child(masked_secret_row(
+                creds.bot_token,
+                creds.bot_token_revealed,
+                "Bot token…",
+                "Toggle bot token visibility",
+            ))
+            .into_element(),
+        ChannelPlatform::Discord => view()
+            .w_full()
+            .min_w(px(0.))
+            .gap_1p5()
+            .child(cred_label("Bot Token"))
+            .child(masked_secret_row(
+                creds.bot_token,
+                creds.bot_token_revealed,
+                "Discord bot token…",
+                "Toggle bot token visibility",
+            ))
+            .into_element(),
+        ChannelPlatform::Slack => view()
+            .w_full()
+            .min_w(px(0.))
+            .gap_2()
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1p5()
+                    .child(cred_label("Bot Token"))
+                    .child(masked_secret_row(
+                        creds.bot_token,
+                        creds.bot_token_revealed,
+                        "xoxb-…",
+                        "Toggle bot token visibility",
+                    )),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1p5()
+                    .child(cred_label("App Token"))
+                    .child(masked_secret_row(
+                        creds.app_token,
+                        creds.app_token_revealed,
+                        "xapp-…",
+                        "Toggle app token visibility",
+                    )),
+            )
+            .into_element(),
+        ChannelPlatform::Feishu => view()
+            .w_full()
+            .min_w(px(0.))
+            .gap_2()
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1p5()
+                    .child(cred_label("App ID"))
+                    .child(plain_cred_row(creds.app_id, "cli_…")),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1p5()
+                    .child(cred_label("App Secret"))
+                    .child(masked_secret_row(
+                        creds.app_secret,
+                        creds.app_secret_revealed,
+                        "App secret…",
+                        "Toggle app secret visibility",
+                    )),
+            )
+            .into_element(),
+    })
 }
 
 fn policy_chip_row<T: Copy + PartialEq + 'static>(
@@ -182,8 +474,8 @@ pub(crate) fn bind_channel_sheet_body(
 
     let source_tab = signal(default_tab);
     let selected_account_id = signal(initial_selected);
-    let token = signal(String::new());
-    let token_revealed = signal(false);
+    let platform = signal(ChannelPlatform::Telegram);
+    let creds = ChannelCredSignals::new();
     let verifying = signal(false);
     let verified_handle: Signal<Option<String>> = signal(None);
     let verified_name: Signal<Option<String>> = signal(None);
@@ -204,11 +496,14 @@ pub(crate) fn bind_channel_sheet_body(
         if verifying.get_untracked() {
             return;
         }
-        let raw_token = token.get_untracked().trim().to_owned();
-        if raw_token.is_empty() {
-            verify_error.set("Token is required".to_owned());
-            return;
-        }
+        let plat = platform.get_untracked();
+        let params_map = match creds.build_required_params(plat) {
+            Ok(m) => m,
+            Err(msg) => {
+                verify_error.set(msg.to_owned());
+                return;
+            }
+        };
         verifying.set(true);
         verify_error.set(String::new());
         verified_handle.set(None);
@@ -217,10 +512,7 @@ pub(crate) fn bind_channel_sheet_body(
         ui.spawn(async move {
             let res = crate::backend::call_routed_async(
                 "channel.account.verify",
-                json!({
-                    "platform": "telegram",
-                    "token": raw_token,
-                }),
+                Value::Object(params_map),
                 None,
             )
             .await;
@@ -299,38 +591,38 @@ pub(crate) fn bind_channel_sheet_body(
                 }
             });
         } else {
-            let raw_token = token.get_untracked().trim().to_owned();
-            if raw_token.is_empty() {
-                submit_error.set("BotFather token is required".to_owned());
-                return;
-            }
+            let plat = platform.get_untracked();
+            let mut create_map = match creds.build_required_params(plat) {
+                Ok(m) => m,
+                Err(msg) => {
+                    submit_error.set(msg.to_owned());
+                    return;
+                }
+            };
             let account_name = verified_handle
                 .get_untracked()
                 .map(|h| format!("@{}", h.trim_start_matches('@')))
                 .or_else(|| verified_name.get_untracked())
-                .unwrap_or_else(|| "Telegram".to_owned());
+                .unwrap_or_else(|| plat.display_name().to_owned());
+            create_map.insert("name".to_owned(), json!(account_name));
+            create_map.insert("default_bot_id".to_owned(), json!(target_bot_id));
+            create_map.insert("policy".to_owned(), policy_json.clone());
+            create_map.insert("verify".to_owned(), json!(true));
 
+            // Scrub secret inputs immediately on submit.
+            creds.scrub();
             submitting.set(true);
             submit_error.set(String::new());
             let target_host = resolve_target_host(ui, Some(&target_bot_id));
             ui.spawn(async move {
                 let create_res = crate::backend::call_routed_async(
                     "channel.account.create",
-                    json!({
-                        "platform": "telegram",
-                        "name": account_name,
-                        "token": raw_token,
-                        "default_bot_id": target_bot_id,
-                        "policy": policy_json,
-                        "verify": true,
-                    }),
+                    Value::Object(create_map),
                     None,
                 )
                 .await;
                 match create_res {
                     Ok(val) => {
-                        let _ = token.try_set(String::new());
-                        let _ = token_revealed.try_set(false);
                         ui.record_committed_write("channel.account.create", &val, &target_host);
                         let Some(account_id) = val["account"]["id"].as_str().map(str::to_owned)
                         else {
@@ -384,11 +676,18 @@ pub(crate) fn bind_channel_sheet_body(
     view()
         .w_full()
         .min_w(px(0.))
+        .overflow_hidden()
         .gap_3p5()
         .child(mobile_segmented_control(
-            &["Existing", "New Telegram"],
+            &["Existing", "New Account"],
             move || source_tab.get(),
             move |idx| {
+                if source_tab.get_untracked() != idx {
+                    creds.scrub();
+                    verified_handle.set(None);
+                    verified_name.set(None);
+                    verify_error.set(String::new());
+                }
                 source_tab.set(idx);
                 submit_error.set(String::new());
             },
@@ -414,7 +713,8 @@ pub(crate) fn bind_channel_sheet_body(
                         .as_deref()
                         .map(|u| format!("@{}", u.trim_start_matches('@')))
                         .unwrap_or_else(|| acc.name.clone());
-                    let platform_code = platform_short_code(acc.platform);
+                    let platform_code = acc.platform.short_code();
+                    let platform_name = acc.platform.display_name();
                     let row = press_target()
                         .w_full()
                         .min_w(px(0.))
@@ -432,25 +732,33 @@ pub(crate) fn bind_channel_sheet_body(
                             view()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
+                                .overflow_hidden()
+                                .gap_0p5()
                                 .child(
                                     view()
-                                        .w(px(6.))
-                                        .h(px(6.))
-                                        .rounded_full()
-                                        .bg(account_status_color(acc.status))
-                                        .flex_shrink_0(),
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            view()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(account_status_color(acc.status))
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            text(format!("{platform_code} · {label}"))
+                                                .text_size(px(MOBILE_SUBHEAD))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(TEXT)
+                                                .truncate()
+                                                .min_w(px(0.)),
+                                        ),
                                 )
-                                .child(
-                                    text(format!("{platform_code} · {label}"))
-                                        .text_size(px(MOBILE_SUBHEAD))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(TEXT)
-                                        .truncate()
-                                        .min_w(px(0.)),
-                                ),
+                                .child(mobile_footnote(platform_name).truncate().min_w(px(0.))),
                         )
                         .children(is_sel.then(|| {
                             icon_tinted(Icon::Check, ACCENT)
@@ -473,8 +781,16 @@ pub(crate) fn bind_channel_sheet_body(
                 view()
                     .w_full()
                     .min_w(px(0.))
-                    .gap_2()
-                    .child(masked_token_row(token, token_revealed))
+                    .overflow_hidden()
+                    .gap_2p5()
+                    .child(platform_selector(platform, move || {
+                        creds.scrub();
+                        verified_handle.set(None);
+                        verified_name.set(None);
+                        verify_error.set(String::new());
+                        submit_error.set(String::new());
+                    }))
+                    .child(platform_cred_fields(platform, creds))
                     .child(
                         view()
                             .w_full()
@@ -651,13 +967,20 @@ fn build_channels_screen_model(ui: Ui) -> ChannelsScreenModel {
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let model = computed(move || build_channels_screen_model(ui));
     let add_open = signal(false);
-    let token = signal(String::new());
-    let token_revealed = signal(false);
+    let add_platform = signal(ChannelPlatform::Telegram);
+    let add_creds = ChannelCredSignals::new();
     let verifying = signal(false);
     let verified_handle: Signal<Option<String>> = signal(None);
     let verified_name: Signal<Option<String>> = signal(None);
     let add_busy = signal(false);
     let add_error = signal(String::new());
+
+    let editing_account_id: Signal<Option<String>> = signal(None);
+    let edit_platform = signal(ChannelPlatform::Telegram);
+    let edit_creds = ChannelCredSignals::new();
+    let edit_busy = signal(false);
+    let edit_error = signal(String::new());
+
     let busy_ids: Signal<BTreeSet<String>> = signal(BTreeSet::new());
     let action_error = signal(String::new());
 
@@ -665,11 +988,14 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         if verifying.get_untracked() {
             return;
         }
-        let raw_token = token.get_untracked().trim().to_owned();
-        if raw_token.is_empty() {
-            add_error.set("Token is required".to_owned());
-            return;
-        }
+        let plat = add_platform.get_untracked();
+        let params_map = match add_creds.build_required_params(plat) {
+            Ok(m) => m,
+            Err(msg) => {
+                add_error.set(msg.to_owned());
+                return;
+            }
+        };
         verifying.set(true);
         add_error.set(String::new());
         verified_handle.set(None);
@@ -677,7 +1003,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         ui.spawn(async move {
             let res = crate::backend::call_routed_async(
                 "channel.account.verify",
-                json!({ "platform": "telegram", "token": raw_token }),
+                Value::Object(params_map),
                 None,
             )
             .await;
@@ -703,41 +1029,42 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         });
     };
 
-    let on_add_telegram = move |_: &()| {
+    let on_add_account = move |_: &()| {
         if add_busy.get_untracked() {
             return;
         }
-        let raw_token = token.get_untracked().trim().to_owned();
-        if raw_token.is_empty() {
-            add_error.set("BotFather token is required".to_owned());
-            return;
-        }
+        let plat = add_platform.get_untracked();
+        let mut create_map = match add_creds.build_required_params(plat) {
+            Ok(m) => m,
+            Err(msg) => {
+                add_error.set(msg.to_owned());
+                return;
+            }
+        };
         let account_name = verified_handle
             .get_untracked()
             .map(|h| format!("@{}", h.trim_start_matches('@')))
             .or_else(|| verified_name.get_untracked())
-            .unwrap_or_else(|| "Telegram".to_owned());
+            .unwrap_or_else(|| plat.display_name().to_owned());
+        create_map.insert("name".to_owned(), json!(account_name));
+        create_map.insert("default_bot_id".to_owned(), json!(MAIN_BOT_ID));
+        create_map.insert("verify".to_owned(), json!(true));
+
+        // Scrub secret inputs immediately on submit.
+        add_creds.scrub();
         add_busy.set(true);
         add_error.set(String::new());
         let target_host = resolve_target_host(ui, None);
         ui.spawn(async move {
             let res = crate::backend::call_routed_async(
                 "channel.account.create",
-                json!({
-                    "platform": "telegram",
-                    "name": account_name,
-                    "token": raw_token,
-                    "default_bot_id": MAIN_BOT_ID,
-                    "verify": true,
-                }),
+                Value::Object(create_map),
                 None,
             )
             .await;
             let _ = add_busy.try_set(false);
             match res {
                 Ok(val) => {
-                    let _ = token.try_set(String::new());
-                    let _ = token_revealed.try_set(false);
                     ui.record_committed_write("channel.account.create", &val, &target_host);
                     let _ = verified_handle.try_set(None);
                     let _ = verified_name.try_set(None);
@@ -748,6 +1075,50 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     let msg = format!("{err:#}");
                     let _ = add_error.try_set(msg.clone());
                     ui.notify_error(format!("Failed to add channel account: {msg}"));
+                }
+            }
+        });
+    };
+
+    let on_save_edit = move |_: &()| {
+        if edit_busy.get_untracked() {
+            return;
+        }
+        let Some(aid) = editing_account_id.get_untracked() else {
+            return;
+        };
+        let plat = edit_platform.get_untracked();
+        let update_map = match edit_creds.build_update_params(&aid, plat) {
+            Ok(m) => m,
+            Err(msg) => {
+                edit_error.set(msg.to_owned());
+                return;
+            }
+        };
+        // Scrub secret inputs immediately on submit.
+        edit_creds.scrub();
+        edit_busy.set(true);
+        edit_error.set(String::new());
+        let target_host = resolve_target_host(ui, Some(&aid));
+        ui.spawn(async move {
+            let res = crate::backend::call_routed_async(
+                "channel.account.update",
+                Value::Object(update_map),
+                None,
+            )
+            .await;
+            let _ = edit_busy.try_set(false);
+            match res {
+                Ok(val) => {
+                    ui.record_committed_write("channel.account.update", &val, &target_host);
+                    let _ = editing_account_id.try_set(None);
+                    crate::presenter::refresh(ui);
+                    ui.notify("Channel credentials updated");
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let _ = edit_error.try_set(msg.clone());
+                    ui.notify_error(format!("Failed to update channel account: {msg}"));
                 }
             }
         });
@@ -773,6 +1144,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             view()
                                 .w_full()
                                 .min_w(px(0.))
+                                .overflow_hidden()
                                 .px_4()
                                 .py_3()
                                 .gap_2p5()
@@ -784,7 +1156,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
-                                        .child(mobile_title("Add Telegram"))
+                                        .child(mobile_title("Add Channel"))
                                         .child(
                                             press_target()
                                                 .w(px(44.))
@@ -795,7 +1167,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                 .justify_center()
                                                 .active(|s| s.opacity(0.65))
                                                 .accessibility_label(Some(SharedString::from(
-                                                    "Close Add Telegram",
+                                                    "Close Add Channel",
                                                 )))
                                                 .child(
                                                     icon_tinted(Icon::Close, MUTED)
@@ -803,13 +1175,21 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                         .h(px(16.)),
                                                 )
                                                 .on_press(move |_: &()| {
-                                                    token.set(String::new());
-                                                    token_revealed.set(false);
+                                                    add_creds.scrub();
+                                                    verified_handle.set(None);
+                                                    verified_name.set(None);
+                                                    add_error.set(String::new());
                                                     add_open.set(false);
                                                 }),
                                         ),
                                 )
-                                .child(masked_token_row(token, token_revealed))
+                                .child(platform_selector(add_platform, move || {
+                                    add_creds.scrub();
+                                    verified_handle.set(None);
+                                    verified_name.set(None);
+                                    add_error.set(String::new());
+                                }))
+                                .child(platform_cred_fields(add_platform, add_creds))
                                 .child(
                                     view()
                                         .w_full()
@@ -844,7 +1224,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                     }
                                                 },
                                                 Variant::Primary,
-                                                on_add_telegram,
+                                                on_add_account,
                                             )
                                             .min_h(px(44.))
                                             .min_w(px(44.))
@@ -893,6 +1273,104 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         },
                     ))
                     .child(when(
+                        move || editing_account_id.with(Option::is_some),
+                        move || {
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .px_4()
+                                .py_3()
+                                .gap_2p5()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(dynamic(move || {
+                                            let p = edit_platform.get();
+                                            mobile_title(format!(
+                                                "Update {} ({})",
+                                                p.display_name(),
+                                                p.short_code()
+                                            ))
+                                        }))
+                                        .child(
+                                            press_target()
+                                                .w(px(44.))
+                                                .h(px(44.))
+                                                .min_w(px(44.))
+                                                .min_h(px(44.))
+                                                .items_center()
+                                                .justify_center()
+                                                .active(|s| s.opacity(0.65))
+                                                .accessibility_label(Some(SharedString::from(
+                                                    "Cancel credential update",
+                                                )))
+                                                .child(
+                                                    icon_tinted(Icon::Close, MUTED)
+                                                        .w(px(16.))
+                                                        .h(px(16.)),
+                                                )
+                                                .on_press(move |_: &()| {
+                                                    edit_creds.scrub();
+                                                    edit_error.set(String::new());
+                                                    editing_account_id.set(None);
+                                                }),
+                                        ),
+                                )
+                                .child(platform_cred_fields(edit_platform, edit_creds))
+                                .child(when(
+                                    move || !edit_error.with(|e| e.is_empty()),
+                                    move || {
+                                        text(move || edit_error.get())
+                                            .text_size(px(12.5))
+                                            .text_color(DANGER)
+                                    },
+                                ))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            mobile_inline_button(
+                                                "Cancel",
+                                                Variant::Secondary,
+                                                move |_| {
+                                                    edit_creds.scrub();
+                                                    edit_error.set(String::new());
+                                                    editing_account_id.set(None);
+                                                },
+                                            )
+                                            .min_h(px(44.))
+                                            .min_w(px(44.)),
+                                        )
+                                        .child(
+                                            mobile_inline_button(
+                                                move || {
+                                                    if edit_busy.get() {
+                                                        "Saving…"
+                                                    } else {
+                                                        "Save"
+                                                    }
+                                                },
+                                                Variant::Primary,
+                                                on_save_edit,
+                                            )
+                                            .min_h(px(44.))
+                                            .min_w(px(44.))
+                                            .disabled(move || edit_busy.get()),
+                                        ),
+                                )
+                        },
+                    ))
+                    .child(when(
                         move || !action_error.with(|e| e.is_empty()),
                         move || {
                             view().px_4().child(
@@ -904,8 +1382,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     ))
                     .child(dynamic(move || {
                         let m = model.get();
-                        let add_tg_btn = mobile_inline_button(
-                            "+ Add Telegram",
+                        let add_btn = mobile_inline_button(
+                            "+ Add Channel",
                             Variant::Quiet,
                             move |_| add_open.set(true),
                         )
@@ -919,7 +1397,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .child(
                                     view()
                                         .px_4()
-                                        .child(section_header("ACCOUNTS", Some(add_tg_btn))),
+                                        .child(section_header("ACCOUNTS", Some(add_btn))),
                                 )
                                 .child(hairline_divider())
                                 .child(empty_state(
@@ -929,7 +1407,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     "",
                                     Some(
                                         mobile_inline_button(
-                                            "+ Add Telegram",
+                                            "+ Add Channel",
                                             Variant::Primary,
                                             move |_| add_open.set(true),
                                         )
@@ -943,7 +1421,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .accounts
                                 .into_iter()
                                 .map(|acc| {
-                                    let platform_code = platform_short_code(acc.platform);
+                                    let platform_code = acc.platform.short_code();
+                                    let platform_name = acc.platform.display_name();
+                                    let acc_platform = acc.platform;
+                                    let acc_app_id = acc.app_id.clone().unwrap_or_default();
                                     let handle = acc
                                         .bot_username
                                         .as_deref()
@@ -951,6 +1432,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         .unwrap_or_else(|| acc.name.clone());
                                     let st_label = status_label(acc.status);
                                     let st_color = account_status_color(acc.status);
+                                    let aid_edit = acc.id.clone();
                                     let aid_test = acc.id.clone();
                                     let aid_del = acc.id.clone();
                                     let aid_busy_t = acc.id.clone();
@@ -976,26 +1458,38 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                     view()
                                                         .flex_1()
                                                         .min_w(px(0.))
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_2()
+                                                        .overflow_hidden()
+                                                        .gap_0p5()
                                                         .child(
                                                             view()
-                                                                .w(px(7.))
-                                                                .h(px(7.))
-                                                                .rounded_full()
-                                                                .bg(st_color)
-                                                                .flex_shrink_0(),
+                                                                .w_full()
+                                                                .min_w(px(0.))
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    view()
+                                                                        .w(px(7.))
+                                                                        .h(px(7.))
+                                                                        .rounded_full()
+                                                                        .bg(st_color)
+                                                                        .flex_shrink_0(),
+                                                                )
+                                                                .child(
+                                                                    text(format!(
+                                                                        "{platform_code} · {handle}"
+                                                                    ))
+                                                                    .text_size(px(15.))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(TEXT)
+                                                                    .truncate()
+                                                                    .min_w(px(0.)),
+                                                                ),
                                                         )
                                                         .child(
-                                                            text(format!(
-                                                                "{platform_code} · {handle}"
-                                                            ))
-                                                            .text_size(px(15.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(TEXT)
-                                                            .truncate()
-                                                            .min_w(px(0.)),
+                                                            mobile_footnote(platform_name)
+                                                                .truncate()
+                                                                .min_w(px(0.)),
                                                         ),
                                                 )
                                                 .child(
@@ -1020,6 +1514,26 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                 .flex_row()
                                                 .flex_wrap()
                                                 .gap_2()
+                                                .child(
+                                                    mobile_inline_button(
+                                                        "Edit",
+                                                        Variant::Secondary,
+                                                        move |_| {
+                                                            edit_creds.scrub();
+                                                            if !acc_app_id.is_empty() {
+                                                                edit_creds
+                                                                    .app_id
+                                                                    .set(acc_app_id.clone());
+                                                            }
+                                                            edit_platform.set(acc_platform);
+                                                            edit_error.set(String::new());
+                                                            editing_account_id
+                                                                .set(Some(aid_edit.clone()));
+                                                        },
+                                                    )
+                                                    .min_h(px(44.))
+                                                    .min_w(px(44.)),
+                                                )
                                                 .child(
                                                     mobile_inline_button(
                                                         "Test",
@@ -1178,7 +1692,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .child(
                                     view()
                                         .px_4()
-                                        .child(section_header("ACCOUNTS", Some(add_tg_btn))),
+                                        .child(section_header("ACCOUNTS", Some(add_btn))),
                                 )
                                 .child(hairline_list_inset(rows, 16.0))
                         };
@@ -1188,7 +1702,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .pending_pairings
                                 .into_iter()
                                 .map(|(p, acc_handle)| {
-                                    let platform_code = platform_short_code(p.platform);
+                                    let platform_code = p.platform.short_code();
                                     let peer = p
                                         .peer_username
                                         .as_deref()
@@ -1434,7 +1948,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             vec![
                 HeaderItem::symbol("plus")
                     .key("channels-add")
-                    .label("Add Telegram")
+                    .label("Add Channel")
                     .on_press(move || {
                         trigger_haptic(Haptic::Selection);
                         add_open.set(true);
@@ -1452,7 +1966,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .items_center()
                 .justify_center()
                 .active(|s| s.opacity(0.65))
-                .accessibility_label(Some(SharedString::from("Add Telegram")))
+                .accessibility_label(Some(SharedString::from("Add Channel")))
                 .child(icon_tinted(Icon::Plus, ACCENT).w(px(21.)).h(px(21.)))
                 .on_press(move |_: &()| {
                     trigger_haptic(Haptic::Selection);
@@ -1513,7 +2027,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .items_center()
                         .justify_center()
                         .active(|s| s.opacity(0.65).scale(0.94))
-                        .accessibility_label(Some(SharedString::from("Add Telegram")))
+                        .accessibility_label(Some(SharedString::from("Add Channel")))
                         .child(
                             view()
                                 .w(px(34.))

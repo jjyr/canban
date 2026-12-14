@@ -702,7 +702,7 @@ pub(crate) fn render_bots_section(
 }
 
 // ---------------------------------------------------------------------------
-// Permission tier helper (Strict | Balanced | Auto)
+// Mode tier helper (Strict | Balanced | Auto) & Reasoning Effort helper
 // ---------------------------------------------------------------------------
 
 fn permission_tier_from_policy(policy: &PermissionPolicy) -> usize {
@@ -732,6 +732,42 @@ fn permission_policy_for_tier(tier: usize) -> PermissionPolicy {
     }
 }
 
+pub(crate) fn effort_index_from_str(effort: Option<&str>) -> usize {
+    match effort
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("low") => 1,
+        Some("medium") | Some("med") => 2,
+        Some("high") => 3,
+        Some("xhigh") | Some("max") => 4,
+        _ => 0,
+    }
+}
+
+pub(crate) fn effort_value_for_index(idx: usize) -> Option<&'static str> {
+    match idx {
+        1 => Some("low"),
+        2 => Some("medium"),
+        3 => Some("high"),
+        4 => Some("xhigh"),
+        _ => None,
+    }
+}
+
+pub(crate) fn effort_segmented_control(effort_idx: Signal<usize>) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(mobile_segmented_control(
+            &["Default", "Low", "Med", "High", "Max"],
+            move || effort_idx.get(),
+            move |idx| effort_idx.set(idx),
+        ))
+}
+
 fn form_label(label_text: &'static str) -> Text {
     text(label_text)
         .text_size(px(12.5))
@@ -742,29 +778,24 @@ fn form_label(label_text: &'static str) -> Text {
 fn engine_selector(ui: Ui, selected_agent: Signal<String>, selected_model: Signal<String>) -> View {
     let engines_memo = computed(move || {
         let rt = ui.chats.acp_runtimes.get();
-        let mut list: Vec<(String, String, Vec<String>)> = rt
+        let mut list: Vec<(String, String)> = rt
             .runtimes
             .iter()
             .filter(|r| r.installed)
             .map(|r| {
-                let models: Vec<String> = r
-                    .capabilities
-                    .as_ref()
-                    .map(|c| c.models.iter().map(|m| m.id.clone()).collect())
-                    .unwrap_or_default();
                 let label = if r.name.trim().is_empty() {
                     r.id.clone()
                 } else {
                     r.name.clone()
                 };
-                (r.id.clone(), label, models)
+                (r.id.clone(), label)
             })
             .collect();
         if list.is_empty() {
             list = vec![
-                ("agy".to_owned(), "agy".to_owned(), Vec::new()),
-                ("codex".to_owned(), "codex".to_owned(), Vec::new()),
-                ("claude".to_owned(), "claude".to_owned(), Vec::new()),
+                ("agy".to_owned(), "agy".to_owned()),
+                ("codex".to_owned(), "codex".to_owned()),
+                ("claude".to_owned(), "claude".to_owned()),
             ];
         }
         list
@@ -773,15 +804,10 @@ fn engine_selector(ui: Ui, selected_agent: Signal<String>, selected_model: Signa
     view()
         .w_full()
         .min_w(px(0.))
-        .gap_2()
+        .overflow_hidden()
         .child(dynamic(move || {
             let engines = engines_memo.get();
             let cur_agent = selected_agent.get();
-            let cur_models: Vec<String> = engines
-                .iter()
-                .find(|(id, _, _)| id == &cur_agent)
-                .map(|(_, _, models)| models.clone())
-                .unwrap_or_default();
 
             let mut engine_chips = view()
                 .w_full()
@@ -789,7 +815,7 @@ fn engine_selector(ui: Ui, selected_agent: Signal<String>, selected_model: Signa
                 .flex_row()
                 .flex_wrap()
                 .gap_1p5();
-            for (id, label, _) in engines {
+            for (id, label) in engines {
                 let active = id == cur_agent;
                 let id_click = id.clone();
                 engine_chips = engine_chips.child(
@@ -815,55 +841,314 @@ fn engine_selector(ui: Ui, selected_agent: Signal<String>, selected_model: Signa
                         }),
                 );
             }
+            engine_chips
+        }))
+}
 
-            let model_chips = (!cur_models.is_empty()).then(|| {
-                let cur_model = selected_model.get();
-                let mut row = view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1p5();
-                for mid in cur_models.into_iter().take(6) {
-                    let active = mid == cur_model;
-                    let mid_click = mid.clone();
-                    row = row.child(
-                        press_target()
-                            .min_h(px(44.))
-                            .min_w(px(44.))
-                            .px_2p5()
-                            .rounded(px(8.))
-                            .bg(if active { ACCENT_FILL } else { INSET })
-                            .items_center()
-                            .justify_center()
-                            .active(|s| s.opacity(0.72))
-                            .child(
-                                text(mid)
-                                    .text_size(px(12.5))
-                                    .font_family(MONO_FONT)
-                                    .text_color(if active { ON_ACCENT } else { TEXT })
-                                    .truncate(),
-                            )
-                            .on_press(move |_: &()| {
-                                trigger_haptic(Haptic::Selection);
-                                if selected_model.get_untracked() == mid_click {
-                                    selected_model.set(String::new());
-                                } else {
-                                    selected_model.set(mid_click.clone());
-                                }
-                            }),
-                    );
-                }
-                row
-            });
+/// Inline searchable model dropdown (`>= 44px` trigger + filter input + scrollable filtered list).
+pub(crate) fn searchable_model_dropdown(
+    ui: Ui,
+    selected_agent: Signal<String>,
+    selected_model: Signal<String>,
+) -> View {
+    let dropdown_open = signal(false);
+    let filter_query = signal(String::new());
 
-            view()
+    let models_memo = computed(move || {
+        let cur_agent = selected_agent.get();
+        let raw_rt = ui.chats.acp_runtimes.get();
+        let rt_state = if raw_rt.loaded {
+            raw_rt
+        } else {
+            AcpRuntimesState::fallback_preview()
+        };
+        rt_state
+            .runtime(&cur_agent)
+            .and_then(|r| r.capabilities.as_ref())
+            .map(|c| {
+                c.models
+                    .iter()
+                    .map(|m| {
+                        let label = if m.name.trim().is_empty() {
+                            m.id.clone()
+                        } else {
+                            m.name.clone()
+                        };
+                        (m.id.clone(), label)
+                    })
+                    .collect::<Vec<(String, String)>>()
+            })
+            .unwrap_or_default()
+    });
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .gap_1p5()
+        .child(
+            press_target()
                 .w_full()
                 .min_w(px(0.))
+                .min_h(px(44.))
+                .px_3p5()
+                .py_2()
+                .rounded(px(12.))
+                .bg(INSET)
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .gap_2()
-                .child(engine_chips)
-                .children(model_chips)
-        }))
+                .active(|s| s.opacity(0.72))
+                .accessibility_label(Some(SharedString::from("Select model")))
+                .child(dynamic(move || {
+                    let cur = selected_model.get();
+                    let cur_trimmed = cur.trim();
+                    if cur_trimmed.is_empty() {
+                        text("Default")
+                            .text_size(px(MOBILE_BODY))
+                            .text_color(MUTED)
+                            .truncate()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .into_element()
+                    } else {
+                        let models = models_memo.get();
+                        let display = models
+                            .iter()
+                            .find(|(id, _)| id == cur_trimmed)
+                            .map(|(_, lbl)| lbl.clone())
+                            .unwrap_or_else(|| cur_trimmed.to_owned());
+                        text(display)
+                            .text_size(px(MOBILE_BODY))
+                            .font_family(MONO_FONT)
+                            .text_color(TEXT)
+                            .truncate()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .into_element()
+                    }
+                }))
+                .child(
+                    icon_tinted(Icon::ChevronsUpDown, MUTED)
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0(),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    let next = !dropdown_open.get_untracked();
+                    dropdown_open.set(next);
+                    if !next {
+                        filter_query.set(String::new());
+                    }
+                }),
+        )
+        .child(when(
+            move || dropdown_open.get(),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .rounded(px(12.))
+                    .bg(INSET)
+                    .p_2()
+                    .gap_1p5()
+                    .child(
+                        mobile_field(filter_query, "Filter models…")
+                            .w_full()
+                            .min_w(px(0.)),
+                    )
+                    .child(
+                        scroll()
+                            .w_full()
+                            .min_w(px(0.))
+                            .max_h(px(220.))
+                            .child(dynamic(move || {
+                                let models = models_memo.get();
+                                let cur = selected_model.get();
+                                let q_raw = filter_query.get();
+                                let q_trimmed = q_raw.trim();
+                                let q_lower = q_trimmed.to_ascii_lowercase();
+
+                                let show_default =
+                                    q_lower.is_empty() || "default".contains(&q_lower);
+                                let filtered: Vec<(String, String)> = models
+                                    .into_iter()
+                                    .filter(|(id, label)| {
+                                        q_lower.is_empty()
+                                            || id.to_ascii_lowercase().contains(&q_lower)
+                                            || label.to_ascii_lowercase().contains(&q_lower)
+                                    })
+                                    .collect();
+                                let exact_match = !q_trimmed.is_empty()
+                                    && filtered
+                                        .iter()
+                                        .any(|(id, _)| id.eq_ignore_ascii_case(q_trimmed));
+
+                                let mut rows: Vec<AnyElement> = Vec::new();
+                                if show_default {
+                                    let active = cur.trim().is_empty();
+                                    rows.push(
+                                        press_target()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .min_h(px(44.))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(8.))
+                                            .bg(if active { SURFACE } else { CLEAR })
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .active(|s| s.opacity(0.72))
+                                            .child(
+                                                text("Default")
+                                                    .text_size(px(MOBILE_SUBHEAD))
+                                                    .font_weight(if active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(TEXT)
+                                                    .truncate()
+                                                    .flex_1()
+                                                    .min_w(px(0.)),
+                                            )
+                                            .children(active.then(|| {
+                                                icon_tinted(Icon::Check, ACCENT)
+                                                    .w(px(16.))
+                                                    .h(px(16.))
+                                                    .flex_shrink_0()
+                                            }))
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                selected_model.set(String::new());
+                                                dropdown_open.set(false);
+                                                filter_query.set(String::new());
+                                            })
+                                            .into_element(),
+                                    );
+                                }
+
+                                for (id, label) in filtered {
+                                    let active = cur == id;
+                                    let id_click = id.clone();
+                                    let show_id_sub = label != id;
+                                    rows.push(
+                                        press_target()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .min_h(px(44.))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(8.))
+                                            .bg(if active { SURFACE } else { CLEAR })
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .active(|s| s.opacity(0.72))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        text(label)
+                                                            .text_size(px(MOBILE_SUBHEAD))
+                                                            .font_weight(if active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .font_family(MONO_FONT)
+                                                            .text_color(TEXT)
+                                                            .truncate()
+                                                            .min_w(px(0.)),
+                                                    )
+                                                    .children(show_id_sub.then(|| {
+                                                        mobile_footnote(id)
+                                                            .font_family(MONO_FONT)
+                                                            .truncate()
+                                                            .min_w(px(0.))
+                                                    })),
+                                            )
+                                            .children(active.then(|| {
+                                                icon_tinted(Icon::Check, ACCENT)
+                                                    .w(px(16.))
+                                                    .h(px(16.))
+                                                    .flex_shrink_0()
+                                            }))
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                selected_model.set(id_click.clone());
+                                                dropdown_open.set(false);
+                                                filter_query.set(String::new());
+                                            })
+                                            .into_element(),
+                                    );
+                                }
+
+                                if !q_trimmed.is_empty() && !exact_match {
+                                    let custom_id = q_trimmed.to_owned();
+                                    let custom_label = format!("Use \"{custom_id}\"");
+                                    rows.push(
+                                        press_target()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .min_h(px(44.))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(8.))
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .active(|s| s.opacity(0.72))
+                                            .child(
+                                                text(custom_label)
+                                                    .text_size(px(MOBILE_SUBHEAD))
+                                                    .font_family(MONO_FONT)
+                                                    .text_color(ACCENT)
+                                                    .truncate()
+                                                    .flex_1()
+                                                    .min_w(px(0.)),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                selected_model.set(custom_id.clone());
+                                                dropdown_open.set(false);
+                                                filter_query.set(String::new());
+                                            })
+                                            .into_element(),
+                                    );
+                                }
+
+                                if rows.is_empty() {
+                                    return view()
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_2()
+                                        .child(mobile_footnote("No matching models"))
+                                        .into_element();
+                                }
+
+                                let total = rows.len();
+                                let mut list = view().w_full().min_w(px(0.));
+                                for (idx, row) in rows.into_iter().enumerate() {
+                                    list = list.child(row);
+                                    if idx + 1 < total {
+                                        list = list.child(hairline_divider());
+                                    }
+                                }
+                                list.into_element()
+                            })),
+                    )
+            },
+        ))
 }
 
 fn format_policy_summary(policy: &ChannelPolicyConfig) -> String {
@@ -909,8 +1194,9 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
     let name = signal(String::new());
     let acp_agent = signal(default_agent);
     let model = signal(String::new());
+    let effort_idx = signal(0usize);
     let instruction = signal(String::new());
-    let perm_tier = signal(0usize);
+    let perm_tier = signal(2usize);
     let saving = signal(false);
     let error = signal(String::new());
 
@@ -947,6 +1233,9 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
         let mdl = model.get_untracked().trim().to_owned();
         if !mdl.is_empty() {
             params["model"] = json!(mdl);
+        }
+        if let Some(effort) = effort_value_for_index(effort_idx.get_untracked()) {
+            params["reasoning_effort"] = json!(effort);
         }
 
         ui.spawn(async move {
@@ -1072,12 +1361,15 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                 .min_w(px(0.))
                 .gap_1p5()
                 .child(form_label("Model"))
-                .child(
-                    mobile_field(model, "Default model")
-                        .w_full()
-                        .min_w(px(0.))
-                        .font_family(MONO_FONT),
-                ),
+                .child(searchable_model_dropdown(ui, acp_agent, model)),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .gap_1p5()
+                .child(form_label("Effort"))
+                .child(effort_segmented_control(effort_idx)),
         )
         .child(
             view()
@@ -1110,7 +1402,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                 .w_full()
                 .min_w(px(0.))
                 .gap_1p5()
-                .child(form_label("Permission"))
+                .child(form_label("Mode"))
                 .child(mobile_segmented_control(
                     &["Strict", "Balanced", "Auto"],
                     move || perm_tier.get(),
@@ -1215,6 +1507,12 @@ pub(crate) fn bot_settings_sheet_body(
             .and_then(|b| b.model.clone())
             .unwrap_or_default(),
     );
+    let effort_idx = signal(
+        initial_bot
+            .as_ref()
+            .map(|b| effort_index_from_str(b.reasoning_effort.as_deref()))
+            .unwrap_or(0),
+    );
     let instruction = signal(
         initial_bot
             .as_ref()
@@ -1225,7 +1523,7 @@ pub(crate) fn bot_settings_sheet_body(
         initial_bot
             .as_ref()
             .map(|b| permission_tier_from_policy(&b.permission_policy))
-            .unwrap_or(0),
+            .unwrap_or(2),
     );
     let saving = signal(false);
     let deleting = signal(false);
@@ -1299,11 +1597,16 @@ pub(crate) fn bot_settings_sheet_body(
         error.set(String::new());
         let policy = permission_policy_for_tier(perm_tier.get_untracked());
         let mdl = model.get_untracked().trim().to_owned();
+        let effort_val = effort_value_for_index(effort_idx.get_untracked());
         let params = json!({
             "bot_id": bid_save,
             "name": trimmed_name,
             "acp_agent": acp_agent.get_untracked().trim(),
             "model": if mdl.is_empty() { serde_json::Value::Null } else { json!(mdl) },
+            "reasoning_effort": match effort_val {
+                Some(v) => json!(v),
+                None => serde_json::Value::Null,
+            },
             "role_instruction": instruction.get_untracked(),
             "permission_policy": serde_json::to_value(&policy).unwrap_or_default(),
         });
@@ -1408,12 +1711,15 @@ pub(crate) fn bot_settings_sheet_body(
                 .min_w(px(0.))
                 .gap_1p5()
                 .child(form_label("Model"))
-                .child(
-                    mobile_field(model, "Default model")
-                        .w_full()
-                        .min_w(px(0.))
-                        .font_family(MONO_FONT),
-                ),
+                .child(searchable_model_dropdown(ui, acp_agent, model)),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .gap_1p5()
+                .child(form_label("Effort"))
+                .child(effort_segmented_control(effort_idx)),
         )
         .child(
             view()
@@ -1446,7 +1752,7 @@ pub(crate) fn bot_settings_sheet_body(
                 .w_full()
                 .min_w(px(0.))
                 .gap_1p5()
-                .child(form_label("Permission"))
+                .child(form_label("Mode"))
                 .child(mobile_segmented_control(
                     &["Strict", "Balanced", "Auto"],
                     move || perm_tier.get(),
@@ -1479,8 +1785,12 @@ pub(crate) fn bot_settings_sheet_body(
                             .unwrap_or(ChannelAccountStatus::Disconnected);
                         let platform_code = acc_opt
                             .as_ref()
-                            .map(|a| platform_short_code(a.platform))
+                            .map(|a| a.platform.short_code())
                             .unwrap_or("TG");
+                        let platform_name = acc_opt
+                            .as_ref()
+                            .map(|a| a.platform.display_name())
+                            .unwrap_or("Channel");
                         let handle_label = acc_opt
                             .as_ref()
                             .and_then(|a| a.bot_username.as_deref())
@@ -1491,7 +1801,10 @@ pub(crate) fn bot_settings_sheet_body(
                             .policy_override
                             .as_ref()
                             .or_else(|| acc_opt.as_ref().map(|a| &a.policy));
-                        let policy_line = policy_ref.map(format_policy_summary);
+                        let policy_line = Some(match policy_ref {
+                            Some(p) => format!("{platform_name} · {}", format_policy_summary(p)),
+                            None => platform_name.to_owned(),
+                        });
 
                         let binding_id = binding.id.clone();
                         let binding_id_busy = binding.id.clone();
