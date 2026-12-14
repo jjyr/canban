@@ -536,11 +536,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let (source, reference_error) = crate::references::attach(
         ui,
         editor,
-        editor.source(
-            comment,
-            "Message",
-            "Message Task Bot, @bot, #Card, or #tag…",
-        ),
+        editor.source(comment, "Message", "Message, @bot, #Task, or #tag…"),
         comment,
         computed(move || ui.current_card().map(|c| c.project_id).unwrap_or_default()),
         crate::references::ReferenceFormat::Markdown,

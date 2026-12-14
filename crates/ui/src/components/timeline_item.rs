@@ -987,7 +987,7 @@ fn render_narrative(
                     edit_draft,
                     computed(move || proj_id.clone()),
                     "Edit comment",
-                    "Edit comment… @Agent, #Card or #tag",
+                    "Edit comment… @Agent, #Task or #tag",
                 );
                 let accept_proj = edit_project_id.clone();
                 let source = source.on_completion_accept(

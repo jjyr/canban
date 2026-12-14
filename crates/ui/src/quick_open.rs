@@ -543,7 +543,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                     } else if ui.project_picker.get() {
                         "Search projects…".into()
                     } else {
-                        "Search projects, bots, cards, schedules, #tags, worktrees… or type > for commands"
+                        "Search projects, bots, tasks, schedules, #tags, worktrees… or type > for commands"
                             .into()
                     }
                 },

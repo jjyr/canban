@@ -85,7 +85,7 @@ fn body_with_mentions_focused(
             .source(
                 text,
                 "Task description",
-                "Describe the task in Markdown… @Agent, #Card or #tag",
+                "Describe the task in Markdown… @Agent, #Task or #tag",
             )
             .auto_focus(should_auto_focus),
         text,
@@ -130,7 +130,7 @@ pub fn title(
         .line_source(
             text,
             "Card title",
-            "Card title · @Agent, #Card or #tag",
+            "Task title · @Agent, #Task or #tag",
             move || disabled_src(),
         )
         .auto_focus(should_auto_focus);

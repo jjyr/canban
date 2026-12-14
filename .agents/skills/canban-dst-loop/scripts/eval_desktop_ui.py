@@ -398,9 +398,11 @@ def audit_dev_app(
     return audit
 
 
-SHORTCUT_AUDIT_STEPS: tuple[tuple[str, list[str], str], ...] = (
-    ("cmd_k", ["cmd", "k"], "dev_shortcut_cmd_k.png"),
-    ("cmd_i", ["cmd", "i"], "dev_shortcut_cmd_i.png"),
+SHORTCUT_AUDIT_STEPS: tuple[tuple[str, list[str], str, list[str]], ...] = (
+    ("cmd_k", ["cmd", "k"], "dev_shortcut_cmd_k.png", ["escape"]),
+    ("cmd_i", ["cmd", "i"], "dev_shortcut_cmd_i.png", ["escape"]),
+    ("cmd_j", ["cmd", "j"], "dev_shortcut_cmd_j.png", ["cmd", "j"]),
+    ("cmd_backslash", ["cmd", "\\"], "dev_shortcut_cmd_backslash.png", ["cmd", "\\"]),
 )
 
 
@@ -426,7 +428,7 @@ def run_shortcut_audit(
     all_passed = True
     dismiss_settle_s = min(max(settle_ms, 0), 400) / 1000.0
 
-    for name, keys, filename in SHORTCUT_AUDIT_STEPS:
+    for name, keys, filename, dismiss_keys in SHORTCUT_AUDIT_STEPS:
         shot_path = out_dir / filename
         hotkey_resp, hotkey_raw_err = run_cua_call(
             cua_bin,
@@ -459,17 +461,30 @@ def run_shortcut_audit(
             elif int(cap.get("ax_element_count") or 0) <= 0:
                 step_error = "AX tree empty after shortcut (window may be unresponsive)"
 
-            esc_resp, esc_raw_err = run_cua_call(
-                cua_bin,
-                "press_key",
-                {
-                    "pid": pid,
-                    "window_id": window_id,
-                    "key": "escape",
-                    "delivery_mode": "foreground",
-                },
-                timeout_s=15.0,
-            )
+            if len(dismiss_keys) == 1:
+                esc_resp, esc_raw_err = run_cua_call(
+                    cua_bin,
+                    "press_key",
+                    {
+                        "pid": pid,
+                        "window_id": window_id,
+                        "key": dismiss_keys[0],
+                        "delivery_mode": "foreground",
+                    },
+                    timeout_s=15.0,
+                )
+            else:
+                esc_resp, esc_raw_err = run_cua_call(
+                    cua_bin,
+                    "hotkey",
+                    {
+                        "pid": pid,
+                        "window_id": window_id,
+                        "keys": dismiss_keys,
+                        "delivery_mode": "foreground",
+                    },
+                    timeout_s=15.0,
+                )
             dismiss_err = extract_cua_action_error(esc_resp, esc_raw_err)
             if dismiss_err is None and dismiss_settle_s > 0:
                 time.sleep(dismiss_settle_s)

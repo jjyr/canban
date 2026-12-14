@@ -4385,7 +4385,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                                 .unwrap_or(&m.title);
                                             format!("Reply as @{handle} to {chat}…")
                                         } else {
-                                            "Message #Card, #file, or /command…".to_owned()
+                                            "Message #Task, #file, or /command…".to_owned()
                                         }
                                     })
                                     .w_full()

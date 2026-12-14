@@ -4141,7 +4141,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                 }
                 return format!("Reply to {chat_title}…");
             }
-            "Message, #Card, #file, or /command…".to_owned()
+            "Message, #Task, #file, or /command…".to_owned()
         })
     });
 
@@ -4152,7 +4152,7 @@ fn composer(ui: Ui) -> impl IntoElement {
             .embedded_source(
                 ui.chats.draft,
                 "Message",
-                "Message, #Card, #file, or /command…",
+                "Message, #Task, #file, or /command…",
                 9,
             )
             .placeholder(move || Some(SharedString::from(composer_placeholder.get()))),
