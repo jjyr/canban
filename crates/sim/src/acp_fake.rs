@@ -125,6 +125,57 @@ impl Default for SimAcpScriptedTurn {
     }
 }
 
+/// Wire-level telemetry recorded for every ACP `session/prompt` or Codex `turn/start`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimAcpPromptTelemetry {
+    pub session_id: String,
+    pub turn_index: usize,
+    pub system_prompt_text: Option<String>,
+    pub prompt_blocks: Vec<String>,
+    pub prompt_bytes: usize,
+    pub system_prompt_bytes: usize,
+}
+
+/// Aggregated ACP wire payload metrics across turns/hosts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SimAcpPayloadSummary {
+    pub total_turns: usize,
+    pub fresh_turns: usize,
+    pub warm_turns: usize,
+    pub total_prompt_bytes: usize,
+    pub total_system_prompt_bytes: usize,
+    pub max_prompt_bytes: usize,
+}
+
+impl SimAcpPayloadSummary {
+    pub fn record(&mut self, rec: &SimAcpPromptTelemetry) {
+        self.total_turns += 1;
+        if rec.turn_index == 0 {
+            self.fresh_turns += 1;
+        } else {
+            self.warm_turns += 1;
+        }
+        self.total_prompt_bytes += rec.prompt_bytes;
+        self.total_system_prompt_bytes += rec.system_prompt_bytes;
+        self.max_prompt_bytes = self.max_prompt_bytes.max(rec.prompt_bytes);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.total_turns += other.total_turns;
+        self.fresh_turns += other.fresh_turns;
+        self.warm_turns += other.warm_turns;
+        self.total_prompt_bytes += other.total_prompt_bytes;
+        self.total_system_prompt_bytes += other.total_system_prompt_bytes;
+        self.max_prompt_bytes = self.max_prompt_bytes.max(other.max_prompt_bytes);
+    }
+
+    pub fn avg_prompt_bytes(&self) -> usize {
+        self.total_prompt_bytes
+            .checked_div(self.total_turns)
+            .unwrap_or(0)
+    }
+}
+
 /// Inspectable shared state for [`SimAcpTransport`].
 #[derive(Debug, Default)]
 pub struct SimAcpState {
@@ -136,6 +187,7 @@ pub struct SimAcpState {
     pub received_image_blocks: Vec<(String, String)>,
     pub received_cancels: Vec<String>,
     pub received_permission_responses: Vec<(AcpJsonRpcId, AcpPermissionResponse)>,
+    pub prompt_telemetry: Vec<SimAcpPromptTelemetry>,
 }
 
 /// Wire-level deterministic [`AgentTransport`] driving real [`AcpStdioClient`] over
@@ -197,6 +249,21 @@ impl SimAcpTransport {
     /// Returns a snapshot of a known session record by `session_id`.
     pub fn session_record(&self, session_id: &str) -> Option<SimAcpSessionRecord> {
         self.state.lock().unwrap().sessions.get(session_id).cloned()
+    }
+
+    /// Returns a snapshot of all recorded ACP wire prompt telemetry records in chronological order.
+    pub fn prompt_telemetry(&self) -> Vec<SimAcpPromptTelemetry> {
+        self.state.lock().unwrap().prompt_telemetry.clone()
+    }
+
+    /// Aggregates all recorded ACP wire prompt telemetry into a compact summary.
+    pub fn prompt_telemetry_summary(&self) -> SimAcpPayloadSummary {
+        let st = self.state.lock().unwrap();
+        let mut summary = SimAcpPayloadSummary::default();
+        for rec in &st.prompt_telemetry {
+            summary.record(rec);
+        }
+        summary
     }
 
     /// Connects a fresh [`AcpStdioClient<DuplexStream, DuplexStream>`] directly (concrete type).
@@ -693,7 +760,8 @@ async fn run_sim_acp_agent(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let prompt_text = extract_prompt_text(&params);
+                let prompt_blocks = extract_prompt_blocks(&params);
+                let prompt_text = prompt_blocks.join("\n");
                 let prompt_images = extract_prompt_images(&params);
                 let turn = {
                     let mut st = state.lock().unwrap();
@@ -701,6 +769,31 @@ async fn run_sim_acp_agent(
                         st.received_image_blocks
                             .extend(prompt_images.iter().cloned());
                     }
+                    let (turn_index, system_prompt_text) =
+                        if let Some(rec) = st.sessions.get(&session_id) {
+                            (
+                                rec.prompt_history.len(),
+                                extract_system_prompt_text(rec.meta.as_ref()),
+                            )
+                        } else {
+                            (
+                                st.prompt_telemetry
+                                    .iter()
+                                    .filter(|t| t.session_id == session_id)
+                                    .count(),
+                                None,
+                            )
+                        };
+                    let prompt_bytes: usize = prompt_blocks.iter().map(String::len).sum();
+                    let system_prompt_bytes = system_prompt_text.as_deref().map_or(0, str::len);
+                    st.prompt_telemetry.push(SimAcpPromptTelemetry {
+                        session_id: session_id.clone(),
+                        turn_index,
+                        system_prompt_text,
+                        prompt_blocks,
+                        prompt_bytes,
+                        system_prompt_bytes,
+                    });
                     if let Some(rec) = st.sessions.get_mut(&session_id) {
                         if !prompt_text.is_empty() {
                             rec.replay_history.push(json!({
@@ -899,16 +992,28 @@ async fn run_sim_acp_agent(
     reader_task.abort();
 }
 
-fn extract_prompt_text(params: &Value) -> String {
+fn extract_system_prompt_text(meta: Option<&Value>) -> Option<String> {
+    let meta = meta?;
+    meta.pointer("/antigravity/systemPrompt/append")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            meta.pointer("/antigravity/systemPrompt")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| meta.pointer("/systemPrompt/append").and_then(Value::as_str))
+        .or_else(|| meta.pointer("/systemPrompt").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+fn extract_prompt_blocks(params: &Value) -> Vec<String> {
     params
         .get("prompt")
         .and_then(Value::as_array)
         .map(|blocks| {
             blocks
                 .iter()
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .filter_map(|b| b.get("text").and_then(Value::as_str).map(str::to_owned))
+                .collect()
         })
         .unwrap_or_default()
 }
@@ -1228,7 +1333,8 @@ async fn run_sim_codex_app_server_agent(
                     .unwrap_or_default()
                     .to_owned();
                 let turn_id = format!("turn-sim-{}", id_gen.next_id());
-                let prompt_text = extract_codex_prompt_text(&params);
+                let prompt_blocks = extract_codex_prompt_blocks(&params);
+                let prompt_text = prompt_blocks.join("\n");
                 let prompt_images = extract_codex_prompt_images(&params);
                 let turn = {
                     let mut st = state.lock().unwrap();
@@ -1236,6 +1342,31 @@ async fn run_sim_codex_app_server_agent(
                         st.received_image_blocks
                             .extend(prompt_images.iter().cloned());
                     }
+                    let (turn_index, system_prompt_text) =
+                        if let Some(rec) = st.sessions.get(&thread_id) {
+                            (
+                                rec.prompt_history.len(),
+                                extract_system_prompt_text(rec.meta.as_ref()),
+                            )
+                        } else {
+                            (
+                                st.prompt_telemetry
+                                    .iter()
+                                    .filter(|t| t.session_id == thread_id)
+                                    .count(),
+                                None,
+                            )
+                        };
+                    let prompt_bytes: usize = prompt_blocks.iter().map(String::len).sum();
+                    let system_prompt_bytes = system_prompt_text.as_deref().map_or(0, str::len);
+                    st.prompt_telemetry.push(SimAcpPromptTelemetry {
+                        session_id: thread_id.clone(),
+                        turn_index,
+                        system_prompt_text,
+                        prompt_blocks,
+                        prompt_bytes,
+                        system_prompt_bytes,
+                    });
                     if let Some(rec) = st.sessions.get_mut(&thread_id) {
                         rec.prompt_history.push(prompt_text);
                         rec.image_blocks.extend(prompt_images);
@@ -1673,7 +1804,7 @@ fn extract_codex_mcp_servers(params: &Value) -> Vec<AcpMcpServerConfig> {
         .collect()
 }
 
-fn extract_codex_prompt_text(params: &Value) -> String {
+fn extract_codex_prompt_blocks(params: &Value) -> Vec<String> {
     params
         .get("input")
         .and_then(Value::as_array)
@@ -1681,9 +1812,8 @@ fn extract_codex_prompt_text(params: &Value) -> String {
             items
                 .iter()
                 .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
+                .filter_map(|b| b.get("text").and_then(Value::as_str).map(str::to_owned))
+                .collect()
         })
         .unwrap_or_default()
 }

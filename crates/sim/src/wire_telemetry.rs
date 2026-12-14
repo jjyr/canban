@@ -4,6 +4,7 @@
 //! [`WirePayloadTracker`] and flushes it into a worker-thread-local accumulator on drop/exit
 //! (matching [`crate::trace::CoverageTracker`]) so `canban-sim` can print an aggregated ASCII
 //! report across parallel seeds.
+use crate::acp_fake::{SimAcpPayloadSummary, SimAcpPromptTelemetry};
 use canban_transport::TransportWireStats;
 use flate2::{Compression, write::GzEncoder};
 use serde_json::Value;
@@ -162,6 +163,8 @@ pub struct WirePayloadTracker {
     pub transport_wire_bytes: u64,
     pub transport_compressed_frames: u64,
     pub transport_total_frames: u64,
+    /// Aggregated ACP wire prompt payload metrics across simulated sessions.
+    pub acp_payload_summary: SimAcpPayloadSummary,
 }
 
 /// Aggregated channel-level peak and total wire transfer metrics across all RPC methods.
@@ -201,7 +204,17 @@ impl WirePayloadTracker {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.methods.is_empty() && self.transport_total_frames == 0
+        self.methods.is_empty()
+            && self.transport_total_frames == 0
+            && self.acp_payload_summary.total_turns == 0
+    }
+
+    pub fn record_acp_prompt_telemetry(&mut self, rec: &SimAcpPromptTelemetry) {
+        self.acp_payload_summary.record(rec);
+    }
+
+    pub fn acp_payload_summary(&self) -> SimAcpPayloadSummary {
+        self.acp_payload_summary
     }
 
     pub fn methods(&self) -> &BTreeMap<(WireChannel, String), MethodPayloadStats> {
@@ -308,6 +321,7 @@ impl WirePayloadTracker {
             &other.mobile_snapshot_fields,
         );
         self.record_transport_wire_stats(other.transport_wire_stats());
+        self.acp_payload_summary.merge(&other.acp_payload_summary);
     }
 
     /// Formats a compact, deterministic ASCII table report of wire payload measurements.
@@ -440,6 +454,21 @@ impl WirePayloadTracker {
                     field, full_bytes, share, mobile_bytes
                 );
             }
+        }
+
+        if self.acp_payload_summary.total_turns > 0 {
+            let acp = self.acp_payload_summary;
+            let _ = writeln!(
+                out,
+                "\n  ACP Payload Telemetry:\n    turns={} (fresh={}, warm={}), prompt_bytes={}B (avg={}B, max={}B), system_prompt_bytes={}B",
+                acp.total_turns,
+                acp.fresh_turns,
+                acp.warm_turns,
+                acp.total_prompt_bytes,
+                acp.avg_prompt_bytes(),
+                acp.max_prompt_bytes,
+                acp.total_system_prompt_bytes,
+            );
         }
 
         out

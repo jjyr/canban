@@ -1020,6 +1020,7 @@ pub struct SimWorld {
     coverage: Mutex<CoverageTracker>,
     wire_telemetry: Mutex<WirePayloadTracker>,
     transport_wire_watermarks: Mutex<BTreeMap<(String, u64, String, u64), TransportWireStats>>,
+    acp_telemetry_watermarks: Mutex<BTreeMap<String, usize>>,
     sim: turmoil::Sim<'static>,
     shared_elapsed_ms: Arc<AtomicU64>,
     partitioned_pairs: BTreeSet<(String, String)>,
@@ -1344,6 +1345,7 @@ impl SimWorld {
             coverage: Mutex::new(CoverageTracker::new()),
             wire_telemetry: Mutex::new(WirePayloadTracker::new()),
             transport_wire_watermarks: Mutex::new(BTreeMap::new()),
+            acp_telemetry_watermarks: Mutex::new(BTreeMap::new()),
             sim,
             shared_elapsed_ms,
             partitioned_pairs: BTreeSet::new(),
@@ -1768,8 +1770,26 @@ impl SimWorld {
         self.wire_telemetry.lock().unwrap().transport_wire_stats()
     }
 
+    /// Samples newly recorded ACP wire prompt telemetry from every host's [`SimAcpTransport`]
+    /// into this world's [`WirePayloadTracker`] without double-counting.
+    pub fn sample_acp_prompt_telemetry(&self) {
+        let mut tracker = self.wire_telemetry.lock().unwrap();
+        let mut watermarks = self.acp_telemetry_watermarks.lock().unwrap();
+        for (host_name, handle) in &self.servers {
+            let records = handle.acp.prompt_telemetry();
+            let prev = watermarks.get(host_name).copied().unwrap_or(0);
+            if records.len() > prev {
+                for rec in &records[prev..] {
+                    tracker.record_acp_prompt_telemetry(rec);
+                }
+                watermarks.insert(host_name.clone(), records.len());
+            }
+        }
+    }
+
     /// Flushes this world's wire payload telemetry into the worker-thread-local accumulator.
     pub fn flush_wire_telemetry(&self) {
+        self.sample_acp_prompt_telemetry();
         let mut wt = self.wire_telemetry.lock().unwrap();
         if !wt.is_empty() {
             let drained = std::mem::take(&mut *wt);

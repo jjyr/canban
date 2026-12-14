@@ -1325,6 +1325,7 @@ impl InvariantOracle {
         self.check_herdr_runtime_parity(world)?;
         self.check_workflow_invariants(world)?;
         crate::oracle_bots::check_bots_invariants(world)?;
+        check_acp_payload_invariants(world)?;
         self.check_snapshot_boundedness(world)?;
         self.check_committed_durability(world)?;
         self.check_column_ranks_ordered(world)?;
@@ -4626,6 +4627,155 @@ pub fn canonical_state_digest(world: &SimWorld) -> u64 {
         }
     }
     h
+}
+
+fn extract_recent_conversation_summary(text: &str) -> Option<&str> {
+    let header = "# Recent Conversation Summary";
+    let start = text.find(header)? + header.len();
+    let rest = &text[start..];
+    let end = rest.find("\n# ").unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+fn contains_bounded_marker(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let needle_starts_alnum = needle
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric);
+    let needle_ends_alnum = needle
+        .as_bytes()
+        .last()
+        .is_some_and(u8::is_ascii_alphanumeric);
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = !needle_starts_alnum
+            || start == 0
+            || !haystack.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let right_ok = !needle_ends_alnum
+            || end == haystack.len()
+            || !haystack.as_bytes()[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+        while offset < haystack.len() && !haystack.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    false
+}
+
+/// Verifies ACP wire payload deduplication and incremental warm-turn invariants across all
+/// simulated hosts' [`crate::acp_fake::SimAcpTransport`] telemetry:
+///
+/// - **Invariant 1 (Incremental warm turns)**: For every turn with `turn_index >= 1` on the same
+///   `session_id`, no prompt block may start with `"[System Context]"`, and if the current turn's
+///   user block is distinct from earlier turns' user blocks, it must not contain prior turns'
+///   distinct user prompt markers.
+/// - **Invariant 2 (Zero fresh-session self-duplication)**: For every turn with `turn_index == 0`,
+///   if the trimmed non-`"[System Context]"` user prompt is non-empty and `len >= 8`, neither
+///   `system_prompt_text` (from `session/new` `_meta`) nor any leading `"[System Context]"` block
+///   may contain that exact current user prompt text inside `# Recent Conversation Summary`.
+pub fn check_acp_payload_invariants(world: &SimWorld) -> Result<()> {
+    let mut checked_records = 0usize;
+    for (host_name, handle) in &world.servers {
+        let records = handle.acp.prompt_telemetry();
+        if records.is_empty() {
+            continue;
+        }
+        checked_records += records.len();
+
+        let mut by_session: BTreeMap<&str, Vec<&crate::acp_fake::SimAcpPromptTelemetry>> =
+            BTreeMap::new();
+        for rec in &records {
+            by_session
+                .entry(rec.session_id.as_str())
+                .or_default()
+                .push(rec);
+        }
+
+        for (session_id, turns) in by_session {
+            let mut prior_user_prompts: Vec<String> = Vec::new();
+            for rec in turns {
+                let user_text = rec
+                    .prompt_blocks
+                    .iter()
+                    .filter(|b| !b.trim_start().starts_with("[System Context]"))
+                    .map(|b| b.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_owned();
+
+                if rec.turn_index == 0 {
+                    if user_text.len() >= 8 {
+                        if let Some(sys) = rec.system_prompt_text.as_deref()
+                            && let Some(summary) = extract_recent_conversation_summary(sys)
+                        {
+                            ensure!(
+                                !contains_bounded_marker(summary, &user_text),
+                                "[{host_name}] ACP FRESH-SESSION SELF-DUPLICATION (meta.systemPrompt): session={session_id} turn_index=0 duplicated current user prompt {:?} inside # Recent Conversation Summary",
+                                user_text
+                            );
+                        }
+                        for block in &rec.prompt_blocks {
+                            if block.trim_start().starts_with("[System Context]")
+                                && let Some(summary) = extract_recent_conversation_summary(block)
+                            {
+                                ensure!(
+                                    !contains_bounded_marker(summary, &user_text),
+                                    "[{host_name}] ACP FRESH-SESSION SELF-DUPLICATION ([System Context]): session={session_id} turn_index=0 duplicated current user prompt {:?} inside # Recent Conversation Summary",
+                                    user_text
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for block in &rec.prompt_blocks {
+                        ensure!(
+                            !block.trim_start().starts_with("[System Context]"),
+                            "[{host_name}] ACP WARM TURN SYSTEM CONTEXT LEAK: session={session_id} turn_index={} re-sent [System Context] block ({}B)",
+                            rec.turn_index,
+                            block.len()
+                        );
+                    }
+                    let is_workflow_rework_prompt = user_text.starts_with("Card #")
+                        && (user_text.contains("\n\nHuman rework feedback for this visit:")
+                            || user_text.contains("\n\nEarlier workflow step outputs:"));
+                    if !user_text.is_empty()
+                        && !is_workflow_rework_prompt
+                        && !prior_user_prompts.iter().any(|prior| prior == &user_text)
+                    {
+                        for prior in &prior_user_prompts {
+                            if prior.len() >= 8 {
+                                ensure!(
+                                    !contains_bounded_marker(&user_text, prior),
+                                    "[{host_name}] ACP WARM TURN PROMPT REPLAY VIOLATION: session={session_id} turn_index={} user prompt {:?} re-sent prior turn prompt marker {:?}",
+                                    rec.turn_index,
+                                    user_text,
+                                    prior
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if !user_text.is_empty() {
+                    prior_user_prompts.push(user_text);
+                }
+            }
+        }
+    }
+
+    if checked_records > 0 {
+        world.hit("oracle.acp_payload_invariants_checked");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

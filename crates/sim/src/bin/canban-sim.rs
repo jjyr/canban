@@ -962,6 +962,9 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_invariants_checked",
     "oracle.bots_action_card_sync_checked",
     "oracle.bots_card_embed_checked",
+    "oracle.acp_payload_invariants_checked",
+    "desktop_live_chat.chat_topic_preserved",
+    "desktop_live_chat.chat_delta_streamed",
     "acp.partial_chunks_and_tool_call",
     "acp.cancel_race_handled",
     "acp.mid_stream_eof_handled",
@@ -1130,6 +1133,9 @@ fn full_suite_required_coverage() -> Vec<&'static str> {
 
 const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_invariants_checked",
+    "oracle.acp_payload_invariants_checked",
+    "desktop_live_chat.chat_topic_preserved",
+    "desktop_live_chat.chat_delta_streamed",
     "acp.partial_chunks_and_tool_call",
     "acp.cancel_race_handled",
     "acp.mid_stream_eof_handled",
@@ -1314,6 +1320,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.github_polling_checked",
     "oracle.bots_invariants_checked",
     "oracle.bots_client_server_parity_checked",
+    "oracle.acp_payload_invariants_checked",
     "oracle.interactive_latency_budget_checked",
     "oracle.interactive_latency_budget_verified",
     "oracle.latency_budget.card.move",

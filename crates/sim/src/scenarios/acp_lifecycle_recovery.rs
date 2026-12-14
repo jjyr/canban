@@ -9,14 +9,21 @@
 //!    `reconcile_startup_state` + `session/load` continuity recovery on the next turn.
 //! 4. `New Context` (`chat.new_context`) forcing a fresh `session/new` with `BotMemory` injection
 //!    verified in `AcpLaunchConfig.system_prompt_append`.
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use canban_acp::{AcpBackendKind, STRIPPED_ACP_ENV_KEYS};
 use canban_bots::{
-    AcpSessionState, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatMessage, ChatMessageStatus,
+    AcpSessionState, CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatDeltaPatch, ChatMessage,
+    ChatMessageStatus,
 };
-use canban_types::FailpointAction;
+use canban_client::push::{PushFrame, open_async_subscribe};
+use canban_transport::TcpAuthMode;
+use canban_types::{AppEvent, FailpointAction};
+use canban_ui::{BackendRefreshAction, backend::BackendEvent, plan_backend_events};
 use serde_json::json;
 
 use crate::{
@@ -1271,6 +1278,325 @@ pub fn run(seed: u64) -> Result<u64> {
             codex_sub_assistant.parts
         );
         world.hit("acp.subagent_lifecycle_verified");
+
+        // 7. End-to-End Desktop Live Chat Push (`open_async_subscribe`) & Multi-Turn Warm Session
+        //    ACP Payload Deduplication Verification.
+        let local_pubkey = world
+            .servers
+            .get("local-server")
+            .and_then(|s| s.server_pubkey())
+            .context("local-server server_pubkey missing")?;
+        let client_kp = world.client_keypair("ui-client")?;
+        let live_transport = world.connect_raw_transport(
+            &format!("local-server:{}", crate::world::SIM_PORT),
+            client_kp,
+            Some(local_pubkey),
+            TcpAuthMode::Key,
+            "Sim Desktop Live Chat",
+        )?;
+
+        let captured_frames: Arc<Mutex<Vec<PushFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let frames_for_task = Arc::clone(&captured_frames);
+        let transport_for_sub = Arc::clone(&live_transport);
+        let reader_abort = world.client_run_on("ui-client", 15_000, move |_| async move {
+            let (mut stream, _handshake) = open_async_subscribe(
+                &transport_for_sub,
+                &json!({}),
+                &["snapshot", "update", "utilities", "usage", "herdr"],
+                Some(5_000),
+            )
+            .await?;
+            let handle = tokio::spawn(async move {
+                while let Ok(Some(frame)) = stream.next_frame().await {
+                    frames_for_task.lock().unwrap().push(frame);
+                }
+            });
+            Ok(handle.abort_handle())
+        })?;
+
+        let live_conv = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "title": format!("Desktop Live Chat Conv {seed}"),
+            }),
+        )?;
+        let live_thread_id = live_conv["thread"]["id"]
+            .as_str()
+            .context("chat.thread.create must return thread.id")?
+            .to_owned();
+
+        // Turn 1 (fresh, multi-chunk streaming ACP turn).
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Live chunk 1. " }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Live chunk 2. " }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Live chunk 3." }
+                }),
+            ],
+            ..SimAcpScriptedTurn::default()
+        });
+        let live_send1 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": live_thread_id,
+                "client_request_key": format!("desktop-live-t1-{seed}"),
+                "text": format!("Desktop live fresh turn one prompt {seed}"),
+                "trigger_turn": true,
+            }),
+        )?;
+        let live_aid1 = live_send1["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for live turn 1")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": live_thread_id, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == live_aid1 && m.status == ChatMessageStatus::Completed))
+        })?;
+
+        let live_provider_sid = {
+            let snap = world.server("local-server").unwrap().snapshot()?;
+            snap.acp_sessions
+                .iter()
+                .find(|s| s.thread_id == live_thread_id)
+                .and_then(|s| s.provider_session_id.clone())
+                .context("expected provider_session_id for live_thread_id after turn 1")?
+        };
+
+        // Turn 2 (warm, same ACP session).
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Warm turn 2 part A. " }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Warm turn 2 part B." }
+                }),
+            ],
+            ..SimAcpScriptedTurn::default()
+        });
+        let live_send2 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": live_thread_id,
+                "client_request_key": format!("desktop-live-t2-{seed}"),
+                "text": format!("Desktop live warm turn two prompt {seed}"),
+                "trigger_turn": true,
+            }),
+        )?;
+        let live_aid2 = live_send2["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for live turn 2")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": live_thread_id, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == live_aid2 && m.status == ChatMessageStatus::Completed))
+        })?;
+
+        // Turn 3 (warm, same ACP session).
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warm turn 3 completed cleanly." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let live_send3 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": live_thread_id,
+                "client_request_key": format!("desktop-live-t3-{seed}"),
+                "text": format!("Desktop live warm turn three prompt {seed}"),
+                "trigger_turn": true,
+            }),
+        )?;
+        let live_aid3 = live_send3["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for live turn 3")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": live_thread_id, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == live_aid3 && m.status == ChatMessageStatus::Completed))
+        })?;
+
+        // Verify all 3 turns ran on the SAME warm session and pass ACP payload dedup invariants.
+        let live_session_turns: Vec<_> = acp
+            .prompt_telemetry()
+            .into_iter()
+            .filter(|t| t.session_id == live_provider_sid)
+            .collect();
+        ensure!(
+            live_session_turns.len() == 3
+                && live_session_turns[0].turn_index == 0
+                && live_session_turns[1].turn_index == 1
+                && live_session_turns[2].turn_index == 2,
+            "expected 3 turns (turn_index 0, 1, 2) on warm session {live_provider_sid}, got {:?}",
+            live_session_turns
+                .iter()
+                .map(|t| t.turn_index)
+                .collect::<Vec<_>>()
+        );
+        crate::oracle::check_acp_payload_invariants(world)?;
+
+        // Wait until the real AsyncSubscribeStream receives both `PushFrame::ChatDelta` and
+        // `PushFrame::StateChanged { topic: "chat", .. }`.
+        let frames_wait = Arc::clone(&captured_frames);
+        let live_tid_wait = live_thread_id.clone();
+        world.wait_until(5_000, |_| {
+            let frames = frames_wait.lock().unwrap();
+            let has_delta = frames.iter().any(|f| {
+                matches!(
+                    f,
+                    PushFrame::ChatDelta {
+                        thread_id,
+                        patch,
+                        message,
+                        ..
+                    } if thread_id == &live_tid_wait && (patch.is_some() || message.is_some())
+                )
+            });
+            let has_chat_topic = frames
+                .iter()
+                .any(|f| matches!(f, PushFrame::StateChanged { topic: "chat", .. }));
+            Ok(has_delta && has_chat_topic)
+        })?;
+        reader_abort.abort();
+
+        let frames = captured_frames.lock().unwrap().clone();
+
+        // Assertion 1: PushFrame::ChatDelta arrives with streaming patch/message and applying
+        // via ChatDeltaPatch::apply_to updates the local message list live.
+        let mut local_msgs: Vec<ChatMessage> = Vec::new();
+        let mut pure_delta_events: Vec<BackendEvent> = Vec::new();
+        let mut applied_delta_count = 0usize;
+        for frame in &frames {
+            if let PushFrame::ChatDelta {
+                thread_id,
+                patch,
+                message,
+                ..
+            } = frame
+                && thread_id == &live_thread_id
+            {
+                let parsed_patch = patch
+                    .clone()
+                    .and_then(|v| serde_json::from_value::<ChatDeltaPatch>(v).ok())
+                    .or_else(|| {
+                        message
+                            .clone()
+                            .and_then(|v| serde_json::from_value::<ChatMessage>(v).ok())
+                            .map(|message| ChatDeltaPatch::FullMessage { message })
+                    });
+                if let Some(delta_patch) = parsed_patch
+                    && delta_patch.apply_to(&mut local_msgs)
+                {
+                    applied_delta_count += 1;
+                }
+                pure_delta_events.push(BackendEvent::ChatDelta {
+                    host_id: "local".to_owned(),
+                    thread_id: thread_id.clone(),
+                    patch: patch.clone(),
+                    message: message.clone(),
+                });
+            }
+        }
+        ensure!(
+            applied_delta_count >= 1,
+            "expected >= 1 PushFrame::ChatDelta applied via ChatDeltaPatch::apply_to for {live_thread_id}"
+        );
+        let live_msg1_text: String = local_msgs
+            .iter()
+            .find(|m| m.id == live_aid1)
+            .context("live assistant message 1 missing from ChatDeltaPatch-updated local_msgs")?
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            live_msg1_text.contains("Live chunk 1.")
+                && live_msg1_text.contains("Live chunk 2.")
+                && live_msg1_text.contains("Live chunk 3."),
+            "ChatDeltaPatch::apply_to did not accumulate streamed chunks live: got {live_msg1_text:?}"
+        );
+        world.hit("desktop_live_chat.chat_delta_streamed");
+
+        // Assertion 2: PushFrame::StateChanged { topic: "chat", .. } arrives (NOT rewritten to
+        // "application") and plan_backend_events yields bump_chat_epoch == true.
+        let chat_topic_event = frames
+            .iter()
+            .find_map(|f| match f {
+                PushFrame::StateChanged {
+                    topic: "chat",
+                    card_id,
+                    ..
+                } => Some(BackendEvent::Host {
+                    host_id: "local".to_owned(),
+                    event: AppEvent::Changed {
+                        topic: "chat",
+                        card_id: card_id.clone(),
+                    },
+                }),
+                _ => None,
+            })
+            .context(
+                "expected PushFrame::StateChanged { topic: \"chat\", .. } on AsyncSubscribeStream",
+            )?;
+        let chat_topic_plan = plan_backend_events(vec![chat_topic_event], true);
+        ensure!(
+            chat_topic_plan.bump_chat_epoch,
+            "expected plan_backend_events on topic=\"chat\" to set bump_chat_epoch=true"
+        );
+        world.hit("desktop_live_chat.chat_topic_preserved");
+
+        // Assertion 3: Pure BackendEvent::ChatDelta batch yields chat_deltas.len() >= 1 and
+        // refresh_action == BackendRefreshAction::None (zero unnecessary full snapshot refresh).
+        let delta_plan = plan_backend_events(pure_delta_events, true);
+        ensure!(
+            !delta_plan.chat_deltas.is_empty(),
+            "expected plan_backend_events on pure ChatDelta batch to preserve chat_deltas"
+        );
+        ensure!(
+            delta_plan.refresh_action == BackendRefreshAction::None,
+            "expected pure ChatDelta batch to yield BackendRefreshAction::None, got {:?}",
+            delta_plan.refresh_action
+        );
 
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
