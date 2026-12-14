@@ -7,11 +7,11 @@
 
 use super::*;
 use canban_acp::{
-    AcpAgentCapabilities, AcpBackendKind, AcpContentBlock, AcpEvent, AcpInitializeParams,
-    AcpLaunchConfig, AcpPermissionOption, AcpPermissionRequest, AcpPermissionResponse,
-    AcpSessionCancelParams, AcpSessionPromptParams, AcpSessionSetModeParams,
+    AcpAgentCapabilities, AcpBackendKind, AcpContentBlock, AcpEvent, AcpExecutionMode,
+    AcpInitializeParams, AcpLaunchConfig, AcpModeOption, AcpPermissionOption, AcpPermissionRequest,
+    AcpPermissionResponse, AcpSessionCancelParams, AcpSessionPromptParams, AcpSessionSetModeParams,
     AcpSessionSetModelParams, AcpStopReason, AgentTransport, McpBridgeConfig, PermissionResponder,
-    StructuredSession,
+    StructuredSession, normalize_reasoning_effort, resolve_backend_mode_id,
 };
 use canban_bots::{
     AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, BotCommandInfo,
@@ -74,6 +74,54 @@ pub struct AcpTurnRequest {
     pub card_id: Option<String>,
 }
 
+fn resolve_effective_mode_id(
+    backend_kind: AcpBackendKind,
+    bot_opt: Option<&Bot>,
+    available_modes: &[AcpModeOption],
+) -> Option<String> {
+    if let Some(raw_mode) = bot_opt
+        .and_then(|b| b.mode.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let abstract_mode = match raw_mode.to_ascii_lowercase().as_str() {
+            "strict" => Some(AcpExecutionMode::Strict),
+            "balanced" => Some(AcpExecutionMode::Balanced),
+            "auto" => Some(AcpExecutionMode::Auto),
+            _ => None,
+        };
+        return match abstract_mode {
+            Some(exec_mode) => resolve_backend_mode_id(backend_kind, exec_mode, available_modes),
+            None => Some(raw_mode.to_owned()),
+        };
+    }
+
+    let exec_mode = match bot_opt
+        .map(|b| b.permission_policy.preset())
+        .unwrap_or_default()
+    {
+        canban_bots::PermissionPreset::Strict => AcpExecutionMode::Strict,
+        canban_bots::PermissionPreset::Auto => AcpExecutionMode::Auto,
+    };
+    resolve_backend_mode_id(backend_kind, exec_mode, available_modes)
+}
+
+fn resolve_effective_reasoning_effort(
+    thread: &ChatThread,
+    bot_opt: Option<&Bot>,
+) -> Option<String> {
+    thread
+        .reasoning_effort
+        .as_deref()
+        .and_then(normalize_reasoning_effort)
+        .or_else(|| {
+            bot_opt
+                .and_then(|b| b.reasoning_effort.as_deref())
+                .and_then(normalize_reasoning_effort)
+        })
+        .map(str::to_owned)
+}
+
 struct LiveAcpSession {
     acp_session_id: String,
     provider_session_id: String,
@@ -85,6 +133,7 @@ struct LiveAcpSession {
     source_trust: SourceTrust,
     active_model: Option<String>,
     active_mode: Option<String>,
+    active_reasoning_effort: Option<String>,
     session: Arc<dyn StructuredSession>,
     active_turn: bool,
     invalidated: bool,
@@ -2291,19 +2340,22 @@ impl AppServer {
                     .filter(|s| !s.is_empty())
             })
             .map(str::to_owned);
-        let desired_mode = bot_opt
-            .as_ref()
-            .and_then(|b| b.mode.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let cached_available_modes = self
+            .acp_runtime
+            .cached_capabilities(backend_kind.as_str())
+            .map(|c| c.modes)
+            .unwrap_or_default();
+        let desired_mode =
+            resolve_effective_mode_id(backend_kind, bot_opt.as_ref(), &cached_available_modes);
+        let desired_effort = resolve_effective_reasoning_effort(&thread, bot_opt.as_ref());
 
         // 1. Warm reuse -> 2. session/load -> 3. fallback session/new
         // Warm reuse requires an exact match on `source_trust` and `bot_id` (in addition to
         // backend, profile, and cwd) so a `TrustedOwner` MCP token or another Bot's
-        // memory/instructions/policy can never leak across turns. If only `model` or `mode`
-        // changed on a warm session, attempt live switching via `session/set_model` /
-        // `session/set_mode`; if unsupported, evict and rotate cleanly on this turn.
+        // memory/instructions/policy can never leak across turns. If only `model`, `mode`,
+        // or `reasoning_effort` changed on a warm session, attempt live switching via
+        // `session/set_model` / `session/set_mode` / `set_reasoning_effort`; if unsupported,
+        // evict and rotate cleanly on this turn.
         let warm_candidate = if !req.force_new_context {
             let mut live = self.acp_runtime.live_sessions.lock().unwrap();
             let can_reuse = live.get(&thread.id).is_some_and(|existing| {
@@ -2325,6 +2377,7 @@ impl AppServer {
                     existing.generation,
                     existing.active_model.clone(),
                     existing.active_mode.clone(),
+                    existing.active_reasoning_effort.clone(),
                 ))
             } else {
                 let displaced = if live.get(&thread.id).is_some_and(|e| !e.active_turn) {
@@ -2353,74 +2406,90 @@ impl AppServer {
         };
 
         let mut force_fresh_session = req.force_new_context;
-        let warm_reused =
-            if let Some((sess, provider_id, existing_id, session_gen, prev_model, prev_mode)) =
-                warm_candidate
+        let warm_reused = if let Some((
+            sess,
+            provider_id,
+            existing_id,
+            session_gen,
+            prev_model,
+            prev_mode,
+            prev_effort,
+        )) = warm_candidate
+        {
+            let mut live_switch_ok = true;
+            if desired_model != prev_model {
+                match desired_model {
+                    Some(ref model_id) => {
+                        if sess
+                            .session_set_model(AcpSessionSetModelParams {
+                                session_id: provider_id.clone(),
+                                model_id: model_id.clone(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            live_switch_ok = false;
+                        }
+                    }
+                    None => {
+                        // Clearing model back to provider default requires session rotation.
+                        live_switch_ok = false;
+                    }
+                }
+            }
+            if live_switch_ok && desired_mode != prev_mode {
+                match desired_mode {
+                    Some(ref mode_id) => {
+                        if sess
+                            .session_set_mode(AcpSessionSetModeParams {
+                                session_id: provider_id.clone(),
+                                mode_id: mode_id.clone(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            live_switch_ok = false;
+                        }
+                    }
+                    None => {
+                        // Clearing mode back to provider default requires session rotation.
+                        live_switch_ok = false;
+                    }
+                }
+            }
+            if live_switch_ok
+                && desired_effort != prev_effort
+                && sess
+                    .set_reasoning_effort(desired_effort.clone())
+                    .await
+                    .is_err()
             {
-                let mut live_switch_ok = true;
-                if desired_model != prev_model {
-                    match desired_model {
-                        Some(ref model_id) => {
-                            if sess
-                                .session_set_model(AcpSessionSetModelParams {
-                                    session_id: provider_id.clone(),
-                                    model_id: model_id.clone(),
-                                })
-                                .await
-                                .is_err()
-                            {
-                                live_switch_ok = false;
-                            }
-                        }
-                        None => {
-                            // Clearing model back to provider default requires session rotation.
-                            live_switch_ok = false;
-                        }
-                    }
+                live_switch_ok = false;
+            }
+            if live_switch_ok {
+                let mut live = self.acp_runtime.live_sessions.lock().unwrap();
+                if let Some(existing) = live.get_mut(&thread.id) {
+                    existing.active_model = desired_model.clone();
+                    existing.active_mode = desired_mode.clone();
+                    existing.active_reasoning_effort = desired_effort.clone();
                 }
-                if live_switch_ok && desired_mode != prev_mode {
-                    match desired_mode {
-                        Some(ref mode_id) => {
-                            if sess
-                                .session_set_mode(AcpSessionSetModeParams {
-                                    session_id: provider_id.clone(),
-                                    mode_id: mode_id.clone(),
-                                })
-                                .await
-                                .is_err()
-                            {
-                                live_switch_ok = false;
-                            }
-                        }
-                        None => {
-                            // Clearing mode back to provider default requires session rotation.
-                            live_switch_ok = false;
-                        }
-                    }
-                }
-                if live_switch_ok {
-                    let mut live = self.acp_runtime.live_sessions.lock().unwrap();
-                    if let Some(existing) = live.get_mut(&thread.id) {
-                        existing.active_model = desired_model.clone();
-                        existing.active_mode = desired_mode.clone();
-                    }
-                    Some((sess, provider_id, existing_id, session_gen))
-                } else {
-                    let removed = self
-                        .acp_runtime
-                        .live_sessions
-                        .lock()
-                        .unwrap()
-                        .remove(&thread.id);
-                    if let Some(old) = removed {
-                        self.mcp_registry.revoke_session(&old.acp_session_id);
-                    }
-                    force_fresh_session = true;
-                    None
-                }
+                Some((sess, provider_id, existing_id, session_gen))
             } else {
+                let removed = self
+                    .acp_runtime
+                    .live_sessions
+                    .lock()
+                    .unwrap()
+                    .remove(&thread.id);
+                if let Some(old) = removed {
+                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                }
+                force_fresh_session = true;
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         let (session, provider_session_id, started_fresh, active_mcp_session_id) =
             if let Some((sess, provider_id, existing_id, _gen)) = warm_reused {
@@ -2476,6 +2545,7 @@ impl AppServer {
                 )?;
                 launch_cfg.model = desired_model.clone();
                 launch_cfg.mode = desired_mode.clone();
+                launch_cfg.reasoning_effort = desired_effort.clone();
 
                 let transport = self.acp_runtime.transport();
                 let sess = transport.connect(&launch_cfg).await?;
@@ -2575,7 +2645,14 @@ impl AppServer {
                         })
                         .await;
                 }
-                if let Some(ref mode_id) = desired_mode {
+                let available_modes = self
+                    .acp_runtime
+                    .cached_capabilities(backend_kind.as_str())
+                    .map(|c| c.modes)
+                    .unwrap_or_default();
+                let resolved_mode_id =
+                    resolve_effective_mode_id(backend_kind, bot_opt.as_ref(), &available_modes);
+                if let Some(ref mode_id) = resolved_mode_id {
                     let _ = sess
                         .session_set_mode(AcpSessionSetModeParams {
                             session_id: provider_id.clone(),
@@ -2583,6 +2660,7 @@ impl AppServer {
                         })
                         .await;
                 }
+                let _ = sess.set_reasoning_effort(desired_effort.clone()).await;
 
                 let generation = if force_fresh_session {
                     prev_session
@@ -2604,7 +2682,8 @@ impl AppServer {
                         generation,
                         source_trust: req.source_trust,
                         active_model: desired_model,
-                        active_mode: desired_mode,
+                        active_mode: resolved_mode_id,
+                        active_reasoning_effort: desired_effort,
                         session: Arc::clone(&sess),
                         active_turn: true,
                         invalidated: false,

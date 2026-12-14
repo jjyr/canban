@@ -201,6 +201,10 @@ impl AppServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let reasoning_effort = match p.get("reasoning_effort") {
+            Some(v) => crate::bots::parse_reasoning_effort_param(v)?,
+            None => None,
+        };
         let now_ms = self.now_ms();
         let thread = self.store.lock().unwrap().write_topic("chat", |db| {
             let project_id = match raw_project_id.as_deref() {
@@ -217,6 +221,7 @@ impl AppServer {
                 title,
                 acp_agent,
                 acp_model,
+                reasoning_effort,
                 pinned: false,
                 last_message_at: now_ms,
                 last_sequence: 0,
@@ -264,6 +269,9 @@ impl AppServer {
                     let trimmed = s.trim();
                     thread.acp_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 }
+            }
+            if let Some(effort_val) = p.get("reasoning_effort") {
+                thread.reasoning_effort = crate::bots::parse_reasoning_effort_param(effort_val)?;
             }
             db.save_chat_thread(&thread)?;
             Ok(thread)
@@ -473,6 +481,7 @@ impl AppServer {
                                 title: card.title.clone(),
                                 acp_agent: None,
                                 acp_model: None,
+                                reasoning_effort: None,
                                 pinned: false,
                                 last_message_at: now_ms,
                                 last_sequence: 0,

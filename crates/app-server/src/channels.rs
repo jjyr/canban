@@ -4,9 +4,10 @@
 use super::*;
 use crate::acp_runtime::AcpTurnRequest;
 use canban_bot_connector::{
-    ChannelBotIdentity, ChannelTransport, ChannelTransportError, InboundEvent, OutboundSend,
-    PAIRING_CODE_TTL_MS, RouteOutcome, TELEGRAM_MAX_UTF16_UNITS, TelegramHttpTransport,
-    chunk_utf16, evaluate_inbound, generate_pairing_code, markdown_to_telegram_html,
+    ChannelBotIdentity, ChannelTransport, ChannelTransportError, DiscordTransport, FeishuTransport,
+    InboundEvent, OutboundSend, PAIRING_CODE_TTL_MS, RouteOutcome, SlackTransport,
+    TELEGRAM_MAX_UTF16_UNITS, TelegramHttpTransport, chunk_utf16, evaluate_inbound,
+    generate_pairing_code, markdown_to_telegram_html,
 };
 use canban_bots::{
     ChannelAccountStatus, ChannelAccountSummary, ChannelBinding, ChannelBindingKind,
@@ -21,8 +22,41 @@ use zeroize::Zeroizing;
 
 const VAULT_CHANNEL_NAMESPACE: &str = "channel_account";
 const VAULT_BOT_TOKEN_KEY: &str = "bot_token";
+const VAULT_APP_TOKEN_KEY: &str = "app_token";
+const VAULT_APP_SECRET_KEY: &str = "app_secret";
 /// Minimum interval (ms, via injected `Clock`) between repeated pairing code replies to the same peer.
 const PAIRING_REPLY_COOLDOWN_MS: u64 = 60_000;
+
+/// Decrypted credentials passed to [`ChannelTransportFactory::build`].
+#[derive(Clone, Copy, Default)]
+pub struct ChannelTransportCredentials<'a> {
+    /// Telegram / Discord bot token, or Slack bot token (`xoxb-...`). Empty for Feishu.
+    pub bot_token: &'a str,
+    /// Feishu / Lark application ID (`cli_...`).
+    pub app_id: Option<&'a str>,
+    /// Slack Socket Mode app-level token (`xapp-...`).
+    pub app_token: Option<&'a str>,
+    /// Feishu / Lark application secret.
+    pub app_secret: Option<&'a str>,
+}
+
+impl std::fmt::Debug for ChannelTransportCredentials<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelTransportCredentials")
+            .field(
+                "bot_token",
+                if self.bot_token.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("app_id", &self.app_id)
+            .field("app_token", &self.app_token.map(|_| "[REDACTED]"))
+            .field("app_secret", &self.app_secret.map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
 
 /// Factory constructing a [`ChannelTransport`] for an account or verification probe.
 /// Defaults to [`ProductionChannelTransportFactory`] in production and can be overridden
@@ -32,13 +66,14 @@ pub trait ChannelTransportFactory: Send + Sync {
         &self,
         account_id: &str,
         platform: ChannelPlatform,
-        token: &str,
+        credentials: ChannelTransportCredentials<'_>,
         bot_user_id: Option<&str>,
         bot_username: Option<&str>,
     ) -> Result<Arc<dyn ChannelTransport>>;
 }
 
-/// Default production factory backed by [`TelegramHttpTransport`].
+/// Default production factory backed by [`TelegramHttpTransport`], [`DiscordTransport`],
+/// [`SlackTransport`], and [`FeishuTransport`].
 #[derive(Clone, Debug, Default)]
 pub struct ProductionChannelTransportFactory;
 
@@ -47,19 +82,144 @@ impl ChannelTransportFactory for ProductionChannelTransportFactory {
         &self,
         account_id: &str,
         platform: ChannelPlatform,
-        token: &str,
+        credentials: ChannelTransportCredentials<'_>,
         bot_user_id: Option<&str>,
         bot_username: Option<&str>,
     ) -> Result<Arc<dyn ChannelTransport>> {
+        let uid = bot_user_id.map(str::to_owned);
+        let uname = bot_username.map(str::to_owned);
         match platform {
-            ChannelPlatform::Telegram => Ok(Arc::new(
-                TelegramHttpTransport::new(account_id, token).with_bot_identity(
-                    bot_user_id.map(str::to_owned),
-                    bot_username.map(str::to_owned),
-                ),
-            )),
+            ChannelPlatform::Telegram => {
+                ensure!(
+                    !credentials.bot_token.trim().is_empty(),
+                    "Telegram bot token is required"
+                );
+                Ok(Arc::new(
+                    TelegramHttpTransport::new(account_id, credentials.bot_token)
+                        .with_bot_identity(uid, uname),
+                ))
+            }
+            ChannelPlatform::Discord => {
+                ensure!(
+                    !credentials.bot_token.trim().is_empty(),
+                    "Discord bot token is required"
+                );
+                Ok(Arc::new(
+                    DiscordTransport::new(account_id, credentials.bot_token)
+                        .with_bot_identity(uid, uname),
+                ))
+            }
+            ChannelPlatform::Slack => {
+                ensure!(
+                    !credentials.bot_token.trim().is_empty(),
+                    "Slack bot token (xoxb-...) is required"
+                );
+                let app_token = credentials
+                    .app_token
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("Slack app token (xapp-...) is required")?;
+                Ok(Arc::new(
+                    SlackTransport::new(account_id, credentials.bot_token, app_token)
+                        .with_bot_identity(uid, uname),
+                ))
+            }
+            ChannelPlatform::Feishu => {
+                let app_id = credentials
+                    .app_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("Feishu app_id is required")?;
+                let app_secret = credentials
+                    .app_secret
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("Feishu app_secret is required")?;
+                Ok(Arc::new(
+                    FeishuTransport::new(account_id, app_id, app_secret)
+                        .with_bot_identity(uid, uname),
+                ))
+            }
         }
     }
+}
+
+struct LoadedChannelSecrets {
+    bot_token: Option<Zeroizing<String>>,
+    app_token: Option<Zeroizing<String>>,
+    app_secret: Option<Zeroizing<String>>,
+}
+
+impl LoadedChannelSecrets {
+    fn as_credentials<'a>(&'a self, app_id: Option<&'a str>) -> ChannelTransportCredentials<'a> {
+        ChannelTransportCredentials {
+            bot_token: self.bot_token.as_deref().map(String::as_str).unwrap_or(""),
+            app_id,
+            app_token: self.app_token.as_deref().map(String::as_str),
+            app_secret: self.app_secret.as_deref().map(String::as_str),
+        }
+    }
+}
+
+fn validate_platform_credentials(
+    platform: ChannelPlatform,
+    creds: ChannelTransportCredentials<'_>,
+) -> Result<()> {
+    match platform {
+        ChannelPlatform::Telegram => {
+            ensure!(
+                !creds.bot_token.trim().is_empty(),
+                "token is required for Telegram"
+            );
+        }
+        ChannelPlatform::Discord => {
+            ensure!(
+                !creds.bot_token.trim().is_empty(),
+                "token is required for Discord"
+            );
+        }
+        ChannelPlatform::Slack => {
+            ensure!(
+                !creds.bot_token.trim().is_empty(),
+                "token (xoxb-...) is required for Slack"
+            );
+            ensure!(
+                creds
+                    .app_token
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()),
+                "app_token (xapp-...) is required for Slack"
+            );
+        }
+        ChannelPlatform::Feishu => {
+            ensure!(
+                creds.app_id.map(str::trim).is_some_and(|s| !s.is_empty()),
+                "app_id is required for Feishu"
+            );
+            ensure!(
+                creds
+                    .app_secret
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()),
+                "app_secret is required for Feishu"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn opt_trimmed_str<'a>(p: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = p
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s);
+        }
+    }
+    None
 }
 
 /// Target external chat destination for delivering a completed Bot turn reply.
@@ -191,11 +351,12 @@ fn deterministic_seed_from_id(id: &str, attempt: u64) -> u64 {
 }
 
 impl AppServer {
-    fn save_channel_token_in_tx(
+    fn save_channel_secret_in_tx(
         &self,
         conn: &rusqlite::Connection,
         account_id: &str,
-        token: &str,
+        key: &str,
+        secret: &str,
         now_ms: u64,
     ) -> Result<String> {
         let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
@@ -205,39 +366,60 @@ impl AppServer {
             &self.home,
             VAULT_CHANNEL_NAMESPACE,
             account_id,
-            VAULT_BOT_TOKEN_KEY,
-            token,
+            key,
+            secret,
             now_ms,
             fs_sync,
             vault_id_gen,
         )
     }
 
-    fn load_channel_token(
+    fn load_channel_secrets(
         &self,
         conn: &rusqlite::Connection,
         account_id: &str,
-    ) -> Result<Option<Zeroizing<String>>> {
-        vault::get(
+    ) -> Result<LoadedChannelSecrets> {
+        let bot_token = vault::get(
             conn,
             &self.home,
             VAULT_CHANNEL_NAMESPACE,
             account_id,
             VAULT_BOT_TOKEN_KEY,
-        )
+        )?;
+        let app_token = vault::get(
+            conn,
+            &self.home,
+            VAULT_CHANNEL_NAMESPACE,
+            account_id,
+            VAULT_APP_TOKEN_KEY,
+        )?;
+        let app_secret = vault::get(
+            conn,
+            &self.home,
+            VAULT_CHANNEL_NAMESPACE,
+            account_id,
+            VAULT_APP_SECRET_KEY,
+        )?;
+        Ok(LoadedChannelSecrets {
+            bot_token,
+            app_token,
+            app_secret,
+        })
     }
 
-    fn delete_channel_token_in_tx(
+    fn delete_channel_secrets_in_tx(
         &self,
         conn: &rusqlite::Connection,
         account_id: &str,
     ) -> Result<()> {
-        vault::delete(
-            conn,
-            VAULT_CHANNEL_NAMESPACE,
-            account_id,
+        for key in [
             VAULT_BOT_TOKEN_KEY,
-        )
+            VAULT_APP_TOKEN_KEY,
+            VAULT_APP_SECRET_KEY,
+        ] {
+            vault::delete(conn, VAULT_CHANNEL_NAMESPACE, account_id, key)?;
+        }
+        Ok(())
     }
 
     // --- Channel Account RPCs ---
@@ -254,15 +436,20 @@ impl AppServer {
             .and_then(Value::as_str)
             .map(ChannelPlatform::from_str_lossy)
             .unwrap_or(ChannelPlatform::Telegram);
-        let token = p
-            .get("token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .context("token is required")?;
+        let bot_token = opt_trimmed_str(&p, &["token", "bot_token"]).unwrap_or("");
+        let app_id = opt_trimmed_str(&p, &["app_id"]);
+        let app_token = opt_trimmed_str(&p, &["app_token"]);
+        let app_secret = opt_trimmed_str(&p, &["app_secret"]);
+        let creds = ChannelTransportCredentials {
+            bot_token,
+            app_id,
+            app_token,
+            app_secret,
+        };
+        validate_platform_credentials(platform, creds)?;
         let transport = self
             .channel_transport_factory
-            .build("verify", platform, token, None, None)?;
+            .build("verify", platform, creds, None, None)?;
         let identity = transport.get_me()?;
         Ok(json!({
             "ok": true,
@@ -285,13 +472,17 @@ impl AppServer {
             .filter(|s| !s.is_empty())
             .context("name is required")?
             .to_owned();
-        let token = p
-            .get("token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .context("token is required")?
-            .to_owned();
+        let token = opt_trimmed_str(&p, &["token", "bot_token"]).map(str::to_owned);
+        let app_id = opt_trimmed_str(&p, &["app_id"]).map(str::to_owned);
+        let app_token = opt_trimmed_str(&p, &["app_token"]).map(str::to_owned);
+        let app_secret = opt_trimmed_str(&p, &["app_secret"]).map(str::to_owned);
+        let creds = ChannelTransportCredentials {
+            bot_token: token.as_deref().unwrap_or(""),
+            app_id: app_id.as_deref(),
+            app_token: app_token.as_deref(),
+            app_secret: app_secret.as_deref(),
+        };
+        validate_platform_credentials(platform, creds)?;
         let default_bot_id = p
             .get("default_bot_id")
             .and_then(Value::as_str)
@@ -314,7 +505,7 @@ impl AppServer {
         let (bot_user_id, bot_username, status, last_error) = if should_verify {
             match self
                 .channel_transport_factory
-                .build(&account_id, platform, &token, None, None)
+                .build(&account_id, platform, creds, None, None)
                 .and_then(|t| t.get_me())
             {
                 Ok(id) => (
@@ -345,14 +536,46 @@ impl AppServer {
                 db.get_bot(&default_bot_id)?.is_some(),
                 "Default bot not found: {default_bot_id}"
             );
-            let token_hint = self.save_channel_token_in_tx(db.conn, &account_id, &token, now_ms)?;
+            let token_hint = match token.as_deref() {
+                Some(tok) => Some(self.save_channel_secret_in_tx(
+                    db.conn,
+                    &account_id,
+                    VAULT_BOT_TOKEN_KEY,
+                    tok,
+                    now_ms,
+                )?),
+                None => None,
+            };
+            let app_token_hint = match app_token.as_deref() {
+                Some(at) => Some(self.save_channel_secret_in_tx(
+                    db.conn,
+                    &account_id,
+                    VAULT_APP_TOKEN_KEY,
+                    at,
+                    now_ms,
+                )?),
+                None => None,
+            };
+            let app_secret_hint = match app_secret.as_deref() {
+                Some(sec) => Some(self.save_channel_secret_in_tx(
+                    db.conn,
+                    &account_id,
+                    VAULT_APP_SECRET_KEY,
+                    sec,
+                    now_ms,
+                )?),
+                None => None,
+            };
             let account = ChannelAccountSummary {
                 id: account_id.clone(),
                 platform,
                 name: name.clone(),
                 bot_username: bot_username.clone(),
                 bot_user_id: bot_user_id.clone(),
-                token_hint: Some(token_hint),
+                token_hint,
+                app_id: app_id.clone(),
+                app_token_hint,
+                app_secret_hint,
                 default_bot_id: default_bot_id.clone(),
                 policy: policy.clone(),
                 status,
@@ -379,15 +602,12 @@ impl AppServer {
             .filter(|s| !s.is_empty())
             .context("account_id is required")?
             .to_owned();
-        let new_token = p
-            .get("token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let new_token = opt_trimmed_str(&p, &["token", "bot_token"]).map(str::to_owned);
+        let new_app_token = opt_trimmed_str(&p, &["app_token"]).map(str::to_owned);
+        let new_app_secret = opt_trimmed_str(&p, &["app_secret"]).map(str::to_owned);
         let now_ms = self.now_ms();
 
-        if new_token.is_some() {
+        if new_token.is_some() || new_app_token.is_some() || new_app_secret.is_some() {
             let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
             let vault_id_gen = self.vault_id_gen();
             let _ = vault::load_or_create_master_key_with_sync_and_id_gen(
@@ -424,9 +644,46 @@ impl AppServer {
             if let Some(enabled) = p.get("enabled").and_then(Value::as_bool) {
                 account.enabled = enabled;
             }
+            if let Some(app_id_val) = p.get("app_id") {
+                if app_id_val.is_null() {
+                    account.app_id = None;
+                } else if let Some(s) = app_id_val.as_str() {
+                    let trimmed = s.trim();
+                    account.app_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    account.last_error = None;
+                }
+            }
             if let Some(ref token) = new_token {
-                let hint = self.save_channel_token_in_tx(db.conn, &account_id, token, now_ms)?;
+                let hint = self.save_channel_secret_in_tx(
+                    db.conn,
+                    &account_id,
+                    VAULT_BOT_TOKEN_KEY,
+                    token,
+                    now_ms,
+                )?;
                 account.token_hint = Some(hint);
+                account.last_error = None;
+            }
+            if let Some(ref app_token) = new_app_token {
+                let hint = self.save_channel_secret_in_tx(
+                    db.conn,
+                    &account_id,
+                    VAULT_APP_TOKEN_KEY,
+                    app_token,
+                    now_ms,
+                )?;
+                account.app_token_hint = Some(hint);
+                account.last_error = None;
+            }
+            if let Some(ref app_secret) = new_app_secret {
+                let hint = self.save_channel_secret_in_tx(
+                    db.conn,
+                    &account_id,
+                    VAULT_APP_SECRET_KEY,
+                    app_secret,
+                    now_ms,
+                )?;
+                account.app_secret_hint = Some(hint);
                 account.last_error = None;
             }
             account.updated_at = now_ms;
@@ -449,7 +706,7 @@ impl AppServer {
             .context("account_id is required")?
             .to_owned();
         let result = self.mutate("channel.account.delete", &p, |db| {
-            self.delete_channel_token_in_tx(db.conn, &account_id)?;
+            self.delete_channel_secrets_in_tx(db.conn, &account_id)?;
             let deleted = db.delete_channel_account(&account_id)?;
             Ok(json!({
                 "deleted": deleted,
@@ -470,24 +727,26 @@ impl AppServer {
             .filter(|s| !s.is_empty())
             .context("account_id is required")?
             .to_owned();
-        let (account, token) = {
+        let (account, secrets) = {
             let store = self.store.lock().unwrap();
             let db = store.db();
             let account = db
                 .get_channel_account(&account_id)?
                 .with_context(|| format!("Channel account not found: {account_id}"))?;
-            let token = self
-                .load_channel_token(db.conn, &account_id)?
-                .with_context(|| format!("Bot token missing in Vault for account {account_id}"))?;
-            (account, token)
+            let secrets = self.load_channel_secrets(db.conn, &account_id)?;
+            (account, secrets)
         };
+        let creds = secrets.as_credentials(account.app_id.as_deref());
+        validate_platform_credentials(account.platform, creds).with_context(|| {
+            format!("Channel credentials missing in Vault for account {account_id}")
+        })?;
 
         let probe: Result<ChannelBotIdentity> = self
             .channel_transport_factory
             .build(
                 &account.id,
                 account.platform,
-                &token,
+                creds,
                 account.bot_user_id.as_deref(),
                 account.bot_username.as_deref(),
             )
@@ -735,7 +994,7 @@ impl AppServer {
             "pairing_id or code is required"
         );
         let now_ms = self.now_ms();
-        let (pairing, account, notify_token) =
+        let (pairing, account, notify_secrets) =
             self.store.lock().unwrap().write_topic("chat", |db| {
                 let _ = db.expire_stale_pairings(now_ms)?;
                 let mut pairing = if let Some(pid) = pairing_id {
@@ -808,20 +1067,24 @@ impl AppServer {
                     }
                 }
 
-                let token = if approved {
-                    self.load_channel_token(db.conn, &account.id)?
+                let secrets = if approved {
+                    Some(self.load_channel_secrets(db.conn, &account.id)?)
                 } else {
                     None
                 };
-                Ok((pairing, account, token))
+                Ok((pairing, account, secrets))
             })?;
 
         if approved
-            && let Some(token) = notify_token
+            && let Some(secrets) = notify_secrets
+            && {
+                let creds = secrets.as_credentials(account.app_id.as_deref());
+                validate_platform_credentials(account.platform, creds).is_ok()
+            }
             && let Ok(transport) = self.channel_transport_factory.build(
                 &account.id,
                 account.platform,
-                &token,
+                secrets.as_credentials(account.app_id.as_deref()),
                 account.bot_user_id.as_deref(),
                 account.bot_username.as_deref(),
             )
@@ -884,31 +1147,33 @@ impl AppServer {
         account: &ChannelAccountSummary,
         timeout_secs: u64,
     ) -> Result<usize> {
-        let (token_opt, last_offset) = {
+        let (secrets, last_offset) = {
             let store = self.store.lock().unwrap();
             let db = store.db();
-            let tok = self.load_channel_token(db.conn, &account.id)?;
+            let secs = self.load_channel_secrets(db.conn, &account.id)?;
             let off = db.get_channel_offset(&account.id)?;
-            (tok, off)
+            (secs, off)
         };
-        let Some(token) = token_opt else {
+        let creds = secrets.as_credentials(account.app_id.as_deref());
+        if let Err(err) = validate_platform_credentials(account.platform, creds) {
             let now_ms = self.now_ms();
+            let err_msg = format!("Channel credentials missing in Vault: {err}");
             let _ = self.store.lock().unwrap().write_topic("chat", |db| {
                 if let Some(mut acc) = db.get_channel_account(&account.id)? {
                     acc.status = ChannelAccountStatus::AuthError;
-                    acc.last_error = Some("Bot token missing in Vault".to_owned());
+                    acc.last_error = Some(err_msg.clone());
                     acc.updated_at = now_ms;
                     db.save_channel_account(&acc)?;
                 }
                 Ok(())
             });
             return Ok(0);
-        };
+        }
 
         let transport = self.channel_transport_factory.build(
             &account.id,
             account.platform,
-            &token,
+            creds,
             account.bot_user_id.as_deref(),
             account.bot_username.as_deref(),
         )?;
@@ -1097,7 +1362,10 @@ impl AppServer {
                             )),
                             acp_session_id: None,
                             source_trust: SourceTrust::UntrustedExternal,
-                            title: format!("TG · {peer_label} ({peer_user_id}) · {formatted_code}"),
+                            title: format!(
+                                "{} · {peer_label} ({peer_user_id}) · {formatted_code}",
+                                account.platform.short_code()
+                            ),
                             payload: json!({
                                 "pairing_id": created.id,
                                 "account_id": req_acc,
@@ -1151,6 +1419,7 @@ impl AppServer {
                                 title,
                                 acp_agent: None,
                                 acp_model: None,
+                                reasoning_effort: None,
                                 pinned: bot_id == MAIN_BOT_ID,
                                 last_message_at: now_ms,
                                 last_sequence: 0,
@@ -1174,6 +1443,7 @@ impl AppServer {
                                 title,
                                 acp_agent: None,
                                 acp_model: None,
+                                reasoning_effort: None,
                                 pinned: false,
                                 last_message_at: now_ms,
                                 last_sequence: 0,
@@ -1371,7 +1641,7 @@ impl AppServer {
             return Ok(false);
         }
 
-        let (account, token) = {
+        let (account, secrets) = {
             let store = self.store.lock().unwrap();
             let db = store.db();
             let Some(acc) = db.get_channel_account(&target.account_id)? else {
@@ -1380,37 +1650,51 @@ impl AppServer {
             if !acc.enabled {
                 return Ok(false);
             }
-            let Some(tok) = self.load_channel_token(db.conn, &acc.id)? else {
-                return Ok(false);
-            };
-            (acc, tok)
+            let secs = self.load_channel_secrets(db.conn, &acc.id)?;
+            (acc, secs)
         };
+        let creds = secrets.as_credentials(account.app_id.as_deref());
+        if validate_platform_credentials(account.platform, creds).is_err() {
+            return Ok(false);
+        }
 
         let transport = self.channel_transport_factory.build(
             &account.id,
             account.platform,
-            &token,
+            creds,
             account.bot_user_id.as_deref(),
             account.bot_username.as_deref(),
         )?;
 
-        // Chunk Markdown BEFORE HTML conversion so code-fence preservation works cleanly
-        // and HTML tags/entities are never split mid-token. If an individual converted HTML
-        // chunk exceeds Telegram's 4,096 UTF-16 budget due to heavy escaping, fall back cleanly
-        // to plain-text UTF-16 chunking for that piece.
-        const MARKDOWN_CHUNK_BUDGET_UTF16: usize = 3_500;
-        let md_chunks = chunk_utf16(&raw_text, MARKDOWN_CHUNK_BUDGET_UTF16);
-        let mut outbound_parts: Vec<(String, Option<String>)> = Vec::with_capacity(md_chunks.len());
-        for md_chunk in md_chunks {
-            let html = markdown_to_telegram_html(&md_chunk);
-            if canban_bot_connector::formatting::utf16_len(&html) <= TELEGRAM_MAX_UTF16_UNITS {
-                outbound_parts.push((html, Some("HTML".to_owned())));
-            } else {
-                for plain in chunk_utf16(&md_chunk, TELEGRAM_MAX_UTF16_UNITS) {
-                    outbound_parts.push((plain, None));
+        let outbound_parts: Vec<(String, Option<String>)> = match account.platform {
+            ChannelPlatform::Telegram => {
+                // Chunk Markdown BEFORE HTML conversion so code-fence preservation works cleanly
+                // and HTML tags/entities are never split mid-token. If an individual converted HTML
+                // chunk exceeds Telegram's 4,096 UTF-16 budget due to heavy escaping, fall back cleanly
+                // to plain-text UTF-16 chunking for that piece.
+                const MARKDOWN_CHUNK_BUDGET_UTF16: usize = 3_500;
+                let md_chunks = chunk_utf16(&raw_text, MARKDOWN_CHUNK_BUDGET_UTF16);
+                let mut parts = Vec::with_capacity(md_chunks.len());
+                for md_chunk in md_chunks {
+                    let html = markdown_to_telegram_html(&md_chunk);
+                    if canban_bot_connector::formatting::utf16_len(&html)
+                        <= TELEGRAM_MAX_UTF16_UNITS
+                    {
+                        parts.push((html, Some("HTML".to_owned())));
+                    } else {
+                        for plain in chunk_utf16(&md_chunk, TELEGRAM_MAX_UTF16_UNITS) {
+                            parts.push((plain, None));
+                        }
+                    }
                 }
+                parts
             }
-        }
+            ChannelPlatform::Discord | ChannelPlatform::Slack | ChannelPlatform::Feishu => {
+                // Discord, Slack, and Feishu transports accept clean markdown/text directly
+                // and perform their own platform-specific chunking internally.
+                vec![(raw_text, None)]
+            }
+        };
         for (idx, (text, parse_mode)) in outbound_parts.into_iter().enumerate() {
             transport.send_message(&OutboundSend {
                 chat_id: target.chat_id.clone(),

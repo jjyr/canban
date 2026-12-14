@@ -29,7 +29,9 @@ pub mod instance;
 mod updates;
 mod web;
 pub mod web_push;
-pub use channels::{ChannelTransportFactory, ProductionChannelTransportFactory};
+pub use channels::{
+    ChannelTransportCredentials, ChannelTransportFactory, ProductionChannelTransportFactory,
+};
 pub use state::PushEvent;
 pub use web::WebGatewayController;
 pub use web_push::{

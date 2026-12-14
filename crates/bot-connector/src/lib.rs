@@ -12,8 +12,14 @@ pub mod router;
 pub mod slack;
 pub mod telegram;
 
+pub use discord::{DISCORD_MAX_CHARS, DiscordTransport, parse_discord_message_create};
+pub use feishu::{
+    FEISHU_MAX_CHARS, FeishuTransport, FeishuWsFrame, decode_pbbp2_frame, encode_pbbp2_frame,
+    parse_feishu_event_payload,
+};
 pub use formatting::{chunk_utf16, escape_telegram_html, markdown_to_telegram_html, utf16_len};
 pub use router::{RouteOutcome, evaluate_inbound, resolve_binding};
+pub use slack::{SLACK_MAX_CHARS, SlackTransport, parse_slack_event_envelope};
 pub use telegram::{TelegramHttpTransport, parse_telegram_update};
 
 use canban_bots::ChannelPlatform;

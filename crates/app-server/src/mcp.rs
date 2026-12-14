@@ -2278,6 +2278,7 @@ impl AppServer {
                             title: bot.name.clone(),
                             acp_agent: None,
                             acp_model: None,
+                            reasoning_effort: None,
                             pinned: bot.is_chief(),
                             last_message_at: now_ms,
                             last_sequence: 0,

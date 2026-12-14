@@ -8,6 +8,27 @@ use canban_bots::{
     is_valid_bot_slug, sanitize_bot_slug,
 };
 
+/// Normalizes an optional JSON `reasoning_effort` parameter (`null` or `""` clears to `None`;
+/// non-empty strings are validated via [`canban_acp::normalize_reasoning_effort`]).
+pub(crate) fn parse_reasoning_effort_param(v: &Value) -> Result<Option<String>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = v.as_str() else {
+        bail!("reasoning_effort must be a string or null");
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = canban_acp::normalize_reasoning_effort(trimmed).with_context(|| {
+        format!(
+            "Invalid reasoning_effort '{trimmed}'; expected 'low', 'medium', 'high', or 'xhigh'"
+        )
+    })?;
+    Ok(Some(normalized.to_owned()))
+}
+
 /// Canonicalizes legacy `"chief"` bot ID / slug references to `"main"`.
 pub(crate) fn canonical_bot_id(raw: &str) -> &str {
     let trimmed = raw.trim();
@@ -150,6 +171,7 @@ pub(crate) fn ensure_main_bot_in_tx(
             title: main_bot.name,
             acp_agent: None,
             acp_model: None,
+            reasoning_effort: None,
             pinned: true,
             last_message_at: now_ms,
             last_sequence: 0,
@@ -270,6 +292,10 @@ impl AppServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let reasoning_effort = match p.get("reasoning_effort") {
+            Some(v) => parse_reasoning_effort_param(v)?,
+            None => None,
+        };
         let role_instruction = p
             .get("role_instruction")
             .and_then(Value::as_str)
@@ -291,7 +317,7 @@ impl AppServer {
             } else if let Some(policy) = p.get("permission_policy").filter(|v| !v.is_null()) {
                 serde_json::from_value(policy.clone())?
             } else {
-                PermissionPolicy::strict()
+                PermissionPolicy::default()
             };
         let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let explicit_slug = p
@@ -337,6 +363,7 @@ impl AppServer {
                 acp_agent: acp_agent.clone(),
                 model: model.clone(),
                 mode: mode.clone(),
+                reasoning_effort: reasoning_effort.clone(),
                 role_instruction: role_instruction.clone(),
                 enabled_toolsets: enabled_toolsets.clone(),
                 permission_policy: permission_policy.clone(),
@@ -363,6 +390,7 @@ impl AppServer {
                 title: bot.name.clone(),
                 acp_agent: None,
                 acp_model: None,
+                reasoning_effort: None,
                 pinned: false,
                 last_message_at: now_ms,
                 last_sequence: 0,
@@ -473,6 +501,9 @@ impl AppServer {
                     let trimmed = s.trim();
                     bot.mode = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 }
+            }
+            if let Some(effort_val) = p.get("reasoning_effort") {
+                bot.reasoning_effort = parse_reasoning_effort_param(effort_val)?;
             }
             if let Some(role) = p.get("role_instruction").and_then(Value::as_str) {
                 bot.role_instruction = role.to_owned();

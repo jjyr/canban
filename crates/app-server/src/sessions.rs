@@ -438,6 +438,7 @@ impl AppServer {
                         title: c.title.clone(),
                         acp_agent: None,
                         acp_model: None,
+                        reasoning_effort: None,
                         pinned: false,
                         last_message_at: now_ms,
                         last_sequence: 0,
