@@ -22,7 +22,7 @@ impl WorkbenchTab {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Board => "Board",
+            Self::Board => "Tasks",
             Self::Diff => "Diff",
             Self::Files => "Files",
             Self::Shell => ">_",
@@ -30,10 +30,49 @@ impl WorkbenchTab {
     }
 }
 
-pub(crate) fn toggle(ui: Ui) {
+pub fn is_open(ui: Ui) -> bool {
+    ui.files.sidebar_open.get_untracked()
+}
+
+pub fn active_tab(ui: Ui) -> WorkbenchTab {
+    ui.files.workbench_tab.get_untracked()
+}
+
+pub fn active_worktree_path(ui: Ui) -> Option<String> {
+    ui.files
+        .workbench_worktree
+        .get_untracked()
+        .map(|wt| wt.worktree_path)
+}
+
+pub fn toggle(ui: Ui) {
     let open = !ui.files.sidebar_open.get_untracked();
     if open {
-        open_tab(ui, ui.files.workbench_tab.get_untracked());
+        let pane = ui.focused_pane();
+        let on_card_chat = pane.page.get_untracked() == "chats" && {
+            let tid = pane.chats.selected_thread.get_untracked();
+            ui.snapshot.with_untracked(|s| {
+                let Some(card) = crate::chats::state::card_for_thread(s, &tid) else {
+                    return false;
+                };
+                if let Some(opt) = card_worktree_option_in_snapshot(s, &card.project_id, &card.id) {
+                    let _ = ui
+                        .files
+                        .workbench_worktree
+                        .try_set(Some(WorkbenchWorktreeTarget {
+                            project_id: opt.project_id,
+                            worktree_path: opt.worktree_path,
+                            branch: opt.branch,
+                        }));
+                }
+                true
+            })
+        };
+        if on_card_chat {
+            open_tab(ui, WorkbenchTab::Board);
+        } else {
+            open_tab(ui, ui.files.workbench_tab.get_untracked());
+        }
     } else {
         close(ui);
     }
@@ -258,10 +297,50 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
 }
 
 fn workbench_panel(ui: Ui) -> impl IntoElement {
+    let drilled_chat_card = signal(None::<String>);
+    let chat_list_override = signal(false);
+    let last_chat_thread = stored(ui.focused_pane().chats.selected_thread.get_untracked());
+    effect(move || {
+        let pane = ui.focused_pane();
+        let tid = pane.chats.selected_thread.get();
+        let prev = last_chat_thread.replace(tid.clone());
+        if prev != tid {
+            drilled_chat_card.set(None);
+            chat_list_override.set(false);
+        }
+    });
+
+    let focused_task = computed(move || {
+        let pane = ui.focused_pane();
+        let page = pane.page.get();
+        let candidate = if page == "chats" {
+            if let Some(drilled) = drilled_chat_card.get() {
+                Some(drilled)
+            } else if chat_list_override.get() {
+                None
+            } else {
+                let tid = pane.chats.selected_thread.get();
+                ui.snapshot
+                    .with(|s| crate::chats::state::card_for_thread(s, &tid).map(|c| c.id.clone()))
+            }
+        } else {
+            let cid = pane.card.get();
+            (!cid.is_empty()).then_some(cid)
+        };
+        candidate.filter(|cid| {
+            ui.snapshot.with(|s| {
+                s.cards
+                    .iter()
+                    .any(|c| c.id == *cid && c.removed_at.is_none())
+            })
+        })
+    });
+
+    let last_chat_worktree_thread = stored(String::new());
     effect(move || {
         let pane = ui.focused_pane();
         let page = pane.page.get();
-        let card_id = pane.card.get();
+        let active_card_id = active_context_card_id(ui);
         let active_pid = if page == "chats" {
             let tid = pane.chats.selected_thread.get();
             let scoped = ui
@@ -270,19 +349,36 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
             if scoped.is_some() && ui.files.workbench_project.get_untracked().is_some() {
                 let _ = ui.files.workbench_project.try_set(None);
             }
+            if last_chat_worktree_thread.replace(tid.clone()) != tid
+                && let (Some(pid), Some(cid)) = (scoped.as_deref(), active_card_id.as_deref())
+            {
+                let wt = ui.snapshot.with_untracked(|s| {
+                    card_worktree_option_in_snapshot(s, pid, cid).map(|opt| {
+                        WorkbenchWorktreeTarget {
+                            project_id: opt.project_id,
+                            worktree_path: opt.worktree_path,
+                            branch: opt.branch,
+                        }
+                    })
+                });
+                if wt.is_some() {
+                    let _ = ui.files.workbench_worktree.try_set(wt);
+                }
+            }
             scoped.or_else(|| ui.files.workbench_project.get())
         } else {
+            last_chat_worktree_thread.replace(String::new());
             let active = pane.project.get();
             (!active.is_empty()).then_some(active)
         };
         if let Some(wt) = ui.files.workbench_worktree.get() {
-            let still_valid = page == "card"
-                && !card_id.is_empty()
-                && active_pid.as_deref() == Some(wt.project_id.as_str())
-                && ui.snapshot.with(|s| {
-                    card_worktree_option_in_snapshot(s, &wt.project_id, &card_id)
-                        .is_some_and(|opt| opt.worktree_path == wt.worktree_path)
-                });
+            let still_valid = active_card_id.as_deref().is_some_and(|cid| {
+                active_pid.as_deref() == Some(wt.project_id.as_str())
+                    && ui.snapshot.with(|s| {
+                        card_worktree_option_in_snapshot(s, &wt.project_id, cid)
+                            .is_some_and(|opt| opt.worktree_path == wt.worktree_path)
+                    })
+            });
             if !still_valid {
                 let _ = ui.files.workbench_worktree.try_set(None);
             }
@@ -291,20 +387,36 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
 
     let tab = computed(move || ui.files.workbench_tab.get());
     let on_chats = computed(move || ui.focused_pane().page.get() == "chats");
+    let has_focused_task = computed(move || focused_task.get().is_some());
     let active_checkout = computed(move || resolve_workbench_checkout(ui));
     let git_status = signal(None::<(String, WorkbenchGitStatus)>);
     let git_fetch_ticket = signal(0_u64);
+
+    let timeline_loaded_for = stored(String::new());
+    effect(move || {
+        let open = ui.files.sidebar_open.get();
+        let cur_tab = tab.get();
+        if !open || cur_tab != WorkbenchTab::Board {
+            return;
+        }
+        if let Some(cid) = focused_task.get()
+            && timeline_loaded_for.replace(cid.clone()) != cid
+        {
+            ui.focused_pane().ensure_card_timeline(cid);
+        }
+    });
 
     effect(move || {
         let open = ui.files.sidebar_open.get();
         let cur_tab = tab.get();
         let chats_mode = on_chats.get();
+        let task_focused = has_focused_task.get();
         let _rev = ui.files.workbench_git_revision.get();
         let _summary_rev = ui.review_state.summary_revision.get();
         let checkout = active_checkout.get();
         let ticket = git_fetch_ticket.get_untracked().wrapping_add(1);
         git_fetch_ticket.set(ticket);
-        if !open || (cur_tab == WorkbenchTab::Board && chats_mode) {
+        if !open || (cur_tab == WorkbenchTab::Board && (chats_mode || task_focused)) {
             return;
         }
         let Some(target) = checkout else {
@@ -396,11 +508,11 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
     });
 
     let tabs = dynamic(move || {
-        let chats_mode = on_chats.get();
+        let task_focused = has_focused_task.get();
         let mut row = view().flex_row().items_center().gap_1();
         for item in WorkbenchTab::ALL {
-            let title = if item == WorkbenchTab::Board && chats_mode {
-                "Tasks"
+            let title = if item == WorkbenchTab::Board {
+                if task_focused { "Task" } else { "Tasks" }
             } else {
                 item.label()
             };
@@ -453,6 +565,7 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
             git_status,
             tab,
             on_chats,
+            has_focused_task,
         ))
         .child(
             view()
@@ -465,7 +578,10 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
                 .style_when(move || tab.get() == WorkbenchTab::Shell, |s| s.hidden())
                 .accessibility_elements_hidden(move || tab.get() == WorkbenchTab::Shell)
                 .child(dynamic(move || match tab.get() {
-                    WorkbenchTab::Board => workbench_board(ui).into_element(),
+                    WorkbenchTab::Board => {
+                        workbench_board(ui, focused_task, drilled_chat_card, chat_list_override)
+                            .into_element()
+                    }
                     WorkbenchTab::Diff => workbench_diff(ui).into_element(),
                     WorkbenchTab::Files => workbench_files(ui).into_element(),
                     WorkbenchTab::Shell => view().into_element(),
@@ -701,7 +817,7 @@ struct BotCardsModel {
     cards: Vec<BotCardRow>,
 }
 
-fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
+fn workbench_bot_cards(ui: Ui, on_select_task: std::rc::Rc<dyn Fn(String)>) -> impl IntoElement {
     let model = computed(move || {
         let pane = ui.focused_pane();
         let tid = pane.chats.selected_thread.get();
@@ -1003,12 +1119,14 @@ fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
                                     crate::review::open_card(pane, &cid_diff);
                                 }));
                         }
+                        let on_select_btn = on_select_task.clone();
                         actions =
                             actions.child(compact_action("Open Task", Variant::Quiet, move |_| {
-                                ui.focused_pane().open_card(cid_btn.clone());
+                                on_select_btn(cid_btn.clone());
                             }));
 
                         let title_tip = card.title.clone();
+                        let on_select_row = on_select_task.clone();
                         list = list.child(
                             view()
                                 .w_full()
@@ -1033,7 +1151,7 @@ fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
                                         .gap_2()
                                         .tooltip(hint_tooltip(title_tip))
                                         .on_press(move || {
-                                            ui.focused_pane().open_card(cid_open.clone());
+                                            on_select_row(cid_open.clone());
                                         })
                                         .child(
                                             view()
@@ -1079,7 +1197,12 @@ fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
         )
 }
 
-fn workbench_board(ui: Ui) -> impl IntoElement {
+fn workbench_board(
+    ui: Ui,
+    focused_task: Memo<Option<String>>,
+    drilled_chat_card: Signal<Option<String>>,
+    chat_list_override: Signal<bool>,
+) -> impl IntoElement {
     let on_chats = computed(move || ui.focused_pane().page.get() == "chats");
     let ctx = computed(move || resolve_workbench_project(ui));
 
@@ -1091,8 +1214,54 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
         .overflow_hidden()
         .flex_col()
         .child(dynamic(move || {
+            if let Some(cid) = focused_task.get() {
+                let cid_expand = cid.clone();
+                let on_back: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+                    let pane = ui.focused_pane();
+                    if pane.page.get_untracked() == "chats" {
+                        if drilled_chat_card.get_untracked().is_some() {
+                            drilled_chat_card.set(None);
+                        } else {
+                            chat_list_override.set(true);
+                        }
+                    } else {
+                        pane.card.set(String::new());
+                    }
+                });
+                let on_expand: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+                    let pane = ui.focused_pane();
+                    let project_id = ui.snapshot.with_untracked(|s| {
+                        s.cards
+                            .iter()
+                            .find(|c| c.id == cid_expand)
+                            .map(|c| c.project_id.clone())
+                    });
+                    let cid_timeline = cid_expand.clone();
+                    let cid_set = cid_expand.clone();
+                    batch(move || {
+                        if let Some(pid) = project_id {
+                            pane.project.set(pid);
+                        }
+                        pane.card.set(cid_set);
+                        pane.card_standalone.set(true);
+                        pane.page.set("card".into());
+                        close(ui);
+                    });
+                    pane.ensure_card_timeline(cid_timeline);
+                });
+                return crate::card::embedded_task_panel(ui, cid, Some(on_back), on_expand)
+                    .into_element();
+            }
             if on_chats.get() {
-                return workbench_bot_cards(ui).into_element();
+                let on_select_task: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |cid| {
+                    let cid_timeline = cid.clone();
+                    batch(move || {
+                        chat_list_override.set(false);
+                        drilled_chat_card.set(Some(cid));
+                    });
+                    ui.focused_pane().ensure_card_timeline(cid_timeline);
+                });
+                return workbench_bot_cards(ui, on_select_task).into_element();
             }
             match ctx.get() {
                 WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
@@ -1180,7 +1349,8 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                                                 .tooltip(hint_tooltip(title_tip))
                                                 .on_press(move || {
                                                     let pane = ui.focused_pane();
-                                                    pane.open_card(cid.clone());
+                                                    pane.card.set(cid.clone());
+                                                    pane.ensure_card_timeline(cid.clone());
                                                 })
                                                 .child(
                                                     view()
@@ -1288,22 +1458,56 @@ fn card_worktree_option_in_snapshot(
     })
 }
 
-fn focused_card_worktree(ui: Ui, project_id: &str) -> Option<CardWorktreeOption> {
+fn active_context_card_id(ui: Ui) -> Option<String> {
     let pane = ui.focused_pane();
-    if pane.page.get() != "card" {
-        return None;
+    if pane.page.get() == "chats" {
+        let tid = pane.chats.selected_thread.get();
+        return ui
+            .snapshot
+            .with(|s| crate::chats::state::card_for_thread(s, &tid).map(|c| c.id.clone()));
     }
-    let card_id = pane.card.get();
+    let cid = pane.card.get();
+    if cid.is_empty() {
+        None
+    } else {
+        ui.snapshot.with(|s| {
+            s.cards
+                .iter()
+                .any(|c| c.id == cid && c.removed_at.is_none())
+                .then_some(cid)
+        })
+    }
+}
+
+fn active_context_card_id_untracked(ui: Ui) -> Option<String> {
+    let pane = ui.focused_pane();
+    if pane.page.get_untracked() == "chats" {
+        let tid = pane.chats.selected_thread.get_untracked();
+        return ui.snapshot.with_untracked(|s| {
+            crate::chats::state::card_for_thread(s, &tid).map(|c| c.id.clone())
+        });
+    }
+    let cid = pane.card.get_untracked();
+    if cid.is_empty() {
+        None
+    } else {
+        ui.snapshot.with_untracked(|s| {
+            s.cards
+                .iter()
+                .any(|c| c.id == cid && c.removed_at.is_none())
+                .then_some(cid)
+        })
+    }
+}
+
+fn focused_card_worktree(ui: Ui, project_id: &str) -> Option<CardWorktreeOption> {
+    let card_id = active_context_card_id(ui)?;
     ui.snapshot
         .with(|s| card_worktree_option_in_snapshot(s, project_id, &card_id))
 }
 
 fn focused_card_worktree_untracked(ui: Ui, project_id: &str) -> Option<CardWorktreeOption> {
-    let pane = ui.focused_pane();
-    if pane.page.get_untracked() != "card" {
-        return None;
-    }
-    let card_id = pane.card.get_untracked();
+    let card_id = active_context_card_id_untracked(ui)?;
     ui.snapshot
         .with_untracked(|s| card_worktree_option_in_snapshot(s, project_id, &card_id))
 }
@@ -1610,12 +1814,13 @@ fn workbench_context_and_git_header(
     git_status: Signal<Option<(String, WorkbenchGitStatus)>>,
     tab: Memo<WorkbenchTab>,
     on_chats: Memo<bool>,
+    has_focused_task: Memo<bool>,
 ) -> impl IntoElement {
     let syncing_memo = computed(move || ui.is_method_pending("git.sync"));
     dynamic(move || {
         let cur_tab = tab.get();
         let chats_mode = on_chats.get();
-        if cur_tab == WorkbenchTab::Board && chats_mode {
+        if cur_tab == WorkbenchTab::Board && (chats_mode || has_focused_task.get()) {
             return view().into_element();
         }
         let Some(target) = active_checkout.get() else {

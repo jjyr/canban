@@ -3245,7 +3245,7 @@ fn desktop_workbench_tasks_ux_regressions(
         "archived_at": Value::Null,
         "archive": Value::Null,
         "archive_error": Value::Null,
-        "worktree": Value::Null,
+        "worktree": "/tmp/sim-repo-a-wt-404",
         "created_at": now_ms.saturating_sub(60_000),
         "updated_at": now_ms.saturating_sub(1_000),
     }))
@@ -3374,6 +3374,161 @@ fn desktop_workbench_tasks_ux_regressions(
     );
 
     world.hit("desktop_ui.workbench_tasks_no_collapse_or_overflow");
+
+    // Unified Right Workbench Task Detail checks:
+    // (a) Clicking/opening a Task on Board opens Right Workbench `Task` tab directly
+    //     (zero stacked second slide-over Card drawer, Left Sidebar stays uncollapsed on 1360px).
+    s.act(|ui| {
+        files_sidebar::close(ui);
+    })?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+    s.act(|ui| {
+        ui.open_card("card-workbench-overflow".into());
+    })?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "card.timeline" => json!({ "events": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    let (board_page, board_card, board_standalone, wb_open, wb_tab, board_narrow, board_collapsed) =
+        s.read(|ui| {
+            (
+                ui.page.get_untracked(),
+                ui.card.get_untracked(),
+                ui.card_standalone.get_untracked(),
+                files_sidebar::is_open(ui),
+                files_sidebar::active_tab(ui),
+                ui.narrow.get_untracked(),
+                ui.chats.sidebar_collapsed.get_untracked(),
+            )
+        })?;
+    ensure!(
+        board_page == "board"
+            && board_card == "card-workbench-overflow"
+            && !board_standalone
+            && wb_open
+            && wb_tab == WorkbenchTab::Board
+            && !board_narrow
+            && !board_collapsed,
+        "opening Task on Board must unify into Right Workbench Task tab without stacked drawer or sidebar collapse: page={board_page:?} card={board_card:?} standalone={board_standalone} wb_open={wb_open} tab={wb_tab:?} narrow={board_narrow} collapsed={board_collapsed}"
+    );
+    for (desc, needle) in [
+        ("Task tab label", "Task"),
+        ("back to Tasks button", "← Tasks"),
+        ("Task number", "#404"),
+        ("Task title", "Implement deterministic right workbench"),
+        ("Open Conversation button", "Open Conversation →"),
+    ] {
+        let node = s
+            .mounted
+            .text_node_in_x_range(needle, panel_min_x)
+            .with_context(|| {
+                format!("missing {desc} ({needle:?}) inside Right Workbench Task tab")
+            })?;
+        let (x, _y, w, h) = s
+            .mounted
+            .abs_rect(node)
+            .with_context(|| format!("missing layout frame for {desc}"))?;
+        ensure!(
+            w > 0.0 && h > 0.0 && x + w <= panel_right + 1.0,
+            "Right Workbench Task tab {desc} overflowed panel right edge: x={x:.1} w={w:.1} right={:.1} > {panel_right:.1}",
+            x + w
+        );
+    }
+    let duplicate_drawer_node = s.mounted.attached.iter().copied().find(|id| {
+        s.mounted
+            .texts
+            .get(id)
+            .is_some_and(|t| t.contains("Open Conversation →"))
+            && s.mounted
+                .abs_rect(*id)
+                .is_some_and(|(x, _, w, h)| w > 0.0 && h > 0.0 && x < panel_min_x)
+    });
+    ensure!(
+        duplicate_drawer_node.is_none(),
+        "detected stacked duplicate Card drawer outside Right Workbench on Board"
+    );
+
+    // (b) On a `#N` Task conversation in Chats, opening Right Workbench displays `#N`'s
+    //     Task detail in the `Task` tab right beside the conversation (and targets its worktree).
+    s.act(|ui| {
+        files_sidebar::close(ui);
+        chats_state::open_card_conversation(ui, "card-workbench-overflow".into());
+    })?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "chat.messages.list" => json!({ "messages": [] }),
+            "card.timeline" => json!({ "events": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    s.act(|ui| {
+        files_sidebar::toggle(ui);
+    })?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "card.timeline" => json!({ "events": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    let (chat_page, chat_wb_open, chat_wb_tab, chat_wt, chat_narrow, chat_collapsed) =
+        s.read(|ui| {
+            (
+                ui.page.get_untracked(),
+                files_sidebar::is_open(ui),
+                files_sidebar::active_tab(ui),
+                files_sidebar::active_worktree_path(ui),
+                ui.narrow.get_untracked(),
+                ui.chats.sidebar_collapsed.get_untracked(),
+            )
+        })?;
+    ensure!(
+        chat_page == "chats"
+            && chat_wb_open
+            && chat_wb_tab == WorkbenchTab::Board
+            && chat_wt.as_deref() == Some("/tmp/sim-repo-a-wt-404")
+            && !chat_narrow
+            && !chat_collapsed,
+        "opening Right Workbench on #404 Task conversation must show Task tab and target its worktree: page={chat_page:?} wb_open={chat_wb_open} tab={chat_wb_tab:?} wt={chat_wt:?} narrow={chat_narrow} collapsed={chat_collapsed}"
+    );
+    for (desc, needle) in [
+        ("Chats Task tab label", "Task"),
+        ("Chats Task number", "#404"),
+        (
+            "Chats Task title",
+            "Implement deterministic right workbench",
+        ),
+    ] {
+        let node = s
+            .mounted
+            .text_node_in_x_range(needle, panel_min_x)
+            .with_context(|| {
+                format!("missing {desc} ({needle:?}) inside Right Workbench on #404 conversation")
+            })?;
+        let (x, _y, w, h) = s
+            .mounted
+            .abs_rect(node)
+            .with_context(|| format!("missing layout frame for {desc}"))?;
+        ensure!(
+            w > 0.0 && h > 0.0 && x + w <= panel_right + 1.0,
+            "Right Workbench {desc} overflowed panel right edge: x={x:.1} w={w:.1} right={:.1} > {panel_right:.1}",
+            x + w
+        );
+    }
+    ensure!(
+        s.mounted
+            .text_node_in_x_range("Open Conversation →", panel_min_x)
+            .is_none(),
+        "Open Conversation button should be hidden when already viewing that Task's conversation"
+    );
+
+    world.hit("desktop_ui.unified_workbench_task_verified");
     Ok(())
 }
 

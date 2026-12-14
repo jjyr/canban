@@ -95,7 +95,42 @@ pub fn at(ui: Ui, id: String) -> impl IntoElement {
     })
 }
 #[cfg(not(target_arch = "wasm32"))]
+struct EmbeddedHeader {
+    on_back: Option<std::rc::Rc<dyn Fn()>>,
+    on_expand: std::rc::Rc<dyn Fn()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn embedded_task_panel(
+    ui: Ui,
+    id: String,
+    on_back: Option<std::rc::Rc<dyn Fn()>>,
+    on_expand: std::rc::Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let view_id = signal(id);
+    let view_card = computed(move || {
+        let cid = view_id.get();
+        ui.snapshot
+            .with(|s| s.cards.iter().find(|c| c.id == cid).cloned())
+    });
+    screen_inner(
+        Ui {
+            card_view: Some(view_id),
+            card_view_card: Some(view_card),
+            ..ui
+        },
+        Some(EmbeddedHeader { on_back, on_expand }),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn screen(ui: Ui) -> impl IntoElement {
+    screen_inner(ui, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
+    let is_embedded = embedded.is_some();
     let Some(card) = ui.current_card() else {
         return view().child(muted("Select a Card")).into_element();
     };
@@ -144,8 +179,13 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         let _ = ui.quick_open.get();
         let _ = ui.utility_popup.get();
         let _ = ui.native_modal.get();
-        let active_destination = matches!(page.as_str(), "card" | "review")
-            && untracked(|| ui.card_id()) == ui.card.get_untracked();
+        let active_destination = if is_embedded {
+            ui.files.sidebar_open.get()
+                && ui.files.workbench_tab.get() == crate::files::sidebar::WorkbenchTab::Board
+        } else {
+            matches!(page.as_str(), "card" | "review")
+                && untracked(|| ui.card_id()) == ui.card.get_untracked()
+        };
         if active_destination {
             reading.reader.check(ui);
         }
@@ -171,8 +211,17 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .unwrap_or(0)
         });
         let target_seq = latest_seq.max(timeline_seq);
-        let card_visible = page == "card" || (page == "review" && review_drawer_open);
-        if !fg || blocked || !card_visible || active_card != mark_read_card || target_seq == 0 {
+        let card_visible = page == "card"
+            || (page == "review" && review_drawer_open)
+            || (is_embedded
+                && ui.files.sidebar_open.get()
+                && ui.files.workbench_tab.get() == crate::files::sidebar::WorkbenchTab::Board);
+        if !fg
+            || blocked
+            || !card_visible
+            || (!is_embedded && active_card != mark_read_card)
+            || target_seq == 0
+        {
             return;
         }
         let already_read = ui
@@ -284,26 +333,41 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             }
         }
     });
+    let header_el = match embedded {
+        Some(emb) => {
+            header::render_compact(ui, draft, reading, emb.on_back, emb.on_expand).into_element()
+        }
+        None => header::render(ui, draft, reading).into_element(),
+    };
     let reader_column = {
         view()
             .on_touch(move |event: &TouchEvent| {
-                if event.phase == TouchPhase::Start && ui.files.sidebar_focused.get_untracked() {
+                if !is_embedded
+                    && event.phase == TouchPhase::Start
+                    && ui.files.sidebar_focused.get_untracked()
+                {
                     ui.files.sidebar_focused.set(false);
                 }
             })
             .flex_1()
+            .w_full()
             .min_w(px(0.))
             .min_h(px(0.))
+            .overflow_hidden()
             .bg(SURFACE)
-            .child(header::render(ui, draft, reading))
+            .child(header_el)
             .child(
                 view()
                     .flex_1()
+                    .w_full()
                     .min_w(px(0.))
                     .min_h(px(0.))
+                    .overflow_hidden()
                     .child(
                         scroll()
                             .flex_1()
+                            .w_full()
+                            .min_w(px(0.))
                             .min_h(px(0.))
                             .element_ref(&reading.scroll)
                             .content_offset(saved)
@@ -332,6 +396,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                 view()
                                     .element_ref(&reading.content)
                                     .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
                                     .max_w(px(920.))
                                     .self_center()
                                     .p_3()

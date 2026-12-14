@@ -448,6 +448,190 @@ struct HeaderAdvanceModel {
     primary: bool,
 }
 
+pub fn render_compact(
+    ui: Ui,
+    draft: Signal<Draft>,
+    reading: Reading,
+    on_back: Option<std::rc::Rc<dyn Fn()>>,
+    on_expand: std::rc::Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let stage_picker_model = computed(move || {
+        let c = ui.current_card()?;
+        let project_stages = ui.index.with(|idx| {
+            idx.projects
+                .get(&c.project_id)
+                .map(|p| p.workflow.stages.clone())
+                .unwrap_or_default()
+        });
+        let stage_name = project_stages
+            .iter()
+            .find(|t| t.id == c.stage)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| c.stage.clone());
+        let stages = project_stages
+            .into_iter()
+            .map(|st| (st.id, st.name))
+            .collect();
+        let active = c.active();
+        Some(StagePickerModel {
+            card_id: c.id,
+            active,
+            stage_id: c.stage,
+            stage_name,
+            stages,
+        })
+    });
+    let card_meta = computed(move || ui.current_card().map(|c| (c.number, c.title)));
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .px_3()
+        .py_2()
+        .gap_1p5()
+        .border_b_1()
+        .border_color(BORDER)
+        .flex_shrink_0()
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .children(on_back.map(|back| {
+                            view().flex_shrink_0().child(compact_action(
+                                "← Tasks",
+                                Variant::Quiet,
+                                move |_| back(),
+                            ))
+                        }))
+                        .child(
+                            muted(move || {
+                                card_meta
+                                    .get()
+                                    .map(|(n, _)| format!("#{n}"))
+                                    .unwrap_or_default()
+                            })
+                            .text_size(px(12.))
+                            .tabular_nums()
+                            .flex_shrink_0(),
+                        )
+                        .child(dynamic(move || {
+                            let m = stage_picker_model.get()?;
+                            let stage_anchor = element_ref();
+                            let stage_a11y = m.stage_name.clone();
+                            let stages_for_menu = m.stages;
+                            let card_id = m.card_id;
+                            let current_stage = m.stage_id;
+                            let active = m.active;
+                            let disabled = !active || stages_for_menu.is_empty();
+                            Some(
+                                canban_ui_kit::press_target()
+                                    .element_ref(&stage_anchor)
+                                    .h(px(22.))
+                                    .px_2()
+                                    .rounded(px(5.))
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .bg(INSET)
+                                    .hover(|st| st.bg(CARD_HOVER))
+                                    .focus(|st| st.border_1().border_color(ACCENT))
+                                    .disabled(disabled)
+                                    .accessibility_label(move || {
+                                        Some(format!("Change stage · {stage_a11y}").into())
+                                    })
+                                    .child(muted(format!("{} ▾", m.stage_name)).text_size(px(11.5)))
+                                    .on_press(move |_: &()| {
+                                        use nsh_core::element::desktop::popup_menu_at;
+                                        let stages = stages_for_menu.clone();
+                                        let cid_menu = card_id.clone();
+                                        let cur_stage = current_stage.clone();
+                                        ui.spawn(async move {
+                                            let Some(bounds) = stage_anchor.measure().await else {
+                                                return;
+                                            };
+                                            let items = stages
+                                                .into_iter()
+                                                .map(|(st_id, st_name)| {
+                                                    let cid = cid_menu.clone();
+                                                    let target = st_id.clone();
+                                                    let prefix = if st_id == cur_stage {
+                                                        "✓ "
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    MenuItem::new(format!("{prefix}{st_name}"))
+                                                        .disabled(st_id == cur_stage || !active)
+                                                        .on_select(move || {
+                                                            crate::presenter::move_card(
+                                                                ui, &cid, &target,
+                                                            )
+                                                        })
+                                                })
+                                                .collect::<Vec<_>>();
+                                            popup_menu_at(
+                                                items,
+                                                point(
+                                                    bounds.page.x,
+                                                    bounds.page.y + bounds.frame.size.height,
+                                                ),
+                                            )
+                                            .await;
+                                        });
+                                    }),
+                            )
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_0p5()
+                        .flex_shrink_0()
+                        .child(chrome_button(
+                            Icon::Expand,
+                            "Expand to full page",
+                            move |_| on_expand(),
+                        ))
+                        .child(chrome_button(Icon::More, "Card actions", move |_| {
+                            menu(ui, draft, reading)
+                        })),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .tooltip(hint_tooltip(move || {
+                    card_meta.get().map(|(_, title)| title).unwrap_or_default()
+                }))
+                .child(
+                    label(move || card_meta.get().map(|(_, title)| title).unwrap_or_default())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(15.))
+                        .truncate()
+                        .w_full()
+                        .min_w(px(0.))
+                        .select_text(),
+                ),
+        )
+}
+
 pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElement {
     let summary = changes::observe(ui);
     let is_review = computed(move || ui.page.get() == "review");

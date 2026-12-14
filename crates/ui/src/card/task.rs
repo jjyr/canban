@@ -8,14 +8,36 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         .is_some_and(|c| c.github_issue().is_some());
     let id = untracked(|| ui.card_id());
     let seen = stored(ui.task_submit.get_untracked());
+    let task_surface_active = computed(move || {
+        let page = ui.page.get();
+        let in_card_or_review = matches!(page.as_str(), "card" | "review")
+            && ui.card_id() == ui.card.get()
+            && !ui.files.sidebar_focused.get();
+        let in_workbench = ui.files.sidebar_open.get()
+            && ui.files.workbench_tab.get() == crate::files::sidebar::WorkbenchTab::Board
+            && ui.files.sidebar_focused.get();
+        in_card_or_review || in_workbench
+    });
+    let already_on_conversation = computed(move || {
+        let pane = ui.focused_pane();
+        if pane.page.get() != "chats" {
+            return false;
+        }
+        let cid = ui.card_id();
+        if cid.is_empty() {
+            return false;
+        }
+        let tid = pane.chats.selected_thread.get();
+        ui.snapshot
+            .with(|s| crate::chats::state::card_for_thread(s, &tid).is_some_and(|c| c.id == cid))
+    });
     effect({
         let id = id.clone();
         move || {
             let ticket = ui.task_submit.get();
             if seen.replace(ticket) != ticket
                 && editing.get_untracked()
-                && matches!(ui.page.get_untracked().as_str(), "card" | "review")
-                && ui.card_id() == ui.card.get_untracked()
+                && task_surface_active.get_untracked()
                 && ui.utility_popup.get_untracked().is_empty()
                 && !ui.quick_open.get_untracked()
                 && !ui.native_modal.get_untracked()
@@ -26,10 +48,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     });
     effect(move || {
         if editing.get()
-            && matches!(ui.page.get().as_str(), "card" | "review")
-            && ui.card_id() == ui.card.get()
+            && task_surface_active.get()
             && ui.editing_comment.get().is_none()
-            && !ui.files.sidebar_focused.get()
             && ui.utility_popup.get().is_empty()
             && !ui.quick_open.get()
             && !ui.native_modal.get()
@@ -63,22 +83,29 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         }
     });
     view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .gap_2()
         .child(
             view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .child(muted("Description"))
-                .child(view().flex_1())
-                .child(compact_action(
-                    "Open Conversation →",
-                    Variant::Secondary,
-                    move |_| {
-                        let cid = ui.card_id();
-                        if !cid.is_empty() {
-                            super::open_conversation(ui, &cid);
-                        }
+                .child(view().flex_1().min_w(px(0.)))
+                .child(when(
+                    move || !already_on_conversation.get(),
+                    move || {
+                        compact_action("Open Conversation →", Variant::Secondary, move |_| {
+                            let cid = ui.card_id();
+                            if !cid.is_empty() {
+                                super::open_conversation(ui, &cid);
+                            }
+                        })
                     },
                 ))
                 .child(
@@ -98,11 +125,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 let paste = id.clone();
                 let height = signal(280.);
                 effect(move || height.set(if ui.card_standalone.get() { 520. } else { 280. }));
-                let current = computed(move || {
-                    matches!(ui.page.get().as_str(), "card" | "review")
-                        && ui.card_id() == ui.card.get()
-                        && !ui.files.sidebar_focused.get()
-                });
+                let current = task_surface_active;
                 let title = title_proxy(draft);
                 let (_title_editor, title_view) = crate::editor::title(
                     ui,

@@ -397,6 +397,30 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
         let breakpoint = 950.;
         ui.narrow.set(root_window_size.get().0 + 0.5 < breakpoint);
     });
+    // Unify non-standalone desktop Task previews into the single Right Workbench
+    // (`Task` tab) so Board never stacks a second slide-over Card drawer beside it.
+    let last_terminal_focus = stored(ui.terminal_focus.get_untracked());
+    effect(move || {
+        let page = ui.page.get();
+        let card = ui.card.get();
+        let standalone = ui.card_standalone.get();
+        let narrow = ui.narrow.get();
+        let terminal_open = ui.card_terminal_open.get();
+        let term_focus = ui.terminal_focus.get_untracked();
+        let prev_term_focus = last_terminal_focus.replace(term_focus);
+        if page == "card" && !card.is_empty() && !standalone && !narrow && !terminal_open {
+            let keep_shell = term_focus != prev_term_focus
+                && ui.files.sidebar_open.get_untracked()
+                && ui.files.workbench_tab.get_untracked()
+                    == crate::files::sidebar::WorkbenchTab::Shell;
+            batch(move || {
+                ui.page.set("board".into());
+                if !keep_shell {
+                    crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Board);
+                }
+            });
+        }
+    });
     view().flex_1().min_h(px(0.)).bg(BACKGROUND).child(
         view()
             .flex_1()
