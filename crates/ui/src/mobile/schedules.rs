@@ -798,17 +798,19 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                                         view()
                                             .flex_1()
                                             .min_w(px(0.))
+                                            .overflow_hidden()
                                             .gap_0p5()
                                             .child(
                                                 text(title)
                                                     .text_size(px(15.))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(TEXT)
-                                                    .truncate(),
+                                                    .truncate()
+                                                    .min_w(px(0.)),
                                             )
                                             .child(mobile_footnote(age)),
                                     )
-                                    .child(status_pill(run.state, tone))
+                                    .child(status_pill(run.state, tone).flex_shrink_0())
                                     .on_press(move |_: &()| {
                                         if let Some(card_id) = cid.clone() {
                                             trigger_haptic(Haptic::Selection);

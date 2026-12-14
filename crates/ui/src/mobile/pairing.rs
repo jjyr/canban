@@ -887,29 +887,33 @@ pub(crate) fn discover_hosts_sheet_body(ui: Ui, state: MobileState) -> impl Into
                                 view()
                                     .flex_1()
                                     .min_w(px(0.))
+                                    .overflow_hidden()
                                     .gap_0p5()
                                     .child(
                                         view()
                                             .flex_row()
                                             .items_center()
                                             .gap_1p5()
-                                            .child(mobile_title(host.name).truncate())
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .child(mobile_title(host.name).truncate().min_w(px(0.)))
                                             .children(host.is_tailscale.then(|| {
                                                 icon_tinted(Icon::Check, SUCCESS)
                                                     .w(px(13.))
                                                     .h(px(13.))
+                                                    .flex_shrink_0()
                                             }))
-                                            .children(
-                                                host.linked_on_host
-                                                    .then(|| status("Linked", Tone::Info)),
-                                            ),
+                                            .children(host.linked_on_host.then(|| {
+                                                status("Linked", Tone::Info).flex_shrink_0()
+                                            })),
                                     )
                                     .child(
                                         text(subtitle)
                                             .text_size(px(MOBILE_CAPTION))
                                             .font_family(MONO_FONT)
                                             .text_color(MUTED)
-                                            .truncate(),
+                                            .truncate()
+                                            .min_w(px(0.)),
                                     ),
                             ),
                     )

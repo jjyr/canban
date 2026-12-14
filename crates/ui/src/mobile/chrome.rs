@@ -128,6 +128,8 @@ pub(crate) fn mobile_footnote(value: impl IntoReactive<SharedString>) -> Text {
 pub(crate) fn section_header(title: impl Into<SharedString>, trailing: Option<AnyElement>) -> View {
     view()
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .px_1()
         .pb_1p5()
         .flex_row()
@@ -136,6 +138,9 @@ pub(crate) fn section_header(title: impl Into<SharedString>, trailing: Option<An
         .gap_2()
         .child(
             text(title.into())
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
                 .text_size(px(MOBILE_SECTION))
                 .font_weight(FontWeight::SEMIBOLD)
                 .letter_spacing(px(0.6))

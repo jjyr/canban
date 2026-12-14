@@ -815,6 +815,7 @@ fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> imp
                 .min_h(px(44.))
                 .min_w(px(0.))
                 .max_w(px(260.))
+                .overflow_hidden()
                 .px_3()
                 .rounded(px(10.))
                 .bg(INSET)
@@ -828,6 +829,7 @@ fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> imp
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT)
                         .truncate()
+                        .flex_1()
                         .min_w(px(0.)),
                 )
                 .child(

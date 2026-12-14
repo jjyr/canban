@@ -1534,6 +1534,7 @@ pub(crate) fn project_picker_sheet_body(ui: Ui, state: MobileState) -> impl Into
                                 view()
                                     .flex_1()
                                     .min_w(px(0.))
+                                    .overflow_hidden()
                                     .gap_0p5()
                                     .child(
                                         text(proj_label)
@@ -1544,10 +1545,14 @@ pub(crate) fn project_picker_sheet_body(ui: Ui, state: MobileState) -> impl Into
                                                 FontWeight::MEDIUM
                                             })
                                             .text_color(if is_sel { ACCENT } else { TEXT })
-                                            .truncate(),
+                                            .truncate()
+                                            .min_w(px(0.)),
                                     )
                                     .children((!proj_dir.is_empty()).then(|| {
-                                        mobile_footnote(proj_dir).font_family(MONO_FONT).truncate()
+                                        mobile_footnote(proj_dir)
+                                            .font_family(MONO_FONT)
+                                            .truncate()
+                                            .min_w(px(0.))
                                     })),
                             )
                             .child(

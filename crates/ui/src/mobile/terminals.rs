@@ -210,15 +210,17 @@ fn render_terminal_row(ui: Ui, row: TerminalListRow, state: MobileState) -> AnyE
                     view()
                         .flex_1()
                         .min_w(px(0.))
+                        .overflow_hidden()
                         .gap_0p5()
                         .child(
                             text(row.title)
                                 .text_size(px(15.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(TEXT)
-                                .truncate(),
+                                .truncate()
+                                .min_w(px(0.)),
                         )
-                        .child(mobile_footnote(row.subtitle).truncate()),
+                        .child(mobile_footnote(row.subtitle).truncate().min_w(px(0.))),
                 ),
         )
         .child(

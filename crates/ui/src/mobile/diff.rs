@@ -414,6 +414,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                             view()
                                                 .flex_1()
                                                 .min_w(px(0.))
+                                                .overflow_hidden()
                                                 .flex_row()
                                                 .items_center()
                                                 .gap_1()
@@ -440,7 +441,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                     )
                                                 })),
                                         )
-                                        .child(badge(file.status)),
+                                        .child(view().flex_shrink_0().child(badge(file.status))),
                                 );
                                 if hunks.is_empty() {
                                     diff_card =

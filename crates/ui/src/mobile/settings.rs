@@ -290,6 +290,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     })
                     .tabular_nums()
                     .truncate()
+                    .min_w(px(0.))
                     .into_element()
                 } else {
                     text(static_subtitle)
@@ -302,6 +303,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             MUTED
                         })
                         .truncate()
+                        .min_w(px(0.))
                         .into_element()
                 };
 
@@ -333,13 +335,15 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 view()
                                     .flex_1()
                                     .min_w(px(0.))
+                                    .overflow_hidden()
                                     .gap_0p5()
                                     .child(
                                         text(host.name)
                                             .text_size(px(16.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(TEXT)
-                                            .truncate(),
+                                            .truncate()
+                                            .min_w(px(0.)),
                                     )
                                     .child(subtitle_el),
                             ),
