@@ -423,6 +423,83 @@ pub fn resolve_backend_mode_id(
     }
 }
 
+/// Splits an effort-suffixed model ID (`-low`, `-medium`, `-high`, `-xhigh`, `-max`, or `/...`)
+/// into `(base_family, canonical_effort)`.
+pub fn split_model_effort_suffix(model_id: &str) -> Option<(&str, &'static str)> {
+    let trimmed = model_id.trim();
+    for (suffix, eff) in [
+        ("-xhigh", "xhigh"),
+        ("/xhigh", "xhigh"),
+        ("-medium", "medium"),
+        ("/medium", "medium"),
+        ("-high", "high"),
+        ("/high", "high"),
+        ("-low", "low"),
+        ("/low", "low"),
+        ("-max", "xhigh"),
+        ("/max", "xhigh"),
+    ] {
+        if let Some(base) = trimmed.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return Some((base, eff));
+        }
+    }
+    None
+}
+
+/// Resolves a UI-level `(base_model, reasoning_effort)` pair to the concrete wire model ID
+/// expected by an ACP backend.
+///
+/// Backends like `agy` expose per-effort model variants (`gemini-4-neon-low`,
+/// `gemini-4-neon-high`, etc.), whereas backends like `codex` accept a base model ID plus a
+/// separate `effort` field on `turn/start`. This helper recombines `(base_model, effort)` when
+/// effort-suffixed siblings are advertised in `available_models`, and strips redundant effort
+/// suffixes when the backend expects a clean base model ID.
+pub fn resolve_backend_model_id(
+    _backend: AcpBackendKind,
+    desired_model: Option<&str>,
+    desired_effort: Option<&str>,
+    available_models: &[AcpModelOption],
+) -> Option<String> {
+    let raw = desired_model.map(str::trim).filter(|s| !s.is_empty())?;
+    let (base, raw_eff) = split_model_effort_suffix(raw)
+        .map(|(b, e)| (b, Some(e)))
+        .unwrap_or((raw, None));
+    let target_eff = desired_effort
+        .and_then(normalize_reasoning_effort)
+        .or(raw_eff);
+
+    let siblings: Vec<(&str, &'static str)> = available_models
+        .iter()
+        .filter_map(|m| {
+            let id = m.id.trim();
+            let (b, e) = split_model_effort_suffix(id)?;
+            (b == base).then_some((id, e))
+        })
+        .collect();
+
+    if !siblings.is_empty() {
+        if let Some(eff) = target_eff
+            && let Some((concrete_id, _)) = siblings.iter().find(|(_, e)| *e == eff)
+        {
+            return Some((*concrete_id).to_owned());
+        }
+        if available_models.iter().any(|m| m.id.trim() == raw) {
+            return Some(raw.to_owned());
+        }
+        if let Some((concrete_id, _)) = siblings.iter().find(|(_, e)| *e == "medium") {
+            return Some((*concrete_id).to_owned());
+        }
+        return Some(siblings[0].0.to_owned());
+    }
+
+    if available_models.iter().any(|m| m.id.trim() == base) {
+        return Some(base.to_owned());
+    }
+    Some(raw.to_owned())
+}
+
 /// Normalized ACP agent capabilities extracted from `initialize` and `session/new`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

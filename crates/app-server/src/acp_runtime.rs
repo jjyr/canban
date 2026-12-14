@@ -2334,7 +2334,7 @@ impl AppServer {
         let now_ms = self.now_ms();
 
         let turn_bot_id = bot_opt.as_ref().map(|b| b.id.clone());
-        let desired_model = thread
+        let raw_desired_model = thread
             .acp_model
             .as_deref()
             .map(str::trim)
@@ -2347,18 +2347,25 @@ impl AppServer {
                     .filter(|s| !s.is_empty())
             })
             .map(str::to_owned);
-        let cached_available_modes = self
-            .acp_runtime
-            .cached_capabilities(backend_kind.as_str())
-            .map(|c| c.modes)
+        let desired_effort = resolve_effective_reasoning_effort(&thread, bot_opt.as_ref());
+        let cached_caps = self.acp_runtime.cached_capabilities(backend_kind.as_str());
+        let cached_available_models = cached_caps
+            .as_ref()
+            .map(|c| c.models.clone())
             .unwrap_or_default();
+        let cached_available_modes = cached_caps.map(|c| c.modes).unwrap_or_default();
+        let desired_model = canban_acp::resolve_backend_model_id(
+            backend_kind,
+            raw_desired_model.as_deref(),
+            desired_effort.as_deref(),
+            &cached_available_models,
+        );
         let desired_mode = resolve_effective_mode_id(
             backend_kind,
             bot_opt.as_ref(),
             req.source_trust,
             &cached_available_modes,
         );
-        let desired_effort = resolve_effective_reasoning_effort(&thread, bot_opt.as_ref());
 
         // 1. Warm reuse -> 2. session/load -> 3. fallback session/new
         // Warm reuse requires an exact match on `source_trust` and `bot_id` (in addition to
@@ -2648,7 +2655,19 @@ impl AppServer {
                     (created.session_id, true)
                 };
 
-                if let Some(ref model_id) = desired_model {
+                let fresh_caps = self.acp_runtime.cached_capabilities(backend_kind.as_str());
+                let available_models = fresh_caps
+                    .as_ref()
+                    .map(|c| c.models.clone())
+                    .unwrap_or_default();
+                let available_modes = fresh_caps.map(|c| c.modes).unwrap_or_default();
+                let resolved_model_id = canban_acp::resolve_backend_model_id(
+                    backend_kind,
+                    raw_desired_model.as_deref(),
+                    desired_effort.as_deref(),
+                    &available_models,
+                );
+                if let Some(ref model_id) = resolved_model_id {
                     let _ = sess
                         .session_set_model(AcpSessionSetModelParams {
                             session_id: provider_id.clone(),
@@ -2656,11 +2675,6 @@ impl AppServer {
                         })
                         .await;
                 }
-                let available_modes = self
-                    .acp_runtime
-                    .cached_capabilities(backend_kind.as_str())
-                    .map(|c| c.modes)
-                    .unwrap_or_default();
                 let resolved_mode_id = resolve_effective_mode_id(
                     backend_kind,
                     bot_opt.as_ref(),
@@ -2696,7 +2710,7 @@ impl AppServer {
                         cwd: cwd.clone(),
                         generation,
                         source_trust: req.source_trust,
-                        active_model: desired_model,
+                        active_model: resolved_model_id,
                         active_mode: resolved_mode_id,
                         active_reasoning_effort: desired_effort,
                         session: Arc::clone(&sess),

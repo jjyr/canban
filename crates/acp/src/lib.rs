@@ -26,7 +26,7 @@ pub use protocol::{
     AcpSessionPromptParams, AcpSessionPromptResult, AcpSessionSetModeParams,
     AcpSessionSetModelParams, AcpSessionUpdateParams, AcpStopReason, JSONRPC_VERSION,
     PermissionResponder, normalize_reasoning_effort, parse_available_commands_update,
-    resolve_backend_mode_id,
+    resolve_backend_mode_id, resolve_backend_model_id, split_model_effort_suffix,
 };
 pub use stdio::AcpStdioClient;
 pub use transport::{AgentTransport, BoxFuture, StructuredSession};

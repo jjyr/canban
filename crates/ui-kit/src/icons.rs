@@ -82,6 +82,10 @@ pub enum Icon {
     ArrowDown,
     ChevronsUpDown,
     Stop,
+    Telegram,
+    Discord,
+    Slack,
+    Feishu,
 }
 impl Icon {
     fn source(self) -> &'static str {
@@ -164,6 +168,10 @@ impl Icon {
             Self::ArrowDown => include_str!("../assets/lucide/arrow-down.svg"),
             Self::ChevronsUpDown => include_str!("../assets/lucide/chevrons-up-down.svg"),
             Self::Stop => include_str!("../assets/lucide/stop.svg"),
+            Self::Telegram => include_str!("../assets/channels/telegram.svg"),
+            Self::Discord => include_str!("../assets/channels/discord.svg"),
+            Self::Slack => include_str!("../assets/channels/slack.svg"),
+            Self::Feishu => include_str!("../assets/channels/feishu.svg"),
         }
     }
 
