@@ -558,7 +558,41 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .unwrap_or(0)
     });
 
+    let is_board_tab = computed(move || state.tab.get() == super::MobileTab::Board);
+    let board_root_visible =
+        computed(move || is_board_tab.get() && state.stack.with(Vec::is_empty));
+
+    #[cfg(target_arch = "wasm32")]
+    let strip_ready = signal(false);
+    #[cfg(target_arch = "wasm32")]
+    let pager_ready = signal(false);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mount_timers_started = stored(false);
+        let mount_timers = stored(Vec::new());
+        effect(move || {
+            if !pager_ready.get_untracked()
+                && board_root_visible.get()
+                && !mount_timers_started.get()
+            {
+                mount_timers_started.replace(true);
+                mount_timers.replace(vec![
+                    set_timeout(std::time::Duration::from_millis(32), move || {
+                        let _ = strip_ready.try_set(true);
+                    }),
+                    set_timeout(std::time::Duration::from_millis(64), move || {
+                        let _ = pager_ready.try_set(true);
+                    }),
+                ]);
+            }
+        });
+    }
+
     let stage_raw_cards_map = computed(move || {
+        #[cfg(target_arch = "wasm32")]
+        if !pager_ready.get() {
+            return BTreeMap::new();
+        }
         let hm = header_model.get();
         let mut by_stage: BTreeMap<String, Vec<Card>> = BTreeMap::new();
         if hm.project_id.is_empty() {
@@ -591,6 +625,16 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let pager_width = signal(390.0_f32);
 
     let stage_strip = dynamic(move || {
+        #[cfg(target_arch = "wasm32")]
+        if !strip_ready.get() {
+            return view()
+                .w_full()
+                .h(px(57.))
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(BORDER)
+                .bg(BACKGROUND);
+        }
         let structure = stage_structure.get();
         if structure.stages.is_empty() {
             return view().hidden();
@@ -675,37 +719,15 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             )
     });
 
-    let scoped_banner = dynamic(move || {
+    let scoped_banner = dynamic(move || -> AnyElement {
+        #[cfg(target_arch = "wasm32")]
+        if !strip_ready.get() {
+            return view().hidden().into_element();
+        }
         let hid = header_model.get().host_id;
         let scope = (!hid.is_empty()).then_some(hid);
-        offline_sync_banner_inset(ui, state, scope)
+        offline_sync_banner_inset(ui, state, scope).into_element()
     });
-
-    let is_board_tab = computed(move || state.tab.get() == super::MobileTab::Board);
-    let board_root_visible =
-        computed(move || is_board_tab.get() && state.stack.with(Vec::is_empty));
-
-    #[cfg(target_arch = "wasm32")]
-    let pager_ready = signal(false);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let pager_timer_started = stored(false);
-        let pager_mount_timer = stored(None);
-        effect(move || {
-            if !pager_ready.get_untracked()
-                && board_root_visible.get()
-                && !pager_timer_started.get()
-            {
-                pager_timer_started.replace(true);
-                pager_mount_timer.replace(Some(set_timeout(
-                    std::time::Duration::from_millis(16),
-                    move || {
-                        let _ = pager_ready.try_set(true);
-                    },
-                )));
-            }
-        });
-    }
 
     let pager = view()
         .flex_1()
@@ -924,26 +946,28 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     if !hydration_started.get() {
                         hydration_started.replace(true);
                         let mount_timer =
-                            set_timeout(std::time::Duration::from_millis(16), move || {
+                            set_timeout(std::time::Duration::from_millis(32), move || {
                                 if let Some(false) = stage_mounted.try_get() {
                                     let _ = stage_mounted.try_set(true);
                                 }
                             });
-                        let scheduled =
-                            [(48_u64, 5_usize), (96_u64, 10_usize), (156_u64, usize::MAX)]
-                                .into_iter()
-                                .map(|(delay_ms, target)| {
-                                    set_timeout(
-                                        std::time::Duration::from_millis(delay_ms),
-                                        move || {
-                                            if let Some(n) = visible_limit.try_get()
-                                                && n < target
-                                            {
-                                                let _ = visible_limit.try_set(target);
-                                            }
-                                        },
-                                    )
-                                });
+                        let scheduled = [
+                            (64_u64, 5_usize),
+                            (100_u64, 8_usize),
+                            (136_u64, 12_usize),
+                            (172_u64, 16_usize),
+                            (208_u64, usize::MAX),
+                        ]
+                        .into_iter()
+                        .map(|(delay_ms, target)| {
+                            set_timeout(std::time::Duration::from_millis(delay_ms), move || {
+                                if let Some(n) = visible_limit.try_get()
+                                    && n < target
+                                {
+                                    let _ = visible_limit.try_set(target);
+                                }
+                            })
+                        });
                         let mut timers = hydration_timers.replace(Vec::new());
                         timers.push(mount_timer);
                         timers.extend(scheduled);
