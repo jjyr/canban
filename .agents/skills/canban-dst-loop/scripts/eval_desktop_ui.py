@@ -185,6 +185,32 @@ def extract_structured_state(resp: dict[str, Any]) -> dict[str, Any]:
     return resp
 
 
+def extract_cua_action_error(resp: dict[str, Any] | None, err: str | None) -> str | None:
+    """Return an error string if a cua-driver action call failed or was refused."""
+    if err:
+        return err
+    if resp is None:
+        return "empty response from cua-driver"
+    if resp.get("isError"):
+        content = resp.get("content")
+        if isinstance(content, list):
+            texts = [
+                str(item.get("text")).strip()
+                for item in content
+                if isinstance(item, dict) and item.get("text")
+            ]
+            if texts:
+                return "; ".join(texts)
+        return str(resp.get("error") or resp.get("message") or "cua-driver returned isError=true")
+    state = extract_structured_state(resp)
+    if state.get("error"):
+        return str(state["error"])
+    if state.get("effect") == "refused":
+        reason = state.get("reason") or state.get("message") or "action refused by cua-driver"
+        return f"refused: {reason}"
+    return None
+
+
 def audit_ax_elements(elements: list[dict[str, Any]]) -> dict[str, Any]:
     """Audit AX elements for unlabeled buttons and basic structural metrics."""
     button_count = 0
@@ -372,6 +398,110 @@ def audit_dev_app(
     return audit
 
 
+SHORTCUT_AUDIT_STEPS: tuple[tuple[str, list[str], str], ...] = (
+    ("cmd_k", ["cmd", "k"], "dev_shortcut_cmd_k.png"),
+    ("cmd_i", ["cmd", "i"], "dev_shortcut_cmd_i.png"),
+)
+
+
+def run_shortcut_audit(
+    cua_bin: str,
+    pid: int,
+    window_id: int,
+    out_dir: Path,
+    settle_ms: int,
+) -> dict[str, Any]:
+    """Run a non-destructive keyboard shortcut & multi-view smoke audit via cua-driver."""
+    focus_resp, focus_raw_err = run_cua_call(
+        cua_bin,
+        "bring_to_front",
+        {"pid": pid, "window_id": window_id},
+        timeout_s=15.0,
+    )
+    focus_err = extract_cua_action_error(focus_resp, focus_raw_err)
+    if focus_err is None and settle_ms > 0:
+        time.sleep(min(settle_ms, 400) / 1000.0)
+
+    steps: list[dict[str, Any]] = []
+    all_passed = True
+    dismiss_settle_s = min(max(settle_ms, 0), 400) / 1000.0
+
+    for name, keys, filename in SHORTCUT_AUDIT_STEPS:
+        shot_path = out_dir / filename
+        hotkey_resp, hotkey_raw_err = run_cua_call(
+            cua_bin,
+            "hotkey",
+            {
+                "pid": pid,
+                "window_id": window_id,
+                "keys": keys,
+                "delivery_mode": "foreground",
+            },
+            timeout_s=15.0,
+        )
+        hotkey_err = extract_cua_action_error(hotkey_resp, hotkey_raw_err)
+
+        if hotkey_err is None and settle_ms > 0:
+            time.sleep(settle_ms / 1000.0)
+
+        cap: dict[str, Any] | None = None
+        dismiss_err: str | None = None
+        step_error: str | None = hotkey_err
+
+        if hotkey_err is None:
+            cap = capture_window(cua_bin, pid, window_id, shot_path, max_elements=2000)
+            if cap.get("error"):
+                step_error = str(cap["error"])
+            elif cap.get("degraded_reason"):
+                step_error = f"degraded: {cap['degraded_reason']}"
+            elif not cap.get("screenshot_exists"):
+                step_error = "shortcut screenshot missing or empty"
+            elif int(cap.get("ax_element_count") or 0) <= 0:
+                step_error = "AX tree empty after shortcut (window may be unresponsive)"
+
+            esc_resp, esc_raw_err = run_cua_call(
+                cua_bin,
+                "press_key",
+                {
+                    "pid": pid,
+                    "window_id": window_id,
+                    "key": "escape",
+                    "delivery_mode": "foreground",
+                },
+                timeout_s=15.0,
+            )
+            dismiss_err = extract_cua_action_error(esc_resp, esc_raw_err)
+            if dismiss_err is None and dismiss_settle_s > 0:
+                time.sleep(dismiss_settle_s)
+
+        if step_error is not None or dismiss_err is not None:
+            all_passed = False
+
+        steps.append(
+            {
+                "name": name,
+                "keys": keys,
+                "screenshot_path": str(cap["screenshot_path"]) if cap else str(shot_path),
+                "screenshot_exists": bool(cap.get("screenshot_exists")) if cap else False,
+                "screenshot_bytes": int(cap.get("screenshot_bytes") or 0) if cap else 0,
+                "ax_element_count": int(cap.get("ax_element_count") or 0) if cap else 0,
+                "degraded_reason": cap.get("degraded_reason") if cap else None,
+                "dismiss_error": dismiss_err,
+                "error": step_error,
+            }
+        )
+
+    return {
+        "attempted": True,
+        "passed": all_passed and bool(steps),
+        "pid": pid,
+        "window_id": window_id,
+        "focus_ok": focus_err is None,
+        "focus_error": focus_err,
+        "steps": steps,
+    }
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -425,6 +555,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=1200,
         help="Milliseconds to wait after window discovery before capture (default: 1200).",
     )
+    parser.add_argument(
+        "--skip-shortcut-audit",
+        action="store_true",
+        help="Skip the post-capture keyboard shortcut smoke audit (Cmd+K / Cmd+I).",
+    )
     return parser.parse_args(argv)
 
 
@@ -437,6 +572,12 @@ def main(argv: list[str] | None = None) -> int:
     caffeinate_proc: subprocess.Popen[Any] | None = None
     launched_dev = False
     dev_audit: dict[str, Any] | None = None
+    shortcut_audit: dict[str, Any] = {
+        "attempted": False,
+        "passed": False,
+        "skipped_reason": None,
+        "steps": [],
+    }
     fatal_error: str | None = None
 
     try:
@@ -467,6 +608,7 @@ def main(argv: list[str] | None = None) -> int:
                     "no CanbanDev app id provided or discovered under .local/dev/*/instance.json; "
                     "pass --dev-app-id or --launch-dev"
                 )
+                shortcut_audit["skipped_reason"] = "no CanbanDev app id available"
             else:
                 dev_audit = audit_dev_app(
                     dev_app_id=dev_app_id,
@@ -475,6 +617,35 @@ def main(argv: list[str] | None = None) -> int:
                     window_timeout_s=args.window_timeout_s,
                     settle_ms=args.settle_ms,
                 )
+                if args.skip_shortcut_audit:
+                    shortcut_audit["skipped_reason"] = "disabled by --skip-shortcut-audit"
+                elif dev_audit.get("status") != "ok":
+                    shortcut_audit["skipped_reason"] = (
+                        f"main window audit status is '{dev_audit.get('status')}'"
+                    )
+                else:
+                    healthy_windows = [
+                        w
+                        for w in dev_audit.get("windows", [])
+                        if not w.get("error")
+                        and not w.get("degraded_reason")
+                        and w.get("screenshot_exists")
+                        and w.get("pid") is not None
+                        and w.get("window_id") is not None
+                    ]
+                    if not healthy_windows:
+                        shortcut_audit["skipped_reason"] = "no healthy main window available"
+                    else:
+                        primary = healthy_windows[0]
+                        shortcut_audit = run_shortcut_audit(
+                            cua_bin=args.cua_bin,
+                            pid=int(primary["pid"]),
+                            window_id=int(primary["window_id"]),
+                            out_dir=out_dir,
+                            settle_ms=args.settle_ms,
+                        )
+        else:
+            shortcut_audit["skipped_reason"] = "fatal error before audit"
     finally:
         if launched_dev:
             subprocess.run(
@@ -500,10 +671,13 @@ def main(argv: list[str] | None = None) -> int:
         "caffeinate_active": caffeinate_proc is not None,
         "fatal_error": fatal_error,
         "dev_app_audit": dev_audit,
+        "shortcut_audit": shortcut_audit,
         "summary": {
             "windows_captured": windows_captured,
             "total_unlabeled_buttons": total_unlabeled,
             "degraded_reasons": degraded_reasons,
+            "shortcut_audit_attempted": bool(shortcut_audit.get("attempted")),
+            "shortcut_audit_passed": bool(shortcut_audit.get("passed")),
         },
     }
 
