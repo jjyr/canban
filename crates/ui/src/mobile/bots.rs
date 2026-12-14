@@ -17,8 +17,10 @@ use crate::presenter::Ui;
 use canban_types::{
     AcpSessionState, Bot, ChannelAccountStatus, ChannelAccountSummary, ChannelBinding,
     ChannelPlatform, ChannelPolicyConfig, ChatThread, ChatThreadSummary, DmPolicy, DmScope,
-    GroupPolicy, GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, MAIN_THREAD_ID, PairingRequest,
-    PairingStatus, PermissionMode, PermissionPolicy, Snapshot, ThreadOwner, bot_thread_id,
+    GroupPolicy, GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, MAIN_THREAD_ID,
+    ORCHESTRATOR_MODEL_ID, OrchestratorConfig, PairingRequest, PairingStatus, PermissionMode,
+    PermissionPolicy, Snapshot, ThreadOwner, bot_thread_id, is_orchestrator_model_id,
+    legacy_agy_orchestrator_preset,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::{Haptic, prelude::*};
@@ -732,39 +734,442 @@ fn permission_policy_for_tier(tier: usize) -> PermissionPolicy {
     }
 }
 
-pub(crate) fn effort_index_from_str(effort: Option<&str>) -> usize {
-    match effort
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("low") => 1,
-        Some("medium") | Some("med") => 2,
-        Some("high") => 3,
-        Some("xhigh") | Some("max") => 4,
-        _ => 0,
+pub(crate) fn effective_acp_runtimes(raw: &AcpRuntimesState) -> AcpRuntimesState {
+    if raw.loaded {
+        raw.clone()
+    } else {
+        AcpRuntimesState::fallback_preview()
     }
 }
 
-pub(crate) fn effort_value_for_index(idx: usize) -> Option<&'static str> {
-    match idx {
-        1 => Some("low"),
-        2 => Some("medium"),
-        3 => Some("high"),
-        4 => Some("xhigh"),
+pub(crate) fn normalize_effort_value(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
         _ => None,
     }
 }
 
-pub(crate) fn effort_segmented_control(effort_idx: Signal<usize>) -> View {
+fn effort_display_label(raw: &str, labels: &BTreeMap<String, String>) -> String {
+    let trimmed = raw.trim();
+    if let Some(custom) = labels
+        .get(trimmed)
+        .or_else(|| normalize_effort_value(trimmed).and_then(|canon| labels.get(canon)))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return custom.to_owned();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "low" => "Low".to_owned(),
+        "medium" | "med" => "Med".to_owned(),
+        "high" => "High".to_owned(),
+        "max" => "Max".to_owned(),
+        "xhigh" => "XHigh".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+pub(crate) fn runtime_supports_orchestrator(rt_state: &AcpRuntimesState, agent: &str) -> bool {
+    rt_state
+        .runtime(agent)
+        .is_some_and(|r| r.supports_orchestrator)
+}
+
+pub(crate) fn effective_model_for_agent<'a>(
+    rt_state: &'a AcpRuntimesState,
+    agent: &str,
+    model: Option<&'a str>,
+) -> Option<&'a str> {
+    model.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+        rt_state
+            .runtime(agent)
+            .and_then(|r| r.capabilities.as_ref())
+            .and_then(|c| c.current_model_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+pub(crate) fn is_orchestrator_mode(
+    rt_state: &AcpRuntimesState,
+    agent: &str,
+    model: Option<&str>,
+) -> bool {
+    runtime_supports_orchestrator(rt_state, agent)
+        && effective_model_for_agent(rt_state, agent, model).is_some_and(is_orchestrator_model_id)
+}
+
+/// Returns `(canonical_value, display_label)` effort options supported by `(agent, model)`.
+/// Falls back to `caps.current_model_id` when `model` is `None`.
+/// Returns an empty `Vec` when the effective model is an orchestrator or declares no efforts.
+pub(crate) fn supported_effort_options_for_model(
+    rt_state: &AcpRuntimesState,
+    agent: &str,
+    model: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some(caps) = rt_state
+        .runtime(agent)
+        .and_then(|r| r.capabilities.as_ref())
+    else {
+        return Vec::new();
+    };
+    let Some(eff_model) = effective_model_for_agent(rt_state, agent, model) else {
+        return Vec::new();
+    };
+    if is_orchestrator_model_id(eff_model) {
+        return Vec::new();
+    }
+    let target_base = split_model_effort_suffix(eff_model)
+        .map(|(b, _)| b)
+        .unwrap_or(eff_model);
+    let matched = caps
+        .models
+        .iter()
+        .find(|m| m.id.trim().eq_ignore_ascii_case(eff_model))
+        .or_else(|| {
+            caps.models.iter().find(|m| {
+                let mid = m.id.trim();
+                mid.eq_ignore_ascii_case(target_base)
+                    || split_model_effort_suffix(mid)
+                        .is_some_and(|(b, _)| b.eq_ignore_ascii_case(target_base))
+            })
+        });
+    let Some(opt) = matched else {
+        return Vec::new();
+    };
+    if opt.supported_efforts.is_empty() {
+        return Vec::new();
+    }
+    const ORDER: &[&str] = &["low", "medium", "high", "xhigh"];
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in &opt.supported_efforts {
+        let Some(canon) = normalize_effort_value(raw) else {
+            continue;
+        };
+        if out.iter().any(|(c, _)| c == canon) {
+            continue;
+        }
+        let label = effort_display_label(raw, &opt.effort_labels);
+        out.push((canon.to_owned(), label));
+    }
+    out.sort_by_key(|(canon, _)| {
+        ORDER
+            .iter()
+            .position(|candidate| candidate == canon)
+            .unwrap_or(usize::MAX)
+    });
+    out
+}
+
+pub(crate) fn validated_effort_for_model(
+    rt_state: &AcpRuntimesState,
+    agent: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Option<String> {
+    let canon = effort.and_then(normalize_effort_value)?;
+    let supported = supported_effort_options_for_model(rt_state, agent, model);
+    supported
+        .iter()
+        .any(|(c, _)| c == canon)
+        .then(|| canon.to_owned())
+}
+
+pub(crate) fn reconcile_effort_signal(
+    ui: Ui,
+    agent: &str,
+    model: &str,
+    effort_sig: Signal<Option<String>>,
+) {
+    let cur = effort_sig.get_untracked();
+    if cur.is_none() {
+        return;
+    }
+    let valid = ui.chats.acp_runtimes.with_untracked(|raw_rt| {
+        let rt_state = effective_acp_runtimes(raw_rt);
+        let model_opt = (!model.trim().is_empty()).then_some(model.trim());
+        validated_effort_for_model(&rt_state, agent, model_opt, cur.as_deref())
+    });
+    if valid != cur {
+        effort_sig.set(valid);
+    }
+}
+
+pub(crate) fn build_orchestrator_config(
+    rt_state: &AcpRuntimesState,
+    agent: &str,
+    planner_model: &str,
+    planner_effort: Option<&str>,
+    worker_model: &str,
+    worker_effort: Option<&str>,
+) -> Option<OrchestratorConfig> {
+    let p_model = {
+        let t = planner_model.trim();
+        (!t.is_empty() && !is_orchestrator_model_id(t)).then(|| t.to_owned())
+    };
+    let w_model = {
+        let t = worker_model.trim();
+        (!t.is_empty() && !is_orchestrator_model_id(t)).then(|| t.to_owned())
+    };
+    let p_effort = validated_effort_for_model(rt_state, agent, p_model.as_deref(), planner_effort);
+    let w_effort = validated_effort_for_model(rt_state, agent, w_model.as_deref(), worker_effort);
+    OrchestratorConfig {
+        planner_model: p_model,
+        planner_effort: p_effort,
+        worker_model: w_model,
+        worker_effort: w_effort,
+    }
+    .into_non_empty()
+}
+
+fn field_heading(label: &'static str, use_section_header: bool) -> AnyElement {
+    if use_section_header {
+        section_header(label, None).into_element()
+    } else {
+        form_label(label).into_element()
+    }
+}
+
+pub(crate) fn dynamic_effort_control(
+    ui: Ui,
+    selected_agent: Signal<String>,
+    selected_model: Signal<String>,
+    selected_effort: Signal<Option<String>>,
+    label: &'static str,
+    use_section_header: bool,
+) -> View {
+    let efforts_memo = computed(move || {
+        let cur_agent = selected_agent.get();
+        let cur_model = selected_model.get();
+        let raw_rt = ui.chats.acp_runtimes.get();
+        let rt_state = effective_acp_runtimes(&raw_rt);
+        let model_opt = (!cur_model.trim().is_empty()).then_some(cur_model.trim());
+        supported_effort_options_for_model(&rt_state, &cur_agent, model_opt)
+    });
+
     view()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
-        .child(mobile_segmented_control(
-            &["Default", "Low", "Med", "High", "Max"],
-            move || effort_idx.get(),
-            move |idx| effort_idx.set(idx),
+        .child(dynamic(move || {
+            let options = efforts_memo.get();
+            if options.is_empty() {
+                return view().into_element();
+            }
+            let cur_norm = selected_effort
+                .get()
+                .as_deref()
+                .and_then(normalize_effort_value)
+                .map(str::to_owned);
+
+            let mut seg = view()
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(48.))
+                .p_0p5()
+                .rounded(px(10.))
+                .bg(INSET)
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap_0p5();
+
+            let default_active = cur_norm.is_none();
+            seg = seg.child(
+                press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .flex_1()
+                    .min_w(px(44.))
+                    .min_h(px(44.))
+                    .h_full()
+                    .px_1()
+                    .rounded(px(8.))
+                    .items_center()
+                    .justify_center()
+                    .bg(if default_active { SURFACE } else { CLEAR })
+                    .active(|s| s.opacity(0.72).scale(0.97))
+                    .accessibility_label(Some(SharedString::from("Effort Default")))
+                    .child(
+                        text("Default")
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if default_active { TEXT } else { MUTED })
+                            .truncate(),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        selected_effort.set(None);
+                    }),
+            );
+
+            for (canon_val, disp_label) in options {
+                let active = cur_norm.as_deref() == Some(canon_val.as_str());
+                let val_click = canon_val.clone();
+                let a11y = format!("Effort {disp_label}");
+                seg = seg.child(
+                    press_target()
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .flex_1()
+                        .min_w(px(44.))
+                        .min_h(px(44.))
+                        .h_full()
+                        .px_1()
+                        .rounded(px(8.))
+                        .items_center()
+                        .justify_center()
+                        .bg(if active { SURFACE } else { CLEAR })
+                        .active(|s| s.opacity(0.72).scale(0.97))
+                        .accessibility_label(Some(SharedString::from(a11y)))
+                        .child(
+                            text(disp_label)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active { TEXT } else { MUTED })
+                                .truncate(),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            selected_effort.set(Some(val_click.clone()));
+                        }),
+                );
+            }
+
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .gap_1p5()
+                .child(field_heading(label, use_section_header))
+                .child(seg)
+                .into_element()
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn model_effort_or_orchestrator_section(
+    ui: Ui,
+    selected_agent: Signal<String>,
+    selected_model: Signal<String>,
+    selected_effort: Signal<Option<String>>,
+    planner_model: Signal<String>,
+    planner_effort: Signal<Option<String>>,
+    worker_model: Signal<String>,
+    worker_effort: Signal<Option<String>>,
+    use_section_headers: bool,
+) -> View {
+    let is_orch_memo = computed(move || {
+        let cur_agent = selected_agent.get();
+        let cur_model = selected_model.get();
+        let raw_rt = ui.chats.acp_runtimes.get();
+        let rt_state = effective_acp_runtimes(&raw_rt);
+        let model_opt = (!cur_model.trim().is_empty()).then_some(cur_model.trim());
+        is_orchestrator_mode(&rt_state, &cur_agent, model_opt)
+    });
+
+    let effort_lbl = if use_section_headers {
+        "EFFORT"
+    } else {
+        "Effort"
+    };
+    let planner_lbl = if use_section_headers {
+        "PLANNER"
+    } else {
+        "Planner"
+    };
+    let planner_effort_lbl = if use_section_headers {
+        "PLANNER EFFORT"
+    } else {
+        "Planner Effort"
+    };
+    let worker_lbl = if use_section_headers {
+        "WORKER"
+    } else {
+        "Worker"
+    };
+    let worker_effort_lbl = if use_section_headers {
+        "WORKER EFFORT"
+    } else {
+        "Worker Effort"
+    };
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(when(
+            move || is_orch_memo.get(),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .gap_3()
+                    .child(hairline_divider())
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .gap_1p5()
+                            .child(field_heading(planner_lbl, use_section_headers))
+                            .child(searchable_model_dropdown(
+                                ui,
+                                selected_agent,
+                                planner_model,
+                                planner_effort,
+                                true,
+                            ))
+                            .child(dynamic_effort_control(
+                                ui,
+                                selected_agent,
+                                planner_model,
+                                planner_effort,
+                                planner_effort_lbl,
+                                use_section_headers,
+                            )),
+                    )
+                    .child(hairline_divider())
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .gap_1p5()
+                            .child(field_heading(worker_lbl, use_section_headers))
+                            .child(searchable_model_dropdown(
+                                ui,
+                                selected_agent,
+                                worker_model,
+                                worker_effort,
+                                true,
+                            ))
+                            .child(dynamic_effort_control(
+                                ui,
+                                selected_agent,
+                                worker_model,
+                                worker_effort,
+                                worker_effort_lbl,
+                                use_section_headers,
+                            )),
+                    )
+            },
+        ))
+        .child(when(
+            move || !is_orch_memo.get(),
+            move || {
+                dynamic_effort_control(
+                    ui,
+                    selected_agent,
+                    selected_model,
+                    selected_effort,
+                    effort_lbl,
+                    use_section_headers,
+                )
+            },
         ))
 }
 
@@ -775,7 +1180,17 @@ fn form_label(label_text: &'static str) -> Text {
         .text_color(MUTED)
 }
 
-fn engine_selector(ui: Ui, selected_agent: Signal<String>, selected_model: Signal<String>) -> View {
+#[allow(clippy::too_many_arguments)]
+fn engine_selector(
+    ui: Ui,
+    selected_agent: Signal<String>,
+    selected_model: Signal<String>,
+    selected_effort: Signal<Option<String>>,
+    planner_model: Signal<String>,
+    planner_effort: Signal<Option<String>>,
+    worker_model: Signal<String>,
+    worker_effort: Signal<Option<String>>,
+) -> View {
     let engines_memo = computed(move || {
         let rt = ui.chats.acp_runtimes.get();
         let mut list: Vec<(String, String)> = rt
@@ -836,8 +1251,15 @@ fn engine_selector(ui: Ui, selected_agent: Signal<String>, selected_model: Signa
                         )
                         .on_press(move |_: &()| {
                             trigger_haptic(Haptic::Selection);
-                            selected_agent.set(id_click.clone());
-                            selected_model.set(String::new());
+                            if selected_agent.get_untracked() != id_click {
+                                selected_agent.set(id_click.clone());
+                                selected_model.set(String::new());
+                                reconcile_effort_signal(ui, &id_click, "", selected_effort);
+                                planner_model.set(String::new());
+                                planner_effort.set(None);
+                                worker_model.set(String::new());
+                                worker_effort.set(None);
+                            }
                         }),
                 );
             }
@@ -1067,6 +1489,8 @@ pub(crate) fn searchable_model_dropdown(
     ui: Ui,
     selected_agent: Signal<String>,
     selected_model: Signal<String>,
+    selected_effort: Signal<Option<String>>,
+    exclude_orchestrator: bool,
 ) -> View {
     let dropdown_open = signal(false);
     let filter_query = signal(String::new());
@@ -1074,12 +1498,16 @@ pub(crate) fn searchable_model_dropdown(
     let models_memo = computed(move || {
         let cur_agent = selected_agent.get();
         let raw_rt = ui.chats.acp_runtimes.get();
-        let rt_state = if raw_rt.loaded {
-            raw_rt
-        } else {
-            AcpRuntimesState::fallback_preview()
-        };
-        collapsed_models_for_agent(&rt_state, &cur_agent)
+        let rt_state = effective_acp_runtimes(&raw_rt);
+        let mut models = collapsed_models_for_agent(&rt_state, &cur_agent);
+        if exclude_orchestrator {
+            models.retain(|(id, _)| !is_orchestrator_model_id(id));
+        } else if runtime_supports_orchestrator(&rt_state, &cur_agent)
+            && !models.iter().any(|(id, _)| is_orchestrator_model_id(id))
+        {
+            models.push((ORCHESTRATOR_MODEL_ID.to_owned(), "Orchestrator".to_owned()));
+        }
+        models
     });
 
     view()
@@ -1228,6 +1656,13 @@ pub(crate) fn searchable_model_dropdown(
                                             .on_press(move |_: &()| {
                                                 trigger_haptic(Haptic::Selection);
                                                 selected_model.set(String::new());
+                                                let cur_agent = selected_agent.get_untracked();
+                                                reconcile_effort_signal(
+                                                    ui,
+                                                    &cur_agent,
+                                                    "",
+                                                    selected_effort,
+                                                );
                                                 dropdown_open.set(false);
                                                 filter_query.set(String::new());
                                             })
@@ -1287,6 +1722,13 @@ pub(crate) fn searchable_model_dropdown(
                                             .on_press(move |_: &()| {
                                                 trigger_haptic(Haptic::Selection);
                                                 selected_model.set(id_click.clone());
+                                                let cur_agent = selected_agent.get_untracked();
+                                                reconcile_effort_signal(
+                                                    ui,
+                                                    &cur_agent,
+                                                    &id_click,
+                                                    selected_effort,
+                                                );
                                                 dropdown_open.set(false);
                                                 filter_query.set(String::new());
                                             })
@@ -1294,7 +1736,11 @@ pub(crate) fn searchable_model_dropdown(
                                     );
                                 }
 
-                                if !q_trimmed.is_empty() && !exact_match {
+                                if !q_trimmed.is_empty()
+                                    && !exact_match
+                                    && !(exclude_orchestrator
+                                        && is_orchestrator_model_id(q_trimmed))
+                                {
                                     let custom_id = q_trimmed.to_owned();
                                     let custom_label = format!("Use \"{custom_id}\"");
                                     rows.push(
@@ -1322,6 +1768,13 @@ pub(crate) fn searchable_model_dropdown(
                                             .on_press(move |_: &()| {
                                                 trigger_haptic(Haptic::Selection);
                                                 selected_model.set(custom_id.clone());
+                                                let cur_agent = selected_agent.get_untracked();
+                                                reconcile_effort_signal(
+                                                    ui,
+                                                    &cur_agent,
+                                                    &custom_id,
+                                                    selected_effort,
+                                                );
                                                 dropdown_open.set(false);
                                                 filter_query.set(String::new());
                                             })
@@ -1396,7 +1849,11 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
     let name = signal(String::new());
     let acp_agent = signal(default_agent);
     let model = signal(String::new());
-    let effort_idx = signal(0usize);
+    let effort: Signal<Option<String>> = signal(None);
+    let planner_model = signal(String::new());
+    let planner_effort: Signal<Option<String>> = signal(None);
+    let worker_model = signal(String::new());
+    let worker_effort: Signal<Option<String>> = signal(None);
     let instruction = signal(String::new());
     let perm_tier = signal(2usize);
     let saving = signal(false);
@@ -1436,8 +1893,27 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
         if !mdl.is_empty() {
             params["model"] = json!(mdl);
         }
-        if let Some(effort) = effort_value_for_index(effort_idx.get_untracked()) {
-            params["reasoning_effort"] = json!(effort);
+        let rt_state = ui.chats.acp_runtimes.with_untracked(effective_acp_runtimes);
+        let mdl_opt = (!mdl.is_empty()).then_some(mdl.as_str());
+        if is_orchestrator_mode(&rt_state, &agent, mdl_opt) {
+            if let Some(cfg) = build_orchestrator_config(
+                &rt_state,
+                &agent,
+                &planner_model.get_untracked(),
+                planner_effort.get_untracked().as_deref(),
+                &worker_model.get_untracked(),
+                worker_effort.get_untracked().as_deref(),
+            ) {
+                params["orchestrator"] =
+                    serde_json::to_value(&cfg).unwrap_or(serde_json::Value::Null);
+            }
+        } else if let Some(eff) = validated_effort_for_model(
+            &rt_state,
+            &agent,
+            mdl_opt,
+            effort.get_untracked().as_deref(),
+        ) {
+            params["reasoning_effort"] = json!(eff);
         }
 
         ui.spawn(async move {
@@ -1556,7 +2032,16 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                 .min_w(px(0.))
                 .gap_1p5()
                 .child(form_label("Engine"))
-                .child(engine_selector(ui, acp_agent, model)),
+                .child(engine_selector(
+                    ui,
+                    acp_agent,
+                    model,
+                    effort,
+                    planner_model,
+                    planner_effort,
+                    worker_model,
+                    worker_effort,
+                )),
         )
         .child(
             view()
@@ -1564,16 +2049,21 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                 .min_w(px(0.))
                 .gap_1p5()
                 .child(form_label("Model"))
-                .child(searchable_model_dropdown(ui, acp_agent, model)),
+                .child(searchable_model_dropdown(
+                    ui, acp_agent, model, effort, false,
+                )),
         )
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .gap_1p5()
-                .child(form_label("Effort"))
-                .child(effort_segmented_control(effort_idx)),
-        )
+        .child(model_effort_or_orchestrator_section(
+            ui,
+            acp_agent,
+            model,
+            effort,
+            planner_model,
+            planner_effort,
+            worker_model,
+            worker_effort,
+            false,
+        ))
         .child(
             view()
                 .w_full()
@@ -1696,22 +2186,71 @@ pub(crate) fn bot_settings_sheet_body(
         .map(|b| b.acp_agent.clone())
         .filter(|a| !a.trim().is_empty())
         .unwrap_or(default_agent);
-    let (initial_model, initial_effort) = ui.chats.acp_runtimes.with_untracked(|raw_rt| {
-        let fallback;
-        let rt_state = if raw_rt.loaded {
-            raw_rt
-        } else {
-            fallback = AcpRuntimesState::fallback_preview();
-            &fallback
-        };
-        normalize_legacy_model_and_effort(
+    let (
+        initial_model,
+        initial_effort,
+        init_planner_model,
+        init_planner_effort,
+        init_worker_model,
+        init_worker_effort,
+    ) = ui.chats.acp_runtimes.with_untracked(|raw_rt| {
+        let rt_state = effective_acp_runtimes(raw_rt);
+        let (norm_model, norm_effort) = normalize_legacy_model_and_effort(
             initial_bot.as_ref().and_then(|b| b.model.as_deref()),
             initial_bot
                 .as_ref()
                 .and_then(|b| b.reasoning_effort.as_deref()),
-            rt_state,
+            &rt_state,
             &initial_agent,
-        )
+        );
+        let valid_effort = validated_effort_for_model(
+            &rt_state,
+            &initial_agent,
+            (!norm_model.is_empty()).then_some(norm_model.as_str()),
+            norm_effort.as_deref(),
+        );
+        let initial_orch = initial_bot
+            .as_ref()
+            .and_then(|b| b.orchestrator.clone())
+            .or_else(|| {
+                initial_bot
+                    .as_ref()
+                    .and_then(|b| b.model.as_deref())
+                    .and_then(legacy_agy_orchestrator_preset)
+            });
+        let (pm, pe_raw) = normalize_legacy_model_and_effort(
+            initial_orch
+                .as_ref()
+                .and_then(|o| o.planner_model.as_deref()),
+            initial_orch
+                .as_ref()
+                .and_then(|o| o.planner_effort.as_deref()),
+            &rt_state,
+            &initial_agent,
+        );
+        let pe = validated_effort_for_model(
+            &rt_state,
+            &initial_agent,
+            (!pm.is_empty()).then_some(pm.as_str()),
+            pe_raw.as_deref(),
+        );
+        let (wm, we_raw) = normalize_legacy_model_and_effort(
+            initial_orch
+                .as_ref()
+                .and_then(|o| o.worker_model.as_deref()),
+            initial_orch
+                .as_ref()
+                .and_then(|o| o.worker_effort.as_deref()),
+            &rt_state,
+            &initial_agent,
+        );
+        let we = validated_effort_for_model(
+            &rt_state,
+            &initial_agent,
+            (!wm.is_empty()).then_some(wm.as_str()),
+            we_raw.as_deref(),
+        );
+        (norm_model, valid_effort, pm, pe, wm, we)
     });
 
     let name = signal(
@@ -1722,7 +2261,11 @@ pub(crate) fn bot_settings_sheet_body(
     );
     let acp_agent = signal(initial_agent);
     let model = signal(initial_model);
-    let effort_idx = signal(effort_index_from_str(initial_effort.as_deref()));
+    let effort: Signal<Option<String>> = signal(initial_effort);
+    let planner_model = signal(init_planner_model);
+    let planner_effort: Signal<Option<String>> = signal(init_planner_effort);
+    let worker_model = signal(init_worker_model);
+    let worker_effort: Signal<Option<String>> = signal(init_worker_effort);
     let instruction = signal(
         initial_bot
             .as_ref()
@@ -1806,15 +2349,44 @@ pub(crate) fn bot_settings_sheet_body(
         saving.set(true);
         error.set(String::new());
         let policy = permission_policy_for_tier(perm_tier.get_untracked());
+        let agent = acp_agent.get_untracked().trim().to_owned();
         let mdl = model.get_untracked().trim().to_owned();
-        let effort_val = effort_value_for_index(effort_idx.get_untracked());
+        let rt_state = ui.chats.acp_runtimes.with_untracked(effective_acp_runtimes);
+        let mdl_opt = (!mdl.is_empty()).then_some(mdl.as_str());
+        let is_orch = is_orchestrator_mode(&rt_state, &agent, mdl_opt);
+        let effort_val = if is_orch {
+            None
+        } else {
+            validated_effort_for_model(
+                &rt_state,
+                &agent,
+                mdl_opt,
+                effort.get_untracked().as_deref(),
+            )
+        };
+        let orch_val = if is_orch {
+            build_orchestrator_config(
+                &rt_state,
+                &agent,
+                &planner_model.get_untracked(),
+                planner_effort.get_untracked().as_deref(),
+                &worker_model.get_untracked(),
+                worker_effort.get_untracked().as_deref(),
+            )
+        } else {
+            None
+        };
         let params = json!({
             "bot_id": bid_save,
             "name": trimmed_name,
-            "acp_agent": acp_agent.get_untracked().trim(),
+            "acp_agent": agent,
             "model": if mdl.is_empty() { serde_json::Value::Null } else { json!(mdl) },
             "reasoning_effort": match effort_val {
                 Some(v) => json!(v),
+                None => serde_json::Value::Null,
+            },
+            "orchestrator": match orch_val {
+                Some(cfg) => serde_json::to_value(&cfg).unwrap_or(serde_json::Value::Null),
                 None => serde_json::Value::Null,
             },
             "role_instruction": instruction.get_untracked(),
@@ -1913,7 +2485,16 @@ pub(crate) fn bot_settings_sheet_body(
                 .min_w(px(0.))
                 .gap_1p5()
                 .child(form_label("Engine"))
-                .child(engine_selector(ui, acp_agent, model)),
+                .child(engine_selector(
+                    ui,
+                    acp_agent,
+                    model,
+                    effort,
+                    planner_model,
+                    planner_effort,
+                    worker_model,
+                    worker_effort,
+                )),
         )
         .child(
             view()
@@ -1921,16 +2502,21 @@ pub(crate) fn bot_settings_sheet_body(
                 .min_w(px(0.))
                 .gap_1p5()
                 .child(form_label("Model"))
-                .child(searchable_model_dropdown(ui, acp_agent, model)),
+                .child(searchable_model_dropdown(
+                    ui, acp_agent, model, effort, false,
+                )),
         )
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .gap_1p5()
-                .child(form_label("Effort"))
-                .child(effort_segmented_control(effort_idx)),
-        )
+        .child(model_effort_or_orchestrator_section(
+            ui,
+            acp_agent,
+            model,
+            effort,
+            planner_model,
+            planner_effort,
+            worker_model,
+            worker_effort,
+            false,
+        ))
         .child(
             view()
                 .w_full()

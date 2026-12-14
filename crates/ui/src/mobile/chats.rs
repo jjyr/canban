@@ -28,8 +28,9 @@ use crate::presenter::*;
 use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
-    ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, PendingAction, PendingActionStatus,
-    RichEmbed, ThreadOwner, next_chat_follow_state,
+    ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, OrchestratorConfig, PendingAction,
+    PendingActionStatus, RichEmbed, ThreadOwner, is_orchestrator_model_id,
+    legacy_agy_orchestrator_preset, next_chat_follow_state,
 };
 #[cfg(target_arch = "wasm32")]
 use canban_types::{ChatCacheMergeOutcome, ChatSyncPlan, MAX_MESSAGES_PER_THREAD};
@@ -1921,6 +1922,7 @@ struct ChatThreadViewModel {
     bot_acp_agent: String,
     bot_model: Option<String>,
     reasoning_effort: Option<String>,
+    orchestrator: Option<OrchestratorConfig>,
     bot_enabled: bool,
     title: String,
     subtitle: Option<String>,
@@ -1977,6 +1979,7 @@ fn external_channel_header_lines(
 fn format_thread_acp_label(
     agent: &str,
     model: Option<&str>,
+    orchestrator: Option<&OrchestratorConfig>,
     runtimes: &AcpRuntimesState,
 ) -> String {
     let caps = runtimes
@@ -1987,6 +1990,14 @@ fn format_thread_acp_label(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     });
+    if super::bots::runtime_supports_orchestrator(runtimes, agent)
+        && eff_model.is_some_and(is_orchestrator_model_id)
+    {
+        return format!(
+            "{agent} · {}",
+            OrchestratorConfig::format_summary(orchestrator)
+        );
+    }
     match eff_model {
         Some(m) => format!("{agent} · {m}"),
         None => agent.to_owned(),
@@ -2097,8 +2108,31 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         } else {
             bot.and_then(|b| b.reasoning_effort.clone())
         };
+        let orchestrator = {
+            let bot_orch = bot.and_then(|b| b.orchestrator.clone());
+            let merged = if is_conversation {
+                match (thread.and_then(|t| t.orchestrator.clone()), bot_orch) {
+                    (Some(t_orch), Some(b_orch)) => Some(t_orch.merge_fallback(&b_orch)),
+                    (Some(t_orch), None) => Some(t_orch.normalized()),
+                    (None, Some(b_orch)) => Some(b_orch.normalized()),
+                    (None, None) => None,
+                }
+            } else {
+                bot_orch.map(|b| b.normalized())
+            };
+            merged.or_else(|| {
+                bot_model
+                    .as_deref()
+                    .and_then(legacy_agy_orchestrator_preset)
+            })
+        };
         let acp_label = if is_conversation {
-            format_thread_acp_label(&bot_acp_agent, bot_model.as_deref(), &runtimes)
+            format_thread_acp_label(
+                &bot_acp_agent,
+                bot_model.as_deref(),
+                orchestrator.as_ref(),
+                &runtimes,
+            )
         } else {
             bot.map(|b| bot_acp_pill_label(b, &runtimes))
                 .unwrap_or_else(|| bot_acp_agent.clone())
@@ -2159,6 +2193,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             bot_acp_agent,
             bot_model,
             reasoning_effort,
+            orchestrator,
             bot_enabled,
             title,
             subtitle,
@@ -2247,27 +2282,69 @@ fn thread_settings_sheet_body(
     m: ChatThreadViewModel,
     open: Signal<bool>,
 ) -> impl IntoElement {
-    let (initial_model, initial_effort) = ui.chats.acp_runtimes.with_untracked(|raw_rt| {
-        let fallback;
-        let rt_state = if raw_rt.loaded {
-            raw_rt
-        } else {
-            fallback = AcpRuntimesState::fallback_preview();
-            &fallback
-        };
-        super::bots::normalize_legacy_model_and_effort(
+    let (
+        initial_model,
+        initial_effort,
+        init_planner_model,
+        init_planner_effort,
+        init_worker_model,
+        init_worker_effort,
+    ) = ui.chats.acp_runtimes.with_untracked(|raw_rt| {
+        let rt_state = super::bots::effective_acp_runtimes(raw_rt);
+        let (norm_model, norm_effort) = super::bots::normalize_legacy_model_and_effort(
             m.bot_model.as_deref(),
             m.reasoning_effort.as_deref(),
-            rt_state,
+            &rt_state,
             &m.bot_acp_agent,
-        )
+        );
+        let valid_effort = super::bots::validated_effort_for_model(
+            &rt_state,
+            &m.bot_acp_agent,
+            (!norm_model.is_empty()).then_some(norm_model.as_str()),
+            norm_effort.as_deref(),
+        );
+        let (pm, pe_raw) = super::bots::normalize_legacy_model_and_effort(
+            m.orchestrator
+                .as_ref()
+                .and_then(|o| o.planner_model.as_deref()),
+            m.orchestrator
+                .as_ref()
+                .and_then(|o| o.planner_effort.as_deref()),
+            &rt_state,
+            &m.bot_acp_agent,
+        );
+        let pe = super::bots::validated_effort_for_model(
+            &rt_state,
+            &m.bot_acp_agent,
+            (!pm.is_empty()).then_some(pm.as_str()),
+            pe_raw.as_deref(),
+        );
+        let (wm, we_raw) = super::bots::normalize_legacy_model_and_effort(
+            m.orchestrator
+                .as_ref()
+                .and_then(|o| o.worker_model.as_deref()),
+            m.orchestrator
+                .as_ref()
+                .and_then(|o| o.worker_effort.as_deref()),
+            &rt_state,
+            &m.bot_acp_agent,
+        );
+        let we = super::bots::validated_effort_for_model(
+            &rt_state,
+            &m.bot_acp_agent,
+            (!wm.is_empty()).then_some(wm.as_str()),
+            we_raw.as_deref(),
+        );
+        (norm_model, valid_effort, pm, pe, wm, we)
     });
     let title_sig = signal(m.title.clone());
     let agent_sig = signal(m.bot_acp_agent.clone());
     let model_sig = signal(initial_model);
-    let effort_sig = signal(super::bots::effort_index_from_str(
-        initial_effort.as_deref(),
-    ));
+    let effort_sig: Signal<Option<String>> = signal(initial_effort);
+    let planner_model_sig = signal(init_planner_model);
+    let planner_effort_sig: Signal<Option<String>> = signal(init_planner_effort);
+    let worker_model_sig = signal(init_worker_model);
+    let worker_effort_sig: Signal<Option<String>> = signal(init_worker_effort);
     let saving = signal(false);
     let err_sig = signal(String::new());
     let confirm_delete = signal(false);
@@ -2297,7 +2374,34 @@ fn thread_settings_sheet_body(
         }
         let new_agent = agent_sig.get_untracked().trim().to_owned();
         let new_model = model_sig.get_untracked().trim().to_owned();
-        let new_effort = super::bots::effort_value_for_index(effort_sig.get_untracked());
+        let rt_state = ui
+            .chats
+            .acp_runtimes
+            .with_untracked(super::bots::effective_acp_runtimes);
+        let new_model_opt = (!new_model.is_empty()).then_some(new_model.as_str());
+        let is_orch = super::bots::is_orchestrator_mode(&rt_state, &new_agent, new_model_opt);
+        let new_effort = if is_orch {
+            None
+        } else {
+            super::bots::validated_effort_for_model(
+                &rt_state,
+                &new_agent,
+                new_model_opt,
+                effort_sig.get_untracked().as_deref(),
+            )
+        };
+        let new_orch = if is_orch {
+            super::bots::build_orchestrator_config(
+                &rt_state,
+                &new_agent,
+                &planner_model_sig.get_untracked(),
+                planner_effort_sig.get_untracked().as_deref(),
+                &worker_model_sig.get_untracked(),
+                worker_effort_sig.get_untracked().as_deref(),
+            )
+        } else {
+            None
+        };
         trigger_haptic(Haptic::Selection);
         err_sig.set(String::new());
 
@@ -2308,7 +2412,8 @@ fn thread_settings_sheet_body(
                     t.title = new_title.clone();
                     t.acp_agent = (!new_agent.is_empty()).then_some(new_agent.clone());
                     t.acp_model = (!new_model.is_empty()).then_some(new_model.clone());
-                    t.reasoning_effort = new_effort.map(str::to_owned);
+                    t.reasoning_effort = new_effort.clone();
+                    t.orchestrator = new_orch.clone();
                 }
             });
             close_save();
@@ -2331,6 +2436,10 @@ fn thread_settings_sheet_body(
             "acp_model": if new_model.is_empty() { Value::Null } else { json!(new_model) },
             "reasoning_effort": match new_effort {
                 Some(v) => json!(v),
+                None => Value::Null,
+            },
+            "orchestrator": match new_orch {
+                Some(cfg) => serde_json::to_value(&cfg).unwrap_or(Value::Null),
                 None => Value::Null,
             },
         });
@@ -2386,8 +2495,13 @@ fn thread_settings_sheet_body(
                     ui,
                     state,
                     agent_sig,
-                    Some(Rc::new(move |_agent: String| {
+                    Some(Rc::new(move |next_agent: String| {
                         model_sig.set(String::new());
+                        super::bots::reconcile_effort_signal(ui, &next_agent, "", effort_sig);
+                        planner_model_sig.set(String::new());
+                        planner_effort_sig.set(None);
+                        worker_model_sig.set(String::new());
+                        worker_effort_sig.set(None);
                     })),
                     Some(close_for_rt),
                 )),
@@ -2399,17 +2513,20 @@ fn thread_settings_sheet_body(
                 .gap_1p5()
                 .child(section_header("MODEL", None))
                 .child(super::bots::searchable_model_dropdown(
-                    ui, agent_sig, model_sig,
+                    ui, agent_sig, model_sig, effort_sig, false,
                 )),
         )
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .gap_1p5()
-                .child(section_header("EFFORT", None))
-                .child(super::bots::effort_segmented_control(effort_sig)),
-        )
+        .child(super::bots::model_effort_or_orchestrator_section(
+            ui,
+            agent_sig,
+            model_sig,
+            effort_sig,
+            planner_model_sig,
+            planner_effort_sig,
+            worker_model_sig,
+            worker_effort_sig,
+            true,
+        ))
         .child(
             mobile_button("Save", Variant::Primary, move |_| save_conv())
                 .disabled(move || saving.get() || title_sig.with(|s| s.trim().is_empty())),
