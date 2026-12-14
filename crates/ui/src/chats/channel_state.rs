@@ -4,19 +4,20 @@
 use crate::InFlightMutationKind;
 use crate::presenter::Ui;
 use canban_types::{
-    ChannelBinding, ChannelPolicyConfig, DmPolicy, DmScope, GroupPolicy, GroupSenderPolicy,
-    GroupTrigger, MAIN_BOT_ID, MAIN_THREAD_ID, PermissionMode, PermissionPolicy, bot_thread_id,
+    ChannelBinding, ChannelPlatform, ChannelPolicyConfig, DmPolicy, DmScope, GroupPolicy,
+    GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, MAIN_THREAD_ID, PermissionMode, PermissionPolicy,
+    bot_thread_id,
 };
 use nsh_core::prelude::*;
 use serde_json::json;
 use std::collections::BTreeSet;
 
-/// Three-tier permission selector shown in the Desktop Bot Drawer.
+/// Three-tier unified Mode selector (`Strict | Balanced | Auto`) shown in the Desktop Bot Drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BotPermissionTier {
-    #[default]
     Strict,
     Balanced,
+    #[default]
     Auto,
 }
 
@@ -53,7 +54,7 @@ impl BotPermissionTier {
 pub enum BindSourceTab {
     #[default]
     Existing,
-    NewTelegram,
+    NewAccount,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -95,7 +96,11 @@ pub struct ChannelBindDraft {
     pub open: bool,
     pub tab: BindSourceTab,
     pub existing_account_id: String,
+    pub platform: ChannelPlatform,
     pub token: String,
+    pub app_id: String,
+    pub app_token: String,
+    pub app_secret: String,
     pub account_name: String,
     pub verify: ChannelVerifyStatus,
     pub dm_scope: DmScope,
@@ -108,6 +113,12 @@ pub struct ChannelBindDraft {
 }
 
 impl ChannelBindDraft {
+    pub fn clear_secrets(&mut self) {
+        self.token.clear();
+        self.app_token.clear();
+        self.app_secret.clear();
+    }
+
     pub fn to_policy(&self) -> ChannelPolicyConfig {
         ChannelPolicyConfig {
             dm_policy: self.dm_policy,
@@ -125,7 +136,11 @@ pub struct ChannelState {
     pub bind_draft: Signal<ChannelBindDraft>,
     pub busy_ids: Signal<BTreeSet<String>>,
     pub settings_add_open: Signal<bool>,
+    pub settings_platform: Signal<ChannelPlatform>,
     pub settings_token: Signal<String>,
+    pub settings_app_id: Signal<String>,
+    pub settings_app_token: Signal<String>,
+    pub settings_app_secret: Signal<String>,
     pub settings_name: Signal<String>,
     pub settings_verify: Signal<ChannelVerifyStatus>,
     pub settings_busy: Signal<bool>,
@@ -138,7 +153,11 @@ impl ChannelState {
             bind_draft: signal(ChannelBindDraft::default()),
             busy_ids: signal(BTreeSet::new()),
             settings_add_open: signal(false),
+            settings_platform: signal(ChannelPlatform::Telegram),
             settings_token: signal(String::new()),
+            settings_app_id: signal(String::new()),
+            settings_app_token: signal(String::new()),
+            settings_app_secret: signal(String::new()),
             settings_name: signal(String::new()),
             settings_verify: signal(ChannelVerifyStatus::Idle),
             settings_busy: signal(false),
@@ -202,7 +221,7 @@ pub fn open_bind_panel(ui: Ui) {
             .unwrap_or_default()
     });
     let tab = if default_existing.is_empty() {
-        BindSourceTab::NewTelegram
+        BindSourceTab::NewAccount
     } else {
         BindSourceTab::Existing
     };
@@ -217,11 +236,33 @@ pub fn open_bind_panel(ui: Ui) {
 pub fn close_bind_panel(ui: Ui) {
     ui.chats.channel.bind_draft.update(|d| {
         d.open = false;
-        d.token.clear();
+        d.clear_secrets();
+        d.app_id.clear();
+        d.account_name.clear();
         d.verify = ChannelVerifyStatus::Idle;
         d.error.clear();
         d.busy = false;
     });
+}
+
+pub fn clear_settings_draft(ui: Ui) {
+    let _ = ui.chats.channel.settings_token.try_set(String::new());
+    let _ = ui.chats.channel.settings_app_id.try_set(String::new());
+    let _ = ui.chats.channel.settings_app_token.try_set(String::new());
+    let _ = ui.chats.channel.settings_app_secret.try_set(String::new());
+    let _ = ui.chats.channel.settings_name.try_set(String::new());
+    let _ = ui
+        .chats
+        .channel
+        .settings_verify
+        .try_set(ChannelVerifyStatus::Idle);
+    let _ = ui.chats.channel.settings_error.try_set(String::new());
+}
+
+pub fn scrub_settings_secrets(ui: Ui) {
+    let _ = ui.chats.channel.settings_token.try_set(String::new());
+    let _ = ui.chats.channel.settings_app_token.try_set(String::new());
+    let _ = ui.chats.channel.settings_app_secret.try_set(String::new());
 }
 
 pub fn create_bot(
@@ -229,7 +270,7 @@ pub fn create_bot(
     name: String,
     acp_agent: String,
     model: Option<String>,
-    mode: Option<String>,
+    reasoning_effort: Option<String>,
     role_instruction: String,
     permission: BotPermissionTier,
 ) {
@@ -255,8 +296,8 @@ pub fn create_bot(
     if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
         params["model"] = json!(m);
     }
-    if let Some(m) = mode.filter(|s| !s.trim().is_empty()) {
-        params["mode"] = json!(m);
+    if let Some(e) = reasoning_effort.filter(|s| !s.trim().is_empty()) {
+        params["reasoning_effort"] = json!(e);
     }
     let target_host = resolve_target_host(ui, None);
     ui.spawn(async move {
@@ -364,10 +405,121 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
     });
 }
 
-pub fn verify_channel_token(ui: Ui, token: String, for_settings: bool) {
-    let trimmed = token.trim().to_owned();
-    if trimmed.is_empty() {
-        let status = ChannelVerifyStatus::Failed("Token is required".to_owned());
+fn validate_platform_credentials(
+    platform: ChannelPlatform,
+    bot_token: &str,
+    app_id: &str,
+    app_token: &str,
+    app_secret: &str,
+) -> Result<(), &'static str> {
+    match platform {
+        ChannelPlatform::Telegram => {
+            if bot_token.is_empty() {
+                return Err("Telegram bot token is required");
+            }
+        }
+        ChannelPlatform::Discord => {
+            if bot_token.is_empty() {
+                return Err("Discord bot token is required");
+            }
+        }
+        ChannelPlatform::Slack => {
+            if bot_token.is_empty() {
+                return Err("Slack bot token (xoxb-…) is required");
+            }
+            if app_token.is_empty() {
+                return Err("Slack app token (xapp-…) is required");
+            }
+        }
+        ChannelPlatform::Feishu => {
+            if app_id.is_empty() {
+                return Err("Feishu App ID (cli_…) is required");
+            }
+            if app_secret.is_empty() {
+                return Err("Feishu App Secret is required");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn attach_credential_params(
+    params: &mut serde_json::Value,
+    platform: ChannelPlatform,
+    bot_token: &str,
+    app_id: &str,
+    app_token: &str,
+    app_secret: &str,
+) {
+    params["platform"] = json!(platform.as_str());
+    match platform {
+        ChannelPlatform::Telegram | ChannelPlatform::Discord => {
+            if !bot_token.is_empty() {
+                params["bot_token"] = json!(bot_token);
+            }
+        }
+        ChannelPlatform::Slack => {
+            if !bot_token.is_empty() {
+                params["bot_token"] = json!(bot_token);
+            }
+            if !app_token.is_empty() {
+                params["app_token"] = json!(app_token);
+            }
+        }
+        ChannelPlatform::Feishu => {
+            if !app_id.is_empty() {
+                params["app_id"] = json!(app_id);
+            }
+            if !app_secret.is_empty() {
+                params["app_secret"] = json!(app_secret);
+            }
+        }
+    }
+}
+
+pub fn verify_channel_credentials(ui: Ui, for_settings: bool) {
+    let (platform, bot_token, app_id, app_token, app_secret) = if for_settings {
+        (
+            ui.chats.channel.settings_platform.get_untracked(),
+            ui.chats
+                .channel
+                .settings_token
+                .get_untracked()
+                .trim()
+                .to_owned(),
+            ui.chats
+                .channel
+                .settings_app_id
+                .get_untracked()
+                .trim()
+                .to_owned(),
+            ui.chats
+                .channel
+                .settings_app_token
+                .get_untracked()
+                .trim()
+                .to_owned(),
+            ui.chats
+                .channel
+                .settings_app_secret
+                .get_untracked()
+                .trim()
+                .to_owned(),
+        )
+    } else {
+        let d = ui.chats.channel.bind_draft.get_untracked();
+        (
+            d.platform,
+            d.token.trim().to_owned(),
+            d.app_id.trim().to_owned(),
+            d.app_token.trim().to_owned(),
+            d.app_secret.trim().to_owned(),
+        )
+    };
+    if let Err(msg) =
+        validate_platform_credentials(platform, &bot_token, &app_id, &app_token, &app_secret)
+    {
+        let status = ChannelVerifyStatus::Failed(msg.to_owned());
         if for_settings {
             ui.chats.channel.settings_verify.set(status);
         } else {
@@ -387,13 +539,17 @@ pub fn verify_channel_token(ui: Ui, token: String, for_settings: bool) {
             d.error.clear();
         });
     }
+    let mut params = json!({});
+    attach_credential_params(
+        &mut params,
+        platform,
+        &bot_token,
+        &app_id,
+        &app_token,
+        &app_secret,
+    );
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async(
-            "channel.account.verify",
-            json!({ "platform": "telegram", "token": trimmed }),
-            None,
-        )
-        .await;
+        let res = crate::backend::call_routed_async("channel.account.verify", params, None).await;
         let next = match res {
             Ok(val) => {
                 let bot_user_id = val["bot_user_id"].as_str().unwrap_or_default().to_owned();
@@ -421,10 +577,16 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
     if draft.busy || bot_id.is_empty() {
         return;
     }
-    let token = draft.token.trim().to_owned();
-    if token.is_empty() {
+    let platform = draft.platform;
+    let bot_token = draft.token.trim().to_owned();
+    let app_id = draft.app_id.trim().to_owned();
+    let app_token = draft.app_token.trim().to_owned();
+    let app_secret = draft.app_secret.trim().to_owned();
+    if let Err(msg) =
+        validate_platform_credentials(platform, &bot_token, &app_id, &app_token, &app_secret)
+    {
         ui.chats.channel.bind_draft.update(|d| {
-            d.error = "Telegram bot token is required".to_owned();
+            d.error = msg.to_owned();
         });
         return;
     }
@@ -433,35 +595,36 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
     } else if let Some(handle) = draft.verify.verified_handle() {
         handle
     } else {
-        "Telegram".to_owned()
+        platform.display_name().to_owned()
     };
     let target_host = resolve_target_host(ui, Some(&bot_id));
     let policy = draft.to_policy();
+    // Scrub all secret input fields immediately on submit.
     ui.chats.channel.bind_draft.update(|d| {
         d.busy = true;
+        d.clear_secrets();
         d.error.clear();
     });
+    let mut create_params = json!({
+        "name": name,
+        "default_bot_id": bot_id,
+        "policy": policy,
+        "verify": true,
+    });
+    attach_credential_params(
+        &mut create_params,
+        platform,
+        &bot_token,
+        &app_id,
+        &app_token,
+        &app_secret,
+    );
     ui.spawn(async move {
-        let create_res = crate::backend::call_routed_async(
-            "channel.account.create",
-            json!({
-                "platform": "telegram",
-                "name": name,
-                "token": token,
-                "default_bot_id": bot_id,
-                "policy": policy,
-                "verify": true,
-            }),
-            None,
-        )
-        .await;
+        let create_res =
+            crate::backend::call_routed_async("channel.account.create", create_params, None).await;
         let account_id = match create_res {
             Ok(val) => {
                 ui.record_committed_write("channel.account.create", &val, &target_host);
-                if let Some(mut d) = ui.chats.channel.bind_draft.try_get() {
-                    d.token.clear();
-                    let _ = ui.chats.channel.bind_draft.try_set(d);
-                }
                 val["account"]["id"].as_str().unwrap_or_default().to_owned()
             }
             Err(err) => {
@@ -503,7 +666,7 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
                     .bind_draft
                     .try_set(ChannelBindDraft::default());
                 crate::presenter::refresh(ui);
-                ui.notify("Telegram channel bound");
+                ui.notify(format!("{} channel bound", platform.display_name()));
             }
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -535,7 +698,7 @@ pub fn bind_existing_channel(ui: Ui, bot_id: String) {
     let policy = draft.to_policy();
     ui.chats.channel.bind_draft.update(|d| {
         d.busy = true;
-        d.token.clear();
+        d.clear_secrets();
         d.error.clear();
     });
     ui.spawn(async move {
@@ -618,18 +781,39 @@ pub fn create_channel_account_from_settings(ui: Ui) {
     if ui.chats.channel.settings_busy.get_untracked() {
         return;
     }
-    let token = ui
+    let platform = ui.chats.channel.settings_platform.get_untracked();
+    let bot_token = ui
         .chats
         .channel
         .settings_token
         .get_untracked()
         .trim()
         .to_owned();
-    if token.is_empty() {
-        ui.chats
-            .channel
-            .settings_error
-            .set("Telegram bot token is required".to_owned());
+    let app_id = ui
+        .chats
+        .channel
+        .settings_app_id
+        .get_untracked()
+        .trim()
+        .to_owned();
+    let app_token = ui
+        .chats
+        .channel
+        .settings_app_token
+        .get_untracked()
+        .trim()
+        .to_owned();
+    let app_secret = ui
+        .chats
+        .channel
+        .settings_app_secret
+        .get_untracked()
+        .trim()
+        .to_owned();
+    if let Err(msg) =
+        validate_platform_credentials(platform, &bot_token, &app_id, &app_token, &app_secret)
+    {
+        ui.chats.channel.settings_error.set(msg.to_owned());
         return;
     }
     let raw_name = ui.chats.channel.settings_name.get_untracked();
@@ -639,43 +823,108 @@ pub fn create_channel_account_from_settings(ui: Ui) {
     } else if let Some(handle) = verify.verified_handle() {
         handle
     } else {
-        "Telegram".to_owned()
+        platform.display_name().to_owned()
     };
     let target_host = resolve_target_host(ui, None);
+    // Scrub all secret input signals immediately on submit.
+    scrub_settings_secrets(ui);
     ui.chats.channel.settings_busy.set(true);
     ui.chats.channel.settings_error.set(String::new());
+    let mut params = json!({
+        "name": name,
+        "default_bot_id": MAIN_BOT_ID,
+        "verify": true,
+    });
+    attach_credential_params(
+        &mut params,
+        platform,
+        &bot_token,
+        &app_id,
+        &app_token,
+        &app_secret,
+    );
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async(
-            "channel.account.create",
-            json!({
-                "platform": "telegram",
-                "name": name,
-                "token": token,
-                "default_bot_id": MAIN_BOT_ID,
-                "verify": true,
-            }),
-            None,
-        )
-        .await;
+        let res = crate::backend::call_routed_async("channel.account.create", params, None).await;
         let _ = ui.chats.channel.settings_busy.try_set(false);
         match res {
             Ok(val) => {
                 ui.record_committed_write("channel.account.create", &val, &target_host);
                 let _ = ui.chats.channel.settings_add_open.try_set(false);
-                let _ = ui.chats.channel.settings_token.try_set(String::new());
-                let _ = ui.chats.channel.settings_name.try_set(String::new());
-                let _ = ui
-                    .chats
-                    .channel
-                    .settings_verify
-                    .try_set(ChannelVerifyStatus::Idle);
+                clear_settings_draft(ui);
                 crate::presenter::refresh(ui);
-                ui.notify("Telegram account added");
+                ui.notify(format!("{} account added", platform.display_name()));
             }
             Err(err) => {
                 let msg = format!("{err:#}");
                 let _ = ui.chats.channel.settings_error.try_set(msg.clone());
                 ui.notify_error(format!("Failed to add channel account: {msg}"));
+            }
+        }
+    });
+}
+
+pub struct ChannelAccountUpdateRequest {
+    pub account_id: String,
+    pub platform: ChannelPlatform,
+    pub name: Option<String>,
+    pub bot_token: String,
+    pub app_id: String,
+    pub app_token: String,
+    pub app_secret: String,
+}
+
+pub fn update_channel_account_credentials(
+    ui: Ui,
+    req: ChannelAccountUpdateRequest,
+    on_done: impl FnOnce(Result<(), String>) + 'static,
+) {
+    let ChannelAccountUpdateRequest {
+        account_id,
+        platform,
+        name,
+        bot_token,
+        app_id,
+        app_token,
+        app_secret,
+    } = req;
+    if account_id.is_empty() {
+        return;
+    }
+    let key = format!("upd:{account_id}");
+    if is_busy(ui, &key) {
+        return;
+    }
+    let mut params = json!({
+        "account_id": account_id,
+        "platform": platform.as_str(),
+    });
+    if let Some(n) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params["name"] = json!(n);
+    }
+    attach_credential_params(
+        &mut params,
+        platform,
+        bot_token.trim(),
+        app_id.trim(),
+        app_token.trim(),
+        app_secret.trim(),
+    );
+    let target_host = resolve_target_host(ui, Some(&account_id));
+    mark_busy(ui, &key, true);
+    ui.spawn(async move {
+        let res = crate::backend::call_routed_async("channel.account.update", params, None).await;
+        mark_busy(ui, &key, false);
+        match res {
+            Ok(val) => {
+                ui.record_committed_write("channel.account.update", &val, &target_host);
+                crate::presenter::refresh(ui);
+                ui.notify(format!("{} account updated", platform.display_name()));
+                on_done(Ok(()));
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                ui.notify_error(format!("Failed to update channel account: {msg}"));
+                on_done(Err(msg));
             }
         }
     });

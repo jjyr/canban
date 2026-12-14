@@ -4,8 +4,9 @@ use super::state::{
 use crate::files::sidebar::WorkbenchTab;
 use crate::presenter::Ui;
 use canban_types::{
-    ActionCard, ActionCardOption, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
-    ExternalChannelMeta, GLOBAL_PROJECT_ID, PendingAction, PendingActionStatus, RichEmbed,
+    ActionCard, ActionCardOption, ChannelPlatform, ChatContentPart, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, ExternalChannelMeta, GLOBAL_PROJECT_ID, PendingAction, PendingActionStatus,
+    RichEmbed,
 };
 use canban_ui_kit::{markdown::MarkdownInput, tokens::*, *};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
@@ -21,12 +22,13 @@ enum AcpPickerTarget {
         bot_id: String,
         acp_agent: String,
         model: Option<String>,
-        mode: Option<String>,
+        reasoning_effort: Option<String>,
     },
     Conversation {
         thread_id: String,
         acp_agent: String,
         model: Option<String>,
+        reasoning_effort: Option<String>,
     },
 }
 
@@ -162,12 +164,15 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                     if let Some(t) = thread {
                         let agent = state::thread_effective_acp_agent(t, bot.as_ref(), runtimes);
                         let model = state::thread_effective_acp_model(t, bot.as_ref());
+                        let reasoning_effort =
+                            state::thread_effective_reasoning_effort(t, bot.as_ref());
                         let label = state::thread_acp_pill_label(t, bot.as_ref(), runtimes);
                         (
                             Some(AcpPickerTarget::Conversation {
                                 thread_id: t.id.clone(),
                                 acp_agent: agent.clone(),
                                 model,
+                                reasoning_effort,
                             }),
                             label,
                             agent,
@@ -183,7 +188,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                             bot_id: b.id.clone(),
                             acp_agent: agent.clone(),
                             model: b.model.clone(),
-                            mode: b.mode.clone(),
+                            reasoning_effort: b.reasoning_effort.clone(),
                         }),
                         label,
                         agent,
@@ -381,16 +386,19 @@ fn acp_runtime_popover_body(
     } else {
         AcpRuntimesState::fallback_preview()
     };
-    let (active_agent, current_model_opt, current_mode_opt) = match &target {
+    let (active_agent, current_model_opt, current_effort_opt) = match &target {
         AcpPickerTarget::Bot {
             acp_agent,
             model,
-            mode,
+            reasoning_effort,
             ..
-        } => (acp_agent.clone(), model.clone(), Some(mode.clone())),
+        } => (acp_agent.clone(), model.clone(), reasoning_effort.clone()),
         AcpPickerTarget::Conversation {
-            acp_agent, model, ..
-        } => (acp_agent.clone(), model.clone(), None),
+            acp_agent,
+            model,
+            reasoning_effort,
+            ..
+        } => (acp_agent.clone(), model.clone(), reasoning_effort.clone()),
     };
     let active_runtime = rt_state.runtime(&active_agent).cloned();
     let caps = active_runtime
@@ -509,120 +517,196 @@ fn acp_runtime_popover_body(
     if let Some(c) = caps
         && !c.models.is_empty()
     {
-        let current_model = current_model_opt.as_deref().map(str::trim).unwrap_or("");
-        content = content.child(
-            view()
-                .mt_1()
-                .pt_2()
-                .px_2()
-                .pb_1()
-                .border_t_1()
-                .border_color(BORDER)
-                .child(
-                    muted("MODEL")
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD),
+        let current_model = current_model_opt
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let search_query = signal(String::new());
+        let models_list = c.models.clone();
+        let tgt_models = target.clone();
+        content = content
+            .child(
+                view()
+                    .mt_1()
+                    .pt_2()
+                    .px_2()
+                    .pb_1()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .child(
+                        muted("MODEL")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    ),
+            )
+            .child(
+                view().px_1().pb_1().child(
+                    nsh_base::input()
+                        .w_full()
+                        .h(px(26.))
+                        .px_2()
+                        .rounded(px(5.))
+                        .bg(INSET)
+                        .border_1()
+                        .border_color(BORDER)
+                        .focus(|s| s.border_color(ACCENT))
+                        .text_size(px(11.5))
+                        .text_color(TEXT)
+                        .placeholder("Filter models…")
+                        .value(move || search_query.get())
+                        .on_change(move |v: &str| search_query.set(v.to_owned())),
                 ),
-        );
-        let tgt_def = target.clone();
-        let is_default_model = current_model.is_empty();
-        content = content.child(dropdown_option_row(
-            "Default",
-            is_default_model,
-            move || {
-                open.set(false);
-                match &tgt_def {
-                    AcpPickerTarget::Bot { bot_id, .. } => {
-                        state::update_bot_acp_config(ui, bot_id.clone(), None, Some(None), None);
-                    }
-                    AcpPickerTarget::Conversation { thread_id, .. } => {
-                        state::update_conversation(
-                            ui,
-                            thread_id.clone(),
-                            None,
-                            None,
-                            None,
-                            Some(None),
-                        );
-                    }
+            )
+            .child(dynamic(move || {
+                let q = search_query.get().trim().to_ascii_lowercase();
+                let mut rows = view().gap_0p5();
+                if q.is_empty() || "default".contains(&q) {
+                    let tgt_def = tgt_models.clone();
+                    let is_default_model = current_model.is_empty();
+                    rows = rows.child(dropdown_option_row(
+                        "Default",
+                        is_default_model,
+                        move || {
+                            open.set(false);
+                            match &tgt_def {
+                                AcpPickerTarget::Bot { bot_id, .. } => {
+                                    state::update_bot_acp_config(
+                                        ui,
+                                        bot_id.clone(),
+                                        None,
+                                        Some(None),
+                                        None,
+                                    );
+                                }
+                                AcpPickerTarget::Conversation { thread_id, .. } => {
+                                    state::update_conversation(
+                                        ui,
+                                        thread_id.clone(),
+                                        None,
+                                        None,
+                                        None,
+                                        Some(None),
+                                    );
+                                }
+                            }
+                        },
+                    ));
                 }
-            },
-        ));
-        for m in &c.models {
-            let is_sel = current_model == m.id;
-            let tgt = target.clone();
-            let mid = m.id.clone();
-            let display = if m.name.trim().is_empty() {
-                m.id.clone()
-            } else {
-                m.name.clone()
-            };
-            content = content.child(dropdown_option_row(display, is_sel, move || {
-                open.set(false);
-                match &tgt {
-                    AcpPickerTarget::Bot { bot_id, .. } => {
-                        state::update_bot_acp_config(
-                            ui,
-                            bot_id.clone(),
-                            None,
-                            Some(Some(mid.clone())),
-                            None,
-                        );
+                let mut matched = 0usize;
+                for m in &models_list {
+                    let display = if m.name.trim().is_empty() {
+                        m.id.clone()
+                    } else {
+                        m.name.clone()
+                    };
+                    if !q.is_empty()
+                        && !display.to_ascii_lowercase().contains(&q)
+                        && !m.id.to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
                     }
-                    AcpPickerTarget::Conversation { thread_id, .. } => {
-                        state::update_conversation(
-                            ui,
-                            thread_id.clone(),
-                            None,
-                            None,
-                            None,
-                            Some(Some(mid.clone())),
-                        );
-                    }
+                    matched += 1;
+                    let is_sel = current_model == m.id;
+                    let tgt = tgt_models.clone();
+                    let mid = m.id.clone();
+                    rows = rows.child(dropdown_option_row(display, is_sel, move || {
+                        open.set(false);
+                        match &tgt {
+                            AcpPickerTarget::Bot { bot_id, .. } => {
+                                state::update_bot_acp_config(
+                                    ui,
+                                    bot_id.clone(),
+                                    None,
+                                    Some(Some(mid.clone())),
+                                    None,
+                                );
+                            }
+                            AcpPickerTarget::Conversation { thread_id, .. } => {
+                                state::update_conversation(
+                                    ui,
+                                    thread_id.clone(),
+                                    None,
+                                    None,
+                                    None,
+                                    Some(Some(mid.clone())),
+                                );
+                            }
+                        }
+                    }));
                 }
+                if matched == 0 && !q.is_empty() && !"default".contains(&q) {
+                    rows = rows.child(
+                        view()
+                            .px_2()
+                            .py_1()
+                            .child(muted("No matching models").text_size(px(11.5))),
+                    );
+                }
+                rows.into_element()
             }));
-        }
     }
 
-    if let (Some(c), Some(mode_opt), AcpPickerTarget::Bot { bot_id, .. }) =
-        (caps, current_mode_opt, &target)
-        && !c.modes.is_empty()
     {
-        let current_mode = mode_opt.as_deref().map(str::trim).unwrap_or("");
-        content = content.child(
-            view()
-                .mt_1()
-                .pt_2()
-                .px_2()
-                .pb_1()
-                .border_t_1()
-                .border_color(BORDER)
-                .child(
-                    muted("MODE")
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-        );
-        let bid_def = bot_id.clone();
-        let is_default_mode = current_mode.is_empty();
-        content = content.child(dropdown_option_row("Default", is_default_mode, move || {
-            open.set(false);
-            state::update_bot_acp_config(ui, bid_def.clone(), None, None, Some(None));
-        }));
-        for md in &c.modes {
-            let is_sel = current_mode == md.id;
-            let bid = bot_id.clone();
-            let mdid = md.id.clone();
-            let display = if md.name.trim().is_empty() {
-                md.id.clone()
-            } else {
-                md.name.clone()
+        let current_effort = current_effort_opt
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let effort_options: [(&'static str, Option<&'static str>); 5] = [
+            ("Default", None),
+            ("Low", Some("low")),
+            ("Med", Some("medium")),
+            ("High", Some("high")),
+            ("Max", Some("xhigh")),
+        ];
+        let mut eff_row = view().px_1().flex_row().flex_wrap().items_center().gap_1();
+        for (lbl, val) in effort_options {
+            let is_sel = match val {
+                None => current_effort.is_empty(),
+                Some(v) => current_effort == v,
             };
-            content = content.child(dropdown_option_row(display, is_sel, move || {
-                open.set(false);
-                state::update_bot_acp_config(ui, bid.clone(), None, None, Some(Some(mdid.clone())));
-            }));
+            let tgt = target.clone();
+            eff_row = eff_row.child(compact_segment(
+                lbl,
+                None,
+                move || is_sel,
+                move |_| {
+                    open.set(false);
+                    let next = val.map(str::to_owned);
+                    match &tgt {
+                        AcpPickerTarget::Bot { bot_id, .. } => {
+                            state::update_bot_acp_config(
+                                ui,
+                                bot_id.clone(),
+                                None,
+                                None,
+                                Some(next),
+                            );
+                        }
+                        AcpPickerTarget::Conversation { thread_id, .. } => {
+                            state::update_conversation_effort(ui, thread_id.clone(), next);
+                        }
+                    }
+                },
+            ));
         }
+        content = content
+            .child(
+                view()
+                    .mt_1()
+                    .pt_2()
+                    .px_2()
+                    .pb_1()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .child(
+                        muted("EFFORT")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    ),
+            )
+            .child(eff_row);
     }
 
     panel = panel
@@ -885,13 +969,9 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 .min_w(px(0.))
                 .window_drag(false);
             if let Some(ext) = h.external_channel {
-                let plat = if ext.platform.eq_ignore_ascii_case("telegram")
-                    || ext.platform.eq_ignore_ascii_case("tg")
-                {
-                    "TG".to_owned()
-                } else {
-                    ext.platform.to_ascii_uppercase()
-                };
+                let plat = ChannelPlatform::from_str_lossy(&ext.platform)
+                    .short_code()
+                    .to_owned();
                 let trigger = if ext.trigger_mode.eq_ignore_ascii_case("always") {
                     "Always"
                 } else {
@@ -1206,7 +1286,15 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
                 .gap_1p5()
                 .min_w(px(0.))
                 .flex_1()
-                .children(is_pairing.then(|| status("TG", Tone::Info)))
+                .children(is_pairing.then(|| {
+                    let plat_code = act
+                        .payload
+                        .get("platform")
+                        .and_then(|v| v.as_str())
+                        .map(|s| ChannelPlatform::from_str_lossy(s).short_code())
+                        .unwrap_or("TG");
+                    status(plat_code, Tone::Info)
+                }))
                 .child(
                     label(act.title)
                         .font_weight(FontWeight::MEDIUM)
@@ -4443,14 +4531,15 @@ pub(super) fn acp_agent_selector_list(
         }))
 }
 
-pub(super) fn acp_model_mode_selectors(
+pub(super) fn acp_model_combobox(
     ui: Ui,
     selected_agent: impl Fn() -> String + Copy + 'static,
     selected_model: impl Fn() -> Option<String> + Copy + 'static,
     on_select_model: impl Fn(Option<String>) + Copy + 'static,
-    selected_mode: impl Fn() -> Option<String> + Copy + 'static,
-    on_select_mode: impl Fn(Option<String>) + Copy + 'static,
 ) -> impl IntoElement {
+    let dropdown_open = signal(false);
+    let search_query = signal(String::new());
+
     dynamic(move || {
         let agent = selected_agent();
         let raw_rt = ui.chats.acp_runtimes.get();
@@ -4465,84 +4554,188 @@ pub(super) fn acp_model_mode_selectors(
         else {
             return view().into_element();
         };
-        if caps.models.is_empty() && caps.modes.is_empty() {
+        if caps.models.is_empty() {
             return view().into_element();
         }
-        let mut col = view().gap_2p5().min_w(px(0.));
-        if !caps.models.is_empty() {
-            let mut chips = view().flex_row().flex_wrap().items_center().gap_1();
-            chips = chips.child(compact_segment(
-                "Default",
-                None,
+        let models_for_trigger = caps.models.clone();
+        let models_for_list = caps.models.clone();
+
+        view()
+            .gap_1()
+            .min_w(px(0.))
+            .child(muted("Model").text_size(px(11.5)))
+            .child(
+                press_target()
+                    .w_full()
+                    .h(px(30.))
+                    .px_2p5()
+                    .rounded(px(6.))
+                    .bg(INSET)
+                    .border_1()
+                    .border_color(move || if dropdown_open.get() { ACCENT } else { BORDER })
+                    .hover(|s| s.bg(SELECTED))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_press(move || {
+                        let next = !dropdown_open.get_untracked();
+                        dropdown_open.set(next);
+                        if !next {
+                            search_query.set(String::new());
+                        }
+                    })
+                    .child(
+                        label(move || {
+                            let cur = selected_model();
+                            let trimmed = cur.as_deref().map(str::trim).unwrap_or("");
+                            if trimmed.is_empty() {
+                                "Default".to_owned()
+                            } else {
+                                models_for_trigger
+                                    .iter()
+                                    .find(|m| m.id == trimmed)
+                                    .map(|m| {
+                                        if m.name.trim().is_empty() {
+                                            m.id.clone()
+                                        } else {
+                                            m.name.clone()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| trimmed.to_owned())
+                            }
+                        })
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .min_w(px(0.)),
+                    )
+                    .child(
+                        icon_tinted(Icon::ChevronDown, MUTED)
+                            .w(px(12.))
+                            .h(px(12.))
+                            .flex_shrink_0(),
+                    ),
+            )
+            .child(when(
+                move || dropdown_open.get(),
                 move || {
-                    selected_model()
-                        .as_deref()
-                        .map(str::trim)
-                        .is_none_or(str::is_empty)
+                    let models = models_for_list.clone();
+                    view()
+                        .pt_1()
+                        .pb_1()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .bg(BACKGROUND)
+                        .child(
+                            nsh_base::input()
+                                .w_full()
+                                .h(px(28.))
+                                .px_2()
+                                .rounded(px(5.))
+                                .bg(INSET)
+                                .border_1()
+                                .border_color(BORDER)
+                                .focus(|s| s.border_color(ACCENT))
+                                .text_size(px(11.5))
+                                .text_color(TEXT)
+                                .placeholder("Filter models…")
+                                .value(move || search_query.get())
+                                .on_change(move |v: &str| search_query.set(v.to_owned())),
+                        )
+                        .child(scroll().max_h(px(180.)).child(dynamic(move || {
+                            let q = search_query.get().trim().to_ascii_lowercase();
+                            let cur = selected_model()
+                                .as_deref()
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .to_owned();
+                            let mut list = view().gap_0p5();
+                            if q.is_empty() || "default".contains(&q) {
+                                let is_def = cur.is_empty();
+                                list =
+                                    list.child(dropdown_option_row("Default", is_def, move || {
+                                        on_select_model(None);
+                                        search_query.set(String::new());
+                                        dropdown_open.set(false);
+                                    }));
+                            }
+                            let mut matched = 0usize;
+                            for opt in &models {
+                                let display = if opt.name.trim().is_empty() {
+                                    opt.id.clone()
+                                } else {
+                                    opt.name.clone()
+                                };
+                                if !q.is_empty()
+                                    && !display.to_ascii_lowercase().contains(&q)
+                                    && !opt.id.to_ascii_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                matched += 1;
+                                let is_sel = cur == opt.id;
+                                let id_click = opt.id.clone();
+                                list =
+                                    list.child(dropdown_option_row(display, is_sel, move || {
+                                        on_select_model(Some(id_click.clone()));
+                                        search_query.set(String::new());
+                                        dropdown_open.set(false);
+                                    }));
+                            }
+                            if matched == 0 && !q.is_empty() && !"default".contains(&q) {
+                                list = list.child(
+                                    view()
+                                        .px_2()
+                                        .py_1()
+                                        .child(muted("No matching models").text_size(px(11.5))),
+                                );
+                            }
+                            list.into_element()
+                        })))
                 },
-                move |_| on_select_model(None),
-            ));
-            for opt in &caps.models {
-                let id_active = opt.id.clone();
-                let id_click = opt.id.clone();
-                let display = if opt.name.trim().is_empty() {
-                    opt.id.clone()
-                } else {
-                    opt.name.clone()
-                };
-                chips = chips.child(compact_segment(
-                    display,
-                    None,
-                    move || selected_model().as_deref().map(str::trim) == Some(id_active.as_str()),
-                    move |_| on_select_model(Some(id_click.clone())),
-                ));
-            }
-            col = col.child(
-                view()
-                    .gap_1()
-                    .min_w(px(0.))
-                    .child(muted("Model").text_size(px(11.5)))
-                    .child(chips),
-            );
-        }
-        if !caps.modes.is_empty() {
-            let mut chips = view().flex_row().flex_wrap().items_center().gap_1();
-            chips = chips.child(compact_segment(
-                "Default",
-                None,
-                move || {
-                    selected_mode()
-                        .as_deref()
-                        .map(str::trim)
-                        .is_none_or(str::is_empty)
-                },
-                move |_| on_select_mode(None),
-            ));
-            for opt in &caps.modes {
-                let id_active = opt.id.clone();
-                let id_click = opt.id.clone();
-                let display = if opt.name.trim().is_empty() {
-                    opt.id.clone()
-                } else {
-                    opt.name.clone()
-                };
-                chips = chips.child(compact_segment(
-                    display,
-                    None,
-                    move || selected_mode().as_deref().map(str::trim) == Some(id_active.as_str()),
-                    move |_| on_select_mode(Some(id_click.clone())),
-                ));
-            }
-            col = col.child(
-                view()
-                    .gap_1()
-                    .min_w(px(0.))
-                    .child(muted("Mode").text_size(px(11.5)))
-                    .child(chips),
-            );
-        }
-        col.into_element()
+            ))
+            .into_element()
     })
+}
+
+pub(super) fn acp_effort_selector(
+    selected_effort: impl Fn() -> Option<String> + Copy + 'static,
+    on_select_effort: impl Fn(Option<String>) + Copy + 'static,
+) -> impl IntoElement {
+    let options: [(&'static str, Option<&'static str>); 5] = [
+        ("Default", None),
+        ("Low", Some("low")),
+        ("Med", Some("medium")),
+        ("High", Some("high")),
+        ("Max", Some("xhigh")),
+    ];
+    let mut row = view().flex_row().flex_wrap().items_center().gap_1();
+    for (lbl, val) in options {
+        row = row.child(compact_segment(
+            lbl,
+            None,
+            move || {
+                let cur = selected_effort();
+                let norm = cur
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                match val {
+                    None => norm.is_empty(),
+                    Some(v) => norm == v,
+                }
+            },
+            move |_| on_select_effort(val.map(str::to_owned)),
+        ));
+    }
+    view()
+        .gap_1()
+        .min_w(px(0.))
+        .child(muted("Effort").text_size(px(11.5)))
+        .child(row)
 }
 
 fn rename_conversation_modal(ui: Ui) -> impl IntoElement {

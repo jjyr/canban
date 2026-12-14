@@ -1,9 +1,11 @@
 //! Settings -> Channels: flat hairline management of external messaging accounts
-//! (Telegram) and global pending DM pairing approvals.
+//! (Telegram, Discord, Slack, Feishu) and global pending DM pairing approvals.
 
 use crate::chats::channel_state::{self, ChannelVerifyStatus};
 use crate::presenter::Ui;
-use canban_types::{ChannelAccountStatus, ChannelAccountSummary, PairingRequest, PairingStatus};
+use canban_types::{
+    ChannelAccountStatus, ChannelAccountSummary, ChannelPlatform, PairingRequest, PairingStatus,
+};
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 
@@ -72,7 +74,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 if add_open.get() {
                     "Cancel"
                 } else {
-                    "+ Add Telegram"
+                    "+ Add Account"
                 }
             },
             Variant::Primary,
@@ -80,17 +82,43 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 let next = !add_open.get_untracked();
                 add_open.set(next);
                 if !next {
-                    ui.chats.channel.settings_token.set(String::new());
-                    ui.chats.channel.settings_name.set(String::new());
-                    verify.set(ChannelVerifyStatus::Idle);
+                    channel_state::clear_settings_draft(ui);
+                } else {
+                    err.set(String::new());
                 }
-                err.set(String::new());
             },
         ))
         .child(when(
             move || add_open.get(),
             move || {
+                let platform = ui.chats.channel.settings_platform;
                 let token_revealed = signal(false);
+                let secondary_revealed = signal(false);
+                let platforms = [
+                    ChannelPlatform::Telegram,
+                    ChannelPlatform::Discord,
+                    ChannelPlatform::Slack,
+                    ChannelPlatform::Feishu,
+                ];
+                let mut plat_row = view().flex_row().flex_wrap().items_center().gap_1();
+                for p in platforms {
+                    plat_row = plat_row.child(compact_segment(
+                        p.display_name(),
+                        None,
+                        move || platform.get() == p,
+                        move |_| {
+                            if platform.get_untracked() != p {
+                                platform.set(p);
+                                channel_state::scrub_settings_secrets(ui);
+                                ui.chats.channel.settings_app_id.set(String::new());
+                                verify.set(ChannelVerifyStatus::Idle);
+                                err.set(String::new());
+                                token_revealed.set(false);
+                                secondary_revealed.set(false);
+                            }
+                        },
+                    ));
+                }
                 view()
                     .py_3()
                     .gap_2()
@@ -100,49 +128,238 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                         move || !err.with(String::is_empty),
                         move || notice(move || err.get(), Tone::Danger),
                     ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
+                    .child(plat_row)
+                    .child(dynamic(move || match platform.get() {
+                        ChannelPlatform::Telegram | ChannelPlatform::Discord => {
+                            let placeholder = if platform.get() == ChannelPlatform::Telegram {
+                                "BotFather token"
+                            } else {
+                                "Discord bot token"
+                            };
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    view().flex_1().min_w(px(0.)).child(
+                                        nsh_base::input()
+                                            .w_full()
+                                            .h(px(30.))
+                                            .px_2p5()
+                                            .rounded(px(6.))
+                                            .bg(INSET)
+                                            .border_1()
+                                            .border_color(BORDER)
+                                            .focus(|s| s.border_color(ACCENT))
+                                            .text_size(px(12.))
+                                            .text_color(TEXT)
+                                            .placeholder(placeholder)
+                                            .masked(move || !token_revealed.get())
+                                            .value(move || ui.chats.channel.settings_token.get())
+                                            .on_change(move |v: &str| {
+                                                ui.chats.channel.settings_token.set(v.to_owned());
+                                                verify.set(ChannelVerifyStatus::Idle);
+                                                err.set(String::new());
+                                            }),
+                                    ),
+                                )
+                                .child(compact_action(
+                                    move || if token_revealed.get() { "Hide" } else { "Show" },
+                                    Variant::Quiet,
+                                    move |_| token_revealed.update(|v| *v = !*v),
+                                ))
+                                .child(
+                                    compact_action("Verify", Variant::Secondary, move |_| {
+                                        channel_state::verify_channel_credentials(ui, true);
+                                    })
+                                    .disabled(move || {
+                                        matches!(verify.get(), ChannelVerifyStatus::Verifying)
+                                    }),
+                                )
+                                .into_element()
+                        }
+                        ChannelPlatform::Slack => view()
                             .gap_2()
                             .child(
-                                view().flex_1().min_w(px(0.)).child(
-                                    nsh_base::input()
-                                        .w_full()
-                                        .h(px(30.))
-                                        .px_2p5()
-                                        .rounded(px(6.))
-                                        .bg(INSET)
-                                        .border_1()
-                                        .border_color(BORDER)
-                                        .focus(|s| s.border_color(ACCENT))
-                                        .text_size(px(12.))
-                                        .text_color(TEXT)
-                                        .placeholder("BotFather token")
-                                        .masked(move || !token_revealed.get())
-                                        .value(move || ui.chats.channel.settings_token.get())
-                                        .on_change(move |v: &str| {
-                                            ui.chats.channel.settings_token.set(v.to_owned());
-                                            verify.set(ChannelVerifyStatus::Idle);
-                                            err.set(String::new());
-                                        }),
-                                ),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        view().flex_1().min_w(px(0.)).child(
+                                            nsh_base::input()
+                                                .w_full()
+                                                .h(px(30.))
+                                                .px_2p5()
+                                                .rounded(px(6.))
+                                                .bg(INSET)
+                                                .border_1()
+                                                .border_color(BORDER)
+                                                .focus(|s| s.border_color(ACCENT))
+                                                .text_size(px(12.))
+                                                .text_color(TEXT)
+                                                .placeholder("Bot Token (xoxb-…)")
+                                                .masked(move || !token_revealed.get())
+                                                .value(move || {
+                                                    ui.chats.channel.settings_token.get()
+                                                })
+                                                .on_change(move |v: &str| {
+                                                    ui.chats
+                                                        .channel
+                                                        .settings_token
+                                                        .set(v.to_owned());
+                                                    verify.set(ChannelVerifyStatus::Idle);
+                                                    err.set(String::new());
+                                                }),
+                                        ),
+                                    )
+                                    .child(compact_action(
+                                        move || if token_revealed.get() { "Hide" } else { "Show" },
+                                        Variant::Quiet,
+                                        move |_| token_revealed.update(|v| *v = !*v),
+                                    )),
                             )
-                            .child(compact_action(
-                                move || if token_revealed.get() { "Hide" } else { "Show" },
-                                Variant::Quiet,
-                                move |_| token_revealed.update(|v| *v = !*v),
-                            ))
                             .child(
-                                compact_action("Verify", Variant::Secondary, move |_| {
-                                    let tok = ui.chats.channel.settings_token.get_untracked();
-                                    channel_state::verify_channel_token(ui, tok, true);
-                                })
-                                .disabled(move || {
-                                    matches!(verify.get(), ChannelVerifyStatus::Verifying)
-                                }),
-                            ),
-                    )
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        view().flex_1().min_w(px(0.)).child(
+                                            nsh_base::input()
+                                                .w_full()
+                                                .h(px(30.))
+                                                .px_2p5()
+                                                .rounded(px(6.))
+                                                .bg(INSET)
+                                                .border_1()
+                                                .border_color(BORDER)
+                                                .focus(|s| s.border_color(ACCENT))
+                                                .text_size(px(12.))
+                                                .text_color(TEXT)
+                                                .placeholder("App Token (xapp-…)")
+                                                .masked(move || !secondary_revealed.get())
+                                                .value(move || {
+                                                    ui.chats.channel.settings_app_token.get()
+                                                })
+                                                .on_change(move |v: &str| {
+                                                    ui.chats
+                                                        .channel
+                                                        .settings_app_token
+                                                        .set(v.to_owned());
+                                                    verify.set(ChannelVerifyStatus::Idle);
+                                                    err.set(String::new());
+                                                }),
+                                        ),
+                                    )
+                                    .child(compact_action(
+                                        move || {
+                                            if secondary_revealed.get() {
+                                                "Hide"
+                                            } else {
+                                                "Show"
+                                            }
+                                        },
+                                        Variant::Quiet,
+                                        move |_| secondary_revealed.update(|v| *v = !*v),
+                                    ))
+                                    .child(
+                                        compact_action("Verify", Variant::Secondary, move |_| {
+                                            channel_state::verify_channel_credentials(ui, true);
+                                        })
+                                        .disabled(
+                                            move || {
+                                                matches!(
+                                                    verify.get(),
+                                                    ChannelVerifyStatus::Verifying
+                                                )
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .into_element(),
+                        ChannelPlatform::Feishu => view()
+                            .gap_2()
+                            .child(
+                                nsh_base::input()
+                                    .w_full()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .rounded(px(6.))
+                                    .bg(INSET)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .focus(|s| s.border_color(ACCENT))
+                                    .text_size(px(12.))
+                                    .text_color(TEXT)
+                                    .placeholder("App ID (cli_…)")
+                                    .value(move || ui.chats.channel.settings_app_id.get())
+                                    .on_change(move |v: &str| {
+                                        ui.chats.channel.settings_app_id.set(v.to_owned());
+                                        verify.set(ChannelVerifyStatus::Idle);
+                                        err.set(String::new());
+                                    }),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        view().flex_1().min_w(px(0.)).child(
+                                            nsh_base::input()
+                                                .w_full()
+                                                .h(px(30.))
+                                                .px_2p5()
+                                                .rounded(px(6.))
+                                                .bg(INSET)
+                                                .border_1()
+                                                .border_color(BORDER)
+                                                .focus(|s| s.border_color(ACCENT))
+                                                .text_size(px(12.))
+                                                .text_color(TEXT)
+                                                .placeholder("App Secret")
+                                                .masked(move || !secondary_revealed.get())
+                                                .value(move || {
+                                                    ui.chats.channel.settings_app_secret.get()
+                                                })
+                                                .on_change(move |v: &str| {
+                                                    ui.chats
+                                                        .channel
+                                                        .settings_app_secret
+                                                        .set(v.to_owned());
+                                                    verify.set(ChannelVerifyStatus::Idle);
+                                                    err.set(String::new());
+                                                }),
+                                        ),
+                                    )
+                                    .child(compact_action(
+                                        move || {
+                                            if secondary_revealed.get() {
+                                                "Hide"
+                                            } else {
+                                                "Show"
+                                            }
+                                        },
+                                        Variant::Quiet,
+                                        move |_| secondary_revealed.update(|v| *v = !*v),
+                                    ))
+                                    .child(
+                                        compact_action("Verify", Variant::Secondary, move |_| {
+                                            channel_state::verify_channel_credentials(ui, true);
+                                        })
+                                        .disabled(
+                                            move || {
+                                                matches!(
+                                                    verify.get(),
+                                                    ChannelVerifyStatus::Verifying
+                                                )
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .into_element(),
+                    }))
                     .child(bound_field(
                         move || ui.chats.channel.settings_name.get(),
                         move |v| ui.chats.channel.settings_name.set(v.to_owned()),
@@ -183,10 +400,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                             .gap_2()
                             .child(compact_action("Cancel", Variant::Quiet, move |_| {
                                 add_open.set(false);
-                                ui.chats.channel.settings_token.set(String::new());
-                                ui.chats.channel.settings_name.set(String::new());
-                                verify.set(ChannelVerifyStatus::Idle);
-                                err.set(String::new());
+                                channel_state::clear_settings_draft(ui);
                             }))
                             .child(
                                 compact_action("Add Account", Variant::Primary, move |_| {
@@ -199,6 +413,26 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
         ))
         .child({
             let confirm_delete = signal(Option::<String>::None);
+            let editing_id = signal(Option::<String>::None);
+            let edit_name = signal(String::new());
+            let edit_token = signal(String::new());
+            let edit_app_id = signal(String::new());
+            let edit_app_token = signal(String::new());
+            let edit_app_secret = signal(String::new());
+            let edit_revealed = signal(false);
+            let edit_secondary_revealed = signal(false);
+
+            let clear_edit = move || {
+                editing_id.set(None);
+                edit_name.set(String::new());
+                edit_token.set(String::new());
+                edit_app_id.set(String::new());
+                edit_app_token.set(String::new());
+                edit_app_secret.set(String::new());
+                edit_revealed.set(false);
+                edit_secondary_revealed.set(false);
+            };
+
             dynamic(move || {
                 let accounts = model.with(|m| m.accounts.clone());
                 if accounts.is_empty() {
@@ -210,14 +444,23 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                         .into_element();
                 }
                 let pending_del = confirm_delete.get();
+                let current_edit = editing_id.get();
                 let mut col = view().gap_0().min_w(px(0.));
                 for acc in accounts {
                     let aid_test = acc.id.clone();
                     let aid_del = acc.id.clone();
                     let aid_arm = acc.id.clone();
+                    let aid_edit = acc.id.clone();
+                    let aid_save = acc.id.clone();
+                    let acc_name_init = acc.name.clone();
+                    let acc_app_id_init = acc.app_id.clone().unwrap_or_default();
+                    let platform = acc.platform;
+                    let code = platform.short_code();
                     let confirming = pending_del.as_deref() == Some(acc.id.as_str());
+                    let is_editing = current_edit.as_deref() == Some(acc.id.as_str());
                     let test_key = format!("test:{}", acc.id);
                     let del_key = format!("del:{}", acc.id);
+                    let upd_key = format!("upd:{}", acc.id);
                     let handle = account_handle(&acc);
                     let (st_text, st_tone) = status_label(acc.status);
                     let policy_text = channel_state::policy_summary(&acc.policy);
@@ -237,6 +480,20 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                             );
                     } else {
                         actions = actions
+                            .child(compact_action(
+                                if is_editing { "Close" } else { "Edit" },
+                                Variant::Quiet,
+                                move |_| {
+                                    if is_editing {
+                                        clear_edit();
+                                    } else {
+                                        clear_edit();
+                                        edit_name.set(acc_name_init.clone());
+                                        edit_app_id.set(acc_app_id_init.clone());
+                                        editing_id.set(Some(aid_edit.clone()));
+                                    }
+                                },
+                            ))
                             .child(
                                 compact_action("Test", Variant::Secondary, move |_| {
                                     channel_state::test_channel_account(ui, aid_test.clone());
@@ -251,49 +508,287 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                             );
                     }
 
-                    col = col.child(
-                        view()
-                            .w_full()
-                            .py_2p5()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                view()
-                                    .min_w(px(0.))
-                                    .flex_1()
-                                    .gap_0p5()
+                    let mut row_block = view()
+                        .w_full()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .gap_2()
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    view()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w(px(0.))
+                                                .child(status_dot(status_dot_color(acc.status)))
+                                                .child(
+                                                    label(format!("{code} · {handle}"))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(px(13.))
+                                                        .truncate()
+                                                        .min_w(px(0.)),
+                                                )
+                                                .child(
+                                                    muted(platform.display_name())
+                                                        .text_size(px(11.5))
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(status(st_text, st_tone)),
+                                        )
+                                        .child(
+                                            muted(if let Some(ref e) = acc.last_error {
+                                                format!("{policy_text} · {e}")
+                                            } else {
+                                                policy_text
+                                            })
+                                            .text_size(px(11.5))
+                                            .truncate(),
+                                        ),
+                                )
+                                .child(actions),
+                        );
+
+                    if is_editing {
+                        let mut edit_form = view().pt_1().gap_2().child(bound_field(
+                            move || edit_name.get(),
+                            move |v| edit_name.set(v.to_owned()),
+                            "Label",
+                        ));
+                        match platform {
+                            ChannelPlatform::Telegram | ChannelPlatform::Discord => {
+                                let ph = if platform == ChannelPlatform::Telegram {
+                                    "New BotFather token (leave blank to keep)"
+                                } else {
+                                    "New Discord bot token (leave blank to keep)"
+                                };
+                                edit_form = edit_form.child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            view().flex_1().min_w(px(0.)).child(
+                                                nsh_base::input()
+                                                    .w_full()
+                                                    .h(px(30.))
+                                                    .px_2p5()
+                                                    .rounded(px(6.))
+                                                    .bg(INSET)
+                                                    .border_1()
+                                                    .border_color(BORDER)
+                                                    .focus(|s| s.border_color(ACCENT))
+                                                    .text_size(px(12.))
+                                                    .text_color(TEXT)
+                                                    .placeholder(ph)
+                                                    .masked(move || !edit_revealed.get())
+                                                    .value(move || edit_token.get())
+                                                    .on_change(move |v: &str| {
+                                                        edit_token.set(v.to_owned());
+                                                    }),
+                                            ),
+                                        )
+                                        .child(compact_action(
+                                            move || {
+                                                if edit_revealed.get() { "Hide" } else { "Show" }
+                                            },
+                                            Variant::Quiet,
+                                            move |_| edit_revealed.update(|v| *v = !*v),
+                                        )),
+                                );
+                            }
+                            ChannelPlatform::Slack => {
+                                edit_form = edit_form
                                     .child(
                                         view()
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
-                                            .min_w(px(0.))
-                                            .child(status_dot(status_dot_color(acc.status)))
                                             .child(
-                                                label(format!("TG · {handle}"))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_size(px(13.))
-                                                    .truncate()
-                                                    .min_w(px(0.)),
+                                                view().flex_1().min_w(px(0.)).child(
+                                                    nsh_base::input()
+                                                        .w_full()
+                                                        .h(px(30.))
+                                                        .px_2p5()
+                                                        .rounded(px(6.))
+                                                        .bg(INSET)
+                                                        .border_1()
+                                                        .border_color(BORDER)
+                                                        .focus(|s| s.border_color(ACCENT))
+                                                        .text_size(px(12.))
+                                                        .text_color(TEXT)
+                                                        .placeholder("New Bot Token (xoxb-…)")
+                                                        .masked(move || !edit_revealed.get())
+                                                        .value(move || edit_token.get())
+                                                        .on_change(move |v: &str| {
+                                                            edit_token.set(v.to_owned());
+                                                        }),
+                                                ),
                                             )
-                                            .child(status(st_text, st_tone)),
+                                            .child(compact_action(
+                                                move || {
+                                                    if edit_revealed.get() {
+                                                        "Hide"
+                                                    } else {
+                                                        "Show"
+                                                    }
+                                                },
+                                                Variant::Quiet,
+                                                move |_| edit_revealed.update(|v| *v = !*v),
+                                            )),
                                     )
                                     .child(
-                                        muted(if let Some(ref e) = acc.last_error {
-                                            format!("{policy_text} · {e}")
-                                        } else {
-                                            policy_text
-                                        })
-                                        .text_size(px(11.5))
-                                        .truncate(),
-                                    ),
-                            )
-                            .child(actions),
-                    );
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                view().flex_1().min_w(px(0.)).child(
+                                                    nsh_base::input()
+                                                        .w_full()
+                                                        .h(px(30.))
+                                                        .px_2p5()
+                                                        .rounded(px(6.))
+                                                        .bg(INSET)
+                                                        .border_1()
+                                                        .border_color(BORDER)
+                                                        .focus(|s| s.border_color(ACCENT))
+                                                        .text_size(px(12.))
+                                                        .text_color(TEXT)
+                                                        .placeholder("New App Token (xapp-…)")
+                                                        .masked(move || {
+                                                            !edit_secondary_revealed.get()
+                                                        })
+                                                        .value(move || edit_app_token.get())
+                                                        .on_change(move |v: &str| {
+                                                            edit_app_token.set(v.to_owned());
+                                                        }),
+                                                ),
+                                            )
+                                            .child(compact_action(
+                                                move || {
+                                                    if edit_secondary_revealed.get() {
+                                                        "Hide"
+                                                    } else {
+                                                        "Show"
+                                                    }
+                                                },
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    edit_secondary_revealed.update(|v| *v = !*v);
+                                                },
+                                            )),
+                                    );
+                            }
+                            ChannelPlatform::Feishu => {
+                                edit_form = edit_form
+                                    .child(bound_field(
+                                        move || edit_app_id.get(),
+                                        move |v| edit_app_id.set(v.to_owned()),
+                                        "App ID (cli_…)",
+                                    ))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                view().flex_1().min_w(px(0.)).child(
+                                                    nsh_base::input()
+                                                        .w_full()
+                                                        .h(px(30.))
+                                                        .px_2p5()
+                                                        .rounded(px(6.))
+                                                        .bg(INSET)
+                                                        .border_1()
+                                                        .border_color(BORDER)
+                                                        .focus(|s| s.border_color(ACCENT))
+                                                        .text_size(px(12.))
+                                                        .text_color(TEXT)
+                                                        .placeholder("New App Secret")
+                                                        .masked(move || {
+                                                            !edit_secondary_revealed.get()
+                                                        })
+                                                        .value(move || edit_app_secret.get())
+                                                        .on_change(move |v: &str| {
+                                                            edit_app_secret.set(v.to_owned());
+                                                        }),
+                                                ),
+                                            )
+                                            .child(compact_action(
+                                                move || {
+                                                    if edit_secondary_revealed.get() {
+                                                        "Hide"
+                                                    } else {
+                                                        "Show"
+                                                    }
+                                                },
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    edit_secondary_revealed.update(|v| *v = !*v);
+                                                },
+                                            )),
+                                    );
+                            }
+                        }
+                        edit_form = edit_form.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(compact_action("Cancel", Variant::Quiet, move |_| {
+                                    clear_edit();
+                                }))
+                                .child(
+                                    compact_action("Save", Variant::Primary, move |_| {
+                                        let name_val = Some(edit_name.get_untracked());
+                                        let tok = edit_token.get_untracked();
+                                        let aid = edit_app_id.get_untracked();
+                                        let atok = edit_app_token.get_untracked();
+                                        let asec = edit_app_secret.get_untracked();
+                                        // Scrub secret signals immediately on submit.
+                                        edit_token.set(String::new());
+                                        edit_app_token.set(String::new());
+                                        edit_app_secret.set(String::new());
+                                        channel_state::update_channel_account_credentials(
+                                            ui,
+                                            channel_state::ChannelAccountUpdateRequest {
+                                                account_id: aid_save.clone(),
+                                                platform,
+                                                name: name_val,
+                                                bot_token: tok,
+                                                app_id: aid,
+                                                app_token: atok,
+                                                app_secret: asec,
+                                            },
+                                            move |res| {
+                                                if res.is_ok() {
+                                                    let _ = editing_id.try_set(None);
+                                                    let _ = edit_name.try_set(String::new());
+                                                    let _ = edit_app_id.try_set(String::new());
+                                                }
+                                            },
+                                        );
+                                    })
+                                    .disabled(move || channel_state::is_busy(ui, &upd_key)),
+                                ),
+                        );
+                        row_block = row_block.child(edit_form);
+                    }
+
+                    col = col.child(row_block);
                 }
                 col.into_element()
             })
@@ -360,7 +855,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                         .gap_2()
                                         .min_w(px(0.))
                                         .flex_1()
-                                        .child(status("TG", Tone::Info))
+                                        .child(status(p.platform.short_code(), Tone::Info))
                                         .child(
                                             label(peer)
                                                 .font_weight(FontWeight::MEDIUM)

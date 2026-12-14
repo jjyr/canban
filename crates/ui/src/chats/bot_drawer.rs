@@ -2,11 +2,11 @@
 
 use super::channel_state::{self, BindSourceTab, BotPermissionTier, ChannelVerifyStatus};
 use super::state::{self, DrawerTab};
-use super::view::{acp_agent_selector_list, acp_model_mode_selectors};
+use super::view::{acp_agent_selector_list, acp_effort_selector, acp_model_combobox};
 use crate::presenter::Ui;
 use canban_types::{
-    BotSchedule, ChannelAccountStatus, ChannelAccountSummary, ChannelBinding, DmPolicy, DmScope,
-    GroupPolicy, GroupSenderPolicy, GroupTrigger, PairingRequest, PairingStatus,
+    BotSchedule, ChannelAccountStatus, ChannelAccountSummary, ChannelBinding, ChannelPlatform,
+    DmPolicy, DmScope, GroupPolicy, GroupSenderPolicy, GroupTrigger, PairingRequest, PairingStatus,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
@@ -14,6 +14,7 @@ use nsh_core::prelude::*;
 #[derive(Clone, PartialEq, Eq)]
 struct BoundChannelRow {
     binding: ChannelBinding,
+    account_platform: ChannelPlatform,
     account_handle: String,
     account_status: ChannelAccountStatus,
     policy_text: String,
@@ -197,6 +198,7 @@ fn build_drawer_channel_data(ui: Ui) -> DrawerChannelData {
             if b.bot_id == bot_id || state::strip_host_prefix(&b.bot_id) == bare_bot {
                 bound_account_ids.insert(b.account_id.clone());
                 let acc = snap.channel_accounts.iter().find(|a| a.id == b.account_id);
+                let platform = acc.map(|a| a.platform).unwrap_or_default();
                 let handle = acc
                     .map(account_display_handle)
                     .unwrap_or_else(|| b.account_id.clone());
@@ -209,6 +211,7 @@ fn build_drawer_channel_data(ui: Ui) -> DrawerChannelData {
                     channel_state::policy_summary(channel_state::binding_policy(b, pol));
                 bound.push(BoundChannelRow {
                     binding: b.clone(),
+                    account_platform: platform,
                     account_handle: handle,
                     account_status: st,
                     policy_text,
@@ -418,7 +421,7 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                         }
                     },
                 ))
-                .child(acp_model_mode_selectors(
+                .child(acp_model_combobox(
                     ui,
                     move || {
                         if create_mode.get() {
@@ -462,23 +465,28 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                             state::update_bot_acp_config(ui, bot_id, None, Some(model), None);
                         }
                     },
+                ))
+                .child(acp_effort_selector(
                     move || {
                         if create_mode.get() {
-                            ui.chats.bot_settings.with(|s| s.mode.clone())
+                            ui.chats.bot_settings.with(|s| s.reasoning_effort.clone())
                         } else {
-                            active_bot.get().and_then(|b| b.mode)
+                            active_bot.get().and_then(|b| b.reasoning_effort)
                         }
                     },
-                    move |mode| {
+                    move |effort| {
                         let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
                         if is_create {
                             ui.chats.bot_settings.update(|s| {
-                                s.mode = mode;
+                                s.reasoning_effort = effort;
                                 s.dirty = true;
                             });
                         } else {
                             let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                            state::update_bot_acp_config(ui, bot_id, None, None, Some(mode));
+                            ui.chats.bot_settings.update(|s| {
+                                s.reasoning_effort = effort.clone();
+                            });
+                            state::update_bot_acp_config(ui, bot_id, None, None, Some(effort));
                         }
                     },
                 ))
@@ -519,7 +527,7 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                         .items_center()
                         .justify_between()
                         .child(
-                            muted("Permission")
+                            muted("Mode")
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
@@ -623,15 +631,16 @@ fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
             for row in data.bound {
                 let bid = row.binding.id.clone();
                 let busy_key = format!("unbind:{bid}");
+                let code = row.account_platform.short_code();
                 let title_line = if let Some(ct) = row
                     .binding
                     .chat_title
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                 {
-                    format!("TG · {} · #{ct}", row.account_handle)
+                    format!("{code} · {} · #{ct}", row.account_handle)
                 } else {
-                    format!("TG · {}", row.account_handle)
+                    format!("{code} · {}", row.account_handle)
                 };
                 col = col.child(
                     view()
@@ -724,12 +733,12 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                     },
                 ))
                 .child(compact_segment(
-                    "New Telegram",
+                    "New Account",
                     None,
-                    move || tab.get() == BindSourceTab::NewTelegram,
+                    move || tab.get() == BindSourceTab::NewAccount,
                     move |_| {
                         ui.chats.channel.bind_draft.update(|d| {
-                            d.tab = BindSourceTab::NewTelegram;
+                            d.tab = BindSourceTab::NewAccount;
                             d.error.clear();
                         });
                     },
@@ -744,7 +753,7 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                     .bind_draft
                     .with(|d| d.existing_account_id.clone());
                 if accounts.is_empty() {
-                    return muted("No Telegram accounts")
+                    return muted("No channel accounts")
                         .text_size(px(12.))
                         .into_element();
                 }
@@ -753,6 +762,7 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                     let aid = acc.id.clone();
                     let is_sel = selected_id == aid;
                     let handle = account_display_handle(&acc);
+                    let code = acc.platform.short_code();
                     col = col.child(
                         press_target()
                             .w_full()
@@ -772,7 +782,7 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                             })
                             .child(status_dot(account_status_color(acc.status)))
                             .child(
-                                label(format!("TG · {handle}"))
+                                label(format!("{code} · {handle}"))
                                     .text_size(px(12.))
                                     .font_weight(if is_sel {
                                         FontWeight::SEMIBOLD
@@ -786,60 +796,263 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                 }
                 col.into_element()
             }
-            BindSourceTab::NewTelegram => {
+            BindSourceTab::NewAccount => {
+                let platform = computed(move || ui.chats.channel.bind_draft.with(|d| d.platform));
                 let token_revealed = signal(false);
+                let secondary_revealed = signal(false);
+                let platforms = [
+                    ChannelPlatform::Telegram,
+                    ChannelPlatform::Discord,
+                    ChannelPlatform::Slack,
+                    ChannelPlatform::Feishu,
+                ];
+                let mut plat_row = view().flex_row().flex_wrap().items_center().gap_1();
+                for p in platforms {
+                    plat_row = plat_row.child(compact_segment(
+                        p.display_name(),
+                        None,
+                        move || platform.get() == p,
+                        move |_| {
+                            ui.chats.channel.bind_draft.update(|d| {
+                                if d.platform != p {
+                                    d.platform = p;
+                                    d.clear_secrets();
+                                    d.app_id.clear();
+                                    d.verify = ChannelVerifyStatus::Idle;
+                                    d.error.clear();
+                                }
+                            });
+                            token_revealed.set(false);
+                            secondary_revealed.set(false);
+                        },
+                    ));
+                }
                 view()
                     .gap_1p5()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
+                    .child(plat_row)
+                    .child(dynamic(move || match platform.get() {
+                        ChannelPlatform::Telegram | ChannelPlatform::Discord => {
+                            let placeholder = if platform.get() == ChannelPlatform::Telegram {
+                                "BotFather token"
+                            } else {
+                                "Discord bot token"
+                            };
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    view().flex_1().min_w(px(0.)).child(
+                                        nsh_base::input()
+                                            .w_full()
+                                            .h(px(30.))
+                                            .px_2p5()
+                                            .rounded(px(6.))
+                                            .bg(INSET)
+                                            .border_1()
+                                            .border_color(BORDER)
+                                            .focus(|s| s.border_color(ACCENT))
+                                            .text_size(px(12.))
+                                            .text_color(TEXT)
+                                            .placeholder(placeholder)
+                                            .masked(move || !token_revealed.get())
+                                            .value(move || {
+                                                ui.chats
+                                                    .channel
+                                                    .bind_draft
+                                                    .with(|d| d.token.clone())
+                                            })
+                                            .on_change(move |v: &str| {
+                                                ui.chats.channel.bind_draft.update(|d| {
+                                                    d.token = v.to_owned();
+                                                    d.verify = ChannelVerifyStatus::Idle;
+                                                    d.error.clear();
+                                                });
+                                            }),
+                                    ),
+                                )
+                                .child(compact_action(
+                                    move || if token_revealed.get() { "Hide" } else { "Show" },
+                                    Variant::Quiet,
+                                    move |_| token_revealed.update(|v| *v = !*v),
+                                ))
+                                .into_element()
+                        }
+                        ChannelPlatform::Slack => view()
+                            .gap_1p5()
                             .child(
-                                view().flex_1().min_w(px(0.)).child(
-                                    nsh_base::input()
-                                        .w_full()
-                                        .h(px(30.))
-                                        .px_2p5()
-                                        .rounded(px(6.))
-                                        .bg(INSET)
-                                        .border_1()
-                                        .border_color(BORDER)
-                                        .focus(|s| s.border_color(ACCENT))
-                                        .text_size(px(12.))
-                                        .text_color(TEXT)
-                                        .placeholder("BotFather token")
-                                        .masked(move || !token_revealed.get())
-                                        .value(move || {
-                                            ui.chats.channel.bind_draft.with(|d| d.token.clone())
-                                        })
-                                        .on_change(move |v: &str| {
-                                            ui.chats.channel.bind_draft.update(|d| {
-                                                d.token = v.to_owned();
-                                                d.verify = ChannelVerifyStatus::Idle;
-                                                d.error.clear();
-                                            });
-                                        }),
-                                ),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        view().flex_1().min_w(px(0.)).child(
+                                            nsh_base::input()
+                                                .w_full()
+                                                .h(px(30.))
+                                                .px_2p5()
+                                                .rounded(px(6.))
+                                                .bg(INSET)
+                                                .border_1()
+                                                .border_color(BORDER)
+                                                .focus(|s| s.border_color(ACCENT))
+                                                .text_size(px(12.))
+                                                .text_color(TEXT)
+                                                .placeholder("Bot Token (xoxb-…)")
+                                                .masked(move || !token_revealed.get())
+                                                .value(move || {
+                                                    ui.chats
+                                                        .channel
+                                                        .bind_draft
+                                                        .with(|d| d.token.clone())
+                                                })
+                                                .on_change(move |v: &str| {
+                                                    ui.chats.channel.bind_draft.update(|d| {
+                                                        d.token = v.to_owned();
+                                                        d.verify = ChannelVerifyStatus::Idle;
+                                                        d.error.clear();
+                                                    });
+                                                }),
+                                        ),
+                                    )
+                                    .child(compact_action(
+                                        move || if token_revealed.get() { "Hide" } else { "Show" },
+                                        Variant::Quiet,
+                                        move |_| token_revealed.update(|v| *v = !*v),
+                                    )),
                             )
-                            .child(compact_action(
-                                move || if token_revealed.get() { "Hide" } else { "Show" },
-                                Variant::Quiet,
-                                move |_| token_revealed.update(|v| *v = !*v),
-                            ))
                             .child(
-                                compact_action("Verify", Variant::Secondary, move |_| {
-                                    let tok = ui
-                                        .chats
-                                        .channel
-                                        .bind_draft
-                                        .with_untracked(|d| d.token.clone());
-                                    channel_state::verify_channel_token(ui, tok, false);
-                                })
-                                .disabled(move || {
-                                    matches!(verify.get(), ChannelVerifyStatus::Verifying)
-                                }),
-                            ),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        view().flex_1().min_w(px(0.)).child(
+                                            nsh_base::input()
+                                                .w_full()
+                                                .h(px(30.))
+                                                .px_2p5()
+                                                .rounded(px(6.))
+                                                .bg(INSET)
+                                                .border_1()
+                                                .border_color(BORDER)
+                                                .focus(|s| s.border_color(ACCENT))
+                                                .text_size(px(12.))
+                                                .text_color(TEXT)
+                                                .placeholder("App Token (xapp-…)")
+                                                .masked(move || !secondary_revealed.get())
+                                                .value(move || {
+                                                    ui.chats
+                                                        .channel
+                                                        .bind_draft
+                                                        .with(|d| d.app_token.clone())
+                                                })
+                                                .on_change(move |v: &str| {
+                                                    ui.chats.channel.bind_draft.update(|d| {
+                                                        d.app_token = v.to_owned();
+                                                        d.verify = ChannelVerifyStatus::Idle;
+                                                        d.error.clear();
+                                                    });
+                                                }),
+                                        ),
+                                    )
+                                    .child(compact_action(
+                                        move || {
+                                            if secondary_revealed.get() {
+                                                "Hide"
+                                            } else {
+                                                "Show"
+                                            }
+                                        },
+                                        Variant::Quiet,
+                                        move |_| secondary_revealed.update(|v| *v = !*v),
+                                    )),
+                            )
+                            .into_element(),
+                        ChannelPlatform::Feishu => view()
+                            .gap_1p5()
+                            .child(
+                                nsh_base::input()
+                                    .w_full()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .rounded(px(6.))
+                                    .bg(INSET)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .focus(|s| s.border_color(ACCENT))
+                                    .text_size(px(12.))
+                                    .text_color(TEXT)
+                                    .placeholder("App ID (cli_…)")
+                                    .value(move || {
+                                        ui.chats.channel.bind_draft.with(|d| d.app_id.clone())
+                                    })
+                                    .on_change(move |v: &str| {
+                                        ui.chats.channel.bind_draft.update(|d| {
+                                            d.app_id = v.to_owned();
+                                            d.verify = ChannelVerifyStatus::Idle;
+                                            d.error.clear();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        view().flex_1().min_w(px(0.)).child(
+                                            nsh_base::input()
+                                                .w_full()
+                                                .h(px(30.))
+                                                .px_2p5()
+                                                .rounded(px(6.))
+                                                .bg(INSET)
+                                                .border_1()
+                                                .border_color(BORDER)
+                                                .focus(|s| s.border_color(ACCENT))
+                                                .text_size(px(12.))
+                                                .text_color(TEXT)
+                                                .placeholder("App Secret")
+                                                .masked(move || !secondary_revealed.get())
+                                                .value(move || {
+                                                    ui.chats
+                                                        .channel
+                                                        .bind_draft
+                                                        .with(|d| d.app_secret.clone())
+                                                })
+                                                .on_change(move |v: &str| {
+                                                    ui.chats.channel.bind_draft.update(|d| {
+                                                        d.app_secret = v.to_owned();
+                                                        d.verify = ChannelVerifyStatus::Idle;
+                                                        d.error.clear();
+                                                    });
+                                                }),
+                                        ),
+                                    )
+                                    .child(compact_action(
+                                        move || {
+                                            if secondary_revealed.get() {
+                                                "Hide"
+                                            } else {
+                                                "Show"
+                                            }
+                                        },
+                                        Variant::Quiet,
+                                        move |_| secondary_revealed.update(|v| *v = !*v),
+                                    )),
+                            )
+                            .into_element(),
+                    }))
+                    .child(
+                        view().flex_row().items_center().justify_end().child(
+                            compact_action("Verify", Variant::Secondary, move |_| {
+                                channel_state::verify_channel_credentials(ui, false);
+                            })
+                            .disabled(move || {
+                                matches!(verify.get(), ChannelVerifyStatus::Verifying)
+                            }),
+                        ),
                     )
                     .child(dynamic(move || match verify.get() {
                         ChannelVerifyStatus::Idle => view().into_element(),
@@ -1056,7 +1269,7 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                             BindSourceTab::Existing => {
                                 channel_state::bind_existing_channel(ui, bot_id);
                             }
-                            BindSourceTab::NewTelegram => {
+                            BindSourceTab::NewAccount => {
                                 channel_state::create_channel_account_and_bind(ui, bot_id);
                             }
                         }
@@ -1128,6 +1341,7 @@ fn pending_pairings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
+                                .child(status(p.platform.short_code(), Tone::Info))
                                 .child(
                                     label(peer)
                                         .text_size(px(12.))

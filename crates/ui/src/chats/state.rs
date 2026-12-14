@@ -240,6 +240,7 @@ pub struct BotSettingsDraft {
     pub acp_agent: String,
     pub model: Option<String>,
     pub mode: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub role_instruction: String,
     pub permission_preset: PermissionPreset,
     pub permission_tier: super::channel_state::BotPermissionTier,
@@ -274,6 +275,7 @@ pub struct NewBotDraft {
     pub acp_agent: String,
     pub model: Option<String>,
     pub mode: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub role_instruction: String,
     pub permission_preset: PermissionPreset,
     pub saving: bool,
@@ -677,6 +679,20 @@ pub fn bot_effective_acp_agent(bot: &Bot, runtimes: &AcpRuntimesState) -> String
     "agy".to_owned()
 }
 
+pub fn reasoning_effort_short_label(effort: Option<&str>) -> Option<&'static str> {
+    match effort
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("low") => Some("Low"),
+        Some("medium") => Some("Med"),
+        Some("high") => Some("High"),
+        Some("xhigh") => Some("Max"),
+        _ => None,
+    }
+}
+
 pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
     let agent = bot_effective_acp_agent(bot, runtimes);
     let caps = runtimes
@@ -692,23 +708,13 @@ pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
-    let mode = bot
-        .mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            caps.and_then(|c| c.current_mode_id.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
 
     let mut parts = vec![agent];
     if let Some(m) = model {
         parts.push(m.to_owned());
     }
-    if let Some(md) = mode {
-        parts.push(md.to_owned());
+    if let Some(eff) = reasoning_effort_short_label(bot.reasoning_effort.as_deref()) {
+        parts.push(eff.to_owned());
     }
     parts.join(" · ")
 }
@@ -774,6 +780,24 @@ pub fn thread_effective_acp_model(thread: &ChatThreadSummary, bot: Option<&Bot>)
         })
 }
 
+pub fn thread_effective_reasoning_effort(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+) -> Option<String> {
+    thread
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            bot.and_then(|b| b.reasoning_effort.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
 pub fn thread_acp_pill_label(
     thread: &ChatThreadSummary,
     bot: Option<&Bot>,
@@ -792,6 +816,10 @@ pub fn thread_acp_pill_label(
     let mut parts = vec![agent];
     if let Some(m) = model {
         parts.push(m);
+    }
+    let effort = thread_effective_reasoning_effort(thread, bot);
+    if let Some(eff) = reasoning_effort_short_label(effort.as_deref()) {
+        parts.push(eff.to_owned());
     }
     parts.join(" · ")
 }
@@ -1150,7 +1178,7 @@ pub fn update_bot_acp_config(
     bot_id: String,
     acp_agent: Option<String>,
     model: Option<Option<String>>,
-    mode: Option<Option<String>>,
+    reasoning_effort: Option<Option<String>>,
 ) {
     if bot_id.is_empty() {
         return;
@@ -1161,9 +1189,6 @@ pub fn update_bot_acp_config(
         if model.is_none() {
             params["model"] = Value::Null;
         }
-        if mode.is_none() {
-            params["mode"] = Value::Null;
-        }
     }
     if let Some(m) = model {
         params["model"] = match m {
@@ -1171,8 +1196,8 @@ pub fn update_bot_acp_config(
             _ => Value::Null,
         };
     }
-    if let Some(md) = mode {
-        params["mode"] = match md {
+    if let Some(eff) = reasoning_effort {
+        params["reasoning_effort"] = match eff {
             Some(v) if !v.trim().is_empty() => json!(v.trim()),
             _ => Value::Null,
         };
@@ -1181,6 +1206,51 @@ pub fn update_bot_acp_config(
         Ok(_) => {
             ui.notify("Runtime updated");
             refresh_acp_runtimes(ui);
+        }
+        Err(err) => {
+            let _ = ui.operation_error.try_set(err);
+        }
+    });
+}
+
+pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: Option<String>) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let normalized = reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut params = json!({
+        "thread_id": thread_id,
+        "reasoning_effort": match normalized.as_deref() {
+            Some(v) => json!(v),
+            None => Value::Null,
+        },
+    });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
+    let tid = thread_id.clone();
+    let eff_local = normalized.clone();
+    let apply_local = move || {
+        if let Some(mut snap) = ui.snapshot.try_get() {
+            if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == tid) {
+                th.reasoning_effort = eff_local.clone();
+            }
+            let _ = ui.snapshot.try_set(snap);
+        }
+    };
+    if !ui.has_rpc_dispatcher() {
+        apply_local();
+        ui.notify("Effort updated");
+        return;
+    }
+    dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
+        Ok(_) => {
+            apply_local();
+            ui.notify("Effort updated");
         }
         Err(err) => {
             let _ = ui.operation_error.try_set(err);
@@ -2851,9 +2921,10 @@ pub fn open_create_bot_drawer(ui: Ui) {
             acp_agent: default_agent,
             model: None,
             mode: None,
+            reasoning_effort: None,
             role_instruction: String::new(),
-            permission_preset: PermissionPreset::Strict,
-            permission_tier: super::channel_state::BotPermissionTier::Strict,
+            permission_preset: PermissionPreset::Auto,
+            permission_tier: super::channel_state::BotPermissionTier::Auto,
             saving: false,
             dirty: false,
             error: String::new(),
@@ -2931,6 +3002,7 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             acp_agent,
             model: bot.model.clone(),
             mode: bot.mode.clone(),
+            reasoning_effort: bot.reasoning_effort.clone(),
             role_instruction: bot.role_instruction.clone(),
             permission_preset: bot.permission_policy.preset(),
             permission_tier,
@@ -2979,8 +3051,9 @@ pub fn open_new_bot_modal(ui: Ui, host_id: Option<String>) {
             acp_agent: default_agent,
             model: None,
             mode: None,
+            reasoning_effort: None,
             role_instruction: String::new(),
-            permission_preset: PermissionPreset::Strict,
+            permission_preset: PermissionPreset::Auto,
             saving: false,
             error: String::new(),
         });
@@ -3039,13 +3112,13 @@ pub fn create_new_bot(ui: Ui) {
     {
         params["model"] = json!(model);
     }
-    if let Some(mode) = draft
-        .mode
+    if let Some(effort) = draft
+        .reasoning_effort
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        params["mode"] = json!(mode);
+        params["reasoning_effort"] = json!(effort);
     }
     dispatch_complete(ui, "bot.create", params, move |res| match res {
         Ok(val) => {
@@ -3188,7 +3261,7 @@ pub fn save_bot_settings(ui: Ui) {
             draft.name,
             draft.acp_agent,
             draft.model,
-            draft.mode,
+            draft.reasoning_effort,
             draft.role_instruction,
             draft.permission_tier,
         );
@@ -3201,11 +3274,16 @@ pub fn save_bot_settings(ui: Ui) {
         s.saving = true;
         s.error.clear();
     });
+    let effort_val = match draft.reasoning_effort.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() => json!(v),
+        _ => Value::Null,
+    };
     let params = json!({
         "bot_id": draft.bot_id,
         "name": draft.name.trim(),
         "role_instruction": draft.role_instruction,
         "permission_policy": draft.permission_tier.to_policy(),
+        "reasoning_effort": effort_val,
     });
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
