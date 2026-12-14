@@ -1102,6 +1102,10 @@ impl AppServer {
                                 }
                             })
                             .collect();
+                        if fallback.current_model_id.is_none() {
+                            fallback.current_model_id =
+                                fallback.models.first().map(|m| m.id.clone());
+                        }
                     }
                     caps = Some(fallback);
                 }

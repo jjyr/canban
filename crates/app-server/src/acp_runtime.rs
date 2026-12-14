@@ -180,6 +180,10 @@ fn clamp_desired_effort(
         canban_acp::supported_efforts_for_model(backend_kind, raw_desired_model, available_models);
     if supported.iter().any(|s| s == &eff) {
         Some(eff)
+    } else if eff == "xhigh" && supported.iter().any(|s| s == "max") {
+        // `-max`-only models advertise `"max"` while canonical reasoning effort normalizes
+        // `"max"` -> `"xhigh"`; preserve compatibility instead of silently clamping to `None`.
+        Some("xhigh".to_owned())
     } else {
         None
     }

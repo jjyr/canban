@@ -752,18 +752,8 @@ pub(crate) fn normalize_effort_value(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn effort_display_label(raw: &str, labels: &BTreeMap<String, String>) -> String {
-    let trimmed = raw.trim();
-    if let Some(custom) = labels
-        .get(trimmed)
-        .or_else(|| normalize_effort_value(trimmed).and_then(|canon| labels.get(canon)))
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return custom.to_owned();
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
+fn effort_display_label(raw: &str, _labels: &BTreeMap<String, String>) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "low" => "Low".to_owned(),
         "medium" | "med" => "Med".to_owned(),
         "high" => "High".to_owned(),
