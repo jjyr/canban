@@ -571,19 +571,28 @@ fn review_draft_banner(ui: Ui) -> impl IntoElement {
 }
 
 /// Open this Card's conversation thread in Chats, resolving any host-qualified
-/// thread ID from the current snapshot before falling back to `thread:card:<id>`.
+/// thread ID from the current snapshot before falling back to the host-scoped
+/// `thread:card:<id>` (or `host::<host>::thread:card:<raw_id>` for remote cards).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_conversation(ui: Ui, card_id: &str) {
-    let expected = canban_types::resource_thread_id("card", card_id);
+    let raw_tid =
+        canban_types::resource_thread_id("card", canban_types::unqualified_entity_id(card_id));
     let thread_id = ui.snapshot.with_untracked(|s| {
+        let host = s.card_host(card_id);
+        let fallback = if !host.is_empty() && host != "local" {
+            canban_types::qualify_host_id(host, &raw_tid)
+        } else {
+            raw_tid
+        };
         s.chat_threads
             .iter()
             .find(|t| {
-                t.id == expected
-                    || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id)
+                s.host_of(&t.id) == host
+                    && (t.id == fallback
+                        || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id))
             })
             .map(|t| t.id.clone())
-            .unwrap_or(expected)
+            .unwrap_or(fallback)
     });
     crate::chats::state::open_thread(ui.focused_pane(), thread_id);
 }
