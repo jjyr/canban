@@ -877,6 +877,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_task_brief_and_outcome_report(now_ms, &mut trace) {
         setup_errors.push(format!("Task brief & outcome report: {error:#}"));
     }
+    if let Err(error) = verify_chat_composer_height_geometry(now_ms, &mut trace) {
+        setup_errors.push(format!("Chat composer height geometry: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -2101,5 +2104,179 @@ fn validate_fixture(surface: Surface, mounted: &Mounted) -> Result<()> {
             "fixture did not render hoverable {label:?}; found {controls:?}",
         );
     }
+    Ok(())
+}
+
+const CHAT_COMPOSER_HEIGHT_COVERAGE: &str = "desktop_ui.chat_composer_height_verified";
+const COMPOSER_STEP_APPLY: &str = "__sim_composer_step";
+
+const COMPOSER_DRAFT_STEPS: [&str; 8] = [
+    "",
+    "hello",
+    "hello\n",
+    "hello\nworld",
+    "hello\nworld\n",
+    "1\n2\n3\n4\n5\n6\n7\n8\n9",
+    "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11",
+    "back to one",
+];
+
+#[derive(Clone, PartialEq, Props)]
+struct ChatComposerHeightProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn ChatComposerHeightProbe(props: ChatComposerHeightProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+    ui.snapshot.set(snapshot(now_ms));
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+    ui.chats.draft.set(COMPOSER_DRAFT_STEPS[0].into());
+
+    let step = stored(0_usize);
+    view()
+        .w(px(800.))
+        .h(px(900.))
+        .child(
+            view()
+                .absolute()
+                .label(COMPOSER_STEP_APPLY)
+                .on_press(move |_: &()| {
+                    let next = step.get() + 1;
+                    step.replace(next);
+                    if let Some(draft) = COMPOSER_DRAFT_STEPS.get(next) {
+                        ui.chats.draft.set((*draft).to_owned());
+                    }
+                }),
+        )
+        .child(chats::screen(ui))
+}
+
+fn verify_chat_composer_height_geometry(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(800.), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<ChatComposerHeightProbe>(move || {
+        ChatComposerHeightProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of ChatComposerHeightProbe")?;
+
+    let apply_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some(COMPOSER_STEP_APPLY)).then_some(id))
+        .context("missing composer step trigger")?;
+
+    let expected_rows: [usize; 8] = [1, 1, 2, 2, 3, 9, 9, 1];
+    let mut step_metrics = Vec::with_capacity(COMPOSER_DRAFT_STEPS.len());
+
+    for (idx, (draft, rows)) in COMPOSER_DRAFT_STEPS
+        .iter()
+        .zip(expected_rows.iter().copied())
+        .enumerate()
+    {
+        if idx > 0 {
+            ensure!(
+                core.component_event(apply_id, EventKind::Press, &EventPayload::None),
+                "composer step trigger did not handle press"
+            );
+            mounted
+                .pump(&mut core, &clock)
+                .with_context(|| format!("pump composer step {idx}"))?;
+        }
+        let msg_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| (n.label.as_deref() == Some("Message")).then_some(id))
+            .context("missing Message editor node in Chats composer")?;
+        // Ancestor chain:
+        // depth 0: Message sink
+        // depth 1: Editor outer view (grow_height = rows * 20.0)
+        // depth 2: MarkdownInput::render_embedded wrapper
+        // depth 3: composer editor flex_1 wrapper (py(5.) -> rows * 20.0 + 10.0)
+        // depth 4: composer inline flex_row (items_end, beside Attach/Send/Stop)
+        // depth 5: composer outer rounded card (border_1 + py_2 -> inline_row + 18.0)
+        let mut ancestors = Vec::with_capacity(6);
+        let mut cur = Some(msg_id);
+        for _ in 0..6 {
+            let cid = cur.context("composer ancestor chain shorter than expected")?;
+            let frame = mounted.nodes[&cid]
+                .frame
+                .context("missing laid-out frame on composer ancestor")?;
+            ancestors.push((cid, frame));
+            cur = mounted.nodes[&cid].parent;
+        }
+        let editor_frame = ancestors[1].1;
+        let inline_row_frame = ancestors[4].1;
+        let card_frame = ancestors[5].1;
+
+        let expected_editor_h = (rows as f32) * 20.0;
+        let expected_inline_h = expected_editor_h + 10.0;
+        let expected_card_h = expected_inline_h + 18.0;
+
+        ensure!(
+            (editor_frame.size.height.0 - expected_editor_h).abs() < 0.5,
+            "step {idx} (draft={draft:?}): editor height {} != expected {expected_editor_h} ({rows} rows * 20px)",
+            editor_frame.size.height.0
+        );
+        ensure!(
+            (inline_row_frame.size.height.0 - expected_inline_h).abs() < 0.5,
+            "step {idx} (draft={draft:?}): inline row height {} != expected {expected_inline_h}",
+            inline_row_frame.size.height.0
+        );
+        ensure!(
+            (card_frame.size.height.0 - expected_card_h).abs() < 0.5,
+            "step {idx} (draft={draft:?}): composer card height {} != expected {expected_card_h} (must not reserve an extra blank row underneath)",
+            card_frame.size.height.0
+        );
+
+        let action_btn_frame = mounted
+            .nodes
+            .values()
+            .find_map(|n| {
+                matches!(n.label.as_deref(), Some("Send") | Some("Stop"))
+                    .then_some(n.frame)
+                    .flatten()
+            })
+            .context("missing Send/Stop action button in Chats composer")?;
+        ensure!(
+            action_btn_frame.origin.y < editor_frame.origin.y + editor_frame.size.height,
+            "step {idx} (draft={draft:?}): Send/Stop button top ({}) must stay inline beside the editor (bottom {}), not stacked in a blank row below it",
+            action_btn_frame.origin.y.0,
+            (editor_frame.origin.y + editor_frame.size.height).0,
+        );
+
+        step_metrics.push(json!({
+            "step": idx,
+            "rows": rows,
+            "editor_h": editor_frame.size.height.0,
+            "inline_h": inline_row_frame.size.height.0,
+            "card_h": card_frame.size.height.0,
+        }));
+    }
+
+    trace.record_actor(
+        0,
+        now_ms,
+        "chats",
+        "composer_height_verified",
+        json!({ "steps": step_metrics }).to_string(),
+    );
+    record_coverage_hit(CHAT_COMPOSER_HEIGHT_COVERAGE);
     Ok(())
 }

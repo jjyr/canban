@@ -557,7 +557,6 @@ impl MarkdownInput {
             .scroll_beyond_last_line(false)
             .read_only(move || self.preview.get())
             .text_color(TEXT)
-            .py_1()
             .w_full()
     }
     /// Single-line rope editor source supporting caret completion (`@` / `#`)

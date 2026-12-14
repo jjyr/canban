@@ -5335,117 +5335,131 @@ fn composer(ui: Ui) -> impl IntoElement {
                         })
                     },
                 ))
-                .child(editor.render_embedded(ui.chats.draft, source, true, max_height))
-                .child(when(
-                    move || !reference_error.get().is_empty(),
-                    move || notice(move || reference_error.get(), Tone::Attention),
-                ))
-                .child(dynamic(move || {
-                    let fm = footer_model.get();
-                    let non_empty = composer_non_empty.get();
-                    let mut left = view().flex_row().items_center().gap_1p5().min_w(px(0.));
-                    if fm.supports_image {
-                        left = left.child(chrome_button_disabled(
-                            Icon::Paperclip,
-                            "Attach images",
-                            move || editor.held.get(),
-                            move |_| {
-                                editor.held.set(true);
-                                picker_requested.set(true);
-                                if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
-                                    api.blur();
-                                }
-                            },
-                        ));
-                    }
-
-                    let mut right = view().flex_row().items_center().gap_1p5().flex_shrink_0();
-                    if !fm.bot_enabled {
-                        right = right.child(status("Disabled", Tone::Neutral));
-                        if let Some(bid) = fm.bot_id.clone() {
-                            right = right.child(
-                                compact_action("Enable", Variant::Primary, move |_| {
-                                    state::enable_bot(ui, bid.clone());
-                                })
-                                .disabled(move || ui.is_method_pending("bot.update")),
-                            );
-                        }
-                    } else if !fm.has_acp_runtime {
-                        right =
-                            right.child(compact_action("Setup ACP", Variant::Primary, move |_| {
-                                ui.open_settings_section("agents")
-                            }));
-                    } else if fm.streaming {
-                        let tid_cancel = fm.thread_id.clone();
-                        if non_empty {
-                            right = right.child(compact_action(
-                                "Queue",
-                                Variant::Secondary,
-                                move |_| {
-                                    state::enqueue_current(ui);
-                                },
-                            ));
-                        }
-                        right = right.child(
-                            view().tooltip(hint_tooltip("Stop")).child(
-                                press_target()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded(px(6.))
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(DANGER)
-                                    .hover(|s| s.opacity(0.9))
-                                    .active(|s| s.opacity(0.6))
-                                    .focus(|s| s.border_1().border_color(ACCENT))
-                                    .accessibility_label("Stop")
-                                    .on_press(move |_: &()| {
-                                        state::cancel_streaming(ui, tid_cancel.clone());
-                                    })
-                                    .child(
-                                        icon_tinted(Icon::Stop, ON_ACCENT).w(px(13.)).h(px(13.)),
-                                    ),
-                            ),
-                        );
-                    } else {
-                        right = right.child(
-                            view().tooltip(hint_tooltip("Send")).child(
-                                press_target()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded(px(6.))
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(ACCENT_FILL)
-                                    .hover(|s| s.opacity(0.9))
-                                    .active(|s| s.opacity(0.6))
-                                    .disabled_style(|s| s.opacity(0.4))
-                                    .focus(|s| s.border_1().border_color(ACCENT))
-                                    .accessibility_label("Send")
-                                    .disabled(move || {
-                                        !composer_non_empty.get()
-                                            || ui.is_method_pending("chat.send")
-                                    })
-                                    .on_press(move |_: &()| {
-                                        state::send_message(ui);
-                                    })
-                                    .child(
-                                        icon_tinted(Icon::ArrowUp, ON_ACCENT).w(px(15.)).h(px(15.)),
-                                    ),
-                            ),
-                        );
-                    }
-
+                .child(
                     view()
                         .w_full()
                         .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(left)
-                        .child(right)
-                        .into_element()
-                })),
+                        .items_end()
+                        .gap_1p5()
+                        .child(when(
+                            move || footer_model.with(|fm| fm.supports_image),
+                            move || {
+                                chrome_button_disabled(
+                                    Icon::Paperclip,
+                                    "Attach images",
+                                    move || editor.held.get(),
+                                    move |_| {
+                                        editor.held.set(true);
+                                        picker_requested.set(true);
+                                        if let Some(api) =
+                                            editor.editor.api::<nsh_base::EditorApi>()
+                                        {
+                                            api.blur();
+                                        }
+                                    },
+                                )
+                            },
+                        ))
+                        .child(view().flex_1().min_w(px(0.)).py(px(5.)).child(
+                            editor.render_embedded(ui.chats.draft, source, true, max_height),
+                        ))
+                        .child(dynamic(move || {
+                            let fm = footer_model.get();
+                            let non_empty = composer_non_empty.get();
+                            let mut right = view()
+                                .min_h(px(30.))
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0();
+                            if !fm.bot_enabled {
+                                right = right.child(status("Disabled", Tone::Neutral));
+                                if let Some(bid) = fm.bot_id.clone() {
+                                    right = right.child(
+                                        compact_action("Enable", Variant::Primary, move |_| {
+                                            state::enable_bot(ui, bid.clone());
+                                        })
+                                        .disabled(move || ui.is_method_pending("bot.update")),
+                                    );
+                                }
+                            } else if !fm.has_acp_runtime {
+                                right = right.child(compact_action(
+                                    "Setup ACP",
+                                    Variant::Primary,
+                                    move |_| ui.open_settings_section("agents"),
+                                ));
+                            } else if fm.streaming {
+                                let tid_cancel = fm.thread_id.clone();
+                                if non_empty {
+                                    right = right.child(compact_action(
+                                        "Queue",
+                                        Variant::Secondary,
+                                        move |_| {
+                                            state::enqueue_current(ui);
+                                        },
+                                    ));
+                                }
+                                right = right.child(
+                                    view().tooltip(hint_tooltip("Stop")).child(
+                                        press_target()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded(px(6.))
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(DANGER)
+                                            .hover(|s| s.opacity(0.9))
+                                            .active(|s| s.opacity(0.6))
+                                            .focus(|s| s.border_1().border_color(ACCENT))
+                                            .accessibility_label("Stop")
+                                            .on_press(move |_: &()| {
+                                                state::cancel_streaming(ui, tid_cancel.clone());
+                                            })
+                                            .child(
+                                                icon_tinted(Icon::Stop, ON_ACCENT)
+                                                    .w(px(13.))
+                                                    .h(px(13.)),
+                                            ),
+                                    ),
+                                );
+                            } else {
+                                right = right.child(
+                                    view().tooltip(hint_tooltip("Send")).child(
+                                        press_target()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded(px(6.))
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(ACCENT_FILL)
+                                            .hover(|s| s.opacity(0.9))
+                                            .active(|s| s.opacity(0.6))
+                                            .disabled_style(|s| s.opacity(0.4))
+                                            .focus(|s| s.border_1().border_color(ACCENT))
+                                            .accessibility_label("Send")
+                                            .disabled(move || {
+                                                !composer_non_empty.get()
+                                                    || ui.is_method_pending("chat.send")
+                                            })
+                                            .on_press(move |_: &()| {
+                                                state::send_message(ui);
+                                            })
+                                            .child(
+                                                icon_tinted(Icon::ArrowUp, ON_ACCENT)
+                                                    .w(px(15.))
+                                                    .h(px(15.)),
+                                            ),
+                                    ),
+                                );
+                            }
+
+                            right.into_element()
+                        })),
+                )
+                .child(when(
+                    move || !reference_error.get().is_empty(),
+                    move || notice(move || reference_error.get(), Tone::Attention),
+                )),
         )
 }
 
