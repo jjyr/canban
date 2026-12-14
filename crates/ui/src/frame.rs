@@ -324,7 +324,7 @@ fn is_workspace_page(page: &str) -> bool {
         )
 }
 
-fn pane_screen(ui: Ui) -> View {
+fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
     let left = ui.pane_side == crate::panes::Side::Left;
     let is_workspace = computed(move || is_workspace_page(&ui.page.get()));
     let is_settings = computed(move || ui.page.get() == "settings");
@@ -359,144 +359,152 @@ fn pane_screen(ui: Ui) -> View {
             Some((page, ui.card.get(), ui.project.get()))
         }
     });
-    effect(move || {
-        let breakpoint = 950.;
-        ui.narrow.set(ui.window_size.get().0 + 0.5 < breakpoint);
-    });
-    view()
-        .flex_1()
-        .min_h(px(0.))
-        .bg(BACKGROUND)
-        .on_layout(move |b: &Bounds<Points>| {
-            let next = (b.size.width.0, b.size.height.0);
+    if !left {
+        effect(move || {
+            let next = root_window_size.get();
             let prev = ui.window_size.get_untracked();
             if (next.0 - prev.0).abs() > 0.5 || (next.1 - prev.1).abs() > 0.5 {
                 ui.window_size.set(next);
             }
-        })
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.))
-                .child(
-                    view()
-                        .h(px(42.))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .bg(canban_ui_kit::tokens::SURFACE)
-                        .border_b_1()
-                        .border_color(canban_ui_kit::tokens::BORDER)
-                        .window_drag(true)
-                        .pl(move || px(if left { chrome_left_padding() } else { 8. }))
-                        .pr(move || px(if left { chrome_right_padding() } else { 8. }))
-                        .children(left.then(|| {
-                            #[cfg(target_os = "macos")]
-                            let tip = "Toggle sidebar · ⌘\\";
-                            #[cfg(not(target_os = "macos"))]
-                            let tip = "Toggle sidebar · Ctrl+\\";
-                            chrome_button(Icon::Sidebar, tip, move |_| {
-                                crate::chats::state::toggle_sidebar(ui);
-                            })
-                        }))
-                        .child(crate::navigation::controls(ui))
-                        .child(crate::panes::compact_switch(ui))
-                        .on_press_down(move || ui.focus_pane())
-                        .child(route_chrome(ui))
-                        .children(left.then(|| crate::files::sidebar::button(ui)))
-                        .children(left.then(|| crate::hosts::trigger_pill(ui)))
-                        .children(left.then(|| crate::overview::trigger_pill(ui)))
-                        .children((!left).then(|| crate::panes::close_button(ui))),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .flex_row()
-                        .children(left.then(|| sidebar(ui)))
-                        .child(crate::panes::focused(
-                            ui,
-                            view()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .min_w(px(0.))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_h(px(0.))
-                                        .min_w(px(0.))
-                                        .child(when(
-                                            move || workspace_mounted.get(),
-                                            move || {
-                                                view()
-                                                    .flex_1()
-                                                    .min_h(px(0.))
-                                                    .min_w(px(0.))
-                                                    .style_when(
-                                                        move || !is_workspace.get(),
-                                                        |s| s.hidden(),
-                                                    )
-                                                    .accessibility_elements_hidden(move || {
-                                                        !is_workspace.get()
-                                                    })
-                                                    .pointer_events(move || {
-                                                        if is_workspace.get() {
-                                                            PointerEvents::Auto
-                                                        } else {
-                                                            PointerEvents::None
-                                                        }
-                                                    })
-                                                    .child(crate::workspace::screen(ui))
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || settings_mounted.get(),
-                                            move || {
-                                                view()
-                                                    .flex_1()
-                                                    .min_h(px(0.))
-                                                    .min_w(px(0.))
-                                                    .style_when(
-                                                        move || !is_settings.get(),
-                                                        |s| s.hidden(),
-                                                    )
-                                                    .accessibility_elements_hidden(move || {
-                                                        !is_settings.get()
-                                                    })
-                                                    .pointer_events(move || {
-                                                        if is_settings.get() {
-                                                            PointerEvents::Auto
-                                                        } else {
-                                                            PointerEvents::None
-                                                        }
-                                                    })
-                                                    .child(crate::settings::screen(ui))
-                                            },
-                                        ))
-                                        .child(dynamic(move || {
-                                            let Some((page, _, _)) = subpage_route.get() else {
-                                                return view().into_element();
-                                            };
-                                            untracked(|| screens::screen(ui, &page))
-                                        })),
-                                )
-                                .child(backend_notice(ui))
-                                .children(left.then(|| crate::utilities::bar(ui)))
-                                .into_element(),
-                        )),
-                ),
-        )
+        });
+    }
+    effect(move || {
+        let breakpoint = 950.;
+        ui.narrow.set(root_window_size.get().0 + 0.5 < breakpoint);
+    });
+    view().flex_1().min_h(px(0.)).bg(BACKGROUND).child(
+        view()
+            .flex_1()
+            .min_h(px(0.))
+            .child(
+                view()
+                    .h(px(42.))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .bg(canban_ui_kit::tokens::SURFACE)
+                    .border_b_1()
+                    .border_color(canban_ui_kit::tokens::BORDER)
+                    .window_drag(true)
+                    .pl(move || px(if left { chrome_left_padding() } else { 8. }))
+                    .pr(move || px(if left { chrome_right_padding() } else { 8. }))
+                    .children(left.then(|| {
+                        #[cfg(target_os = "macos")]
+                        let tip = "Toggle sidebar · ⌘\\";
+                        #[cfg(not(target_os = "macos"))]
+                        let tip = "Toggle sidebar · Ctrl+\\";
+                        chrome_button(Icon::Sidebar, tip, move |_| {
+                            crate::chats::state::toggle_sidebar(ui);
+                        })
+                    }))
+                    .child(crate::navigation::controls(ui))
+                    .child(crate::panes::compact_switch(ui))
+                    .on_press_down(move || ui.focus_pane())
+                    .child(route_chrome(ui))
+                    .children(left.then(|| crate::files::sidebar::button(ui)))
+                    .children(left.then(|| crate::hosts::trigger_pill(ui)))
+                    .children(left.then(|| crate::overview::trigger_pill(ui)))
+                    .children((!left).then(|| crate::panes::close_button(ui))),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex_row()
+                    .children(left.then(|| sidebar(ui)))
+                    .child(crate::panes::focused(
+                        ui,
+                        view()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .min_w(px(0.))
+                                    .child(when(
+                                        move || workspace_mounted.get(),
+                                        move || {
+                                            view()
+                                                .flex_1()
+                                                .min_h(px(0.))
+                                                .min_w(px(0.))
+                                                .style_when(
+                                                    move || !is_workspace.get(),
+                                                    |s| s.hidden(),
+                                                )
+                                                .accessibility_elements_hidden(move || {
+                                                    !is_workspace.get()
+                                                })
+                                                .pointer_events(move || {
+                                                    if is_workspace.get() {
+                                                        PointerEvents::Auto
+                                                    } else {
+                                                        PointerEvents::None
+                                                    }
+                                                })
+                                                .child(crate::workspace::screen(ui))
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || settings_mounted.get(),
+                                        move || {
+                                            view()
+                                                .flex_1()
+                                                .min_h(px(0.))
+                                                .min_w(px(0.))
+                                                .style_when(
+                                                    move || !is_settings.get(),
+                                                    |s| s.hidden(),
+                                                )
+                                                .accessibility_elements_hidden(move || {
+                                                    !is_settings.get()
+                                                })
+                                                .pointer_events(move || {
+                                                    if is_settings.get() {
+                                                        PointerEvents::Auto
+                                                    } else {
+                                                        PointerEvents::None
+                                                    }
+                                                })
+                                                .child(crate::settings::screen(ui))
+                                        },
+                                    ))
+                                    .child(dynamic(move || {
+                                        let Some((page, _, _)) = subpage_route.get() else {
+                                            return view().into_element();
+                                        };
+                                        untracked(|| screens::screen(ui, &page))
+                                    })),
+                            )
+                            .child(backend_notice(ui))
+                            .children(left.then(|| crate::utilities::bar(ui)))
+                            .into_element(),
+                    )),
+            ),
+    )
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
+    let root_window_size = ui.window_size;
     view()
         .relative()
         .flex_1()
         .min_h(px(0.))
+        .on_layout(move |b: &Bounds<Points>| {
+            let next = (b.size.width.0, b.size.height.0);
+            let prev = root_window_size.get_untracked();
+            if (next.0 - prev.0).abs() > 0.5 || (next.1 - prev.1).abs() > 0.5 {
+                root_window_size.set(next);
+            }
+        })
         .child(crate::files::sidebar::workspace(
             ui,
-            crate::panes::layout(ui, |pane| pane_screen(pane).into_element()),
+            crate::panes::layout(ui, move |pane| {
+                pane_screen(pane, root_window_size).into_element()
+            }),
         ))
         .child({
             let toast_open =

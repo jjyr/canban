@@ -400,7 +400,7 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
         let mut row = view().flex_row().items_center().gap_1();
         for item in WorkbenchTab::ALL {
             let title = if item == WorkbenchTab::Board && chats_mode {
-                "Cards"
+                "Tasks"
             } else {
                 item.label()
             };
@@ -423,11 +423,16 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
 
     view()
         .flex_1()
+        .w_full()
         .min_w(px(0.))
         .min_h(px(0.))
+        .overflow_hidden()
         .flex_col()
         .child(
             view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .h(px(42.))
                 .px_2()
                 .flex_shrink_0()
@@ -452,8 +457,10 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
         .child(
             view()
                 .flex_1()
+                .w_full()
                 .min_w(px(0.))
                 .min_h(px(0.))
+                .overflow_hidden()
                 .flex_col()
                 .style_when(move || tab.get() == WorkbenchTab::Shell, |s| s.hidden())
                 .accessibility_elements_hidden(move || tab.get() == WorkbenchTab::Shell)
@@ -748,7 +755,7 @@ fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
                         b.name.clone()
                     }
                 })
-                .unwrap_or_else(|| "Cards".to_owned());
+                .unwrap_or_default();
             let scoped_pid = crate::chats::state::thread_scope_project_id(s, &tid);
             let bot_id = bot.map(|b| b.id.as_str()).unwrap_or("");
             let bot_slug = bot.map(|b| b.slug.as_str()).unwrap_or("");
@@ -860,13 +867,23 @@ fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
 
     view()
         .flex_1()
+        .w_full()
         .min_h(px(0.))
         .min_w(px(0.))
+        .overflow_hidden()
         .flex_col()
         .child(dynamic(move || {
             let m = model.get();
             let pid_open = m.project_id.clone();
+            let header_title = if m.bot_name.is_empty() {
+                "Tasks".to_owned()
+            } else {
+                format!("{} · Tasks", m.bot_name)
+            };
             view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .px_3()
                 .py_2()
                 .border_b_1()
@@ -876,144 +893,190 @@ fn workbench_bot_cards(ui: Ui) -> impl IntoElement {
                 .justify_between()
                 .gap_2()
                 .child(
-                    label(format!("{} · Cards", m.bot_name))
+                    label(header_title)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(12.5))
+                        .flex_1()
                         .truncate()
                         .min_w(px(0.)),
                 )
                 .children(pid_open.map(|pid| {
-                    compact_action("Full Board", Variant::Quiet, move |_| {
-                        let pane = ui.focused_pane();
-                        pane.project.set(pid.clone());
-                        pane.open_board();
-                    })
+                    view().flex_shrink_0().child(compact_action(
+                        "Full Board",
+                        Variant::Quiet,
+                        move |_| {
+                            let pane = ui.focused_pane();
+                            pane.project.set(pid.clone());
+                            pane.open_board();
+                        },
+                    ))
                 }))
                 .into_element()
         }))
-        .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
-            let m = model.get();
-            if m.cards.is_empty() {
-                return view()
-                    .p_5()
-                    .items_center()
-                    .child(muted("No cards").text_size(px(12.5)))
-                    .into_element();
-            }
-            let show_project = m.project_id.is_none();
-            let mut list = view().px_2().py_1().gap_0();
-            for card in m.cards {
-                let cid_open = card.id.clone();
-                let cid_btn = card.id.clone();
-                let cid_diff = card.id.clone();
-                let pid_diff = card.project_id.clone();
-                let has_changes = card.branch.is_some() || card.pr_number.is_some();
-
-                let mut meta_row = view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w(px(0.));
-                if show_project && !card.project_name.is_empty() {
-                    meta_row = meta_row.child(muted(card.project_name).text_size(px(11.)));
-                }
-                if let Some(branch) = card.branch {
-                    meta_row = meta_row.child(
-                        muted(format!("⎇ {branch}"))
-                            .text_size(px(11.))
-                            .truncate()
-                            .min_w(px(0.)),
-                    );
-                }
-                if let Some(pr) = card.pr_number {
-                    meta_row = meta_row.child(muted(format!("PR #{pr}")).text_size(px(11.)));
-                }
-
-                let mut badges = view().flex_row().items_center().gap_1().flex_shrink_0();
-                if let Some(st) = card.task_bot_state {
-                    let (bot_label, tone) = match st {
-                        canban_types::AcpSessionState::Starting => ("Starting", Tone::Info),
-                        canban_types::AcpSessionState::WaitingPermission => {
-                            ("Needs approval", Tone::Attention)
-                        }
-                        _ => ("Running", Tone::Info),
-                    };
-                    badges = badges.child(status(bot_label, tone));
-                }
-                badges = badges.child(status(card.stage, Tone::Neutral));
-
-                let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
-                if has_changes {
-                    actions = actions.child(compact_action("Diff", Variant::Quiet, move |_| {
-                        let pane = ui.focused_pane();
-                        pane.project.set(pid_diff.clone());
-                        crate::review::open_card(pane, &cid_diff);
-                    }));
-                }
-                actions =
-                    actions.child(compact_action("Open Task Bot", Variant::Quiet, move |_| {
-                        ui.focused_pane().open_card(cid_btn.clone());
-                    }));
-
-                list = list.child(
-                    view()
+        .child(
+            scroll()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .child(dynamic(move || {
+                    let m = model.get();
+                    if m.cards.is_empty() {
+                        return view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .p_5()
+                            .items_center()
+                            .child(muted("No tasks").text_size(px(12.5)))
+                            .into_element();
+                    }
+                    let show_project = m.project_id.is_none();
+                    let mut list = view()
                         .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .px_2()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(BORDER)
-                        .gap_1()
-                        .child(
-                            press_target()
-                                .w_full()
-                                .rounded(px(4.))
-                                .hover(|s| s.bg(INSET))
-                                .focus(|s| s.border_1().border_color(ACCENT))
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .on_press(move || {
-                                    ui.focused_pane().open_card(cid_open.clone());
-                                })
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .min_w(px(0.))
-                                        .flex_1()
-                                        .child(
-                                            muted(format!("#{}", card.number))
-                                                .text_size(px(11.5))
-                                                .tabular_nums()
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            label(card.title)
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .truncate()
-                                                .min_w(px(0.)),
-                                        ),
-                                )
-                                .child(badges),
-                        )
-                        .child(
+                        .py_1()
+                        .gap_0();
+                    for card in m.cards {
+                        let cid_open = card.id.clone();
+                        let cid_btn = card.id.clone();
+                        let cid_diff = card.id.clone();
+                        let pid_diff = card.project_id.clone();
+                        let has_changes = card.branch.is_some() || card.pr_number.is_some();
+
+                        let mut meta_row = view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5();
+                        if show_project && !card.project_name.is_empty() {
+                            meta_row = meta_row.child(
+                                muted(card.project_name)
+                                    .text_size(px(11.))
+                                    .truncate()
+                                    .min_w(px(0.))
+                                    .max_w(px(110.))
+                                    .flex_shrink_0(),
+                            );
+                        }
+                        if let Some(branch) = card.branch {
+                            let branch_tip = branch.clone();
+                            meta_row = meta_row.child(
+                                muted(format!("⎇ {branch}"))
+                                    .text_size(px(11.))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .tooltip(hint_tooltip(branch_tip)),
+                            );
+                        }
+                        if let Some(pr) = card.pr_number {
+                            meta_row = meta_row.child(
+                                muted(format!("PR #{pr}"))
+                                    .text_size(px(11.))
+                                    .flex_shrink_0(),
+                            );
+                        }
+
+                        let mut badges = view().flex_row().items_center().gap_1().flex_shrink_0();
+                        if let Some(st) = card.task_bot_state {
+                            let (bot_label, tone) = match st {
+                                canban_types::AcpSessionState::Starting => ("Starting", Tone::Info),
+                                canban_types::AcpSessionState::WaitingPermission => {
+                                    ("Needs approval", Tone::Attention)
+                                }
+                                _ => ("Running", Tone::Info),
+                            };
+                            badges = badges.child(status(bot_label, tone));
+                        }
+                        badges = badges.child(status(card.stage, Tone::Neutral));
+
+                        let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+                        if has_changes {
+                            actions =
+                                actions.child(compact_action("Diff", Variant::Quiet, move |_| {
+                                    let pane = ui.focused_pane();
+                                    pane.project.set(pid_diff.clone());
+                                    crate::review::open_card(pane, &cid_diff);
+                                }));
+                        }
+                        actions =
+                            actions.child(compact_action("Open Task", Variant::Quiet, move |_| {
+                                ui.focused_pane().open_card(cid_btn.clone());
+                            }));
+
+                        let title_tip = card.title.clone();
+                        list = list.child(
                             view()
                                 .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(meta_row)
-                                .child(actions),
-                        ),
-                );
-            }
-            list.into_element()
-        })))
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .px_2()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .gap_1()
+                                .child(
+                                    press_target()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .rounded(px(4.))
+                                        .hover(|s| s.bg(INSET))
+                                        .focus(|s| s.border_1().border_color(ACCENT))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .tooltip(hint_tooltip(title_tip))
+                                        .on_press(move || {
+                                            ui.focused_pane().open_card(cid_open.clone());
+                                        })
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .min_w(px(0.))
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .child(
+                                                    muted(format!("#{}", card.number))
+                                                        .text_size(px(11.5))
+                                                        .tabular_nums()
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    label(card.title)
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .flex_1()
+                                                        .truncate()
+                                                        .min_w(px(0.)),
+                                                ),
+                                        )
+                                        .child(badges),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(meta_row)
+                                        .child(actions),
+                                ),
+                        );
+                    }
+                    list.into_element()
+                })),
+        )
 }
 
 fn workbench_board(ui: Ui) -> impl IntoElement {
@@ -1022,8 +1085,10 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
 
     view()
         .flex_1()
+        .w_full()
         .min_h(px(0.))
         .min_w(px(0.))
+        .overflow_hidden()
         .flex_col()
         .child(dynamic(move || {
             if on_chats.get() {
@@ -1064,62 +1129,91 @@ fn workbench_board(ui: Ui) -> impl IntoElement {
                     });
                     view()
                         .flex_1()
+                        .w_full()
                         .min_h(px(0.))
                         .min_w(px(0.))
+                        .overflow_hidden()
                         .flex_col()
-                        .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
-                            let m = model.get();
-                            let _ = &m.project_id;
-                            if m.cards.is_empty() {
-                                return view()
-                                    .p_5()
-                                    .items_center()
-                                    .child(muted("No cards").text_size(px(12.5)))
-                                    .into_element();
-                            }
-                            let mut list = view().px_2().py_1().gap_0();
-                            for card in m.cards {
-                                let cid = card.id.clone();
-                                list = list.child(
-                                    press_target()
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .w_full()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .child(dynamic(move || {
+                                    let m = model.get();
+                                    let _ = &m.project_id;
+                                    if m.cards.is_empty() {
+                                        return view()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .p_5()
+                                            .items_center()
+                                            .child(muted("No tasks").text_size(px(12.5)))
+                                            .into_element();
+                                    }
+                                    let mut list = view()
                                         .w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
                                         .px_2()
-                                        .py_2()
-                                        .border_b_1()
-                                        .border_color(BORDER)
-                                        .hover(|s| s.bg(INSET))
-                                        .focus(|s| s.border_1().border_color(ACCENT))
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .on_press(move || {
-                                            let pane = ui.focused_pane();
-                                            pane.open_card(cid.clone());
-                                        })
-                                        .child(
-                                            view()
+                                        .py_1()
+                                        .gap_0();
+                                    for card in m.cards {
+                                        let cid = card.id.clone();
+                                        let title_tip = card.title.clone();
+                                        list = list.child(
+                                            press_target()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .px_2()
+                                                .py_2()
+                                                .border_b_1()
+                                                .border_color(BORDER)
+                                                .hover(|s| s.bg(INSET))
+                                                .focus(|s| s.border_1().border_color(ACCENT))
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_1p5()
-                                                .min_w(px(0.))
-                                                .flex_1()
+                                                .justify_between()
+                                                .gap_2()
+                                                .tooltip(hint_tooltip(title_tip))
+                                                .on_press(move || {
+                                                    let pane = ui.focused_pane();
+                                                    pane.open_card(cid.clone());
+                                                })
                                                 .child(
-                                                    muted(format!("#{}", card.number))
-                                                        .text_size(px(11.5)),
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .min_w(px(0.))
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            muted(format!("#{}", card.number))
+                                                                .text_size(px(11.5))
+                                                                .tabular_nums()
+                                                                .flex_shrink_0(),
+                                                        )
+                                                        .child(
+                                                            label(card.title)
+                                                                .text_size(px(12.5))
+                                                                .flex_1()
+                                                                .truncate()
+                                                                .min_w(px(0.)),
+                                                        ),
                                                 )
                                                 .child(
-                                                    label(card.title)
-                                                        .text_size(px(12.5))
-                                                        .truncate()
-                                                        .min_w(px(0.)),
+                                                    view()
+                                                        .flex_shrink_0()
+                                                        .child(status(card.stage, Tone::Neutral)),
                                                 ),
-                                        )
-                                        .child(status(card.stage, Tone::Neutral)),
-                                );
-                            }
-                            list.into_element()
-                        })))
+                                        );
+                                    }
+                                    list.into_element()
+                                })),
+                        )
                         .into_element()
                 }
             }
@@ -1530,7 +1624,7 @@ fn workbench_context_and_git_header(
 
         let left_context = if let Some(card_opt) = target.card_worktree.clone() {
             let project_label = format!("{} (Project)", target.project_name);
-            let card_label = format!("Card #{} (Worktree)", card_opt.card_number);
+            let card_label = format!("Task #{} (Worktree)", card_opt.card_number);
             let active_label = if target.using_card_worktree {
                 card_label.clone()
             } else {

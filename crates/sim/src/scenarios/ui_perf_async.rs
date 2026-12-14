@@ -84,6 +84,7 @@ struct PerfMounted {
     attached: Vec<NodeId>,
     parents: HashMap<NodeId, NodeId>,
     transparent: HashMap<NodeId, bool>,
+    node_frames: HashMap<NodeId, Bounds<Points>>,
     frames: Vec<Vec<String>>,
     counts: OpCounts,
 }
@@ -142,6 +143,7 @@ impl PerfMounted {
                         self.labels.remove(&id);
                         self.disabled.remove(&id);
                         self.texts.remove(&id);
+                        self.node_frames.remove(&id);
                     }
                     MountItem::Remove { id } => {
                         counts.removes += 1;
@@ -176,8 +178,11 @@ impl PerfMounted {
                         self.transparent
                             .insert(id, style.opacity == 0. || style.hidden);
                     }
-                    MountItem::Frame { .. }
-                    | MountItem::Events { .. }
+                    MountItem::Frame { id, frame } => {
+                        counts.set_attrs += 1;
+                        self.node_frames.insert(id, frame);
+                    }
+                    MountItem::Events { .. }
                     | MountItem::Image { .. }
                     | MountItem::ScrollConfig { .. }
                     | MountItem::ScrollContent { .. }
@@ -245,6 +250,29 @@ impl PerfMounted {
         self.text_node(needle).is_some()
     }
 
+    fn abs_rect(&self, id: NodeId) -> Option<(f32, f32, f32, f32)> {
+        let frame = *self.node_frames.get(&id)?;
+        let mut x = frame.origin.x.0;
+        let mut y = frame.origin.y.0;
+        let mut cur = self.parents.get(&id).copied();
+        while let Some(pid) = cur {
+            if let Some(pframe) = self.node_frames.get(&pid) {
+                x += pframe.origin.x.0;
+                y += pframe.origin.y.0;
+            }
+            cur = self.parents.get(&pid).copied();
+        }
+        Some((x, y, frame.size.width.0, frame.size.height.0))
+    }
+
+    fn text_node_in_x_range(&self, needle: &str, min_x: f32) -> Option<NodeId> {
+        self.attached.iter().copied().find(|id| {
+            self.visible(*id)
+                && self.texts.get(id).is_some_and(|text| text.contains(needle))
+                && self.abs_rect(*id).is_some_and(|(x, _, _, _)| x >= min_x)
+        })
+    }
+
     fn no_flash(&self, needles: &[&str]) -> Result<()> {
         for frame in &self.frames {
             for needle in needles {
@@ -308,6 +336,10 @@ struct PerfAppProps {
     snapshot_ready: Prop<bool>,
     #[prop(default)]
     driver: Prop<Driver>,
+    #[prop(default)]
+    viewport_w: Prop<f32>,
+    #[prop(default)]
+    viewport_h: Prop<f32>,
 }
 
 #[component]
@@ -347,9 +379,17 @@ fn PerfApp(props: PerfAppProps) -> impl IntoElement {
     let start_page = props.initial_page.get_untracked();
     let ready = props.snapshot_ready.get_untracked();
 
+    let vw = props.viewport_w.get_untracked();
+    let vh = props.viewport_h.get_untracked();
+    let initial_size = if vw > 0. && vh > 0. {
+        (vw, vh)
+    } else {
+        (1440.0, 900.0)
+    };
+
     batch(move || {
         ui.onboarded.set(true);
-        ui.window_size.set((1440.0, 900.0));
+        ui.window_size.set(initial_size);
         ui.narrow.set(false);
         ui.runtime_clock.set(now_ms);
         ui.project.set(first_proj);
@@ -362,6 +402,7 @@ fn PerfApp(props: PerfAppProps) -> impl IntoElement {
         ui.snapshot_ready.set(ready);
     });
 
+    chats_state::init(ui);
     navigation::watch(ui);
     terminals::watch(ui);
 
@@ -402,11 +443,29 @@ impl PerfSession {
         initial_page: &str,
         snapshot_ready: bool,
     ) -> Result<Self> {
+        Self::new_with_size(
+            now_ms,
+            seed,
+            initial,
+            initial_page,
+            snapshot_ready,
+            (1440., 3600.),
+        )
+    }
+
+    fn new_with_size(
+        now_ms: u64,
+        seed: u64,
+        initial: Snapshot,
+        initial_page: &str,
+        snapshot_ready: bool,
+        viewport: (f32, f32),
+    ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
         let _time = clock.enter();
         let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(3600.)));
+        let mut core = Core::new(ApproxTextEngine, size(px(viewport.0), px(viewport.1)));
         core.set_components(nsh_base::registry());
         core.set_tree_order_tracking(true);
         let driver = Driver {
@@ -423,6 +482,8 @@ impl PerfSession {
             initial_page: page.clone().into(),
             snapshot_ready: snapshot_ready.into(),
             driver: capture.clone().into(),
+            viewport_w: viewport.0.into(),
+            viewport_h: viewport.1.into(),
         }));
         let mut mounted = PerfMounted::default();
         mounted.pump(&mut core, &clock)?;
@@ -3110,6 +3171,212 @@ fn desktop_chat_cache_gap_and_reload_regressions(
     Ok(())
 }
 
+fn desktop_workbench_tasks_ux_regressions(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    let viewport_w = 1360.0_f32;
+    let viewport_h = 900.0_f32;
+    let long_title = "Implement deterministic right workbench task title overflow protection across bot tasks and mini board rows without pushing badges or actions off screen 0123456789";
+    ensure!(
+        long_title.len() >= 140,
+        "fixture task title must be >= 140 chars"
+    );
+    let long_branch = "feature/extremely-long-workbench-branch-name-that-must-truncate-cleanly-without-pushing-diff-or-open-task-off-screen-9876543210";
+
+    let mut snap = build_fixture(1, now_ms);
+    snap.bots.push(Bot {
+        id: "main".into(),
+        slug: "main".into(),
+        name: "Chief".into(),
+        scope: BotScope::Global,
+        scope_id: None,
+        profile_id: "codex".into(),
+        acp_agent: "codex".into(),
+        model: None,
+        mode: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        role_instruction: String::new(),
+        enabled_toolsets: vec!["core".into()],
+        permission_policy: PermissionPolicy::default(),
+        external_bindings: Default::default(),
+        enabled: true,
+        builtin: true,
+        created_at: now_ms,
+        updated_at: now_ms,
+    });
+    snap.chat_threads.push(ChatThreadSummary {
+        id: "thread:bot:main".into(),
+        owner: ThreadOwner::Bot {
+            bot_id: "main".into(),
+        },
+        scope_id: None,
+        bot_id: Some("main".into()),
+        title: "Chief".into(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: true,
+        last_message_at: now_ms,
+        last_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        last_preview: None,
+        active_acp_state: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    });
+    let long_card: Card = serde_json::from_value(json!({
+        "id": "card-workbench-overflow",
+        "project_id": "proj-1",
+        "number": 404_u64,
+        "title": long_title,
+        "body": "Regression fixture for Right Workbench Tasks overflow.",
+        "board_order": 500_i64,
+        "stage": "in_progress",
+        "revision": 1_u64,
+        "created_by": "main",
+        "branch": long_branch,
+        "attention": Value::Null,
+        "archived_at": Value::Null,
+        "archive": Value::Null,
+        "archive_error": Value::Null,
+        "worktree": Value::Null,
+        "created_at": now_ms.saturating_sub(60_000),
+        "updated_at": now_ms.saturating_sub(1_000),
+    }))
+    .expect("long workbench card fixture");
+    snap.cards.insert(0, long_card);
+
+    let mut s = PerfSession::new_with_size(
+        now_ms,
+        seed + 29,
+        snap,
+        "chats",
+        true,
+        (viewport_w, viewport_h),
+    )?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "chat.messages.list" => json!({ "messages": [] }),
+            "bot.acp.runtimes" => json!({ "default_acp_agent": "codex", "runtimes": [] }),
+            "bot.commands" => json!({ "commands": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+
+    s.act(|ui| {
+        ui.chats.selected_thread.set("thread:bot:main".into());
+        ui.chats.sidebar_collapsed.set(false);
+    })?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    // Open Right Workbench (`Tasks` tab) on a 1360x900 window:
+    // Left pane shrinks to ~907px (< 950px), but full window width is still 1360px,
+    // so `ui.narrow` and `ui.chats.sidebar_collapsed` MUST remain false.
+    s.act(|ui| {
+        files_sidebar::open_tab(ui, WorkbenchTab::Board);
+    })?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    let (win_size, narrow, collapsed) = s.read(|ui| {
+        (
+            ui.window_size.get_untracked(),
+            ui.narrow.get_untracked(),
+            ui.chats.sidebar_collapsed.get_untracked(),
+        )
+    })?;
+    ensure!(
+        (win_size.0 - viewport_w).abs() <= 1.0,
+        "opening Right Workbench overwrote ui.window_size width: got {:.1}, expected {viewport_w:.1}",
+        win_size.0
+    );
+    ensure!(
+        !narrow && !collapsed,
+        "opening Right Workbench on {viewport_w}x{viewport_h} window collapsed left sidebar: narrow={narrow} sidebar_collapsed={collapsed}"
+    );
+
+    // Verify Tasks copy (no Cards / Open Task Bot copy in Right Workbench).
+    let panel_min_x = 800.0_f32;
+    ensure!(
+        s.mounted
+            .text_node_in_x_range("Tasks", panel_min_x)
+            .is_some(),
+        "expected 'Tasks' tab label inside Right Workbench"
+    );
+    ensure!(
+        s.mounted
+            .text_node_in_x_range("Chief · Tasks", panel_min_x)
+            .is_some(),
+        "expected 'Chief · Tasks' header inside Right Workbench"
+    );
+    ensure!(
+        s.mounted
+            .text_node_in_x_range("Open Task Bot", panel_min_x)
+            .is_none(),
+        "unexpected legacy 'Open Task Bot' label inside Right Workbench"
+    );
+
+    // Verify long 140-char task title, long branch, badge, and buttons stay strictly within panel_right.
+    let panel_right = viewport_w;
+    for (desc, needle) in [
+        ("long task title", "Implement deterministic right workbench"),
+        ("long branch", "feature/extremely-long-workbench-branch"),
+        ("stage badge", "In Progress"),
+        ("Diff action", "Diff"),
+        ("Open Task action", "Open Task"),
+    ] {
+        let node = s
+            .mounted
+            .text_node_in_x_range(needle, panel_min_x)
+            .with_context(|| format!("missing {desc} ({needle:?}) inside Right Workbench"))?;
+        let (x, _y, w, h) = s
+            .mounted
+            .abs_rect(node)
+            .with_context(|| format!("missing layout frame for {desc}"))?;
+        ensure!(
+            w > 0.0 && h > 0.0,
+            "Right Workbench {desc} has degenerate frame w={w:.1} h={h:.1}"
+        );
+        ensure!(
+            x + w <= panel_right + 1.0,
+            "Right Workbench {desc} overflowed panel right edge: x={x:.1} w={w:.1} right={:.1} > {panel_right:.1}",
+            x + w
+        );
+    }
+
+    // Also verify Project Tasks list (MiniCardRow) on Board page with Right Workbench open.
+    s.navigate("board")?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+    let mini_title_node = s
+        .mounted
+        .text_node_in_x_range("Implement deterministic right workbench", panel_min_x)
+        .context("missing long task title in Right Workbench MiniCardRow")?;
+    let (mx, _my, mw, mh) = s
+        .mounted
+        .abs_rect(mini_title_node)
+        .context("missing layout frame for MiniCardRow long title")?;
+    ensure!(
+        mw > 0.0 && mh > 0.0 && mx + mw <= panel_right + 1.0,
+        "Right Workbench MiniCardRow title overflowed panel right edge: x={mx:.1} w={mw:.1} right={:.1} > {panel_right:.1}",
+        mx + mw
+    );
+
+    world.hit("desktop_ui.workbench_tasks_no_collapse_or_overflow");
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let config = SimWorldConfig::desktop_default(seed, "ui_perf_async");
     run_with_world(config, |world| {
@@ -3126,6 +3393,7 @@ pub fn run(seed: u64) -> Result<u64> {
         surface_switch_retention(world, now_ms, seed)?;
         optimistic_ux_and_desktop_invariants(world, now_ms, seed)?;
         desktop_chat_cache_gap_and_reload_regressions(world, now_ms, seed)?;
+        desktop_workbench_tasks_ux_regressions(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;
         Ok(super::finalize_digest(world))
     })
