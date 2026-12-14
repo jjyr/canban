@@ -2715,7 +2715,7 @@ pub fn dispatch_complete(
                             #[cfg(target_arch = "wasm32")]
                             ui.notify("Synced");
                         }
-                        _ => ui.notify("Saved"),
+                        _ => ui.status.set(String::new()),
                     }
                 }
                 let active = ui.location() == source;
