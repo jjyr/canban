@@ -219,12 +219,17 @@ fn build_header_model(ui: Ui) -> HeaderModel {
     })
 }
 
+fn normalize_inline_text(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn streaming_pulse_dots() -> impl IntoElement {
     let reduced = canban_ui_kit::motion::reduced();
     let mut row = view()
         .flex_row()
         .items_center()
         .gap(px(3.))
+        .flex_shrink_0()
         .pointer_events(PointerEvents::None);
     let phase = (!reduced).then(|| {
         let sig = signal(0u32);
@@ -295,29 +300,46 @@ fn streaming_indicator_footer(
 
     view()
         .self_start()
+        .max_w(Percentage(1.0))
+        .min_w(px(0.))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .gap_1p5()
         .py_0p5()
+        .tooltip(
+            hint_tooltip(move || {
+                streaming_state.with(|s| {
+                    s.as_ref()
+                        .map(|(phase, _)| normalize_inline_text(phase))
+                        .unwrap_or_default()
+                })
+            })
+            .placement(Placement::Top),
+        )
         .child(streaming_pulse_dots())
         .child(
             text(move || {
                 streaming_state.with(|s| {
                     s.as_ref()
-                        .map(|(phase, _)| phase.clone())
+                        .map(|(phase, _)| normalize_inline_text(phase))
                         .unwrap_or_default()
                 })
             })
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(MUTED),
+            .text_color(MUTED)
+            .flex_1()
+            .min_w(px(0.))
+            .truncate(),
         )
         .child(
             text(move || elapsed_text.get())
                 .font_family(MONO_FONT)
                 .text_size(px(11.))
                 .text_color(MUTED)
-                .opacity(0.75),
+                .opacity(0.75)
+                .flex_shrink_0(),
         )
 }
 
@@ -2267,15 +2289,15 @@ fn render_tool_call_group(
     for part in parts {
         if let ChatContentPart::ToolCall { name, status, .. } = part {
             tool_count += 1;
-            let trimmed = name.trim();
+            let normalized = normalize_inline_text(name);
             if tool_count == 1 {
-                single_name = trimmed.to_owned();
+                single_name = normalized.clone();
             }
             if !is_tool_done(status) {
-                running_tool = Some(if trimmed.is_empty() {
+                running_tool = Some(if normalized.is_empty() {
                     "tool".to_owned()
                 } else {
-                    trimmed.to_owned()
+                    normalized
                 });
             }
             if is_tool_failed(status) {
@@ -2285,22 +2307,28 @@ fn render_tool_call_group(
     }
     let any_failed = failed_count > 0;
 
-    let summary_text = if let Some(active) = &running_tool {
-        if tool_count == 1 {
-            format!("Running {active}")
-        } else {
-            format!("Running {active} · {tool_count} tools")
-        }
+    let (summary_main, summary_count) = if let Some(active) = &running_tool {
+        let count_suffix = (tool_count > 1).then(|| format!("· {tool_count} tools"));
+        (format!("Running {active}"), count_suffix)
     } else if tool_count == 1 {
-        if single_name.is_empty() {
+        let label_text = if single_name.is_empty() {
             "Ran 1 tool".to_owned()
         } else {
             single_name
-        }
+        };
+        (label_text, None)
     } else if failed_count > 0 {
-        format!("Ran {tool_count} tools ({failed_count} failed)")
+        (
+            format!("Ran {tool_count} tools ({failed_count} failed)"),
+            None,
+        )
     } else {
-        format!("Ran {tool_count} tools")
+        (format!("Ran {tool_count} tools"), None)
+    };
+    let full_summary = if let Some(count_text) = &summary_count {
+        format!("{summary_main} {count_text}")
+    } else {
+        summary_main.clone()
     };
 
     let is_running = running_tool.is_some();
@@ -2318,6 +2346,9 @@ fn render_tool_call_group(
 
     let mut summary_btn = press_target()
         .self_start()
+        .max_w(Percentage(1.0))
+        .min_w(px(0.))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .gap_1p5()
@@ -2325,10 +2356,11 @@ fn render_tool_call_group(
         .px_1p5()
         .rounded(px(5.))
         .hover(|s| s.bg(INSET))
+        .tooltip(hint_tooltip(full_summary).placement(Placement::Top))
         .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()));
 
     summary_btn = if is_running {
-        summary_btn.child(live_dot(ACCENT))
+        summary_btn.child(live_dot(ACCENT).flex_shrink_0())
     } else if any_failed {
         summary_btn.child(
             text("×")
@@ -2347,16 +2379,34 @@ fn render_tool_call_group(
         )
     };
 
-    summary_btn = summary_btn
-        .child(
-            label(summary_text)
+    summary_btn = summary_btn.child(
+        label(summary_main)
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if is_running { TEXT } else { MUTED })
+            .flex_1()
+            .min_w(px(0.))
+            .truncate(),
+    );
+    if let Some(count_text) = summary_count {
+        summary_btn = summary_btn.child(
+            muted(count_text)
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_running { TEXT } else { MUTED }),
-        )
-        .child(muted(move || if expanded.get() { "▾" } else { "▸" }).text_size(px(11.)));
+                .flex_shrink_0(),
+        );
+    }
+    summary_btn = summary_btn.child(
+        muted(move || if expanded.get() { "▾" } else { "▸" })
+            .text_size(px(11.))
+            .flex_shrink_0(),
+    );
 
     view()
+        .w_full()
+        .max_w(Percentage(1.0))
+        .min_w(px(0.))
+        .overflow_hidden()
         .gap_1()
         .child(summary_btn)
         .child(when(
@@ -2367,6 +2417,9 @@ fn render_tool_call_group(
                 {
                     let (_, part) = &owned_parts[0];
                     view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .pl_2p5()
                         .border_l(px(1.))
                         .border_color(BORDER)
@@ -2374,6 +2427,9 @@ fn render_tool_call_group(
                         .into_element()
                 } else {
                     let mut list = view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .gap_1()
                         .pt_0p5()
                         .pl_2p5()
@@ -2507,11 +2563,18 @@ fn render_single_tool_details(part: &ChatContentPart) -> View {
     } else {
         status.clone()
     };
-    let mut details = view().gap_1p5().pt_1().pl_2().child(
-        view()
-            .self_start()
-            .child(canban_ui_kit::status(status_text, tone)),
-    );
+    let mut details = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .gap_1p5()
+        .pt_1()
+        .pl_2()
+        .child(
+            view()
+                .self_start()
+                .child(canban_ui_kit::status(status_text, tone)),
+        );
     if !args_text.is_empty() {
         details = details
             .child(muted("Arguments").text_size(px(11.)))
@@ -2563,34 +2626,58 @@ fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> Any
         "completed" | "ok" | "done" => Tone::Success,
         _ => Tone::Info,
     };
-    let tool_name = name.clone();
+    let tool_name = normalize_inline_text(name);
     let status_text = if status.is_empty() {
         "running".to_owned()
     } else {
         status.clone()
     };
     view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .py_0p5()
         .px_1()
         .gap_1()
         .child(
             press_target()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .tooltip(hint_tooltip(tool_name.clone()).placement(Placement::Top))
                 .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
-                .child(muted(move || if expanded.get() { "▾" } else { "▸" }).text_size(px(11.5)))
+                .child(
+                    muted(move || if expanded.get() { "▾" } else { "▸" })
+                        .text_size(px(11.5))
+                        .flex_shrink_0(),
+                )
                 .child(
                     label(tool_name)
                         .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM),
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 )
-                .child(canban_ui_kit::status(status_text, tone)),
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .child(canban_ui_kit::status(status_text, tone)),
+                ),
         )
         .child(when(
             move || expanded.get(),
             move || {
-                let mut details = view().gap_1p5().pt_1().pl_3();
+                let mut details = view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .gap_1p5()
+                    .pt_1()
+                    .pl_3();
                 if !args_text.is_empty() {
                     details = details
                         .child(muted("Arguments").text_size(px(11.)))

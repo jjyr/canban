@@ -835,6 +835,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_rail_long_title_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Rail long-title geometry: {error:#}"));
     }
+    if let Err(error) = verify_chat_running_command_geometry(now_ms, &mut trace) {
+        setup_errors.push(format!("Chat running-command geometry: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -1117,6 +1120,290 @@ fn verify_rail_long_title_geometry(now_ms: u64, trace: &mut EventTrace) -> Resul
         .to_string(),
     );
     record_coverage_hit(RAIL_LONG_TITLE_COVERAGE);
+    Ok(())
+}
+
+const CHAT_RUNNING_CMD_COVERAGE: &str = "desktop_ui.chat_running_command_bounded_verified";
+
+fn long_running_command_200() -> String {
+    let mut s =
+        "cargo test --workspace --manifest-path /workspace/canban/Cargo.toml -- --nocapture "
+            .to_owned();
+    while s.len() < 200 {
+        s.push('x');
+    }
+    s.truncate(200);
+    s
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ChatRunningCommandProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn ChatRunningCommandProbe(props: ChatRunningCommandProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let long_cmd = long_running_command_200();
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.snapshot.set(snapshot(now_ms));
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+    ui.chats.threads.update(|map| {
+        map.insert(
+            MAIN_THREAD_ID.into(),
+            chats::state::ThreadMessagesState {
+                messages: vec![
+                    ChatMessage {
+                        id: "user-cmd-1".into(),
+                        thread_id: MAIN_THREAD_ID.into(),
+                        sequence: 1,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::User,
+                        sender_id: "user".into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: "Run full workspace verification".into(),
+                        }],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms - 20_000,
+                        updated_at: now_ms - 20_000,
+                    },
+                    ChatMessage {
+                        id: "bot-short-tool-1".into(),
+                        thread_id: MAIN_THREAD_ID.into(),
+                        sequence: 2,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::Bot,
+                        sender_id: MAIN_BOT_ID.into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::ToolCall {
+                            id: "short-tc-1".into(),
+                            name: "git diff".into(),
+                            arguments: json!({}),
+                            status: "completed".into(),
+                            output: Some(json!("clean")),
+                            error: None,
+                        }],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms - 15_000,
+                        updated_at: now_ms - 15_000,
+                    },
+                    ChatMessage {
+                        id: "bot-running-cmd-2".into(),
+                        thread_id: MAIN_THREAD_ID.into(),
+                        sequence: 3,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::Bot,
+                        sender_id: MAIN_BOT_ID.into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![
+                            ChatContentPart::ToolCall {
+                                id: "tc-1".into(),
+                                name: "git status".into(),
+                                arguments: json!({}),
+                                status: "completed".into(),
+                                output: Some(json!("clean")),
+                                error: None,
+                            },
+                            ChatContentPart::ToolCall {
+                                id: "tc-2".into(),
+                                name: "cargo check".into(),
+                                arguments: json!({}),
+                                status: "completed".into(),
+                                output: Some(json!("ok")),
+                                error: None,
+                            },
+                            ChatContentPart::ToolCall {
+                                id: "tc-3".into(),
+                                name: long_cmd,
+                                arguments: json!({"cmd": "long"}),
+                                status: "running".into(),
+                                output: None,
+                                error: None,
+                            },
+                        ],
+                        status: ChatMessageStatus::Streaming,
+                        created_at: now_ms - 10_000,
+                        updated_at: now_ms - 2_000,
+                    },
+                ],
+                loading: false,
+                initialized: true,
+                highwater_sequence: 3,
+                error: String::new(),
+            },
+        );
+    });
+
+    view().w(px(640.)).h(px(900.)).child(chats::screen(ui))
+}
+
+fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let long_cmd = long_running_command_200();
+    ensure!(long_cmd.len() == 200);
+    let expected_summary = format!("Running {long_cmd}");
+    let expected_count = "· 3 tools";
+    let expected_streaming_phase = format!("Running {long_cmd}…");
+
+    let chat_width = 640.0_f32;
+    let chat_left = 0.0_f32;
+    let chat_right = chat_width;
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(chat_width), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<ChatRunningCommandProbe>(move || {
+        ChatRunningCommandProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of ChatRunningCommandProbe")?;
+
+    let summary_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == expected_summary).then_some(id))
+        .with_context(|| {
+            let texts: Vec<&str> = mounted
+                .nodes
+                .values()
+                .map(|n| n.text.as_str())
+                .filter(|t| !t.is_empty())
+                .collect();
+            format!(
+                "missing rendered summary text for 200-char running command; rendered texts: {texts:?}"
+            )
+        })?;
+
+    let mut cur = mounted.nodes[&summary_text_id].parent;
+    let mut summary_btn_id = None;
+    while let Some(pid) = cur {
+        if let Some(pnode) = mounted.nodes.get(&pid) {
+            if pnode.interactive() {
+                summary_btn_id = Some(pid);
+                break;
+            }
+            cur = pnode.parent;
+        } else {
+            break;
+        }
+    }
+    let summary_btn_id =
+        summary_btn_id.context("missing interactive summary_btn ancestor for running command")?;
+
+    let is_descendant_of = |node_id: NodeId, ancestor: NodeId| -> bool {
+        let mut c = mounted.nodes.get(&node_id).and_then(|n| n.parent);
+        while let Some(pid) = c {
+            if pid == ancestor {
+                return true;
+            }
+            c = mounted.nodes.get(&pid).and_then(|n| n.parent);
+        }
+        false
+    };
+
+    let count_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.text == expected_count && is_descendant_of(id, summary_btn_id)).then_some(id)
+        })
+        .context("missing '· 3 tools' sibling inside running command summary_btn")?;
+
+    let chevron_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            ((node.text == "▸" || node.text == "▾") && is_descendant_of(id, summary_btn_id))
+                .then_some(id)
+        })
+        .context("missing chevron inside running command summary_btn")?;
+
+    let check_bounded = |id: NodeId, what: &str| -> Result<(f32, f32, f32, f32)> {
+        let rect = mounted
+            .abs_rect(id)
+            .with_context(|| format!("missing frame for {what} ({id})"))?;
+        ensure!(
+            rect.2 > 0.0,
+            "{what} ({id}) has non-positive width {}",
+            rect.2
+        );
+        ensure!(
+            rect.0 >= chat_left && rect.0 + rect.2 <= chat_right + 1.0,
+            "{what} ({id}) rect x={}..{} escaped bounded chat column [{chat_left}, {chat_right}]",
+            rect.0,
+            rect.0 + rect.2
+        );
+        Ok(rect)
+    };
+
+    let btn_rect = check_bounded(summary_btn_id, "running tool-group summary_btn")?;
+    let text_rect = check_bounded(summary_text_id, "running tool-group summary text")?;
+    let count_rect = check_bounded(count_id, "running tool-group count label")?;
+    let chevron_rect = check_bounded(chevron_id, "running tool-group chevron")?;
+    ensure!(
+        text_rect.3 <= 24.0 && btn_rect.3 <= 32.0,
+        "running tool-group header must stay single-line (text_h={}, btn_h={})",
+        text_rect.3,
+        btn_rect.3
+    );
+
+    let phase_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == expected_streaming_phase).then_some(id))
+        .context("missing streaming phase footer text for 200-char running command")?;
+    let phase_rect = check_bounded(phase_id, "streaming phase footer text")?;
+    ensure!(
+        phase_rect.3 <= 24.0,
+        "streaming phase footer text must stay single-line (phase_h={})",
+        phase_rect.3
+    );
+
+    let short_tool_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "git diff").then_some(id))
+        .context("missing short completed tool summary 'git diff'")?;
+    let short_rect = check_bounded(short_tool_id, "short completed tool summary")?;
+    ensure!(
+        short_rect.2 > 20.0,
+        "short completed tool summary collapsed unexpectedly: width={}",
+        short_rect.2
+    );
+
+    trace.record_actor(
+        100,
+        now_ms,
+        "Chats",
+        "running-command geometry",
+        json!({
+            "chat_right": chat_right,
+            "summary_btn_right": btn_rect.0 + btn_rect.2,
+            "summary_text_w": text_rect.2,
+            "count_right": count_rect.0 + count_rect.2,
+            "chevron_right": chevron_rect.0 + chevron_rect.2,
+            "phase_right": phase_rect.0 + phase_rect.2,
+            "short_tool_w": short_rect.2,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(CHAT_RUNNING_CMD_COVERAGE);
     Ok(())
 }
 

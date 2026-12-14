@@ -13,14 +13,24 @@ use std::time::Duration;
 
 const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
 
+fn normalize_inline_text(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn status_pill(label_text: impl Into<SharedString>, tone: Tone) -> View {
     let (bg, fg) = tone_colors(tone);
-    view().px_1p5().py_0p5().rounded_full().bg(bg).child(
-        text(label_text.into())
-            .text_size(px(11.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(fg),
-    )
+    view()
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(bg)
+        .child(
+            text(label_text.into())
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg),
+        )
 }
 
 fn streaming_pulse_dots() -> impl IntoElement {
@@ -29,6 +39,7 @@ fn streaming_pulse_dots() -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(3.))
+        .flex_shrink_0()
         .pointer_events(PointerEvents::None);
     for idx in 0..3u32 {
         let dot = view()
@@ -560,11 +571,20 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                         .gap_2()
                         .child(
                             view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
                                 .child(streaming_pulse_dots())
-                                .child(muted(state_text).text_size(px(12.))),
+                                .child(
+                                    muted(state_text)
+                                        .text_size(px(12.))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate(),
+                                ),
                         )
                         .child(compact_action("Cancel", Variant::Quiet, move |_| {
                             dispatch(ui, "chat.cancel", json!({ "thread_id": tid_cancel }));
@@ -1128,54 +1148,116 @@ fn render_collapsible_tool_group(
         .iter()
         .rev()
         .find(|t| is_tool_running(&t.status))
-        .map(|t| t.name.clone());
+        .map(|t| {
+            let normalized = normalize_inline_text(&t.name);
+            if normalized.is_empty() {
+                "tool".to_owned()
+            } else {
+                normalized
+            }
+        });
     let failed_count = tools.iter().filter(|t| is_tool_failed(&t.status)).count();
-    let summary_label = if let Some(ref active) = running_name {
-        if count == 1 {
-            format!("Running {active}")
-        } else {
-            format!("Running {active} · {count} tools")
-        }
-    } else if failed_count > 0 {
-        if count == 1 {
-            format!("× {} failed", tools[0].name)
-        } else {
-            format!("× Ran {count} tools ({failed_count} failed)")
-        }
-    } else if count == 1 {
-        format!("✓ Ran 1 tool · {}", tools[0].name)
-    } else {
-        format!("✓ Ran {count} tools")
-    };
+    let first_name = tools
+        .first()
+        .map(|t| normalize_inline_text(&t.name))
+        .unwrap_or_default();
     let is_running = running_name.is_some();
+    let (summary_main, summary_count) = if let Some(ref active) = running_name {
+        let count_suffix = (count > 1).then(|| format!("· {count} tools"));
+        (format!("Running {active}"), count_suffix)
+    } else if failed_count > 0 {
+        let main = if count == 1 {
+            if first_name.is_empty() {
+                "Tool failed".to_owned()
+            } else {
+                format!("{first_name} failed")
+            }
+        } else {
+            format!("Ran {count} tools ({failed_count} failed)")
+        };
+        (main, None)
+    } else if count == 1 {
+        let main = if first_name.is_empty() {
+            "Ran 1 tool".to_owned()
+        } else {
+            format!("Ran 1 tool · {first_name}")
+        };
+        (main, None)
+    } else {
+        (format!("Ran {count} tools"), None)
+    };
+    let full_summary = if let Some(ref count_text) = summary_count {
+        format!("{summary_main} {count_text}")
+    } else {
+        summary_main.clone()
+    };
 
     dynamic(move || {
         let open = is_open.get();
         let k = group_key.clone();
         let chevron = if open { "▾" } else { "▸" };
-        let summary_text = format!("{summary_label} {chevron}");
         let mut trigger = press_target()
             .self_start()
+            .max_w(Percentage(1.0))
+            .min_w(px(0.))
+            .overflow_hidden()
             .py_0p5()
             .rounded(px(4.))
             .flex_row()
             .items_center()
             .gap_1p5()
             .focus(|s| s.border_1().border_color(ACCENT))
-            .accessibility_label(summary_label.clone());
-        if is_running {
-            trigger = trigger.child(streaming_pulse_dots());
+            .tooltip(hint_tooltip(full_summary.clone()).placement(Placement::Top))
+            .accessibility_label(full_summary.clone());
+        trigger = if is_running {
+            trigger.child(streaming_pulse_dots())
+        } else if failed_count > 0 {
+            trigger.child(
+                text("×")
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(DANGER)
+                    .flex_shrink_0(),
+            )
+        } else {
+            trigger.child(
+                text("✓")
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(SUCCESS)
+                    .flex_shrink_0(),
+            )
+        };
+        trigger = trigger.child(
+            text(summary_main.clone())
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if failed_count > 0 && !is_running {
+                    DANGER
+                } else if is_running {
+                    TEXT
+                } else {
+                    MUTED
+                })
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        );
+        if let Some(ref count_text) = summary_count {
+            trigger = trigger.child(
+                text(count_text.clone())
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(MUTED)
+                    .flex_shrink_0(),
+            );
         }
         trigger = trigger
             .child(
-                text(summary_text)
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if failed_count > 0 && !is_running {
-                        DANGER
-                    } else {
-                        MUTED
-                    }),
+                text(chevron)
+                    .text_size(px(11.))
+                    .text_color(MUTED)
+                    .flex_shrink_0(),
             )
             .on_press(move |_: &()| {
                 expanded.update(|set| {
@@ -1185,11 +1267,18 @@ fn render_collapsible_tool_group(
                 });
             });
 
-        let mut col = view().w_full().min_w(px(0.)).gap_1().child(trigger);
+        let mut col = view()
+            .w_full()
+            .max_w(Percentage(1.0))
+            .min_w(px(0.))
+            .overflow_hidden()
+            .gap_1()
+            .child(trigger);
         if open {
             let mut list = view()
                 .w_full()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .pl_2p5()
                 .border_l(px(2.))
                 .border_color(BORDER)
@@ -1285,55 +1374,71 @@ fn render_collapsible_tool_call(
             "running" | "pending" => Tone::Info,
             _ => Tone::Neutral,
         };
-        let mut col = view().w_full().gap_1().child(
-            press_target()
-                .w_full()
-                .py_1()
-                .rounded(px(4.))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .focus(|s| s.border_1().border_color(ACCENT))
-                .accessibility_label(name.clone())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w(px(0.))
-                        .child(
-                            icon_tinted(
-                                if open {
-                                    Icon::ChevronDown
-                                } else {
-                                    Icon::Forward
-                                },
-                                MUTED,
+        let display_name = normalize_inline_text(&name);
+        let mut col = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .gap_1()
+            .child(
+                press_target()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .py_1()
+                    .rounded(px(4.))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .tooltip(hint_tooltip(display_name.clone()).placement(Placement::Top))
+                    .accessibility_label(display_name.clone())
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(
+                                icon_tinted(
+                                    if open {
+                                        Icon::ChevronDown
+                                    } else {
+                                        Icon::Forward
+                                    },
+                                    MUTED,
+                                )
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0(),
                             )
-                            .w(px(12.))
-                            .h(px(12.)),
-                        )
-                        .child(
-                            label(name.clone())
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
-                        ),
-                )
-                .children((!status.is_empty()).then(|| status_pill(status.clone(), tone)))
-                .on_press(move |_: &()| {
-                    expanded.update(|set| {
-                        if !set.remove(&k) {
-                            set.insert(k.clone());
-                        }
-                    });
-                }),
-        );
+                            .child(
+                                label(display_name)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            ),
+                    )
+                    .children((!status.is_empty()).then(|| status_pill(status.clone(), tone)))
+                    .on_press(move |_: &()| {
+                        expanded.update(|set| {
+                            if !set.remove(&k) {
+                                set.insert(k.clone());
+                            }
+                        });
+                    }),
+            );
 
         if open {
             let mut detail = view()
                 .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .pl_2p5()
                 .border_l(px(2.))
                 .border_color(BORDER)

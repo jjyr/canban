@@ -491,6 +491,10 @@ pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &st
         .child(mobile_footnote(meta))
 }
 
+fn normalize_inline_text(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn streaming_phase_label(
     active_state: Option<AcpSessionState>,
     messages: &[ChatMessage],
@@ -509,7 +513,7 @@ fn streaming_phase_label(
             ChatContentPart::Subagent { role, status, .. }
                 if !crate::chats::state::is_subagent_terminal(status) =>
             {
-                let name = role.trim();
+                let name = normalize_inline_text(role);
                 Some(if name.is_empty() {
                     "Running subagent…".to_owned()
                 } else {
@@ -522,15 +526,18 @@ fn streaming_phase_label(
             Some(ChatContentPart::Subagent { role, status, .. })
                 if !crate::chats::state::is_subagent_terminal(status) =>
             {
-                let name = role.trim();
+                let name = normalize_inline_text(role);
                 return if name.is_empty() {
                     "Running subagent…".to_owned()
                 } else {
                     format!("Running {name}…")
                 };
             }
-            Some(ChatContentPart::ToolCall { name, .. }) if !name.trim().is_empty() => {
-                return format!("Running {}…", name.trim());
+            Some(ChatContentPart::ToolCall { name, .. }) => {
+                let normalized = normalize_inline_text(name);
+                if !normalized.is_empty() {
+                    return format!("Running {normalized}…");
+                }
             }
             Some(ChatContentPart::Thinking { .. }) => {
                 return active_subagent.unwrap_or_else(|| "Thinking…".to_owned());
@@ -562,6 +569,7 @@ fn pulsing_dots() -> View {
         .flex_row()
         .items_center()
         .gap_1()
+        .flex_shrink_0()
         .child(dot(1.0))
         .child(dot(0.65))
         .child(dot(0.35))
@@ -3961,6 +3969,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                             move || {
                                 view()
                                     .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
                                     .pt_2()
                                     .border_t_1()
                                     .border_color(BORDER)
@@ -3970,6 +3980,9 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                     .gap_2()
                                     .child(
                                         view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
@@ -3984,7 +3997,10 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                                 })
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(ACCENT),
+                                                .text_color(ACCENT)
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .truncate(),
                                             ),
                                     )
                                     .child(mobile_inline_button(
@@ -5962,16 +5978,29 @@ fn render_mobile_message(
         row = row.child(
             view()
                 .self_start()
+                .max_w(Percentage(1.0))
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap_1p5()
                 .py_0p5()
-                .child(view().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(ACCENT))
+                .child(
+                    view()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(ACCENT)
+                        .flex_shrink_0(),
+                )
                 .child(
                     text(phase)
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(MUTED),
+                        .text_color(MUTED)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 ),
         );
     }
@@ -6794,15 +6823,15 @@ fn render_mobile_tool_group(
     for part in parts {
         if let ChatContentPart::ToolCall { name, status, .. } = part {
             tool_count += 1;
-            let trimmed = name.trim();
+            let normalized = normalize_inline_text(name);
             if tool_count == 1 {
-                single_name = trimmed.to_owned();
+                single_name = normalized.clone();
             }
             if !is_mobile_tool_done(status) {
-                running_tool = Some(if trimmed.is_empty() {
+                running_tool = Some(if normalized.is_empty() {
                     "tool".to_owned()
                 } else {
-                    trimmed.to_owned()
+                    normalized
                 });
             }
             if is_mobile_tool_failed(status) {
@@ -6812,22 +6841,23 @@ fn render_mobile_tool_group(
     }
     let is_running = running_tool.is_some();
     let any_failed = failed_count > 0;
-    let summary_text = if let Some(active) = &running_tool {
-        if tool_count == 1 {
-            format!("Running {active}")
-        } else {
-            format!("Running {active} · {tool_count} tools")
-        }
+    let (summary_main, summary_count) = if let Some(active) = &running_tool {
+        let count_suffix = (tool_count > 1).then(|| format!("· {tool_count} tools"));
+        (format!("Running {active}"), count_suffix)
     } else if tool_count == 1 {
-        if single_name.is_empty() {
+        let main = if single_name.is_empty() {
             "Ran 1 tool".to_owned()
         } else {
             single_name
-        }
+        };
+        (main, None)
     } else if failed_count > 0 {
-        format!("Ran {tool_count} tools ({failed_count} failed)")
+        (
+            format!("Ran {tool_count} tools ({failed_count} failed)"),
+            None,
+        )
     } else {
-        format!("Ran {tool_count} tools")
+        (format!("Ran {tool_count} tools"), None)
     };
 
     let owned_parts: Vec<(usize, ChatContentPart)> = parts
@@ -6847,7 +6877,9 @@ fn render_mobile_tool_group(
         let toggle_key = group_key.clone();
         let mut header = press_target()
             .w_full()
+            .max_w(Percentage(1.0))
             .min_w(px(0.))
+            .overflow_hidden()
             .min_h(px(44.))
             .py_1()
             .flex_row()
@@ -6887,24 +6919,34 @@ fn render_mobile_tool_group(
                     .flex_shrink_0(),
             )
         };
-        header = header
-            .child(
-                text(summary_text.clone())
-                    .text_size(px(12.5))
+        header = header.child(
+            text(summary_main.clone())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_running { TEXT } else { MUTED })
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        );
+        if let Some(ref count_text) = summary_count {
+            header = header.child(
+                text(count_text.clone())
+                    .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_running { TEXT } else { MUTED })
-                    .truncate()
-                    .min_w(px(0.)),
-            )
-            .child(
-                text(if open { "▾" } else { "▸" })
-                    .text_size(px(11.))
                     .text_color(MUTED)
                     .flex_shrink_0(),
             );
+        }
+        header = header.child(
+            text(if open { "▾" } else { "▸" })
+                .text_size(px(11.))
+                .text_color(MUTED)
+                .flex_shrink_0(),
+        );
 
         let mut container = view()
             .w_full()
+            .max_w(Percentage(1.0))
             .min_w(px(0.))
             .overflow_hidden()
             .gap_1()
@@ -7047,13 +7089,18 @@ fn render_mobile_tool_group(
                         };
                         let err_owned = error.clone();
                         let out_owned = output.clone();
+                        let item_name = normalize_inline_text(name);
                         list = list.child(
                             view()
                                 .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
                                 .gap_1()
                                 .child(
                                     press_target()
                                         .w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
                                         .min_h(px(44.))
                                         .py_1()
                                         .flex_row()
@@ -7061,10 +7108,13 @@ fn render_mobile_tool_group(
                                         .gap_1p5()
                                         .active(|s| s.opacity(0.72))
                                         .child(
-                                            text(glyph).text_size(px(11.5)).text_color(glyph_color),
+                                            text(glyph)
+                                                .text_size(px(11.5))
+                                                .text_color(glyph_color)
+                                                .flex_shrink_0(),
                                         )
                                         .child(
-                                            text(name.clone())
+                                            text(item_name)
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(TEXT)
@@ -7075,7 +7125,8 @@ fn render_mobile_tool_group(
                                         .child(
                                             text(move || if item_open.get() { "▾" } else { "▸" })
                                                 .text_size(px(11.))
-                                                .text_color(MUTED),
+                                                .text_color(MUTED)
+                                                .flex_shrink_0(),
                                         )
                                         .on_press(move |_: &()| {
                                             expanded_tools.update(|set| {
@@ -7092,6 +7143,9 @@ fn render_mobile_tool_group(
                                             err_owned.as_deref().filter(|s| !s.is_empty())
                                         {
                                             view()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
                                                 .pl_3()
                                                 .child(
                                                     text(err.to_owned())
@@ -7108,7 +7162,13 @@ fn render_mobile_tool_group(
                                                         .unwrap_or_default()
                                                 },
                                             );
-                                            view().pl_3().child(mobile_footnote(s)).into_element()
+                                            view()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .pl_3()
+                                                .child(mobile_footnote(s))
+                                                .into_element()
                                         } else {
                                             view().into_element()
                                         }
