@@ -1173,14 +1173,9 @@ pub fn new_project_form(
     let target_host = signal("local".to_owned());
     let workflow_expanded = signal(false);
     let workflow_choice = signal(WorkflowChoice::Default);
-    let agents_expanded = signal(false);
     let link_github = signal(true);
     let detected_github = signal(initial_detected);
     let detect_epoch = signal(0u64);
-    let agent_overrides = signal(std::collections::BTreeMap::<
-        String,
-        canban_types::ProjectAgentOverride,
-    >::new());
     effect(move || {
         let path = directory.get();
         if !custom_name.get_untracked() {
@@ -1356,38 +1351,6 @@ pub fn new_project_form(
                         .content(view().pt_2().child(workflow_picker(ui, workflow_choice))),
                 )
                 .child(
-                    nsh_base::collapsible()
-                        .open(agents_expanded)
-                        .reveal(move || !canban_ui_kit::motion::reduced())
-                        .child(
-                            action(
-                                move || {
-                                    let arrow = if agents_expanded.get() { "▾" } else { "▸" };
-                                    let count = agent_overrides
-                                        .with(|m| m.values().filter(|ov| !ov.is_empty()).count());
-                                    if count == 0 {
-                                        format!("{arrow} Project Agents · Global defaults")
-                                    } else {
-                                        format!(
-                                            "{arrow} Project Agents · {count} role override{}",
-                                            if count == 1 { "" } else { "s" }
-                                        )
-                                    }
-                                },
-                                Variant::Quiet,
-                                move |_| agents_expanded.update(|v| *v = !*v),
-                            )
-                            .self_start(),
-                        )
-                        .content(view().pt_2().child(
-                            crate::runtimes_setup::project_overrides_editor(
-                                ui,
-                                agent_overrides,
-                                target_host,
-                            ),
-                        )),
-                )
-                .child(
                     view()
                         .flex_row()
                         .justify_end()
@@ -1406,7 +1369,6 @@ pub fn new_project_form(
                                     "name": name.get_untracked().trim(),
                                     "directory": directory.get_untracked().trim(),
                                     "github_auto_link": auto_link,
-                                    "agent_overrides": agent_overrides.get_untracked(),
                                 });
                                 match workflow_choice.get_untracked() {
                                     WorkflowChoice::Default => {

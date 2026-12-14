@@ -1,4 +1,4 @@
-//! Project-owned configuration Agents share Profile command expansion, Scheduler
+//! Project-owned configuration Agents share Runtime command expansion, Scheduler
 //! admission and Terminal transport, without manufacturing a business Card.
 use super::*;
 impl AppServer {
@@ -99,7 +99,7 @@ impl AppServer {
                         fresh=true;
                     }
                     ensure!(old.provider_session_id.is_some() || fresh,"Exact provider history unavailable; explicitly start a new conversation");
-                    ensure!(fresh || !profile.resume_command().is_empty(),"Profile does not support Resume");
+                    ensure!(fresh || !profile.resume_command().is_empty(),"Runtime does not support Resume");
                 }
                 let prompt=match project_opt.as_ref() {
                     Some(project) => self.workflow_prompt(project),

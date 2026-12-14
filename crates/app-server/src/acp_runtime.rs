@@ -2209,14 +2209,13 @@ impl AppServer {
             let thread = db
                 .get_chat_thread(canonical_tid)?
                 .with_context(|| format!("Chat thread not found: {}", req.thread_id))?;
-            let role_free_workflow_runtime = req.workflow_run_id.is_some()
-                && req.bot_id.is_none()
+            let role_free_runtime = req.bot_id.is_none()
                 && req
                     .profile_id
                     .as_deref()
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty());
-            let explicit_bot_id = if role_free_workflow_runtime {
+            let explicit_bot_id = if role_free_runtime {
                 None
             } else {
                 req.bot_id.as_deref().or(thread.bot_id.as_deref())

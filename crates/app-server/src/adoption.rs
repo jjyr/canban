@@ -141,7 +141,7 @@ pub(super) fn bind(
                 || source.agent_engine.as_deref() == profile.preset.as_deref()
                     && profile.preset.is_some()
                 || observed_engine == Some(engine.as_str()),
-            "Caller Agent does not match the selected Profile"
+            "Caller Agent does not match the selected Runtime"
         );
         let cwd = canban_pty::cwd(&prepared.observed).context("Caller directory is unavailable")?;
         let workspace = card.workspace.clone().unwrap_or_else(|| WorkspaceBinding {
@@ -180,7 +180,7 @@ pub(super) fn bind(
                 .agent
                 .as_ref()
                 .is_none_or(|a| a.finished() || a.state == "queued" && a.terminal.is_none()),
-            "Card/Profile already has another live execution"
+            "Card/Runtime already has another live execution"
         );
         let number = u32::try_from(db.counter(&format!("card-attempt:{}", card.id))?)?;
         let mut run = canban_scheduler::agent_run_at(

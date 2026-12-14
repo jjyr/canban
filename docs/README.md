@@ -51,7 +51,7 @@ The latest explicit user decision takes precedence over earlier discussion. Befo
 | [GitHub App and device authorization](product/github-authentication.md) | Canban-owned App, Device Flow, installation access and secret-free token refresh |
 | [Workspace and scheduling implementation](workspace-and-scheduling.md) | Named branches, remote/base synchronization, global Agent limit, priority and human approval gates |
 | [Scheduler](product/scheduler.md) | Stage determines work; profiles select agents; admission determines timing |
-| [Agent profile configuration](product/agent-profiles.md) | Implemented registry, role instructions, stage references, routing and JSON examples |
+| [Agent runtime configuration](product/agent-profiles.md) | Implemented runtime registry (`canban-runtimes`), presets, command overrides, routing and JSON examples |
 | [Agent CLI and extensibility](product/agent-extensibility.md) | CLI capabilities and integration boundaries; use Agent profile configuration for the current command/preset schema |
 | [Agent interaction](product/agent-interaction.md) | Interactive terminal execution, completion/exit, resume and acceptance limits |
 | [One Session model](product/sessions.md) | Card/profile conversations, request/attempt lifetimes and live replies through one execution model |

@@ -406,13 +406,13 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
         }
         ensure!(
             !profile.command().is_empty(),
-            "Profile @{} needs a launch command",
+            "Runtime @{} needs a launch command",
             profile.id
         );
         if let Some(ExitAction::Input { text }) = &profile.exit {
             ensure!(
                 !text.trim().is_empty(),
-                "Profile @{} has an empty exit input",
+                "Runtime @{} has an empty exit input",
                 profile.id
             );
         }
@@ -701,7 +701,7 @@ pub fn migrate(value: &mut Value) -> Result<bool> {
         .as_array_mut()
         .context("runtimes must be an array")?;
     for p in profiles {
-        ensure!(p.is_object(), "Profile must be an object");
+        ensure!(p.is_object(), "Runtime must be an object");
         if let Some((old_role, new_role)) = match p["id"].as_str() {
             Some("developer") => Some((
                 "You are the Card's development Agent. Implement the agreed task, preserve relevant project conventions, and explain your changes and validation.",
@@ -770,7 +770,7 @@ pub fn migrate(value: &mut Value) -> Result<bool> {
         }
         if p["template"].is_string() {
             bail!(
-                "Profile @{} uses a legacy Herdr template. Replace it with explicit argv/resume_argv; the original configuration has not been changed",
+                "Runtime @{} uses a legacy Herdr template. Replace it with explicit argv/resume_argv; the original configuration has not been changed",
                 p["id"]
             );
         }
@@ -903,7 +903,7 @@ pub fn command(
     let base_args: Vec<String> = if !fresh && session.is_some() {
         ensure!(
             !profile.resume_command().is_empty(),
-            "Profile @{} does not support Resume; choose Start with retained Card context explicitly",
+            "Runtime @{} does not support Resume; choose Start with retained Card context explicitly",
             profile.id
         );
         profile.resume_command().to_vec()
@@ -912,7 +912,7 @@ pub fn command(
     };
     ensure!(
         !base_args.is_empty(),
-        "Profile @{} has no command",
+        "Runtime @{} has no command",
         profile.id
     );
 

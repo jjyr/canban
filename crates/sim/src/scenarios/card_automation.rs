@@ -1712,11 +1712,139 @@ steps:
                         && m.profile_id.as_deref() == Some("agy")
                 });
                 ensure!(
+                    card_thread.bot_id.is_none(),
+                    "Card thread must remain bot_id=None, got {:?}",
+                    card_thread.bot_id
+                );
+                ensure!(
                     has_role_free_codex && has_sec_bot,
                     "role-free workflow must complete both role-free codex step and sec-auditor bot step; msgs={msgs:?}"
                 );
             }
             world.hit("card_automation.role_free_runtime_and_bot_workflow");
+
+            // 6. Card `chat.send` regression checks:
+            //    (a) `@codex` after a Bot turn on the same Card thread runs role-free
+            //        (`bot_id == None`, `ChatSenderKind::Agent`, no Bot identity/role leakage).
+            //    (b) Targeting a disabled Runtime via `chat.send` is rejected cleanly.
+            let card_tid = format!("thread:card:{raw_cwf}");
+            let bot_chat = world.server_call(
+                "remote-a",
+                "chat.send",
+                json!({
+                    "thread_id": card_tid,
+                    "bot_id": sec_bot_id,
+                    "text": "Audit this card before role-free follow-up",
+                    "trigger_turn": true,
+                }),
+            )?;
+            let bot_asst_id = bot_chat["assistant_message_id"]
+                .as_str()
+                .context("bot chat.send missing assistant_message_id")?
+                .to_owned();
+            world.wait_until(10_000, |w| {
+                let resp = w
+                    .server("remote-a")
+                    .unwrap()
+                    .call("chat.messages.list", json!({ "thread_id": card_tid }))?;
+                let msgs: Vec<canban_bots::ChatMessage> =
+                    serde_json::from_value(resp["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == bot_asst_id && m.status == canban_bots::ChatMessageStatus::Completed
+                }))
+            })?;
+
+            let rt_chat = world.server_call(
+                "remote-a",
+                "chat.send",
+                json!({
+                    "thread_id": card_tid,
+                    "text": "@codex check role-free dispatch after bot turn",
+                    "trigger_turn": true,
+                }),
+            )?;
+            let rt_asst_id = rt_chat["assistant_message_id"]
+                .as_str()
+                .context("runtime chat.send missing assistant_message_id")?
+                .to_owned();
+            world.wait_until(10_000, |w| {
+                let resp = w
+                    .server("remote-a")
+                    .unwrap()
+                    .call("chat.messages.list", json!({ "thread_id": card_tid }))?;
+                let msgs: Vec<canban_bots::ChatMessage> =
+                    serde_json::from_value(resp["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == rt_asst_id && m.status == canban_bots::ChatMessageStatus::Completed
+                }))
+            })?;
+            {
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                let ct = snap
+                    .chat_threads
+                    .iter()
+                    .find(|t| t.id == card_tid)
+                    .context("card thread missing after chat.send")?;
+                ensure!(
+                    ct.bot_id.is_none(),
+                    "Card thread bot_id must stay None after Bot + @codex chat turns, got {:?}",
+                    ct.bot_id
+                );
+                let resp = world.server_call(
+                    "remote-a",
+                    "chat.messages.list",
+                    json!({ "thread_id": card_tid }),
+                )?;
+                let msgs: Vec<canban_bots::ChatMessage> =
+                    serde_json::from_value(resp["messages"].clone())?;
+                let rt_msg = msgs
+                    .iter()
+                    .find(|m| m.id == rt_asst_id)
+                    .context("role-free @codex chat reply missing")?;
+                ensure!(
+                    rt_msg.sender_kind == canban_bots::ChatSenderKind::Agent
+                        && rt_msg.sender_id == "codex"
+                        && rt_msg.profile_id.as_deref() == Some("codex"),
+                    "Card chat.send @codex after Bot turn must run role-free without Bot leakage, got {rt_msg:?}"
+                );
+            }
+
+            let _ = world.server_call(
+                "remote-a",
+                "config.agents.save",
+                json!({
+                    "op": "toggle_agent",
+                    "id": "claude",
+                    "enabled": false,
+                }),
+            )?;
+            let disabled_rt_err = world
+                .server_call(
+                    "remote-a",
+                    "chat.send",
+                    json!({
+                        "thread_id": card_tid,
+                        "profile_id": "claude",
+                        "text": "Should fail while claude runtime is disabled",
+                        "trigger_turn": true,
+                    }),
+                )
+                .expect_err("chat.send targeting a disabled Runtime must be rejected");
+            ensure!(
+                format!("{disabled_rt_err:#}")
+                    .to_lowercase()
+                    .contains("disabled"),
+                "expected disabled Runtime error from chat.send, got: {disabled_rt_err:#}"
+            );
+            let _ = world.server_call(
+                "remote-a",
+                "config.agents.save",
+                json!({
+                    "op": "toggle_agent",
+                    "id": "claude",
+                    "enabled": true,
+                }),
+            )?;
         }
 
         world.heal_and_quiesce(10_000)?;

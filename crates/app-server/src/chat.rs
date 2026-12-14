@@ -564,13 +564,31 @@ impl AppServer {
             if trigger_turn {
                 let target_bid = mention_bot_override
                     .as_deref()
-                    .or(thread.bot_id.as_deref())
+                    .or_else(|| {
+                        if mention_profile_override.is_some() {
+                            None
+                        } else {
+                            thread.bot_id.as_deref()
+                        }
+                    })
                     .or(mention_profile_override.as_deref());
+                let mut matched_bot = false;
                 if let Some(bid) = target_bid {
                     let cbid = crate::bots::canonical_bot_id(bid);
                     if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
+                        matched_bot = true;
                         anyhow::ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
                     }
+                }
+                if !matched_bot
+                    && let Some(pid) = mention_profile_override
+                        .as_deref()
+                        .map(|s| s.trim().trim_start_matches('@'))
+                        .filter(|s| !s.is_empty())
+                    && let Some(disabled_rt) =
+                        config.runtimes.iter().find(|r| r.id == pid && !r.enabled)
+                {
+                    anyhow::bail!("Runtime @{} is disabled", disabled_rt.id);
                 }
             }
             let msg = ChatMessage {
@@ -645,12 +663,16 @@ impl AppServer {
                     saved_msg.preview_text(4000).unwrap_or_default()
                 };
                 let bot_id_for_turn =
-                    mention_bot_override
-                        .or(thread_bot_id)
-                        .or(match thread_owner {
-                            ThreadOwner::Bot { bot_id } => Some(bot_id),
-                            ThreadOwner::Resource(_) => None,
-                        });
+                    if mention_bot_override.is_none() && mention_profile_override.is_some() {
+                        None
+                    } else {
+                        mention_bot_override
+                            .or(thread_bot_id)
+                            .or(match thread_owner {
+                                ThreadOwner::Bot { bot_id } => Some(bot_id),
+                                ThreadOwner::Resource(_) => None,
+                            })
+                    };
                 let _ = thread_scope_id;
                 assistant_message_id = server_arc.spawn_acp_turn(AcpTurnRequest {
                     thread_id: thread_id.clone(),

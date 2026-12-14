@@ -427,15 +427,15 @@ pub const CATALOG: &[Command] = &[
         key: "",
         display: "Agents",
         context: "Preferences",
-        keywords: "agent-setup setup agent onboard enable disable identities default",
+        keywords: "agent-setup setup agent onboard enable disable runtimes default",
     },
     Command {
         id: "go-settings-agents",
-        title: "Agents · Identities & Custom Commands",
+        title: "Runtimes & Custom Commands",
         key: "",
         display: "Settings",
         context: "Preferences",
-        keywords: "agents identities command argv custom cli model effort defaults",
+        keywords: "runtimes agents command argv custom cli model effort defaults",
     },
     Command {
         id: "go-drafts",

@@ -12,7 +12,7 @@ Accepted architecture update, 2026-11-11: the [unified workflow engine](product/
 | Kanban | canban-kanban | crates/kanban | Projects, Boards, cards, stage/attention state, and card timing attributes |
 | Workflow Engine | canban-workflow-engine | crates/workflow-engine | Validate declarative definitions; interpret entries, run/step transitions and approvals through one engine |
 | Scheduler | canban-scheduler | crates/scheduler | Routing/default selection, queue/readiness, timed triggers, and generic Session execution |
-| Agent profile configuration | canban-profiles | crates/profiles | Resolve editable JSON presets, command overrides, generic expansion and legacy configuration conversion |
+| Agent runtime configuration | canban-runtimes | crates/runtimes | Resolve editable JSON presets, command overrides, generic expansion and legacy configuration conversion |
 | Context | canban-context | crates/context | Notes, resources, attachments, and captured execution input |
 | Timeline | canban-timeline | crates/timeline | Durable card history/comments/reports and history queries |
 | Notifications | canban-notifications | crates/notifications | Internal notifications/events; later native delivery |

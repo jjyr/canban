@@ -34,7 +34,7 @@ crates/
   kanban/            package: canban-kanban
   workflow-engine/   package: canban-workflow-engine
   scheduler/         package: canban-scheduler
-  profiles/          package: canban-profiles
+  runtimes/          package: canban-runtimes
   terminal/          package: canban-terminal
   context/           package: canban-context
   timeline/          package: canban-timeline

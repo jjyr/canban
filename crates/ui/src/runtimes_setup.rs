@@ -2149,43 +2149,6 @@ fn global_orchestrator_subpanel(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn project_orchestrator_subpanel(
-    ui: Ui,
-    role_id: String,
-    explicit_orch: Option<OrchestratorConfig>,
-    inherited_orch: Option<OrchestratorConfig>,
-    caps: EngineCatalogCaps,
-    overrides: Signal<BTreeMap<String, ProjectAgentOverride>>,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
-) -> AnyElement {
-    let rk = role_id.clone();
-    let on_update: std::rc::Rc<dyn Fn(OrchestratorFieldUpdate)> = std::rc::Rc::new(move |upd| {
-        let k = rk.clone();
-        overrides.update(|m| {
-            let entry = m.entry(k.clone()).or_default();
-            let mut next = entry.orchestrator.clone().unwrap_or_default();
-            apply_orchestrator_update(&mut next, upd);
-            entry.orchestrator = next.into_non_empty();
-            if entry.is_empty() {
-                m.remove(&k);
-            }
-        });
-    });
-    orchestrator_subpanel(
-        ui,
-        role_id,
-        caps,
-        explicit_orch,
-        inherited_orch,
-        true,
-        custom_model_target,
-        custom_model_draft,
-        on_update,
-    )
-}
-
 fn custom_model_inline_editor(
     ui: Ui,
     profile_id: String,
@@ -2275,39 +2238,6 @@ fn engine_display_name(ui: Ui, id: &str) -> String {
 
 fn engine_icon(id: &str) -> Icon {
     crate::runtimes::agent_icon(id)
-}
-
-fn enabled_engine_options(ui: Ui) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for prof in ui.all_runtimes.get() {
-        if !prof.is_identity() && prof.enabled {
-            let name = prof
-                .name
-                .clone()
-                .or_else(|| canban_runtimes::display_name(&prof.id).map(str::to_owned))
-                .unwrap_or_else(|| prof.id.clone());
-            out.push((prof.id.clone(), name));
-        }
-    }
-    out
-}
-
-fn builtin_role_summary(role_id: &str, role_instruction: &str) -> String {
-    match role_id {
-        "planner" => "Read-only analysis & implementation planning".into(),
-        "developer" => "Implementation & default interactive Agent".into(),
-        "reviewer" => "Independent diff review & verification".into(),
-        "merger" => "Merge queue & conflict resolution".into(),
-        _ if role_instruction.trim().is_empty() => "Custom identity".into(),
-        _ => {
-            let trimmed = role_instruction.lines().next().unwrap_or_default().trim();
-            if trimmed.chars().count() > 72 {
-                format!("{}…", trimmed.chars().take(72).collect::<String>())
-            } else {
-                trimmed.to_owned()
-            }
-        }
-    }
 }
 
 /// Soft agent tile chip used across Agent Setup and Settings (replaces full-width heavy borders).
@@ -2464,9 +2394,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
 
     let enabled_set = signal(BTreeSet::<String>::new());
     let primary_engine = signal(String::new());
-    let per_role_open = signal(false);
     let show_uninstalled = signal(false);
-    let role_engines = signal(BTreeMap::<String, String>::new());
     let seeded = stored(false);
 
     effect(move || {
@@ -2516,24 +2444,8 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                     .unwrap_or_else(|| "codex".into())
             });
 
-        let mut map = BTreeMap::new();
-        for p in &all {
-            if p.is_identity() {
-                let eng = p
-                    .preset
-                    .clone()
-                    .filter(|e| chosen.contains(e))
-                    .unwrap_or_else(|| current_dev_engine.clone());
-                map.insert(p.id.clone(), eng);
-            }
-        }
-        for role in ["planner", "developer", "reviewer", "merger"] {
-            map.entry(role.into())
-                .or_insert_with(|| current_dev_engine.clone());
-        }
         enabled_set.set(chosen);
         primary_engine.set(current_dev_engine);
-        role_engines.set(map);
         seeded.replace(true);
     });
 
@@ -2621,14 +2533,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                     if !next.contains(&primary_engine.get_untracked())
                                         && let Some(first) = next.iter().next().cloned()
                                     {
-                                        primary_engine.set(first.clone());
-                                        role_engines.update(|m| {
-                                            for val in m.values_mut() {
-                                                if !next.contains(val) {
-                                                    *val = first.clone();
-                                                }
-                                            }
-                                        });
+                                        primary_engine.set(first);
                                     }
                                     enabled_set.set(next);
                                 })
@@ -2687,17 +2592,13 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                         })),
                     )
                     .child(
-                        settings_section(
-                            "Default Agent",
-                            "Powers @planner, @developer, @reviewer, and @merger unless customized below or overridden in a Project.",
-                        )
-                        .child(dynamic(move || {
-                            let enabled: Vec<String> = enabled_set.get().into_iter().collect();
-                            let current_primary = primary_engine.get();
-                            view()
-                                .gap_3()
-                                .child(
-                                    segmented().children(enabled.iter().map(|eng| {
+                        settings_section("Default Runtime", "")
+                            .child(dynamic(move || {
+                                let enabled: Vec<String> = enabled_set.get().into_iter().collect();
+                                let current_primary = primary_engine.get();
+                                view()
+                                    .gap_3()
+                                    .child(segmented().children(enabled.iter().map(|eng| {
                                         let id = eng.clone();
                                         let sel_id = eng.clone();
                                         let cp = current_primary.clone();
@@ -2708,111 +2609,13 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                             Some(mark),
                                             move || cp == sel_id,
                                             move |_| {
-                                                let chosen = id.clone();
-                                                primary_engine.set(chosen.clone());
-                                                role_engines.update(|m| {
-                                                    for role in [
-                                                        "planner",
-                                                        "developer",
-                                                        "reviewer",
-                                                        "merger",
-                                                    ] {
-                                                        m.insert(role.into(), chosen.clone());
-                                                    }
-                                                });
+                                                primary_engine.set(id.clone());
                                             },
                                         )
                                         .into_element()
-                                    })),
-                                )
-                                .child(
-                                    action(
-                                        move || {
-                                            let arrow = if per_role_open.get() { "▾" } else { "▸" };
-                                            format!("{arrow} Customize per identity")
-                                        },
-                                        Variant::Quiet,
-                                        move |_| per_role_open.update(|v| *v = !*v),
-                                    )
-                                    .self_start(),
-                                )
-                                .child(if !per_role_open.get() {
-                                    view().into_element()
-                                } else {
-                                    let map = role_engines.get();
-                                    let enabled_for_roles = enabled.clone();
-                                    view()
-                                        .border_t_1()
-                                        .border_color(BORDER)
-                                        .children(
-                                            [
-                                                ("developer", "Implementation & interactive"),
-                                                ("planner", "Read-only planning"),
-                                                ("reviewer", "Independent code review"),
-                                                ("merger", "Merge queue & conflict resolution"),
-                                            ]
-                                            .into_iter()
-                                            .map(|(role_id, desc)| {
-                                                let current = map
-                                                    .get(role_id)
-                                                    .cloned()
-                                                    .unwrap_or_else(|| {
-                                                        primary_engine.get_untracked()
-                                                    });
-                                                let role_key = role_id.to_owned();
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .flex_wrap()
-                                                    .gap_3()
-                                                    .py_2p5()
-                                                    .border_b_1()
-                                                    .border_color(BORDER)
-                                                    .child(
-                                                        view()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(
-                                                                icon(engine_icon(&current))
-                                                                    .w(px(15.))
-                                                                    .h(px(15.)),
-                                                            )
-                                                            .child(
-                                                                label(format!("@{role_id}"))
-                                                                    .font_weight(FontWeight::MEDIUM),
-                                                            )
-                                                            .child(muted(desc).text_size(px(12.))),
-                                                    )
-                                                    .child(segmented().children(
-                                                        enabled_for_roles.iter().map(|eng| {
-                                                            let eid = eng.clone();
-                                                            let check_eid = eng.clone();
-                                                            let cur = current.clone();
-                                                            let rk = role_key.clone();
-                                                            compact_segment(
-                                                                engine_display_name(ui, eng),
-                                                                Some(engine_icon(eng)),
-                                                                move || cur == check_eid,
-                                                                move |_| {
-                                                                    let chosen = eid.clone();
-                                                                    let k = rk.clone();
-                                                                    role_engines.update(|m| {
-                                                                        m.insert(k, chosen);
-                                                                    });
-                                                                },
-                                                            )
-                                                            .into_element()
-                                                        }),
-                                                    ))
-                                                    .into_element()
-                                            }),
-                                        )
-                                        .into_element()
-                                })
-                                .into_element()
-                        })),
+                                    })))
+                                    .into_element()
+                            })),
                     )
                     .child(canban_skill_onboarding_section(ui))
                     .child(
@@ -2828,15 +2631,13 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                     let enabled: Vec<String> =
                                         enabled_set.get_untracked().into_iter().collect();
                                     let primary = primary_engine.get_untracked();
-                                    let roles = role_engines.get_untracked();
-                                    let roles_for_cb = roles.clone();
+                                    let primary_for_cb = primary.clone();
                                     dispatch_then(
                                         ui,
                                         "agent.setup",
                                         json!({
                                             "enabled_agents": enabled,
                                             "default_engine": primary,
-                                            "identity_engines": roles,
                                         }),
                                         move |val| {
                                             let next_ep = ui.agent_config_epoch.get_untracked() + 1;
@@ -2856,7 +2657,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                                             if let Some(prof) = cfg.runtimes.iter().find(|p| p.id == id) {
                                                                 item["enabled"] = json!(prof.enabled);
                                                                 if prof.is_identity() {
-                                                                    let new_eng = roles_for_cb.get(&id).cloned().or_else(|| prof.preset.clone());
+                                                                    let new_eng = prof.preset.clone().or_else(|| Some(primary_for_cb.clone()));
                                                                     if let Some(eng) = new_eng {
                                                                         if item["preset"].as_str() != Some(eng.as_str())
                                                                             && let Some(obj) = item.as_object_mut()
@@ -3364,7 +3165,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                             .gap_2()
                             .pt_1()
                             .child(
-                                muted("Agent defaults (inherited by @identities unless overridden above):")
+                                muted("Runtime defaults:")
                                     .text_size(px(12.)),
                             )
                             .child(
@@ -3694,660 +3495,6 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                     })),
             ),
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn project_model_effort_buttons(
-    ui: Ui,
-    role_id: String,
-    inherited_model: Option<String>,
-    explicit_model: Option<String>,
-    inherited_effort: Option<String>,
-    explicit_effort: Option<String>,
-    caps: EngineCatalogCaps,
-    overrides: Signal<BTreeMap<String, ProjectAgentOverride>>,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
-) -> AnyElement {
-    let rk_m = role_id.clone();
-    let on_model: ModelSelectFn = std::rc::Rc::new(move |chosen, clear_eff| {
-        let k = rk_m.clone();
-        overrides.update(|m| match chosen {
-            None => {
-                if let Some(ov) = m.get_mut(&k) {
-                    ov.model = None;
-                    ov.orchestrator = None;
-                    if ov.is_empty() {
-                        m.remove(&k);
-                    }
-                }
-            }
-            Some(v) if is_orchestrator_model_id(&v) => {
-                let entry = m.entry(k).or_default();
-                entry.model = Some(ORCHESTRATOR_MODEL_ID.to_owned());
-                entry.effort = None;
-            }
-            Some(v) => {
-                let entry = m.entry(k).or_default();
-                entry.model = Some(v);
-                entry.orchestrator = None;
-                if clear_eff {
-                    entry.effort = None;
-                }
-            }
-        });
-    });
-    let rk_e = role_id.clone();
-    let on_effort: EffortSelectFn = std::rc::Rc::new(move |chosen| {
-        let k = rk_e.clone();
-        overrides.update(|m| match chosen {
-            None => {
-                if let Some(ov) = m.get_mut(&k) {
-                    ov.effort = None;
-                    if ov.is_empty() {
-                        m.remove(&k);
-                    }
-                }
-            }
-            Some(v) => {
-                m.entry(k).or_default().effort = Some(v);
-            }
-        });
-    });
-    render_model_effort_buttons(
-        ui,
-        role_id,
-        inherited_model,
-        explicit_model,
-        inherited_effort,
-        explicit_effort,
-        true,
-        "Default (Inherit Global)",
-        caps,
-        custom_model_target,
-        custom_model_draft,
-        on_model,
-        on_effort,
-    )
-}
-
-fn project_custom_model_inline_editor(
-    role_id: String,
-    caps: EngineCatalogCaps,
-    overrides: Signal<BTreeMap<String, ProjectAgentOverride>>,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
-) -> AnyElement {
-    let apply_id = role_id.clone();
-    let clear_id = role_id;
-    view()
-        .flex_row()
-        .flex_wrap()
-        .items_end()
-        .gap_2()
-        .pt_1()
-        .child(
-            view().flex_1().min_w(px(220.)).child(
-                bound_field(
-                    move || custom_model_draft.get(),
-                    move |v| custom_model_draft.set(v.to_owned()),
-                    "e.g. gemini-4-carbon, gpt-6.1-sol, claude-opus-4-6…",
-                )
-                .label("Custom model ID"),
-            ),
-        )
-        .child(compact_action("Apply", Variant::Primary, move |_| {
-            let val = custom_model_draft.get_untracked();
-            let trimmed = val.trim().to_owned();
-            let k = apply_id.clone();
-            let caps_c = caps.clone();
-            overrides.update(|m| {
-                if trimmed.is_empty() {
-                    if let Some(ov) = m.get_mut(&k) {
-                        ov.model = None;
-                        ov.orchestrator = None;
-                        if ov.is_empty() {
-                            m.remove(&k);
-                        }
-                    }
-                } else {
-                    let entry = m.entry(k).or_default();
-                    if !is_orchestrator_model_id(&trimmed) {
-                        entry.orchestrator = None;
-                    }
-                    if caps_c
-                        .cleaned_effort_for_model(Some(&trimmed), entry.effort.as_deref())
-                        .is_some()
-                    {
-                        entry.effort = None;
-                    }
-                    entry.model = Some(trimmed);
-                }
-            });
-            custom_model_target.set(None);
-        }))
-        .child(compact_action("Reset default", Variant::Quiet, move |_| {
-            let k = clear_id.clone();
-            overrides.update(|m| {
-                if let Some(ov) = m.get_mut(&k) {
-                    ov.model = None;
-                    ov.orchestrator = None;
-                    if ov.is_empty() {
-                        m.remove(&k);
-                    }
-                }
-            });
-            custom_model_target.set(None);
-        }))
-        .child(compact_action("Cancel", Variant::Quiet, move |_| {
-            custom_model_target.set(None);
-        }))
-        .into_element()
-}
-
-fn inherited_project_options(
-    all_profiles: &[RuntimeConfig],
-    prof: &RuntimeConfig,
-    override_agent: Option<&str>,
-) -> RawProfileOptions {
-    let global_eng = engine_key_for_profile(prof);
-    let Some(target) = override_agent.filter(|s| !s.trim().is_empty()) else {
-        return RawProfileOptions {
-            model: prof.model.clone(),
-            effort: if prof.is_orchestrator() {
-                None
-            } else {
-                prof.effort.clone()
-            },
-            orchestrator: prof
-                .effective_orchestrator()
-                .and_then(OrchestratorConfig::into_non_empty),
-        };
-    };
-    let same_engine = target == global_eng
-        || prof.preset.as_deref() == Some(target)
-        || prof.command_name() == target;
-    let peer = all_profiles
-        .iter()
-        .find(|p| p.id == target && !p.is_identity());
-    let peer_model = peer
-        .and_then(|p| p.model.as_deref().map(str::trim))
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let peer_is_orch = peer.is_some_and(RuntimeConfig::is_orchestrator);
-    let peer_effort = if peer_is_orch {
-        None
-    } else {
-        peer.and_then(|p| p.effort.as_deref().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    let peer_orch = peer.and_then(RuntimeConfig::effective_orchestrator);
-    if same_engine {
-        let model = prof.model.clone().or(peer_model);
-        let is_orch = model.as_deref().is_some_and(is_orchestrator_model_id);
-        RawProfileOptions {
-            model,
-            effort: if is_orch {
-                None
-            } else {
-                prof.effort.clone().or(peer_effort)
-            },
-            orchestrator: if is_orch {
-                merge_orchestrator_pair(prof.effective_orchestrator(), peer_orch)
-            } else {
-                None
-            },
-        }
-    } else {
-        RawProfileOptions {
-            model: peer_model,
-            effort: peer_effort,
-            orchestrator: peer_orch,
-        }
-    }
-}
-
-/// Reusable Project-level Identity -> Agent / Model / Effort Override editor, used both on the
-/// dedicated `Project / Agents` screen and inside `New Project`.
-pub fn project_overrides_editor(
-    ui: Ui,
-    overrides: Signal<BTreeMap<String, ProjectAgentOverride>>,
-    host_id: Signal<String>,
-) -> impl IntoElement {
-    let custom_model_target = signal(Option::<String>::None);
-    let custom_model_draft = signal(String::new());
-
-    effect(move || {
-        let h = host_id.get();
-        refresh_catalog_for_host(ui, &h);
-    });
-
-    dynamic(move || {
-        let all = ui.all_runtimes.get();
-        let cat_rows = catalog_agents(ui);
-        let identities: Vec<RuntimeConfig> = all
-            .iter()
-            .filter(|p| p.is_identity() && p.enabled)
-            .cloned()
-            .collect();
-        let engines = enabled_engine_options(ui);
-        let cur_map = overrides.get();
-        let active_custom_model = custom_model_target.get();
-
-        let has_any_override = cur_map.values().any(|ov| !ov.is_empty());
-        let uniform_override = if !identities.is_empty() {
-            let first = cur_map
-                .get(&identities[0].id)
-                .and_then(|ov| ov.normalized().agent);
-            if let Some(target) = first
-                && identities.iter().all(|id| {
-                    cur_map
-                        .get(&id.id)
-                        .and_then(|ov| ov.normalized().agent)
-                        .as_deref()
-                        == Some(target.as_str())
-                })
-            {
-                Some(target)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let ids_for_all: Vec<String> = identities.iter().map(|p| p.id.clone()).collect();
-        let all_for_all = all.clone();
-
-        view()
-            .gap_3()
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(muted("All roles:"))
-                    .child(
-                        segmented()
-                            .child(compact_segment(
-                                "Follow Global",
-                                None,
-                                {
-                                    let is_empty = !has_any_override;
-                                    move || is_empty
-                                },
-                                move |_| {
-                                    custom_model_target.set(None);
-                                    overrides.set(BTreeMap::new());
-                                },
-                            ))
-                            .children(engines.iter().map(|(eid, ename)| {
-                                let target_id = eid.clone();
-                                let check_id = eid.clone();
-                                let uni = uniform_override.clone();
-                                let role_ids = ids_for_all.clone();
-                                let all_c = all_for_all.clone();
-                                let mark = engine_icon(eid);
-                                compact_segment(
-                                    ename.clone(),
-                                    Some(mark),
-                                    move || uni.as_deref() == Some(check_id.as_str()),
-                                    move |_| {
-                                        custom_model_target.set(None);
-                                        overrides.update(|m| {
-                                            for r in &role_ids {
-                                                let prev_eff = m
-                                                    .get(r)
-                                                    .and_then(|ov| ov.normalized().agent)
-                                                    .or_else(|| {
-                                                        all_c
-                                                            .iter()
-                                                            .find(|p| p.id == *r)
-                                                            .map(engine_key_for_profile)
-                                                    });
-                                                let entry = m.entry(r.clone()).or_default();
-                                                if prev_eff.as_deref() != Some(target_id.as_str()) {
-                                                    entry.model = None;
-                                                    entry.effort = None;
-                                                    entry.orchestrator = None;
-                                                }
-                                                entry.agent = Some(target_id.clone());
-                                            }
-                                        });
-                                    },
-                                )
-                                .into_element()
-                            })),
-                    ),
-            )
-            .child(
-                view()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .children(identities.into_iter().map(|prof| {
-                        let role_id = prof.id.clone();
-                        let (global_icon, global_prov) = crate::runtimes::provider(&prof);
-                        let global_eng_key = engine_key_for_profile(&prof);
-                        let current_ov = cur_map
-                            .get(&role_id)
-                            .map(ProjectAgentOverride::normalized)
-                            .unwrap_or_default();
-                        let is_overridden = !current_ov.is_empty();
-                        let current_agent_ov = current_ov.agent.clone();
-                        let effective_eng_key = current_agent_ov
-                            .clone()
-                            .unwrap_or_else(|| global_eng_key.clone());
-                        let effective_mark = current_agent_ov
-                            .as_deref()
-                            .map(engine_icon)
-                            .unwrap_or(global_icon);
-                        let caps = catalog_caps_for_engine(&cat_rows, &effective_eng_key);
-                        let inherited =
-                            inherited_project_options(&all, &prof, current_agent_ov.as_deref());
-                        let is_orch_mode = caps.supports_orchestrator
-                            && current_ov
-                                .model
-                                .as_deref()
-                                .or(inherited.model.as_deref())
-                                .is_some_and(is_orchestrator_model_id);
-                        let is_editing_custom_model =
-                            active_custom_model.as_deref() == Some(role_id.as_str());
-                        let engines_row = engines.clone();
-                        let clear_role = role_id.clone();
-                        let global_eng_for_clear = global_eng_key.clone();
-                        let short_desc = builtin_role_summary(&role_id, &prof.role_instruction);
-
-                        view()
-                            .py_2p5()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .gap_2()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .min_w(px(0.))
-                                    .child(
-                                        icon_tinted(
-                                            effective_mark,
-                                            if is_overridden { ACCENT } else { MUTED },
-                                        )
-                                        .w(px(16.))
-                                        .h(px(16.)),
-                                    )
-                                    .child(
-                                        view()
-                                            .gap_0p5()
-                                            .min_w(px(0.))
-                                            .flex_1()
-                                            .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        label(format!("@{role_id}"))
-                                                            .font_weight(FontWeight::MEDIUM),
-                                                    )
-                                                    .child(if is_overridden {
-                                                        status("Override", Tone::Info)
-                                                            .into_element()
-                                                    } else {
-                                                        view().into_element()
-                                                    }),
-                                            )
-                                            .child(muted(short_desc).text_size(px(12.)).truncate()),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .pl(px(26.))
-                                    .child(
-                                        segmented()
-                                            .child(compact_segment(
-                                                format!("Global ({global_prov})"),
-                                                Some(global_icon),
-                                                {
-                                                    let is_none = current_agent_ov.is_none();
-                                                    move || is_none
-                                                },
-                                                move |_| {
-                                                    let k = clear_role.clone();
-                                                    let g_eng = global_eng_for_clear.clone();
-                                                    if custom_model_target
-                                                        .get_untracked()
-                                                        .as_deref()
-                                                        == Some(k.as_str())
-                                                    {
-                                                        custom_model_target.set(None);
-                                                    }
-                                                    overrides.update(|m| {
-                                                        if let Some(ov) = m.get_mut(&k) {
-                                                            let prev_eng = ov.normalized().agent;
-                                                            ov.agent = None;
-                                                            if prev_eng
-                                                                .is_some_and(|pe| pe != g_eng)
-                                                            {
-                                                                ov.model = None;
-                                                                ov.effort = None;
-                                                                ov.orchestrator = None;
-                                                            }
-                                                            if ov.is_empty() {
-                                                                m.remove(&k);
-                                                            }
-                                                        }
-                                                    });
-                                                },
-                                            ))
-                                            .children(engines_row.into_iter().map(
-                                                |(eid, ename)| {
-                                                    let set_eid = eid.clone();
-                                                    let check_eid = eid.clone();
-                                                    let cur_ov = current_agent_ov.clone();
-                                                    let rk = role_id.clone();
-                                                    let g_eng = global_eng_key.clone();
-                                                    let mark = engine_icon(&eid);
-                                                    compact_segment(
-                                                        ename,
-                                                        Some(mark),
-                                                        move || {
-                                                            cur_ov.as_deref()
-                                                                == Some(check_eid.as_str())
-                                                        },
-                                                        move |_| {
-                                                            let k = rk.clone();
-                                                            let v = set_eid.clone();
-                                                            if custom_model_target
-                                                                .get_untracked()
-                                                                .as_deref()
-                                                                == Some(k.as_str())
-                                                            {
-                                                                custom_model_target.set(None);
-                                                            }
-                                                            overrides.update(|m| {
-                                                                let prev_eff = m
-                                                                    .get(&k)
-                                                                    .and_then(|ov| {
-                                                                        ov.normalized().agent
-                                                                    })
-                                                                    .unwrap_or_else(|| {
-                                                                        g_eng.clone()
-                                                                    });
-                                                                let entry = m.entry(k).or_default();
-                                                                if prev_eff != v {
-                                                                    entry.model = None;
-                                                                    entry.effort = None;
-                                                                    entry.orchestrator = None;
-                                                                }
-                                                                entry.agent = Some(v);
-                                                            });
-                                                        },
-                                                    )
-                                                    .into_element()
-                                                },
-                                            )),
-                                    )
-                                    .child(project_model_effort_buttons(
-                                        ui,
-                                        role_id.clone(),
-                                        inherited.model,
-                                        current_ov.model,
-                                        inherited.effort,
-                                        current_ov.effort,
-                                        caps.clone(),
-                                        overrides,
-                                        custom_model_target,
-                                        custom_model_draft,
-                                    )),
-                            )
-                            .child(if is_orch_mode {
-                                view()
-                                    .pl(px(26.))
-                                    .child(project_orchestrator_subpanel(
-                                        ui,
-                                        role_id.clone(),
-                                        current_ov.orchestrator,
-                                        inherited.orchestrator,
-                                        caps.clone(),
-                                        overrides,
-                                        custom_model_target,
-                                        custom_model_draft,
-                                    ))
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            })
-                            .child(if is_editing_custom_model {
-                                view()
-                                    .pl(px(26.))
-                                    .child(project_custom_model_inline_editor(
-                                        role_id,
-                                        caps,
-                                        overrides,
-                                        custom_model_target,
-                                        custom_model_draft,
-                                    ))
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            })
-                            .into_element()
-                    })),
-            )
-    })
-}
-
-/// Dedicated `Project / Agents` screen (`page == "project-agents"`).
-pub fn project_agents_screen(ui: Ui) -> impl IntoElement {
-    let proj = ui.current_project();
-    let initial_overrides = proj
-        .as_ref()
-        .map(|p| p.agent_overrides.clone())
-        .unwrap_or_default();
-
-    let overrides = signal(initial_overrides);
-    let host_id = signal(ui.active_project_host());
-
-    let env_scope_key = computed(move || format!("{}:{}", host_id.get(), ui.project.get()));
-    let env_source_meta = computed(move || {
-        let pid = ui.project.get();
-        ui.snapshot.with(|s| s.project_env(&pid))
-    });
-    let on_project_env_save =
-        crate::components::env_table::env_save_callback(ui, host_id, "project", move || {
-            Some(ui.project.get_untracked())
-        });
-
-    view()
-        .flex_1()
-        .min_h(px(0.))
-        .p_5()
-        .gap_4()
-        .child(
-            scroll().flex_1().min_h(px(0.)).child(
-                view()
-                    .w_full()
-                    .max_w(px(760.))
-                    .gap_5()
-                    .pb_6()
-                    .child(muted(move || {
-                        format!(
-                            "Choose which Agent, model, and effort run each @identity in this Project ({}) without editing Workflow YAML.",
-                            crate::hosts::host_name(ui, &host_id.get())
-                        )
-                    }))
-                    .child(when(
-                        move || !ui.operation_error.get().is_empty(),
-                        move || notice(move || ui.operation_error.get(), Tone::Attention),
-                    ))
-                    .child(project_overrides_editor(ui, overrides, host_id))
-                    .child(
-                        view()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .pt_1()
-                            .child(compact_action(
-                                "ACP Runtimes…",
-                                Variant::Quiet,
-                                move |_| ui.open_settings_section("agents"),
-                            ))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap_2()
-                                    .child(action("Cancel", Variant::Quiet, move |_| {
-                                        ui.navigate("board")
-                                    }))
-                                    .child(
-                                        action("Save", Variant::Primary, move |_| {
-                                            let pid = ui.project.get_untracked();
-                                            let map = overrides.get_untracked();
-                                            dispatch_then(
-                                                ui,
-                                                "project.agents",
-                                                json!({
-                                                    "project_id": pid,
-                                                    "agent_overrides": map,
-                                                }),
-                                                move |_| ui.navigate("board"),
-                                            );
-                                        })
-                                        .disabled(move || {
-                                            ui.pending.get() || ui.project.get().is_empty()
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        settings_section(
-                            "Project Environment & Secrets",
-                            "Overrides Global and Agent/Identity secrets & variables for this Project; local to the Project's host.",
-                        )
-                        .child(crate::components::env_table::env_table(
-                            ui,
-                            crate::components::env_table::EnvTableConfig {
-                                host_id,
-                                project_id: Some(ui.project),
-                                scope_key: env_scope_key,
-                                source_meta: env_source_meta,
-                                save_label: "Save Project Env",
-                                on_save: on_project_env_save,
-                                dirty_out: None,
-                            },
-                        )),
-                    ),
-            ),
-        )
 }
 
 #[cfg(test)]
