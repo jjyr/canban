@@ -6,7 +6,7 @@ Concrete commands, budgets, telemetry redlines, and file-ownership rules for `ca
 
 ## 1. External State, Shared Build Cache & Upfront Build
 
-Keep all temporary artifacts and Cargo build outputs outside the repository so parallel `share` worktrees share compiled dependencies without polluting `git status`:
+Keep all temporary artifacts and Cargo/DST build caches outside the repository so parallel `share` worktrees share compiled dependencies without polluting `git status`:
 
 ```bash
 export TMP_ROOT="${TMPDIR:-/tmp}/canban-dst-loop"
@@ -15,6 +15,8 @@ export CANBAN_UPDATES_DISABLED=1
 export CANBAN_GH_BIN=/usr/bin/false
 mkdir -p "$TMP_ROOT" "$CARGO_TARGET_DIR"
 ```
+
+> **Important `CARGO_TARGET_DIR` scoping**: Keep external `CARGO_TARGET_DIR` scoped strictly to Cargo/DST commands (`cargo build/check/tree`, `mise run check/lint/test`, `canban-sim`). Because `mise.toml` (`wasm-opt`/`brotli`) and `scripts/package.py` hardcode repo-local `target/...`, always prefix `env -u CARGO_TARGET_DIR` for `mise run build-web-wasm`, `mise run dev`, and `eval_desktop_ui.py --launch-dev`.
 
 **Avoid Cargo lock contention**: Before launching parallel `canban-sim` sweeps (Fixed Baseline + Fresh Holdout), compile the binary **once** upfront and invoke the built executable directly:
 
@@ -55,10 +57,10 @@ mise run test -- -E 'package(canban-ui)'
 **Release WASM bundle build** (run **only** after Phase 1 `@red-team-impl` + `@red-team-dst` return `PASS` and Mobile/Web files changed):
 
 ```bash
-mise run build-web-wasm
-# Outputs:
-#   $CARGO_TARGET_DIR/wasm32-unknown-unknown/wasm-release/canban_web.wasm
-#   $CARGO_TARGET_DIR/wasm32-unknown-unknown/wasm-release/canban_web.wasm.br
+env -u CARGO_TARGET_DIR mise run build-web-wasm
+# Outputs (repo-local target/, required by wasm-opt/brotli and scripts/package.py):
+#   target/wasm32-unknown-unknown/wasm-release/canban_web.wasm
+#   target/wasm32-unknown-unknown/wasm-release/canban_web.wasm.br
 ```
 
 ---
@@ -132,16 +134,20 @@ Always strip inherited `HC_*` and `CANBAN_*` env vars before launching isolated 
 
 ```bash
 # Mobile WebUI evaluation harness (Playwright iPhone 15 Pro 390x844 @3x, 4x CPU throttle)
+# Defaults to repo-local target/debug/canban and target/wasm32-unknown-unknown/wasm-release/canban_web.wasm.
+# Pass --canban-bin and --wasm-path explicitly when using an externally built `canban` binary:
 node .agents/skills/canban-dst-loop/scripts/eval_mobile_webui.mjs \
-  --out-dir "$TMP_ROOT/round-${ROUND}/mobile-eval"
+  --out-dir "$TMP_ROOT/round-${ROUND}/mobile-eval" \
+  --canban-bin "$CARGO_TARGET_DIR/debug/canban" \
+  --wasm-path target/wasm32-unknown-unknown/wasm-release/canban_web.wasm
 
 # Desktop Native UI evaluation harness (isolated CanbanDev + cua-driver + scoped caffeinate)
-python3 .agents/skills/canban-dst-loop/scripts/eval_desktop_ui.py \
+env -u CARGO_TARGET_DIR python3 .agents/skills/canban-dst-loop/scripts/eval_desktop_ui.py \
   --out-dir "$TMP_ROOT/round-${ROUND}/desktop-eval" \
   --launch-dev
 
-# Manual isolated dev lifecycle (always pair dev with dev-stop)
-mise run dev
+# Manual isolated dev lifecycle (always unset CARGO_TARGET_DIR and pair dev with dev-stop)
+env -u CARGO_TARGET_DIR mise run dev
 # ... cua-driver inspection ...
 mise run dev-stop
 ```
@@ -167,7 +173,7 @@ Every Phase 2 verification and `@evaluator` check enforces these concrete redlin
    - `evict_chat_thread_cache_lru` must keep cached thread maps and expanded UI maps strictly bounded.
 6. **Desktop Hover Stability**: `ui_hover_stability` must remain green (zero layout jitter or hover-state loss on Inbox, utility chips, and schedule controls during unrelated runtime updates).
 7. **3s–30s Virtual WAN RTT**: `InteractiveLatencyBudgetOracle` (`oracle.interactive_latency_budget_checked`) enforces 1-RTT non-blocking fast-path receipts under 3,000ms–30,000ms virtual `SimNet` RTT (`multihost_chat_fastpath`, `ui_perf_async`, `chaos`).
-8. **Multi-Platform Channels (Telegram, Discord, Slack, Feishu)**: `channel_telegram_lifecycle`, `channel_security_and_formatting`, and `channel_multiplatform_and_acp_mode` enforce pairing approve/reject, mention triggers, platform dedup/formatting/chunking, ACP mode routing, and secret/token scrubbing.
+8. **Multi-Platform Channels (Telegram, Discord, Slack, Feishu)**: `channel_telegram_lifecycle`, `channel_security_and_formatting`, and `channel_multiplatform_and_acp_mode` enforce pairing approve/reject, mention triggers, per-platform wire limits & `parse_mode` (Telegram `<= 4096` UTF-16 balanced HTML or plain fallback; Discord `<= 2000`, Slack `<= 3900`, Feishu `<= 3500` chars with `parse_mode == None`), zero secret leakage, and zero duplicate outbound non-edit delivery (`check_channel_protocol_invariants` / `oracle.channel_protocol_invariants_checked`, `channel.protocol_and_dedup_verified`, and `Channel Outbound Telemetry`).
 9. **Valid vs Invalid DST Perf Optimizations**:
    - **Valid**: Single upfront build + shared `CARGO_TARGET_DIR`, parallel `--jobs` sweeps, eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
    - **Invalid (FORBIDDEN)**: Lowering `--seeds`/`--ops`, weakening oracle assertions, skipping `--assert-coverage`, relaxing latency/size budgets, or bypassing real production wiring with mocks.

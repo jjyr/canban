@@ -38,7 +38,7 @@ Rank every finding, workstream, and trade-off strictly in this order:
 - `optimize_dst_perf`: default **`true`**.
 - `enable_process_observer`: default **`true`**.
 - `auto_push`: default **`false`** (commit verified rounds locally on the target branch; push only when explicitly requested).
-- `tmp_root` & `CARGO_TARGET_DIR`: external paths outside the repository, e.g. `TMP_ROOT="${TMPDIR:-/tmp}/canban-dst-loop"` and `CARGO_TARGET_DIR="${TMPDIR:-/tmp}/canban-dst-target"`. Never store run logs, screenshots, or build caches inside the repo.
+- `tmp_root` & `CARGO_TARGET_DIR`: external paths outside the repository, e.g. `TMP_ROOT="${TMPDIR:-/tmp}/canban-dst-loop"` and `CARGO_TARGET_DIR="${TMPDIR:-/tmp}/canban-dst-target"` (scoped to Cargo/DST commands; unset via `env -u CARGO_TARGET_DIR` for `mise run build-web-wasm`, `mise run dev`, and `eval_desktop_ui.py --launch-dev` — see [references/gates-and-budgets.md](references/gates-and-budgets.md)). Never store run logs, screenshots, or build caches inside the repo.
 
 ---
 
@@ -53,12 +53,12 @@ Rank every finding, workstream, and trade-off strictly in this order:
 
 ### Step 0: External State, SHA-Cached Baseline & Conditional Random Probe
 
-1. **Initialize external state**: Create `$TMP_ROOT/round-<N>/` and export shared `CARGO_TARGET_DIR`. Strip inherited `HC_*` and `CANBAN_*` env vars before any isolated dev/eval/sim launch (never touch `~/.canban` or live Herdr core).
+1. **Initialize external state**: Create `$TMP_ROOT/round-<N>/` and export shared `CARGO_TARGET_DIR` for Cargo/DST commands (unset via `env -u CARGO_TARGET_DIR` for `build-web-wasm`, `mise run dev`, and `eval_desktop_ui.py --launch-dev`). Strip inherited `HC_*` and `CANBAN_*` env vars before any isolated dev/eval/sim launch (never touch `~/.canban` or live Herdr core).
 2. **SHA-cached Fixed Baseline**: Record `<base_rev>` and its code-tree SHA (ignoring docs/skill-only edits). If round `r<N-1>` Step 5 already captured the exact Fixed Baseline (`canban-sim` corpus/run/chaos + active UI harness reports) on the identical code-tree SHA, reuse those artifacts instead of paying for a duplicate baseline run.
 3. **Run missing baselines** (for active `tracks` using commands in [references/gates-and-budgets.md](references/gates-and-budgets.md)):
    - **DST**: `canban-sim` Fixed Baseline (`corpus`, `run --seeds 1 --assert-coverage`, `random --scenario chaos --seeds 12 --jobs 4 --master-seed 2026 --assert-coverage`) with `--report-json` under `$TMP_ROOT/round-<N>/`.
-   - **Mobile**: `node .agents/skills/canban-dst-loop/scripts/eval_mobile_webui.mjs --out-dir "$TMP_ROOT/round-<N>/mobile-baseline"`.
-   - **Desktop**: `python3 .agents/skills/canban-dst-loop/scripts/eval_desktop_ui.py --out-dir "$TMP_ROOT/round-<N>/desktop-baseline" --launch-dev` (plus `cua-driver` Accessibility Tree/interactive audit when `desktop` is active).
+   - **Mobile**: `node .agents/skills/canban-dst-loop/scripts/eval_mobile_webui.mjs --out-dir "$TMP_ROOT/round-<N>/mobile-baseline"` (pass `--canban-bin` / `--wasm-path` if using an externally built `canban` binary).
+   - **Desktop**: `env -u CARGO_TARGET_DIR python3 .agents/skills/canban-dst-loop/scripts/eval_desktop_ui.py --out-dir "$TMP_ROOT/round-<N>/desktop-baseline" --launch-dev` (plus `cua-driver` Accessibility Tree/interactive audit when `desktop` is active).
 4. **Conditional Step 0 random probe**: Run an extra bounded random chaos probe in Step 0 **only** on Round 1 or after a failure/regression when a Dynamic Discovery worker will mine fresh signals. Skip on clean follow-up rounds and rely on Step 4's Fresh Holdout Random Sweep.
 5. **Mandatory triage on any failure**: Route any failing DST seed immediately through strictly read-only `dst-triage` to classify `NON_DETERMINISTIC_LEAK`, `HARNESS_FAKE_BUG`, `OVERSTRICT_ORACLE`, or `PROD_BUG`, honoring the `allow_prod_fixes` approval gate.
 
