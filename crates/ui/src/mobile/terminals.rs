@@ -247,7 +247,7 @@ fn render_terminal_row(ui: Ui, row: TerminalListRow, state: MobileState) -> AnyE
 
     let mut items = vec![MenuButtonItem::new("open", "Open Terminal").icon("terminal")];
     if card_menu.is_some() {
-        items.push(MenuButtonItem::new("card", "Open Card").icon("doc.text"));
+        items.push(MenuButtonItem::new("card", "Open Task").icon("doc.text"));
     }
     items.push(MenuButtonItem::new("interrupt", "Interrupt (^C)").icon("stop.circle"));
     items.push(MenuButtonItem::section(
@@ -526,7 +526,7 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
 
             let mut menu_items = Vec::new();
             if let Some(cid) = card_id {
-                menu_items.push(MenuItem::new("Open Card").symbol("doc.text").on_select(
+                menu_items.push(MenuItem::new("Open Task").symbol("doc.text").on_select(
                     move || {
                         trigger_haptic(Haptic::Selection);
                         state.push_card(cid.clone(), CardSegment::Conversation);
@@ -582,7 +582,7 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                 .unwrap_or_else(|| "Terminal".to_owned());
             let mut items = Vec::new();
             if card_id.is_some() {
-                items.push(MenuButtonItem::new("card", "Open Card"));
+                items.push(MenuButtonItem::new("card", "Open Task"));
             }
             items.push(MenuButtonItem::new("interrupt", "Interrupt (^C)"));
             items.push(MenuButtonItem::new("fullscreen", "Toggle Fullscreen"));

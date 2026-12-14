@@ -2493,7 +2493,7 @@ fn detail_pane(ui: Ui, item: ScheduleItem, context: ScheduleDetailContext) -> An
                                 banner_actions = banner_actions.child(compact_action(
                                     br.card_number
                                         .map(|n| format!("Card #{n} →"))
-                                        .unwrap_or_else(|| "Open Card →".into()),
+                                        .unwrap_or_else(|| "Open Task →".into()),
                                     Variant::Secondary,
                                     move |_| ui.open_card(cid.clone()),
                                 ));

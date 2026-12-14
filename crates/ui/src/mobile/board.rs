@@ -458,7 +458,7 @@ fn mobile_card_row(
         .collect();
 
     let mut menu_items = vec![
-        MenuButtonItem::new("open", "Open Card").icon("doc.text"),
+        MenuButtonItem::new("open", "Open Task").icon("doc.text"),
         MenuButtonItem::new("edit", "Edit Card").icon("pencil"),
     ];
     if has_repo {

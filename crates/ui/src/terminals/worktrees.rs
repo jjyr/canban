@@ -600,7 +600,7 @@ pub async fn card_scope_menu(ui: Ui, card: canban_types::Card, at: Option<Point<
             super::create_in_card(ui, pid_agent.clone(), cid_agent.clone(), true)
         }),
         MenuItem::separator(),
-        MenuItem::new("Open Card").on_select(move || ui.terminal_card(cid_open.clone(), None)),
+        MenuItem::new("Open Task").on_select(move || ui.terminal_card(cid_open.clone(), None)),
         MenuItem::new("Open in Git").on_select(move || crate::review::open_card(ui, &cid_diff)),
     ];
     if let Some(path) = wt_copy {

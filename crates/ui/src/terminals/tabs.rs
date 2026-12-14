@@ -148,7 +148,7 @@ pub async fn menu(ui: Ui, id: String, at: Option<Point<Points>>) {
             }
             TerminalMenuEntry::OpenCard { card_id } => {
                 let terminal = e.saved.id.clone();
-                MenuItem::new("Open Card")
+                MenuItem::new("Open Task")
                     .on_select(move || ui.terminal_card(card_id.clone(), Some(terminal.clone())))
             }
             TerminalMenuEntry::DisabledInfo(text) => MenuItem::new(text).disabled(true),

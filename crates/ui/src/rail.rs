@@ -56,6 +56,7 @@ struct BotRow {
 struct ConversationRow {
     thread_id: String,
     title: String,
+    card_number: Option<u64>,
     unread_count: usize,
     streaming: bool,
     last_message_at: u64,
@@ -278,19 +279,70 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
             }
         }
 
-        // Collect General & Project conversations.
+        // Collect General & Project conversations alongside active non-archived Task conversations.
         let mut convs_by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
         for t in &snap.chat_threads {
-            if t.archived || !t.owner.is_conversation() {
+            if t.archived {
                 continue;
             }
-            let Some(pid) = state::conversation_project_id(t) else {
+            if t.owner.is_conversation() {
+                let Some(pid) = state::conversation_project_id(t) else {
+                    continue;
+                };
+                let title = if t.title.trim().is_empty() {
+                    "New conversation".to_owned()
+                } else {
+                    t.title.clone()
+                };
+                convs_by_project
+                    .entry(pid)
+                    .or_default()
+                    .push(ConversationRow {
+                        thread_id: t.id.clone(),
+                        title,
+                        card_number: None,
+                        unread_count: t.unread_count as usize,
+                        streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
+                        last_message_at: t.last_message_at,
+                        created_at: t.created_at,
+                    });
+                continue;
+            }
+
+            let is_card_thread = matches!(
+                &t.owner,
+                canban_types::ThreadOwner::Resource(r) if r.kind == "card"
+            ) || state::strip_host_prefix(&t.id).starts_with("thread:card:");
+            if !is_card_thread {
+                continue;
+            }
+            let streaming = t.active_acp_state.is_some_and(AcpSessionState::is_active)
+                || snap
+                    .acp_sessions
+                    .iter()
+                    .any(|s| s.thread_id == t.id && s.state.is_active());
+            if !(streaming || t.unread_count > 0 || t.last_message_at > 0) {
+                continue;
+            }
+            let Some(card) = state::card_for_thread(snap, &t.id) else {
                 continue;
             };
-            let title = if t.title.trim().is_empty() {
-                "New conversation".to_owned()
+            if card.archived_at.is_some() || card.removed_at.is_some() {
+                continue;
+            }
+            let pid = if card.project_id.trim().is_empty()
+                || state::is_global_project(&card.project_id)
+            {
+                GLOBAL_PROJECT_ID.to_owned()
             } else {
+                card.project_id.clone()
+            };
+            let title = if !card.title.trim().is_empty() {
+                card.title.clone()
+            } else if !t.title.trim().is_empty() {
                 t.title.clone()
+            } else {
+                format!("Task #{}", card.number)
             };
             convs_by_project
                 .entry(pid)
@@ -298,8 +350,9 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 .push(ConversationRow {
                     thread_id: t.id.clone(),
                     title,
+                    card_number: Some(card.number),
                     unread_count: t.unread_count as usize,
-                    streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
+                    streaming,
                     last_message_at: t.last_message_at,
                     created_at: t.created_at,
                 });
@@ -307,7 +360,9 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
         for list in convs_by_project.values_mut() {
             list.sort_by(|a, b| {
                 b.last_message_at
-                    .cmp(&a.last_message_at)
+                    .max(b.created_at)
+                    .cmp(&a.last_message_at.max(a.created_at))
+                    .then_with(|| b.last_message_at.cmp(&a.last_message_at))
                     .then_with(|| b.created_at.cmp(&a.created_at))
                     .then_with(|| a.thread_id.cmp(&b.thread_id))
             });
@@ -326,7 +381,9 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 convs.extend(extra);
                 convs.sort_by(|a, b| {
                     b.last_message_at
-                        .cmp(&a.last_message_at)
+                        .max(b.created_at)
+                        .cmp(&a.last_message_at.max(a.created_at))
+                        .then_with(|| b.last_message_at.cmp(&a.last_message_at))
                         .then_with(|| b.created_at.cmp(&a.created_at))
                         .then_with(|| a.thread_id.cmp(&b.thread_id))
                 });
@@ -634,36 +691,47 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
             for conv in m.general_conversations {
                 let selected = on_chats && m.selected_thread == conv.thread_id;
                 let tid = conv.thread_id.clone();
-                let tid_rename = conv.thread_id.clone();
-                let title_rename = conv.title.clone();
-                let tid_archive = conv.thread_id.clone();
-                col = col.child(conversation_item(
-                    ui,
-                    conv,
-                    selected,
-                    move || state::open_thread(ui.focused_pane(), tid.clone()),
-                    move || {
-                        let pane = ui.focused_pane();
-                        if pane.page.get_untracked() != "chats" {
-                            pane.navigate("chats");
-                        }
-                        state::open_rename_conversation(
-                            pane,
-                            tid_rename.clone(),
-                            title_rename.clone(),
-                        );
-                    },
-                    move || {
-                        state::update_conversation(
-                            ui.focused_pane(),
-                            tid_archive.clone(),
-                            None,
-                            Some(true),
-                            None,
-                            None,
-                        );
-                    },
-                ));
+                if let Some(card_number) = conv.card_number {
+                    col = col.child(task_conversation_item(
+                        card_number,
+                        conv.title,
+                        selected,
+                        conv.unread_count,
+                        conv.streaming,
+                        move || state::open_thread(ui.focused_pane(), tid.clone()),
+                    ));
+                } else {
+                    let tid_rename = conv.thread_id.clone();
+                    let title_rename = conv.title.clone();
+                    let tid_archive = conv.thread_id.clone();
+                    col = col.child(conversation_item(
+                        ui,
+                        conv,
+                        selected,
+                        move || state::open_thread(ui.focused_pane(), tid.clone()),
+                        move || {
+                            let pane = ui.focused_pane();
+                            if pane.page.get_untracked() != "chats" {
+                                pane.navigate("chats");
+                            }
+                            state::open_rename_conversation(
+                                pane,
+                                tid_rename.clone(),
+                                title_rename.clone(),
+                            );
+                        },
+                        move || {
+                            state::update_conversation(
+                                ui.focused_pane(),
+                                tid_archive.clone(),
+                                None,
+                                Some(true),
+                                None,
+                                None,
+                            );
+                        },
+                    ));
+                }
             }
 
             // 3. Machine -> Projects [▦] [⑂] [+]
@@ -733,42 +801,56 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     for conv in project.conversations {
                         let selected = on_chats && m.selected_thread == conv.thread_id;
                         let tid = conv.thread_id.clone();
-                        let tid_rename = conv.thread_id.clone();
-                        let title_rename = conv.title.clone();
-                        let tid_archive = conv.thread_id.clone();
+                        let row_el = if let Some(card_number) = conv.card_number {
+                            task_conversation_item(
+                                card_number,
+                                conv.title,
+                                selected,
+                                conv.unread_count,
+                                conv.streaming,
+                                move || state::open_thread(ui.focused_pane(), tid.clone()),
+                            )
+                            .into_element()
+                        } else {
+                            let tid_rename = conv.thread_id.clone();
+                            let title_rename = conv.title.clone();
+                            let tid_archive = conv.thread_id.clone();
+                            conversation_item(
+                                ui,
+                                conv,
+                                selected,
+                                move || state::open_thread(ui.focused_pane(), tid.clone()),
+                                move || {
+                                    let pane = ui.focused_pane();
+                                    if pane.page.get_untracked() != "chats" {
+                                        pane.navigate("chats");
+                                    }
+                                    state::open_rename_conversation(
+                                        pane,
+                                        tid_rename.clone(),
+                                        title_rename.clone(),
+                                    );
+                                },
+                                move || {
+                                    state::update_conversation(
+                                        ui.focused_pane(),
+                                        tid_archive.clone(),
+                                        None,
+                                        Some(true),
+                                        None,
+                                        None,
+                                    );
+                                },
+                            )
+                            .into_element()
+                        };
                         col = col.child(
                             view()
                                 .w_full()
                                 .min_w(px(0.))
                                 .overflow_hidden()
                                 .pl_3()
-                                .child(conversation_item(
-                                    ui,
-                                    conv,
-                                    selected,
-                                    move || state::open_thread(ui.focused_pane(), tid.clone()),
-                                    move || {
-                                        let pane = ui.focused_pane();
-                                        if pane.page.get_untracked() != "chats" {
-                                            pane.navigate("chats");
-                                        }
-                                        state::open_rename_conversation(
-                                            pane,
-                                            tid_rename.clone(),
-                                            title_rename.clone(),
-                                        );
-                                    },
-                                    move || {
-                                        state::update_conversation(
-                                            ui.focused_pane(),
-                                            tid_archive.clone(),
-                                            None,
-                                            Some(true),
-                                            None,
-                                            None,
-                                        );
-                                    },
-                                )),
+                                .child(row_el),
                         );
                     }
                 }
@@ -1191,6 +1273,73 @@ fn external_group_item(
                 .gap_1()
                 .child(
                     muted("#")
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .text_color(if selected { ACCENT } else { MUTED })
+                        .flex_shrink_0(),
+                )
+                .child(
+                    label(title)
+                        .text_size(px(12.))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                ),
+        );
+    if streaming {
+        row = row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
+    }
+    if unread_count > 0 {
+        row = row.child(
+            view()
+                .flex_shrink_0()
+                .child(status(unread_count.to_string(), Tone::Info)),
+        );
+    }
+    row
+}
+
+fn task_conversation_item(
+    card_number: u64,
+    title: String,
+    selected: bool,
+    unread_count: usize,
+    streaming: bool,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let tooltip_text = format!("#{card_number} {title}");
+    let mut row = press_target()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .min_h(px(26.))
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .bg(if selected { INSET } else { CLEAR })
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .tooltip(hint_tooltip(tooltip_text).placement(Placement::Right))
+        .on_press(on_click)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    muted(format!("#{card_number}"))
                         .font_family(MONO_FONT)
                         .text_size(px(11.5))
                         .text_color(if selected { ACCENT } else { MUTED })

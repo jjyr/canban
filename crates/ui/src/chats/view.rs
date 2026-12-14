@@ -36,12 +36,21 @@ enum AcpPickerTarget {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct TaskHeaderContext {
+    card_id: String,
+    card_number: u64,
+    stage_name: String,
+    pr_number: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct HeaderModel {
     thread_id: String,
     title: String,
     conv_title: String,
     has_bot: bool,
     is_conversation: bool,
+    task_context: Option<TaskHeaderContext>,
     external_channel: Option<ExternalChannelMeta>,
     bound_bot_label: Option<String>,
     picker_target: Option<AcpPickerTarget>,
@@ -91,15 +100,35 @@ fn build_header_model(ui: Ui) -> HeaderModel {
     let drawer_open = ui.chats.drawer_open.get();
     ui.snapshot.with(|snap| {
         let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
-        let is_conversation = thread.is_some_and(|t| t.owner.is_conversation())
-            || state::strip_host_prefix(&thread_id).starts_with("thread:conv-");
+        let task_card = state::card_for_thread(snap, &thread_id);
+        let is_task_thread =
+            task_card.is_some() || state::card_id_for_thread(snap, &thread_id).is_some();
+        let task_context = task_card.map(|card| {
+            let stage_name = snap
+                .projects
+                .iter()
+                .find(|p| p.id == card.project_id)
+                .and_then(|p| p.workflow.stages.iter().find(|st| st.id == card.stage))
+                .map(|st| st.name.clone())
+                .unwrap_or_else(|| card.stage.clone());
+            TaskHeaderContext {
+                card_id: card.id.clone(),
+                card_number: card.number,
+                stage_name,
+                pr_number: card.pull_request.as_ref().map(|pr| pr.number),
+            }
+        });
+        let is_conversation = !is_task_thread
+            && (thread.is_some_and(|t| t.owner.is_conversation())
+                || state::strip_host_prefix(&thread_id).starts_with("thread:conv-"));
         let external_channel = thread.and_then(|t| t.external_channel.clone());
         let bot = state::bot_for_thread(snap, &thread_id);
         let is_main = !is_conversation
+            && !is_task_thread
             && external_channel.is_none()
             && (state::is_main_thread_id(&thread_id)
                 || bot.as_ref().is_some_and(state::is_main_bot));
-        let has_bot = !is_conversation && (is_main || bot.is_some());
+        let has_bot = !is_conversation && !is_task_thread && (is_main || bot.is_some());
 
         let bound_bot_label = external_channel.as_ref().map(|ext| {
             if let Some(handle) = ext
@@ -116,7 +145,16 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             }
         });
 
-        let (title, conv_title) = if let Some(ext) = &external_channel {
+        let (title, conv_title) = if let Some(card) = task_card {
+            let task_title = if !card.title.trim().is_empty() {
+                card.title.clone()
+            } else if let Some(t) = thread.filter(|t| !t.title.trim().is_empty()) {
+                t.title.clone()
+            } else {
+                format!("Task #{}", card.number)
+            };
+            (task_title.clone(), task_title)
+        } else if let Some(ext) = &external_channel {
             let chat_name = ext
                 .chat_title
                 .as_deref()
@@ -160,7 +198,9 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             ("Chats".to_owned(), String::new())
         };
 
-        let (picker_target, acp_pill_label, acp_agent_id) =
+        let (picker_target, acp_pill_label, acp_agent_id) = if is_task_thread {
+            (None, String::new(), String::new())
+        } else {
             ui.chats.acp_runtimes.with(|runtimes| {
                 if is_conversation {
                     if let Some(t) = thread {
@@ -201,7 +241,8 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                 } else {
                     (None, String::new(), String::new())
                 }
-            });
+            })
+        };
 
         HeaderModel {
             thread_id,
@@ -209,6 +250,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             conv_title,
             has_bot,
             is_conversation,
+            task_context,
             external_channel,
             bound_bot_label,
             picker_target,
@@ -1058,7 +1100,38 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 .gap_2()
                 .min_w(px(0.))
                 .window_drag(false);
-            if let Some(ext) = h.external_channel {
+            if let Some(task) = h.task_context {
+                left = left
+                    .child(
+                        muted(format!("#{}", task.card_number))
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ACCENT)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        label(h.title.clone())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.5))
+                            .truncate()
+                            .min_w(px(0.)),
+                    );
+                if !task.stage_name.is_empty() {
+                    left = left.child(
+                        view()
+                            .flex_shrink_0()
+                            .child(status(task.stage_name, Tone::Neutral)),
+                    );
+                }
+                if let Some(pr) = task.pr_number {
+                    left = left.child(
+                        view()
+                            .flex_shrink_0()
+                            .child(status(format!("PR #{pr}"), Tone::Info)),
+                    );
+                }
+            } else if let Some(ext) = h.external_channel {
                 let plat = ChannelPlatform::from_str_lossy(&ext.platform);
                 let trigger = if ext.trigger_mode.eq_ignore_ascii_case("always") {
                     "Always"
@@ -1124,6 +1197,19 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
         .child(view().flex_1().h_full().window_drag(true))
         .child(dynamic(move || {
             let h = header.get();
+            if let Some(task) = h.task_context {
+                let cid = task.card_id;
+                return view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .window_drag(false)
+                    .child(compact_action("Open Task ↗", Variant::Quiet, move |_| {
+                        ui.focused_pane().open_card(cid.clone());
+                    }))
+                    .into_element();
+            }
             if h.is_conversation {
                 return view()
                     .flex_row()
@@ -3991,7 +4077,7 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
                     .children(host_offline.then(|| status("Offline", Tone::Neutral))),
             )
             .children(res_open.map(|res| {
-                compact_action("Open Card", Variant::Quiet, move |_| {
+                compact_action("Open Task", Variant::Quiet, move |_| {
                     state::open_resource_ref(ui, &res);
                 })
             }));

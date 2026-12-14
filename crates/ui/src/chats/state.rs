@@ -1915,6 +1915,15 @@ pub fn open_thread(ui: Ui, thread_id: String) {
     open_thread_inner(ui, thread_id, true);
 }
 
+/// Resolve and open a Task (Card) conversation (`thread:card:<card_id>`) directly in Chats,
+/// even if the thread summary has not yet been created in `snapshot.chat_threads`.
+pub fn open_card_conversation(ui: Ui, card_id: String) {
+    let tid = ui
+        .snapshot
+        .with_untracked(|s| resolve_card_thread_id(s, &card_id));
+    open_thread(ui, tid);
+}
+
 fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
     let Some(prev_tid) = ui.chats.selected_thread.try_get() else {
         return;
@@ -1924,6 +1933,44 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
     let scoped_project = ui
         .snapshot
         .with_untracked(|s| thread_scope_project_id(s, &selected));
+    #[cfg(not(target_arch = "wasm32"))]
+    let card_worktree = ui.snapshot.with_untracked(|s| {
+        let card = card_for_thread(s, &selected)?;
+        let pid = card.project_id.trim();
+        if pid.is_empty() || is_global_project(pid) {
+            return None;
+        }
+        let wt_path = card
+            .worktree
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                card.workspace
+                    .as_ref()
+                    .map(|w| w.path.trim())
+                    .filter(|p| !p.is_empty())
+            })?;
+        let branch = card
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .or_else(|| {
+                card.workspace
+                    .as_ref()
+                    .and_then(|w| w.branch.as_deref())
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+            })
+            .unwrap_or_default()
+            .to_owned();
+        Some(crate::files::WorkbenchWorktreeTarget {
+            project_id: pid.to_owned(),
+            worktree_path: wt_path.to_owned(),
+            branch,
+        })
+    });
     batch(move || {
         if !prev_tid.is_empty() && prev_tid != selected {
             let mut next_draft = String::new();
@@ -1939,15 +1986,20 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
             let _ = ui.chats.draft.try_set(next_draft);
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let _ = ui.files.workbench_worktree.try_set(None);
+                let _ = ui.files.workbench_worktree.try_set(card_worktree.clone());
                 if scoped_project.is_none() {
                     let _ = ui.files.workbench_project.try_set(None);
                 }
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if scoped_project.is_some() {
-            let _ = ui.files.workbench_project.try_set(None);
+        {
+            if card_worktree.is_some() {
+                let _ = ui.files.workbench_worktree.try_set(card_worktree);
+            }
+            if scoped_project.is_some() {
+                let _ = ui.files.workbench_project.try_set(None);
+            }
         }
         #[cfg(target_arch = "wasm32")]
         let _ = scoped_project;
@@ -2536,11 +2588,11 @@ pub fn init(ui: Ui) {
         if !on_chats || !ready {
             return;
         }
-        let resolved_tid = if tid.is_empty()
-            || !ui
-                .snapshot
-                .with_untracked(|s| s.chat_threads.iter().any(|t| t.id == tid))
-        {
+        let thread_valid = !tid.is_empty()
+            && ui.snapshot.with_untracked(|s| {
+                s.chat_threads.iter().any(|t| t.id == tid) || card_for_thread(s, &tid).is_some()
+            });
+        let resolved_tid = if !thread_valid {
             let chief = ui.snapshot.with_untracked(find_chief_thread_id);
             if chief != tid {
                 ui.chats.selected_thread.set(chief.clone());
@@ -4762,6 +4814,68 @@ pub fn open_resource_ref(ui: Ui, resource: &ResourceRef) {
     }
 }
 
+pub fn resolve_card_thread_id(snapshot: &Snapshot, card_id: &str) -> String {
+    let expected = match canban_types::split_qualified_host_id(card_id) {
+        Some((host, raw)) => canban_types::qualify_host_id(host, &format!("thread:card:{raw}")),
+        None => format!("thread:card:{card_id}"),
+    };
+    snapshot
+        .chat_threads
+        .iter()
+        .find(|t| {
+            t.id == expected
+                || (t.owner.owner_kind() == "card"
+                    && (t.owner.owner_id() == card_id
+                        || canban_types::qualify_host_id(
+                            snapshot.host_of(&t.id),
+                            t.owner.owner_id(),
+                        ) == card_id))
+        })
+        .map(|t| t.id.clone())
+        .unwrap_or(expected)
+}
+
+pub fn card_id_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<String> {
+    if let Some(t) = snapshot.chat_threads.iter().find(|t| t.id == thread_id)
+        && let ThreadOwner::Resource(r) = &t.owner
+        && r.kind == "card"
+    {
+        if snapshot.cards.iter().any(|c| c.id == r.id) {
+            return Some(r.id.clone());
+        }
+        if let Some((host, _)) = canban_types::split_qualified_host_id(thread_id) {
+            let qualified = canban_types::qualify_host_id(host, &r.id);
+            if snapshot.cards.iter().any(|c| c.id == qualified) {
+                return Some(qualified);
+            }
+        }
+        return Some(r.id.clone());
+    }
+    let bare = strip_host_prefix(thread_id);
+    let raw_id = bare.strip_prefix("thread:card:")?;
+    if raw_id.is_empty() {
+        return None;
+    }
+    if let Some((host, _)) = canban_types::split_qualified_host_id(thread_id) {
+        let qualified = canban_types::qualify_host_id(host, raw_id);
+        if snapshot.cards.iter().any(|c| c.id == qualified) {
+            return Some(qualified);
+        }
+    }
+    Some(raw_id.to_owned())
+}
+
+pub fn card_for_thread<'a>(
+    snapshot: &'a Snapshot,
+    thread_id: &str,
+) -> Option<&'a canban_types::Card> {
+    let card_id = card_id_for_thread(snapshot, thread_id)?;
+    snapshot
+        .cards
+        .iter()
+        .find(|c| c.id == card_id && c.removed_at.is_none())
+}
+
 pub fn thread_scope_project_id(snapshot: &Snapshot, thread_id: &str) -> Option<String> {
     snapshot
         .chat_threads
@@ -4772,6 +4886,11 @@ pub fn thread_scope_project_id(snapshot: &Snapshot, thread_id: &str) -> Option<S
             ThreadOwner::Bot { .. } => t.scope_id.clone(),
         })
         .filter(|id| !id.trim().is_empty() && !is_global_project(id))
+        .or_else(|| {
+            card_for_thread(snapshot, thread_id)
+                .map(|c| c.project_id.clone())
+                .filter(|id| !id.trim().is_empty() && !is_global_project(id))
+        })
         .or_else(|| {
             bot_for_thread(snapshot, thread_id)
                 .filter(|b| b.scope == BotScope::Project)

@@ -855,9 +855,9 @@ fn popover_content(ui: Ui, card_id: String, card_number: u64) -> impl IntoElemen
                             .flex_shrink_0()
                             .hover(|s| s.bg(INSET))
                             .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
-                            .accessibility_label(|| Some("Open Card".into()))
+                            .accessibility_label(|| Some("Open Task".into()))
                             .child(
-                                text("Open Card ↗")
+                                text("Open Task ↗")
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ACCENT),
