@@ -216,9 +216,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                         .find(|a| a.id == bind.account_id)
                 {
                     platforms.push(PlatformBadge {
-                        label: match acc.platform {
-                            canban_types::ChannelPlatform::Telegram => "TG".to_owned(),
-                        },
+                        label: acc.platform.short_code().to_owned(),
                         status: acc.status,
                     });
                 }
@@ -232,9 +230,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     && seen_acc.insert(acc.id.clone())
                 {
                     platforms.push(PlatformBadge {
-                        label: match acc.platform {
-                            canban_types::ChannelPlatform::Telegram => "TG".to_owned(),
-                        },
+                        label: acc.platform.short_code().to_owned(),
                         status: acc.status,
                     });
                 }

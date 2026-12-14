@@ -63,9 +63,7 @@ pub(crate) struct BotListRow {
 }
 
 pub(crate) fn platform_short_code(platform: ChannelPlatform) -> &'static str {
-    match platform {
-        ChannelPlatform::Telegram => "TG",
-    }
+    platform.short_code()
 }
 
 pub(crate) fn platform_short_code_str(raw: &str) -> String {
@@ -73,6 +71,7 @@ pub(crate) fn platform_short_code_str(raw: &str) -> String {
         "telegram" | "tg" => "TG".to_owned(),
         "slack" | "sl" => "SL".to_owned(),
         "discord" | "dc" => "DC".to_owned(),
+        "feishu" | "lark" | "fs" => "FS".to_owned(),
         other if !other.is_empty() => other
             .chars()
             .take(2)
@@ -995,6 +994,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                                     title: th.title,
                                     acp_agent: th.acp_agent,
                                     acp_model: th.acp_model,
+                                    reasoning_effort: th.reasoning_effort,
                                     pinned: th.pinned,
                                     last_message_at: th.last_message_at,
                                     last_sequence: th.last_sequence,
