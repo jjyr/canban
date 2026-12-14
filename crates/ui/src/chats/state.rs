@@ -679,6 +679,162 @@ pub fn bot_effective_acp_agent(bot: &Bot, runtimes: &AcpRuntimesState) -> String
     "agy".to_owned()
 }
 
+pub(crate) fn channel_platform_icon(
+    platform: canban_types::ChannelPlatform,
+) -> canban_ui_kit::Icon {
+    match platform {
+        canban_types::ChannelPlatform::Telegram => canban_ui_kit::Icon::Telegram,
+        canban_types::ChannelPlatform::Discord => canban_ui_kit::Icon::Discord,
+        canban_types::ChannelPlatform::Slack => canban_ui_kit::Icon::Slack,
+        canban_types::ChannelPlatform::Feishu => canban_ui_kit::Icon::Feishu,
+    }
+}
+
+pub(crate) fn split_model_effort_suffix(model_id: &str) -> Option<(&str, &'static str)> {
+    let trimmed = model_id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for (suffix, eff) in [
+        ("-xhigh", "xhigh"),
+        ("/xhigh", "xhigh"),
+        ("-medium", "medium"),
+        ("/medium", "medium"),
+        ("-high", "high"),
+        ("/high", "high"),
+        ("-low", "low"),
+        ("/low", "low"),
+        ("-max", "xhigh"),
+        ("/max", "xhigh"),
+    ] {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            return Some((&trimmed[..trimmed.len() - suffix.len()], eff));
+        }
+    }
+    None
+}
+
+fn strip_model_effort_display_suffix(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [
+        "(xhigh)", "(medium)", "(high)", "(low)", "(max)", " xhigh", " medium", " high", " low",
+        " max",
+    ] {
+        if lower.ends_with(suffix) {
+            let stripped = trimmed[..trimmed.len() - suffix.len()].trim_end();
+            if !stripped.is_empty() {
+                return stripped.to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpChoiceOption> {
+    let mut effort_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unsuffixed_names: BTreeMap<String, String> = BTreeMap::new();
+
+    for m in models {
+        let id = m.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some((base, _)) = split_model_effort_suffix(id) {
+            *effort_counts.entry(base.to_owned()).or_insert(0) += 1;
+        } else {
+            unsuffixed_names
+                .entry(id.to_owned())
+                .or_insert_with(|| m.name.trim().to_owned());
+        }
+    }
+
+    let mut out = Vec::with_capacity(models.len());
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+
+    for m in models {
+        let id = m.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let base = split_model_effort_suffix(id).map(|(b, _)| b).unwrap_or(id);
+        let eff_count = effort_counts.get(base).copied().unwrap_or(0);
+        let has_unsuffixed = unsuffixed_names.contains_key(base);
+        let should_collapse = eff_count >= 2 || (eff_count >= 1 && has_unsuffixed);
+
+        if should_collapse {
+            if !emitted.insert(base.to_owned()) {
+                continue;
+            }
+            let clean_name = unsuffixed_names
+                .get(base)
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if m.name.trim().is_empty() {
+                        String::new()
+                    } else {
+                        strip_model_effort_display_suffix(&m.name)
+                    }
+                });
+            out.push(AcpChoiceOption {
+                id: base.to_owned(),
+                name: clean_name,
+            });
+        } else {
+            if !emitted.insert(id.to_owned()) {
+                continue;
+            }
+            out.push(AcpChoiceOption {
+                id: id.to_owned(),
+                name: m.name.trim().to_owned(),
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_collapsed_model_effort<'a>(
+    model_id: &'a str,
+    raw_models: &[AcpChoiceOption],
+) -> Option<(&'a str, &'static str)> {
+    let (base, eff) = split_model_effort_suffix(model_id)?;
+    let mut effort_count = 0usize;
+    let mut has_unsuffixed = false;
+    for m in raw_models {
+        let id = m.id.trim();
+        if id == base {
+            has_unsuffixed = true;
+        } else if let Some((b, _)) = split_model_effort_suffix(id)
+            && b == base
+        {
+            effort_count += 1;
+        }
+    }
+    if effort_count >= 2 || (effort_count >= 1 && has_unsuffixed) {
+        Some((base, eff))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn normalize_selected_model_id<'a>(
+    model_id: &'a str,
+    collapsed_models: &[AcpChoiceOption],
+) -> &'a str {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return trimmed;
+    }
+    if collapsed_models.iter().any(|m| m.id == trimmed) {
+        return trimmed;
+    }
+    if let Some((base, _)) = split_model_effort_suffix(trimmed)
+        && collapsed_models.iter().any(|m| m.id == base)
+    {
+        return base;
+    }
+    trimmed
+}
+
 pub fn reasoning_effort_short_label(effort: Option<&str>) -> Option<&'static str> {
     match effort
         .map(str::trim)
@@ -698,7 +854,7 @@ pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
     let caps = runtimes
         .runtime(&agent)
         .and_then(|r| r.capabilities.as_ref());
-    let model = bot
+    let raw_model = bot
         .model
         .as_deref()
         .map(str::trim)
@@ -708,12 +864,26 @@ pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
+    let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
+    let (model_label, inferred_effort) = match raw_model {
+        Some(m) => match extract_collapsed_model_effort(m, raw_models) {
+            Some((base, eff)) => (Some(base.to_owned()), Some(eff)),
+            None => (Some(m.to_owned()), None),
+        },
+        None => (None, None),
+    };
 
     let mut parts = vec![agent];
-    if let Some(m) = model {
-        parts.push(m.to_owned());
+    if let Some(m) = model_label {
+        parts.push(m);
     }
-    if let Some(eff) = reasoning_effort_short_label(bot.reasoning_effort.as_deref()) {
+    let eff_src = bot
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(inferred_effort);
+    if let Some(eff) = reasoning_effort_short_label(eff_src) {
         parts.push(eff.to_owned());
     }
     parts.join(" · ")
@@ -807,18 +977,31 @@ pub fn thread_acp_pill_label(
     let caps = runtimes
         .runtime(&agent)
         .and_then(|r| r.capabilities.as_ref());
-    let model = thread_effective_acp_model(thread, bot).or_else(|| {
+    let raw_model = thread_effective_acp_model(thread, bot).or_else(|| {
         caps.and_then(|c| c.current_model_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     });
+    let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
+    let (model_label, inferred_effort) = match raw_model.as_deref() {
+        Some(m) => match extract_collapsed_model_effort(m, raw_models) {
+            Some((base, eff)) => (Some(base.to_owned()), Some(eff)),
+            None => (Some(m.to_owned()), None),
+        },
+        None => (None, None),
+    };
     let mut parts = vec![agent];
-    if let Some(m) = model {
+    if let Some(m) = model_label {
         parts.push(m);
     }
     let effort = thread_effective_reasoning_effort(thread, bot);
-    if let Some(eff) = reasoning_effort_short_label(effort.as_deref()) {
+    let eff_src = effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(inferred_effort);
+    if let Some(eff) = reasoning_effort_short_label(eff_src) {
         parts.push(eff.to_owned());
     }
     parts.join(" · ")
@@ -2968,10 +3151,27 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
     if !loaded {
         refresh_acp_runtimes(ui);
     }
-    let acp_agent = ui
-        .chats
-        .acp_runtimes
-        .with_untracked(|rt| bot_effective_acp_agent(&bot, rt));
+    let (acp_agent, draft_model, draft_effort) = ui.chats.acp_runtimes.with_untracked(|rt| {
+        let agent = bot_effective_acp_agent(&bot, rt);
+        let raw_models = rt
+            .runtime(&agent)
+            .and_then(|r| r.capabilities.as_ref())
+            .map(|c| c.models.as_slice())
+            .unwrap_or(&[]);
+        let has_effort = bot
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_effort
+            && let Some(raw_m) = bot.model.as_deref()
+            && let Some((base, eff)) = extract_collapsed_model_effort(raw_m, raw_models)
+        {
+            (agent, Some(base.to_owned()), Some(eff.to_owned()))
+        } else {
+            (agent, bot.model.clone(), bot.reasoning_effort.clone())
+        }
+    });
     let permission_tier =
         super::channel_state::BotPermissionTier::from_policy(&bot.permission_policy);
     batch(move || {
@@ -3000,9 +3200,9 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             enabled: bot.enabled,
             name: bot.name.clone(),
             acp_agent,
-            model: bot.model.clone(),
+            model: draft_model,
             mode: bot.mode.clone(),
-            reasoning_effort: bot.reasoning_effort.clone(),
+            reasoning_effort: draft_effort,
             role_instruction: bot.role_instruction.clone(),
             permission_preset: bot.permission_policy.preset(),
             permission_tier,

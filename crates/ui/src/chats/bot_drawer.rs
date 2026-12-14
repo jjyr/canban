@@ -1,7 +1,7 @@
 //! Unified 320px right-hand Bot & Channel Bindings drawer (Create + Edit modes).
 
 use super::channel_state::{self, BindSourceTab, BotPermissionTier, ChannelVerifyStatus};
-use super::state::{self, DrawerTab};
+use super::state::{self, DrawerTab, channel_platform_icon, extract_collapsed_model_effort};
 use super::view::{acp_agent_selector_list, acp_effort_selector, acp_model_combobox};
 use crate::presenter::Ui;
 use canban_types::{
@@ -10,6 +10,39 @@ use canban_types::{
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
+
+pub(crate) fn channel_platform_icon_button(
+    platform: ChannelPlatform,
+    selected: impl Fn() -> bool + 'static,
+    on_press: impl Fn(&()) + 'static,
+) -> nsh_base::ButtonElement {
+    let selected = computed(selected);
+    let a11y_label = platform.display_name();
+    press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .w(px(34.))
+        .h(px(30.))
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .selected(move || selected.get())
+        .bg(move || if selected.get() { SELECTED } else { INSET })
+        .border_1()
+        .border_color(move || if selected.get() { ACCENT } else { BORDER })
+        .hover(|s| s.bg(SELECTED))
+        .focus(|s| s.border_color(ACCENT))
+        .active(|s| s.opacity(0.75))
+        .accessibility_label(move || Some(a11y_label.into()))
+        .on_press(on_press)
+        .child(
+            icon_tinted(channel_platform_icon(platform), move || {
+                if selected.get() { ACCENT } else { MUTED }
+            })
+            .w(px(15.))
+            .h(px(15.)),
+        )
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct BoundChannelRow {
@@ -470,8 +503,29 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                     move || {
                         if create_mode.get() {
                             ui.chats.bot_settings.with(|s| s.reasoning_effort.clone())
+                        } else if let Some(b) = active_bot.get() {
+                            if b.reasoning_effort
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty())
+                            {
+                                b.reasoning_effort
+                            } else {
+                                ui.chats.acp_runtimes.with(|rt| {
+                                    let agent = state::bot_effective_acp_agent(&b, rt);
+                                    let raw_models = rt
+                                        .runtime(&agent)
+                                        .and_then(|r| r.capabilities.as_ref())
+                                        .map(|c| c.models.as_slice())
+                                        .unwrap_or(&[]);
+                                    b.model.as_deref().and_then(|m| {
+                                        extract_collapsed_model_effort(m, raw_models)
+                                            .map(|(_, eff)| eff.to_owned())
+                                    })
+                                })
+                            }
                         } else {
-                            active_bot.get().and_then(|b| b.reasoning_effort)
+                            None
                         }
                     },
                     move |effort| {
@@ -631,16 +685,15 @@ fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
             for row in data.bound {
                 let bid = row.binding.id.clone();
                 let busy_key = format!("unbind:{bid}");
-                let code = row.account_platform.short_code();
                 let title_line = if let Some(ct) = row
                     .binding
                     .chat_title
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                 {
-                    format!("{code} · {} · #{ct}", row.account_handle)
+                    format!("{} · #{ct}", row.account_handle)
                 } else {
-                    format!("{code} · {}", row.account_handle)
+                    row.account_handle.clone()
                 };
                 col = col.child(
                     view()
@@ -663,6 +716,15 @@ fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
                                         .gap_1p5()
                                         .min_w(px(0.))
                                         .child(status_dot(account_status_color(row.account_status)))
+                                        .child(
+                                            icon_tinted(
+                                                channel_platform_icon(row.account_platform),
+                                                MUTED,
+                                            )
+                                            .w(px(13.))
+                                            .h(px(13.))
+                                            .flex_shrink_0(),
+                                        )
                                         .child(
                                             label(title_line)
                                                 .text_size(px(12.5))
@@ -762,7 +824,6 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                     let aid = acc.id.clone();
                     let is_sel = selected_id == aid;
                     let handle = account_display_handle(&acc);
-                    let code = acc.platform.short_code();
                     col = col.child(
                         press_target()
                             .w_full()
@@ -782,7 +843,16 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                             })
                             .child(status_dot(account_status_color(acc.status)))
                             .child(
-                                label(format!("{code} · {handle}"))
+                                icon_tinted(
+                                    channel_platform_icon(acc.platform),
+                                    if is_sel { ACCENT } else { MUTED },
+                                )
+                                .w(px(13.))
+                                .h(px(13.))
+                                .flex_shrink_0(),
+                            )
+                            .child(
+                                label(handle)
                                     .text_size(px(12.))
                                     .font_weight(if is_sel {
                                         FontWeight::SEMIBOLD
@@ -806,11 +876,10 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                     ChannelPlatform::Slack,
                     ChannelPlatform::Feishu,
                 ];
-                let mut plat_row = view().flex_row().flex_wrap().items_center().gap_1();
+                let mut plat_row = view().flex_row().flex_wrap().items_center().gap_1p5();
                 for p in platforms {
-                    plat_row = plat_row.child(compact_segment(
-                        p.display_name(),
-                        None,
+                    plat_row = plat_row.child(channel_platform_icon_button(
+                        p,
                         move || platform.get() == p,
                         move |_| {
                             ui.chats.channel.bind_draft.update(|d| {
@@ -1341,7 +1410,12 @@ fn pending_pairings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
-                                .child(status(p.platform.short_code(), Tone::Info))
+                                .child(
+                                    icon_tinted(channel_platform_icon(p.platform), ACCENT)
+                                        .w(px(13.))
+                                        .h(px(13.))
+                                        .flex_shrink_0(),
+                                )
                                 .child(
                                     label(peer)
                                         .text_size(px(12.))

@@ -10,8 +10,8 @@
 use crate::chats::state::{self, MachineProjectGroup};
 use crate::presenter::*;
 use canban_types::{
-    AcpSessionState, ChannelAccountStatus, GLOBAL_PROJECT_ID, HostConnectionState, MAIN_THREAD_ID,
-    bot_thread_id,
+    AcpSessionState, ChannelAccountStatus, ChannelPlatform, GLOBAL_PROJECT_ID, HostConnectionState,
+    MAIN_THREAD_ID, bot_thread_id,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
@@ -26,7 +26,7 @@ const SIDEBAR_TOGGLE_KEY: &str = "ctrl+\\";
 
 #[derive(Clone, PartialEq, Eq)]
 struct PlatformBadge {
-    label: String,
+    platform: ChannelPlatform,
     status: ChannelAccountStatus,
 }
 
@@ -81,9 +81,9 @@ struct WorkspaceSidebarModel {
     selected_thread: String,
 }
 
-fn status_dot_color(st: ChannelAccountStatus) -> ThemeColor {
+fn platform_icon_color(st: ChannelAccountStatus) -> ThemeColor {
     match st {
-        ChannelAccountStatus::Connected => SUCCESS,
+        ChannelAccountStatus::Connected => ACCENT,
         ChannelAccountStatus::Connecting | ChannelAccountStatus::RateLimited => ATTENTION,
         ChannelAccountStatus::AuthError => DANGER,
         ChannelAccountStatus::Disconnected => MUTED,
@@ -216,7 +216,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                         .find(|a| a.id == bind.account_id)
                 {
                     platforms.push(PlatformBadge {
-                        label: acc.platform.short_code().to_owned(),
+                        platform: acc.platform,
                         status: acc.status,
                     });
                 }
@@ -230,7 +230,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     && seen_acc.insert(acc.id.clone())
                 {
                     platforms.push(PlatformBadge {
-                        label: acc.platform.short_code().to_owned(),
+                        platform: acc.platform,
                         status: acc.status,
                     });
                 }
@@ -981,20 +981,13 @@ fn bot_row_item(
     let mut right = view().flex_row().items_center().gap_1().flex_shrink_0();
     for plat in bot.platforms {
         right = right.child(
-            view()
-                .px_1()
-                .py_0p5()
-                .rounded(px(4.))
-                .bg(INSET)
-                .flex_row()
-                .items_center()
-                .gap_0p5()
-                .child(status_dot(status_dot_color(plat.status)))
-                .child(
-                    muted(plat.label)
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
+            icon_tinted(
+                crate::chats::state::channel_platform_icon(plat.platform),
+                platform_icon_color(plat.status),
+            )
+            .w(px(12.5))
+            .h(px(12.5))
+            .flex_shrink_0(),
         );
     }
     if !bot.enabled {

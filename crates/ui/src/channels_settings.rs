@@ -1,7 +1,9 @@
 //! Settings -> Channels: flat hairline management of external messaging accounts
 //! (Telegram, Discord, Slack, Feishu) and global pending DM pairing approvals.
 
+use crate::chats::bot_drawer::channel_platform_icon_button;
 use crate::chats::channel_state::{self, ChannelVerifyStatus};
+use crate::chats::state::channel_platform_icon;
 use crate::presenter::Ui;
 use canban_types::{
     ChannelAccountStatus, ChannelAccountSummary, ChannelPlatform, PairingRequest, PairingStatus,
@@ -100,11 +102,10 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                     ChannelPlatform::Slack,
                     ChannelPlatform::Feishu,
                 ];
-                let mut plat_row = view().flex_row().flex_wrap().items_center().gap_1();
+                let mut plat_row = view().flex_row().flex_wrap().items_center().gap_1p5();
                 for p in platforms {
-                    plat_row = plat_row.child(compact_segment(
-                        p.display_name(),
-                        None,
+                    plat_row = plat_row.child(channel_platform_icon_button(
+                        p,
                         move || platform.get() == p,
                         move |_| {
                             if platform.get_untracked() != p {
@@ -455,7 +456,6 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                     let acc_name_init = acc.name.clone();
                     let acc_app_id_init = acc.app_id.clone().unwrap_or_default();
                     let platform = acc.platform;
-                    let code = platform.short_code();
                     let confirming = pending_del.as_deref() == Some(acc.id.as_str());
                     let is_editing = current_edit.as_deref() == Some(acc.id.as_str());
                     let test_key = format!("test:{}", acc.id);
@@ -534,16 +534,20 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                                 .min_w(px(0.))
                                                 .child(status_dot(status_dot_color(acc.status)))
                                                 .child(
-                                                    label(format!("{code} · {handle}"))
+                                                    icon_tinted(
+                                                        channel_platform_icon(platform),
+                                                        MUTED,
+                                                    )
+                                                    .w(px(14.))
+                                                    .h(px(14.))
+                                                    .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    label(handle)
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_size(px(13.))
                                                         .truncate()
                                                         .min_w(px(0.)),
-                                                )
-                                                .child(
-                                                    muted(platform.display_name())
-                                                        .text_size(px(11.5))
-                                                        .flex_shrink_0(),
                                                 )
                                                 .child(status(st_text, st_tone)),
                                         )
@@ -855,7 +859,12 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                         .gap_2()
                                         .min_w(px(0.))
                                         .flex_1()
-                                        .child(status(p.platform.short_code(), Tone::Info))
+                                        .child(
+                                            icon_tinted(channel_platform_icon(p.platform), ACCENT)
+                                                .w(px(13.))
+                                                .h(px(13.))
+                                                .flex_shrink_0(),
+                                        )
                                         .child(
                                             label(peer)
                                                 .font_weight(FontWeight::MEDIUM)

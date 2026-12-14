@@ -517,13 +517,12 @@ fn acp_runtime_popover_body(
     if let Some(c) = caps
         && !c.models.is_empty()
     {
-        let current_model = current_model_opt
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned();
+        let collapsed_models = collapse_acp_model_options(&c.models);
+        let raw_current_model = current_model_opt.as_deref().map(str::trim).unwrap_or("");
+        let current_model =
+            normalize_selected_model_id(raw_current_model, &collapsed_models).to_owned();
         let search_query = signal(String::new());
-        let models_list = c.models.clone();
+        let models_list = collapsed_models;
         let tgt_models = target.clone();
         content = content
             .child(
@@ -648,11 +647,18 @@ fn acp_runtime_popover_body(
     }
 
     {
-        let current_effort = current_effort_opt
+        let mut current_effort = current_effort_opt
             .as_deref()
             .map(str::trim)
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
+        if current_effort.is_empty()
+            && let Some(c) = caps
+            && let Some(raw_model) = current_model_opt.as_deref()
+            && let Some((_, eff)) = extract_collapsed_model_effort(raw_model, &c.models)
+        {
+            current_effort = eff.to_owned();
+        }
         let effort_options: [(&'static str, Option<&'static str>); 5] = [
             ("Default", None),
             ("Low", Some("low")),
@@ -969,16 +975,19 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 .min_w(px(0.))
                 .window_drag(false);
             if let Some(ext) = h.external_channel {
-                let plat = ChannelPlatform::from_str_lossy(&ext.platform)
-                    .short_code()
-                    .to_owned();
+                let plat = ChannelPlatform::from_str_lossy(&ext.platform);
                 let trigger = if ext.trigger_mode.eq_ignore_ascii_case("always") {
                     "Always"
                 } else {
                     "Mention only"
                 };
                 left = left
-                    .child(status(plat, Tone::Info))
+                    .child(
+                        icon_tinted(channel_platform_icon(plat), ACCENT)
+                            .w(px(14.))
+                            .h(px(14.))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         label(h.title.clone())
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1287,13 +1296,16 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
                 .min_w(px(0.))
                 .flex_1()
                 .children(is_pairing.then(|| {
-                    let plat_code = act
+                    let plat = act
                         .payload
                         .get("platform")
                         .and_then(|v| v.as_str())
-                        .map(|s| ChannelPlatform::from_str_lossy(s).short_code())
-                        .unwrap_or("TG");
-                    status(plat_code, Tone::Info)
+                        .map(ChannelPlatform::from_str_lossy)
+                        .unwrap_or(ChannelPlatform::Telegram);
+                    icon_tinted(channel_platform_icon(plat), ACCENT)
+                        .w(px(13.))
+                        .h(px(13.))
+                        .flex_shrink_0()
                 }))
                 .child(
                     label(act.title)
@@ -4531,6 +4543,11 @@ pub(super) fn acp_agent_selector_list(
         }))
 }
 
+use state::{
+    channel_platform_icon, collapse_acp_model_options, extract_collapsed_model_effort,
+    normalize_selected_model_id,
+};
+
 pub(super) fn acp_model_combobox(
     ui: Ui,
     selected_agent: impl Fn() -> String + Copy + 'static,
@@ -4557,8 +4574,9 @@ pub(super) fn acp_model_combobox(
         if caps.models.is_empty() {
             return view().into_element();
         }
-        let models_for_trigger = caps.models.clone();
-        let models_for_list = caps.models.clone();
+        let collapsed = collapse_acp_model_options(&caps.models);
+        let models_for_trigger = collapsed.clone();
+        let models_for_list = collapsed;
 
         view()
             .gap_1()
@@ -4592,9 +4610,11 @@ pub(super) fn acp_model_combobox(
                             if trimmed.is_empty() {
                                 "Default".to_owned()
                             } else {
+                                let normalized =
+                                    normalize_selected_model_id(trimmed, &models_for_trigger);
                                 models_for_trigger
                                     .iter()
-                                    .find(|m| m.id == trimmed)
+                                    .find(|m| m.id == normalized)
                                     .map(|m| {
                                         if m.name.trim().is_empty() {
                                             m.id.clone()
@@ -4602,7 +4622,7 @@ pub(super) fn acp_model_combobox(
                                             m.name.clone()
                                         }
                                     })
-                                    .unwrap_or_else(|| trimmed.to_owned())
+                                    .unwrap_or_else(|| normalized.to_owned())
                             }
                         })
                         .text_size(px(12.))
@@ -4646,11 +4666,12 @@ pub(super) fn acp_model_combobox(
                         )
                         .child(scroll().max_h(px(180.)).child(dynamic(move || {
                             let q = search_query.get().trim().to_ascii_lowercase();
-                            let cur = selected_model()
-                                .as_deref()
-                                .map(str::trim)
-                                .unwrap_or("")
-                                .to_owned();
+                            let cur_raw = selected_model();
+                            let cur = normalize_selected_model_id(
+                                cur_raw.as_deref().unwrap_or(""),
+                                &models,
+                            )
+                            .to_owned();
                             let mut list = view().gap_0p5();
                             if q.is_empty() || "default".contains(&q) {
                                 let is_def = cur.is_empty();
