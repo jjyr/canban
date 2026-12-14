@@ -1260,6 +1260,7 @@ fn needs_you_strip(ui: Ui) -> impl IntoElement {
                         seen_open_ids.with(|s| s.clear());
                         ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
                     })
+                    .accessibility_label(|| Some("Dismiss Needs You banner".into()))
                 }));
 
         let mut bar = view()
@@ -3428,9 +3429,16 @@ fn render_worktree_embed(ui: Ui, embed: &RichEmbed) -> View {
             .child(compact_action("Files", Variant::Quiet, move |_| {
                 crate::files::sidebar::open_worktree_tab(ui, wt_files.clone(), WorkbenchTab::Files);
             }))
-            .child(compact_action(">_", Variant::Quiet, move |_| {
-                crate::files::sidebar::open_worktree_tab(ui, wt_shell.clone(), WorkbenchTab::Shell);
-            }));
+            .child(
+                compact_action(">_", Variant::Quiet, move |_| {
+                    crate::files::sidebar::open_worktree_tab(
+                        ui,
+                        wt_shell.clone(),
+                        WorkbenchTab::Shell,
+                    );
+                })
+                .accessibility_label(|| Some("Open terminal".into())),
+            );
     }
 
     view()
@@ -4385,9 +4393,14 @@ fn composer(ui: Ui) -> impl IntoElement {
                                         .child(compact_action("Edit", Variant::Quiet, move |_| {
                                             state::edit_queued_head(ui, tid_edit.clone());
                                         }))
-                                        .child(compact_action("×", Variant::Quiet, move |_| {
-                                            state::remove_queued_head(ui, tid_rm.clone());
-                                        })),
+                                        .child(
+                                            compact_action("×", Variant::Quiet, move |_| {
+                                                state::remove_queued_head(ui, tid_rm.clone());
+                                            })
+                                            .accessibility_label(|| {
+                                                Some("Remove queued message".into())
+                                            }),
+                                        ),
                                 )
                                 .into_element()
                         })
@@ -4424,13 +4437,18 @@ fn composer(ui: Ui) -> impl IntoElement {
                                                 .truncate()
                                                 .min_w(px(0.)),
                                         )
-                                        .child(compact_action("×", Variant::Quiet, move |_| {
-                                            state::remove_image_attachment(
-                                                ui,
-                                                tid_rm.clone(),
-                                                img_id.clone(),
-                                            );
-                                        })),
+                                        .child(
+                                            compact_action("×", Variant::Quiet, move |_| {
+                                                state::remove_image_attachment(
+                                                    ui,
+                                                    tid_rm.clone(),
+                                                    img_id.clone(),
+                                                );
+                                            })
+                                            .accessibility_label(|| {
+                                                Some("Remove image attachment".into())
+                                            }),
+                                        ),
                                 );
                             }
                             row.into_element()

@@ -3823,10 +3823,6 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                             ui.notify("Copied remote CLI setup command");
                         })),
                 )
-                .child(
-                    muted("Run on any remote Linux or macOS machine for 24/7 autonomous execution and a single-use pairing URI. Pass `--allow-insecure-bind` on `serve`/`service install` if binding to a custom WireGuard/ZeroTier or LAN interface.")
-                        .text_size(px(12.)),
-                )
                 .into_element()
         } else {
             view().into_element()

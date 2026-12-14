@@ -1198,6 +1198,7 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
                             let to = lane.with_untracked(|l| l.index.saturating_sub(1));
                             ctx.edit(move |d| stages::move_column(d, &id, to));
                         })
+                        .accessibility_label(|| Some("Move stage left".into()))
                     },
                 ))
                 .child(when(
@@ -1209,6 +1210,7 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
                             let to = lane.with_untracked(|l| l.index + 1);
                             ctx.edit(move |d| stages::move_column(d, &id, to));
                         })
+                        .accessibility_label(|| Some("Move stage right".into()))
                     },
                 ))
                 .child(when(
@@ -1235,6 +1237,7 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
                                 ctx.edit(move |d| stages::remove_column(d, &id));
                             },
                         )
+                        .accessibility_label(|| Some("Delete stage".into()))
                     },
                 )),
         );
@@ -1561,18 +1564,11 @@ fn step_card(ctx: Ctx, node: ReadSignal<StepModel>, lane_id: String) -> impl Int
                     move || node.with(|n| n.pills.clone()),
                     |p| p.clone(),
                     move |pill, _| {
-                        view()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .bg(INSET)
-                            .border_1()
-                            .border_color(BORDER)
-                            .child(
-                                label(move || pill.get())
-                                    .text_size(px(11.))
-                                    .text_color(MUTED),
-                            )
+                        view().px_1p5().py_0p5().rounded(px(4.)).bg(INSET).child(
+                            label(move || pill.get())
+                                .text_size(px(11.))
+                                .text_color(MUTED),
+                        )
                     },
                 ))
             },

@@ -740,13 +740,16 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             .child(compact_action("Edit", Variant::Quiet, move |_| {
                                 edit_head();
                             }))
-                            .child(compact_action("×", Variant::Quiet, move |_| {
-                                queued.update(|list| {
-                                    if !list.is_empty() {
-                                        list.remove(0);
-                                    }
-                                });
-                            })),
+                            .child(
+                                compact_action("×", Variant::Quiet, move |_| {
+                                    queued.update(|list| {
+                                        if !list.is_empty() {
+                                            list.remove(0);
+                                        }
+                                    });
+                                })
+                                .accessibility_label(|| Some("Remove queued message".into())),
+                            ),
                     )
                     .into_element()
             }

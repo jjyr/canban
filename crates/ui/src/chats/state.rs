@@ -1584,33 +1584,68 @@ pub fn update_bot_acp_config(
         params["orchestrator"] = Value::Null;
     }
 
-    let bid_local = bot_id.clone();
-    let agent_local = acp_agent.clone();
-    let model_local = model.clone();
-    let eff_local = effective_effort_update.clone();
-    let apply_local = move || {
+    if ui.has_rpc_dispatcher()
+        && (ui.is_method_pending("bot.update") || ui.is_entity_pending_untracked(&bot_id))
+    {
+        return;
+    }
+
+    let normalized_model = model.map(|m| {
+        m.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    });
+    let normalized_effort = effective_effort_update.map(|eff| {
+        eff.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    });
+
+    let apply_bot_settings = |bid: &str,
+                              agent: Option<&str>,
+                              model_upd: Option<&Option<String>>,
+                              eff_upd: Option<&Option<String>>,
+                              clear_orch: bool| {
+        if let Some(mut s) = ui.chats.bot_settings.try_get()
+            && !s.create_mode
+            && s.bot_id == bid
+        {
+            if let Some(agent) = agent {
+                s.acp_agent = agent.to_owned();
+                if model_upd.is_none() {
+                    s.model = None;
+                }
+            }
+            if let Some(m) = model_upd {
+                s.model = m.clone();
+            }
+            if let Some(eff) = eff_upd {
+                s.reasoning_effort = eff.clone();
+            }
+            if clear_orch {
+                s.orchestrator = None;
+            }
+            let _ = ui.chats.bot_settings.try_set(s);
+        }
+    };
+
+    if !ui.has_rpc_dispatcher() {
         if let Some(mut snap) = ui.snapshot.try_get() {
-            if let Some(b) = snap.bots.iter_mut().find(|b| b.id == bid_local) {
-                if let Some(ref agent) = agent_local {
+            if let Some(b) = snap.bots.iter_mut().find(|b| b.id == bot_id) {
+                if let Some(ref agent) = acp_agent {
                     b.acp_agent = agent.clone();
                     b.profile_id = agent.clone();
-                    if model_local.is_none() {
+                    if normalized_model.is_none() {
                         b.model = None;
                     }
                 }
-                if let Some(ref m) = model_local {
-                    b.model = m
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                if let Some(ref m) = normalized_model {
+                    b.model = m.clone();
                 }
-                if let Some(ref eff) = eff_local {
-                    b.reasoning_effort = eff
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                if let Some(ref eff) = normalized_effort {
+                    b.reasoning_effort = eff.clone();
                 }
                 if clear_orchestrator {
                     b.orchestrator = None;
@@ -1618,55 +1653,76 @@ pub fn update_bot_acp_config(
             }
             let _ = ui.snapshot.try_set(snap);
         }
-        if let Some(mut s) = ui.chats.bot_settings.try_get()
-            && !s.create_mode
-            && s.bot_id == bid_local
-        {
-            if let Some(ref agent) = agent_local {
-                s.acp_agent = agent.clone();
-                if model_local.is_none() {
-                    s.model = None;
-                }
-            }
-            if let Some(ref m) = model_local {
-                s.model = m
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned);
-            }
-            if let Some(ref eff) = eff_local {
-                s.reasoning_effort = eff
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned);
-            }
-            if clear_orchestrator {
-                s.orchestrator = None;
-            }
-            let _ = ui.chats.bot_settings.try_set(s);
-        }
-    };
-    if !ui.has_rpc_dispatcher() {
-        apply_local();
+        apply_bot_settings(
+            &bot_id,
+            acp_agent.as_deref(),
+            normalized_model.as_ref(),
+            normalized_effort.as_ref(),
+            clear_orchestrator,
+        );
         ui.notify("Runtime updated");
         return;
     }
+
+    let prev_settings = ui.chats.bot_settings.try_get().and_then(|s| {
+        (!s.create_mode && s.bot_id == bot_id).then_some((
+            s.acp_agent,
+            s.model,
+            s.reasoning_effort,
+            s.orchestrator,
+        ))
+    });
+    apply_bot_settings(
+        &bot_id,
+        acp_agent.as_deref(),
+        normalized_model.as_ref(),
+        normalized_effort.as_ref(),
+        clear_orchestrator,
+    );
+    let op_id = ui.begin_in_flight(
+        bot_id.clone(),
+        InFlightMutationKind::BotAcpConfig {
+            acp_agent,
+            model: normalized_model,
+            reasoning_effort: normalized_effort,
+            clear_orchestrator,
+        },
+    );
+    let bid_err = bot_id;
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
-            apply_local();
+            ui.finish_in_flight(op_id, true, None);
             ui.notify("Runtime updated");
             refresh_acp_runtimes(ui);
         }
         Err(err) => {
-            let _ = ui.operation_error.try_set(err);
+            if let Some((prev_agent, prev_model, prev_eff, prev_orch)) = prev_settings
+                && let Some(mut s) = ui.chats.bot_settings.try_get()
+                && !s.create_mode
+                && s.bot_id == bid_err
+            {
+                s.acp_agent = prev_agent;
+                s.model = prev_model;
+                s.reasoning_effort = prev_eff;
+                s.orchestrator = prev_orch;
+                let _ = ui.chats.bot_settings.try_set(s);
+            }
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to update runtime: {err}")),
+            );
         }
     });
 }
 
 pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<OrchestratorConfig>) {
     if bot_id.is_empty() {
+        return;
+    }
+    if ui.has_rpc_dispatcher()
+        && (ui.is_method_pending("bot.update") || ui.is_entity_pending_untracked(&bot_id))
+    {
         return;
     }
     let normalized = orchestrator.and_then(OrchestratorConfig::into_non_empty);
@@ -1677,42 +1733,61 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
             None => Value::Null,
         },
     });
-    let prev_orch = ui.snapshot.with_untracked(|snap| {
-        snap.bots
-            .iter()
-            .find(|b| b.id == bot_id)
-            .and_then(|b| b.orchestrator.clone())
-    });
-    let apply_orch = {
-        let bid = bot_id.clone();
-        move |val: Option<OrchestratorConfig>| {
-            if let Some(mut snap) = ui.snapshot.try_get() {
-                if let Some(b) = snap.bots.iter_mut().find(|b| b.id == bid) {
-                    b.orchestrator = val.clone();
-                }
-                let _ = ui.snapshot.try_set(snap);
-            }
-            if let Some(mut s) = ui.chats.bot_settings.try_get()
-                && !s.create_mode
-                && s.bot_id == bid
-            {
-                s.orchestrator = val;
-                let _ = ui.chats.bot_settings.try_set(s);
-            }
-        }
-    };
-    apply_orch(normalized.clone());
     if !ui.has_rpc_dispatcher() {
+        if let Some(mut snap) = ui.snapshot.try_get() {
+            if let Some(b) = snap.bots.iter_mut().find(|b| b.id == bot_id) {
+                b.orchestrator = normalized.clone();
+            }
+            let _ = ui.snapshot.try_set(snap);
+        }
+        if let Some(mut s) = ui.chats.bot_settings.try_get()
+            && !s.create_mode
+            && s.bot_id == bot_id
+        {
+            s.orchestrator = normalized;
+            let _ = ui.chats.bot_settings.try_set(s);
+        }
         ui.notify("Orchestrator updated");
         return;
     }
+    let prev_settings_orch = ui
+        .chats
+        .bot_settings
+        .try_get()
+        .and_then(|s| (!s.create_mode && s.bot_id == bot_id).then_some(s.orchestrator));
+    if let Some(mut s) = ui.chats.bot_settings.try_get()
+        && !s.create_mode
+        && s.bot_id == bot_id
+    {
+        s.orchestrator = normalized.clone();
+        let _ = ui.chats.bot_settings.try_set(s);
+    }
+    let op_id = ui.begin_in_flight(
+        bot_id.clone(),
+        InFlightMutationKind::BotOrchestrator {
+            orchestrator: normalized,
+        },
+    );
+    let bid_err = bot_id;
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
             ui.notify("Orchestrator updated");
         }
         Err(err) => {
-            apply_orch(prev_orch);
-            let _ = ui.operation_error.try_set(err);
+            if let Some(prev_orch) = prev_settings_orch
+                && let Some(mut s) = ui.chats.bot_settings.try_get()
+                && !s.create_mode
+                && s.bot_id == bid_err
+            {
+                s.orchestrator = prev_orch;
+                let _ = ui.chats.bot_settings.try_set(s);
+            }
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to update orchestrator: {err}")),
+            );
         }
     });
 }
@@ -1723,6 +1798,12 @@ pub fn update_conversation_orchestrator(
     orchestrator: Option<OrchestratorConfig>,
 ) {
     if thread_id.is_empty() {
+        return;
+    }
+    if ui.has_rpc_dispatcher()
+        && (ui.is_method_pending("chat.thread.update")
+            || ui.is_entity_pending_untracked(&thread_id))
+    {
         return;
     }
     let normalized = orchestrator.and_then(OrchestratorConfig::into_non_empty);
@@ -1736,39 +1817,45 @@ pub fn update_conversation_orchestrator(
     if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
         params["host_id"] = json!(host_id);
     }
-    let prev_orch = ui.snapshot.with_untracked(|snap| {
-        snap.chat_threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .and_then(|t| t.orchestrator.clone())
-    });
-    let tid = thread_id.clone();
-    let apply_orch = move |val: Option<OrchestratorConfig>| {
+    if !ui.has_rpc_dispatcher() {
         if let Some(mut snap) = ui.snapshot.try_get() {
-            if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == tid) {
-                th.orchestrator = val;
+            if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+                th.orchestrator = normalized;
             }
             let _ = ui.snapshot.try_set(snap);
         }
-    };
-    apply_orch(normalized.clone());
-    if !ui.has_rpc_dispatcher() {
         ui.notify("Orchestrator updated");
         return;
     }
+    let op_id = ui.begin_in_flight(
+        thread_id,
+        InFlightMutationKind::ThreadOrchestrator {
+            orchestrator: normalized,
+        },
+    );
     dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
         Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
             ui.notify("Orchestrator updated");
         }
         Err(err) => {
-            apply_orch(prev_orch);
-            let _ = ui.operation_error.try_set(err);
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to update orchestrator: {err}")),
+            );
         }
     });
 }
 
 pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: Option<String>) {
     if thread_id.is_empty() {
+        return;
+    }
+    if ui.has_rpc_dispatcher()
+        && (ui.is_method_pending("chat.thread.update")
+            || ui.is_entity_pending_untracked(&thread_id))
+    {
         return;
     }
     let normalized = reasoning_effort
@@ -1786,28 +1873,33 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
     if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
         params["host_id"] = json!(host_id);
     }
-    let tid = thread_id.clone();
-    let eff_local = normalized.clone();
-    let apply_local = move || {
+    if !ui.has_rpc_dispatcher() {
         if let Some(mut snap) = ui.snapshot.try_get() {
-            if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == tid) {
-                th.reasoning_effort = eff_local.clone();
+            if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+                th.reasoning_effort = normalized;
             }
             let _ = ui.snapshot.try_set(snap);
         }
-    };
-    if !ui.has_rpc_dispatcher() {
-        apply_local();
         ui.notify("Effort updated");
         return;
     }
+    let op_id = ui.begin_in_flight(
+        thread_id,
+        InFlightMutationKind::ThreadEffort {
+            reasoning_effort: normalized,
+        },
+    );
     dispatch_complete(ui, "chat.thread.update", params, move |res| match res {
         Ok(_) => {
-            apply_local();
+            ui.finish_in_flight(op_id, true, None);
             ui.notify("Effort updated");
         }
         Err(err) => {
-            let _ = ui.operation_error.try_set(err);
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to update effort: {err}")),
+            );
         }
     });
 }

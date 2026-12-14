@@ -1194,15 +1194,13 @@ pub fn agent_modal(ui: Ui) -> impl IntoElement {
                     .child(heading("Configure Schedule with Agent"))
                     .child(badge(move || {
                         let scope = s.agent_scope.get();
-                        ui.snapshot.with(|snap| super::scope_display_name(snap, &scope))
+                        ui.snapshot
+                            .with(|snap| super::scope_display_name(snap, &scope))
                     }))
                     .child(view().flex_1())
                     .child(chrome_button(Icon::Close, "Close dialog", move |_| {
                         s.agent_open.set(false)
                     })),
-            )
-            .child(
-                muted("Edit or review this prompt, then launch an Agent session in Terminal to generate and publish the scheduled workflow YAML."),
             )
             .child(
                 view()

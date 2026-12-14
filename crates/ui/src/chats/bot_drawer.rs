@@ -888,6 +888,7 @@ fn channel_bindings_section(ui: Ui, channel_data: Memo<DrawerChannelData>) -> im
                             compact_action("×", Variant::Quiet, move |_| {
                                 channel_state::unbind_channel(ui, bid.clone());
                             })
+                            .accessibility_label(|| Some("Unbind channel".into()))
                             .disabled(move || channel_state::is_busy(ui, &busy_key)),
                         ),
                 );
@@ -1756,9 +1757,12 @@ fn schedules_section(
                                         );
                                     },
                                 ))
-                                .child(compact_action("×", Variant::Quiet, move |_| {
-                                    state::delete_bot_schedule(ui, sid_del.clone());
-                                })),
+                                .child(
+                                    compact_action("×", Variant::Quiet, move |_| {
+                                        state::delete_bot_schedule(ui, sid_del.clone());
+                                    })
+                                    .accessibility_label(|| Some("Delete schedule".into())),
+                                ),
                         ),
                 );
             }

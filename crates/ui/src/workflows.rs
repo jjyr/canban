@@ -1122,27 +1122,91 @@ pub fn agent_panel(ui: Ui) -> impl IntoElement {
             api.focus();
         }
     });
-    workflow_dialog(view().flex_1().min_h(px(0.)).gap_3()
-        .child(view().flex_row().items_center().gap_3().child(icon(Icon::Agent)).child(heading("Edit with agent")).child(badge(move || format!("@{}", default_prof.get()))).child(view().flex_1()).child(chrome_button(Icon::Close,"Close agent editor",move|_|state.agent.set(false))))
-        .child(muted("Review this Project-wide Prompt, then copy it or start a configuration conversation in Terminal with your default Agent."))
-        .child(view().flex_1().min_h(px(0.)).bg(INSET).p_2().child(nsh_base::editor().value(move||Some(state.prompt.get().into())).read_only(true).soft_wrap(true).line_numbers(false).component_ref(&prompt_editor).accessibility_label("Project Workflow configuration Prompt").size_full()))
-        .child(when(move || !state.error.get().is_empty(), move || notice(move || state.error.get(), Tone::Attention)))
-        .child(muted(move||state.copy_status.get()))
-        .child(view().flex_row().flex_wrap().gap_2().child(action("Select all",Variant::Secondary,move|_|{if let Some(api)=prompt_editor.api::<nsh_base::EditorApi>(){api.focus();api.run(nsh_base::EditorCommand::SelectAll);}})).child(action("Copy prompt",Variant::Secondary,move|_|copy_prompt(ui))).child(view().flex_1()).child(action(move||{
-            let prof = default_prof.get();
-            let project = ui.project.get();
-            ui.snapshot.with(|s| {
-                if let Some(c) = find_workflow_configuration_session(s, &project, &prof) {
-                    if c.state == "finished" {
-                        "Resume and open Terminal"
-                    } else {
-                        "Continue in Terminal"
-                    }
-                } else {
-                    "Start and open Terminal"
-                }
-            })
-        },Variant::Primary,move|_|launch(ui,false)).disabled(move||ui.pending.get()||default_prof.get().is_empty())).child(action("New conversation",Variant::Quiet,move|_|launch(ui,true)).disabled(move||ui.pending.get()||default_prof.get().is_empty()))), move || state.agent.set(false))
+    workflow_dialog(
+        view()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_3()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(icon(Icon::Agent))
+                    .child(heading("Edit with agent"))
+                    .child(badge(move || format!("@{}", default_prof.get())))
+                    .child(view().flex_1())
+                    .child(chrome_button(
+                        Icon::Close,
+                        "Close agent editor",
+                        move |_| state.agent.set(false),
+                    )),
+            )
+            .child(
+                view().flex_1().min_h(px(0.)).bg(INSET).p_2().child(
+                    nsh_base::editor()
+                        .value(move || Some(state.prompt.get().into()))
+                        .read_only(true)
+                        .soft_wrap(true)
+                        .line_numbers(false)
+                        .component_ref(&prompt_editor)
+                        .accessibility_label("Project Workflow configuration Prompt")
+                        .size_full(),
+                ),
+            )
+            .child(when(
+                move || !state.error.get().is_empty(),
+                move || notice(move || state.error.get(), Tone::Attention),
+            ))
+            .child(muted(move || state.copy_status.get()))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(action("Select all", Variant::Secondary, move |_| {
+                        if let Some(api) = prompt_editor.api::<nsh_base::EditorApi>() {
+                            api.focus();
+                            api.run(nsh_base::EditorCommand::SelectAll);
+                        }
+                    }))
+                    .child(action("Copy prompt", Variant::Secondary, move |_| {
+                        copy_prompt(ui)
+                    }))
+                    .child(view().flex_1())
+                    .child(
+                        action(
+                            move || {
+                                let prof = default_prof.get();
+                                let project = ui.project.get();
+                                ui.snapshot.with(|s| {
+                                    if let Some(c) =
+                                        find_workflow_configuration_session(s, &project, &prof)
+                                    {
+                                        if c.state == "finished" {
+                                            "Resume and open Terminal"
+                                        } else {
+                                            "Continue in Terminal"
+                                        }
+                                    } else {
+                                        "Start and open Terminal"
+                                    }
+                                })
+                            },
+                            Variant::Primary,
+                            move |_| launch(ui, false),
+                        )
+                        .disabled(move || ui.pending.get() || default_prof.get().is_empty()),
+                    )
+                    .child(
+                        action("New conversation", Variant::Quiet, move |_| {
+                            launch(ui, true)
+                        })
+                        .disabled(move || ui.pending.get() || default_prof.get().is_empty()),
+                    ),
+            ),
+        move || state.agent.set(false),
+    )
 }
 fn show_history(ui: Ui) {
     let origin = ui.location();
@@ -1207,16 +1271,103 @@ fn history_panel(ui: Ui) -> impl IntoElement {
             api.focus();
         }
     });
-    workflow_dialog(view().flex_1().min_h(px(0.)).gap_3()
-        .child(view().flex_row().items_center().gap_2().child(heading(move||format!("{} / History",state.history_name.get()))).child(view().flex_1()).child(chrome_button(Icon::Close,"Close workflow history",move|_|state.history_open.set(false))))
-        .child(muted("Published SQL revisions are immutable. Loading an earlier version creates an editor draft; Save publishes it as a new version."))
-        .child(view().flex_1().min_h(px(0.)).flex_row().gap_3().child(scroll().w(px(190.)).child(each(move||state.history.get(),|w|w.id.clone(),move|w,_|{let revision=w.get_untracked().revision;action(format!("Version {revision}"),Variant::Secondary,move|_|state.history_revision.set(revision)).bg(move||if state.history_revision.get()==revision{SELECTED}else{INSET})})))
-            .child(view().flex_1().min_h(px(0.)).child(nsh_base::editor().value(move||Some(state.history.with(|h|h.iter().find(|w|w.revision==state.history_revision.get()).and_then(|w|w.source_yaml.clone()).unwrap_or_default()).into())).language(Some("yaml".into())).read_only(true).soft_wrap(true).line_numbers(true).indent_guides(true).folding(false).component_ref(&editor).accessibility_label("Historical Workflow YAML").size_full())))
-        .child(view().flex_row().justify_end().child(action("Load as draft",Variant::Primary,move|_|{
-            if let Some(raw)=state.history.with_untracked(|h|h.iter().find(|w|w.revision==state.history_revision.get_untracked()).and_then(|w|w.source_yaml.clone())){
-                let name=state.history_name.get_untracked();let project=ui.project.get_untracked();state.drafts.update(|d|{if let Some(d)=d.get_mut(&project){d.sources.insert(name,raw);}});state.history_open.set(false);
-            }
-        }))), move || state.history_open.set(false))
+    workflow_dialog(
+        view()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_3()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(heading(move || {
+                        format!("{} / History", state.history_name.get())
+                    }))
+                    .child(view().flex_1())
+                    .child(chrome_button(
+                        Icon::Close,
+                        "Close workflow history",
+                        move |_| state.history_open.set(false),
+                    )),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex_row()
+                    .gap_3()
+                    .child(scroll().w(px(190.)).child(each(
+                        move || state.history.get(),
+                        |w| w.id.clone(),
+                        move |w, _| {
+                            let revision = w.get_untracked().revision;
+                            action(
+                                format!("Version {revision}"),
+                                Variant::Secondary,
+                                move |_| state.history_revision.set(revision),
+                            )
+                            .bg(move || {
+                                if state.history_revision.get() == revision {
+                                    SELECTED
+                                } else {
+                                    INSET
+                                }
+                            })
+                        },
+                    )))
+                    .child(
+                        view().flex_1().min_h(px(0.)).child(
+                            nsh_base::editor()
+                                .value(move || {
+                                    Some(
+                                        state
+                                            .history
+                                            .with(|h| {
+                                                h.iter()
+                                                    .find(|w| {
+                                                        w.revision == state.history_revision.get()
+                                                    })
+                                                    .and_then(|w| w.source_yaml.clone())
+                                                    .unwrap_or_default()
+                                            })
+                                            .into(),
+                                    )
+                                })
+                                .language(Some("yaml".into()))
+                                .read_only(true)
+                                .soft_wrap(true)
+                                .line_numbers(true)
+                                .indent_guides(true)
+                                .folding(false)
+                                .component_ref(&editor)
+                                .accessibility_label("Historical Workflow YAML")
+                                .size_full(),
+                        ),
+                    ),
+            )
+            .child(view().flex_row().justify_end().child(action(
+                "Load as draft",
+                Variant::Primary,
+                move |_| {
+                    if let Some(raw) = state.history.with_untracked(|h| {
+                        h.iter()
+                            .find(|w| w.revision == state.history_revision.get_untracked())
+                            .and_then(|w| w.source_yaml.clone())
+                    }) {
+                        let name = state.history_name.get_untracked();
+                        let project = ui.project.get_untracked();
+                        state.drafts.update(|d| {
+                            if let Some(d) = d.get_mut(&project) {
+                                d.sources.insert(name, raw);
+                            }
+                        });
+                        state.history_open.set(false);
+                    }
+                },
+            ))),
+        move || state.history_open.set(false),
+    )
 }
 
 /// Read-only Board column header pill displaying the column's active automation

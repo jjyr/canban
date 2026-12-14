@@ -1071,6 +1071,7 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                                 select_git_pair(ui, compare, base);
                             }
                         })
+                        .accessibility_label(|| Some("Swap base and compare refs".into()))
                         .disabled(move || {
                             matches!(
                                 st.compare_ref.get().as_str(),
@@ -1482,27 +1483,48 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
 
     if c.stage != "develop" {
         let cid_outer = c.id.clone();
+        let cid_disabled = c.id.clone();
         let fallback_rev = c.revision;
-        right_controls = right_controls.child(compact_action(
-            "Return to Develop",
-            Variant::Secondary,
-            move |_| {
+        right_controls = right_controls.child(
+            compact_action("Return to Develop", Variant::Secondary, move |_| {
                 let cid = cid_outer.clone();
+                if ui.is_method_pending("card.move") || ui.is_entity_pending_untracked(&cid) {
+                    return;
+                }
                 let rev = ui
                     .snapshot
                     .with_untracked(|s| s.cards.iter().find(|c| c.id == cid).map(|c| c.revision))
                     .unwrap_or(fallback_rev);
-                dispatch_then(
+                let op_id = ui.begin_in_flight(
+                    cid.clone(),
+                    submission::InFlightMutationKind::CardMove {
+                        stage: "develop".into(),
+                    },
+                );
+                dispatch_complete(
                     ui,
                     "card.move",
                     json!({"card_id": cid, "revision": rev, "stage": "develop"}),
-                    move |_| {
-                        ui.review.set(None);
-                        ui.page.set("card".into());
+                    move |res| match res {
+                        Ok(_) => {
+                            ui.finish_in_flight(op_id, true, None);
+                            ui.review.set(None);
+                            ui.page.set("card".into());
+                        }
+                        Err(err) => {
+                            ui.finish_in_flight(
+                                op_id,
+                                false,
+                                Some(format!("Failed to return Card to Develop: {err}")),
+                            );
+                        }
                     },
                 );
-            },
-        ));
+            })
+            .disabled(move || {
+                ui.is_method_pending("card.move") || ui.is_entity_pending(&cid_disabled)
+            }),
+        );
     }
 
     if let Some((head, _)) = model.merge_remote_pr {

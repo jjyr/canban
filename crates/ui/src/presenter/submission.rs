@@ -2,9 +2,9 @@
 //! Only server-confirmed replies enter this overlay; failed submissions never do.
 use canban_types::{
     Bot, BotSchedule, Card, CardRead, CardResolution, ChannelAccountSummary, ChannelBinding,
-    ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event, ManagedWorktree, PairingRequest,
-    PairingStatus, PendingAction, PendingActionStatus, Project, ReviewDraft, ScheduleState,
-    Snapshot, TerminalContext, TerminalEntry,
+    ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event, ManagedWorktree,
+    OrchestratorConfig, PairingRequest, PairingStatus, PendingAction, PendingActionStatus, Project,
+    ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -923,6 +923,8 @@ impl CommittedWrites {
                 existing.archived = thread.archived;
                 existing.acp_agent = thread.acp_agent.clone();
                 existing.acp_model = thread.acp_model.clone();
+                existing.reasoning_effort = thread.reasoning_effort.clone();
+                existing.orchestrator = thread.orchestrator.clone();
                 existing.pinned = thread.pinned;
                 if thread.last_sequence > existing.last_sequence {
                     existing.last_sequence = thread.last_sequence;
@@ -1198,6 +1200,8 @@ impl CommittedWrites {
                     && t.archived == saved.archived
                     && t.acp_agent == saved.acp_agent
                     && t.acp_model == saved.acp_model
+                    && t.reasoning_effort == saved.reasoning_effort
+                    && t.orchestrator == saved.orchestrator
             })
         });
         self.deleted_chat_threads
@@ -1324,27 +1328,66 @@ fn hint_applies(snapshot: &Snapshot, hint: &TerminalContext) -> bool {
 /// `Err` -> clean rollback to authoritative `Snapshot` + failure notification).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InFlightMutationKind {
-    CardArchive { archived_at: u64 },
+    CardArchive {
+        archived_at: u64,
+    },
     CardRestore,
-    CardRemove { removed_at: u64 },
-    CardMove { stage: String },
-    CardResolve { resolved_at: u64 },
+    CardRemove {
+        removed_at: u64,
+    },
+    CardMove {
+        stage: String,
+    },
+    CardResolve {
+        resolved_at: u64,
+    },
     CardReopen,
-    CardHoldAutoMerge { hold: bool },
-    CardAssign { assignee: Option<String> },
-    ThreadArchive { archived: bool },
-    ThreadRename { title: String },
+    CardHoldAutoMerge {
+        hold: bool,
+    },
+    CardAssign {
+        assignee: Option<String>,
+    },
+    ThreadArchive {
+        archived: bool,
+    },
+    ThreadRename {
+        title: String,
+    },
     ThreadDelete,
     ThreadMarkRead,
+    ThreadOrchestrator {
+        orchestrator: Option<OrchestratorConfig>,
+    },
+    ThreadEffort {
+        reasoning_effort: Option<String>,
+    },
     ActionResolve,
-    BotToggle { enabled: bool },
+    BotToggle {
+        enabled: bool,
+    },
+    BotAcpConfig {
+        acp_agent: Option<String>,
+        model: Option<Option<String>>,
+        reasoning_effort: Option<Option<String>>,
+        clear_orchestrator: bool,
+    },
+    BotOrchestrator {
+        orchestrator: Option<OrchestratorConfig>,
+    },
     BotDelete,
-    BotScheduleToggle { enabled: bool },
+    BotScheduleToggle {
+        enabled: bool,
+    },
     BotScheduleDelete,
     ChannelBindingDelete,
     ChannelAccountDelete,
-    PairingResolve { approved: bool },
-    ScheduleToggle { enabled: bool },
+    PairingResolve {
+        approved: bool,
+    },
+    ScheduleToggle {
+        enabled: bool,
+    },
     ScheduleDelete,
 }
 
@@ -1491,6 +1534,24 @@ impl InFlightMutations {
                         thread.unread_count = 0;
                     }
                 }
+                InFlightMutationKind::ThreadOrchestrator { orchestrator } => {
+                    if let Some(thread) = snapshot
+                        .chat_threads
+                        .iter_mut()
+                        .find(|t| t.id == entry.entity_id)
+                    {
+                        thread.orchestrator = orchestrator.clone();
+                    }
+                }
+                InFlightMutationKind::ThreadEffort { reasoning_effort } => {
+                    if let Some(thread) = snapshot
+                        .chat_threads
+                        .iter_mut()
+                        .find(|t| t.id == entry.entity_id)
+                    {
+                        thread.reasoning_effort = reasoning_effort.clone();
+                    }
+                }
                 InFlightMutationKind::ActionResolve => {
                     if let Some(action) = snapshot
                         .pending_actions
@@ -1503,6 +1564,36 @@ impl InFlightMutations {
                 InFlightMutationKind::BotToggle { enabled } => {
                     if let Some(bot) = snapshot.bots.iter_mut().find(|b| b.id == entry.entity_id) {
                         bot.enabled = *enabled;
+                    }
+                }
+                InFlightMutationKind::BotAcpConfig {
+                    acp_agent,
+                    model,
+                    reasoning_effort,
+                    clear_orchestrator,
+                } => {
+                    if let Some(bot) = snapshot.bots.iter_mut().find(|b| b.id == entry.entity_id) {
+                        if let Some(agent) = acp_agent {
+                            bot.acp_agent = agent.clone();
+                            bot.profile_id = agent.clone();
+                            if model.is_none() {
+                                bot.model = None;
+                            }
+                        }
+                        if let Some(m) = model {
+                            bot.model = m.clone();
+                        }
+                        if let Some(eff) = reasoning_effort {
+                            bot.reasoning_effort = eff.clone();
+                        }
+                        if *clear_orchestrator {
+                            bot.orchestrator = None;
+                        }
+                    }
+                }
+                InFlightMutationKind::BotOrchestrator { orchestrator } => {
+                    if let Some(bot) = snapshot.bots.iter_mut().find(|b| b.id == entry.entity_id) {
+                        bot.orchestrator = orchestrator.clone();
                     }
                 }
                 InFlightMutationKind::BotDelete => {
