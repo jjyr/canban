@@ -594,6 +594,7 @@ fn acp_runtime_popover_body(
                         .gap_1p5()
                         .min_w(px(0.))
                         .flex_1()
+                        .overflow_hidden()
                         .child(
                             icon_tinted(
                                 acp_runtime_icon(&rt.id),
@@ -611,6 +612,8 @@ fn acp_runtime_popover_body(
                                 } else {
                                     FontWeight::MEDIUM
                                 })
+                                .flex_1()
+                                .min_w(px(0.))
                                 .truncate(),
                         ),
                 )
@@ -1062,6 +1065,24 @@ fn dropdown_option_row(
         }))
 }
 
+fn chrome_title_label(title: String) -> View {
+    view()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .tooltip(hint_tooltip(title.clone()).placement(Placement::Bottom))
+        .child(
+            label(title)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(13.5))
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        )
+}
+
 pub fn chrome_bar(ui: Ui) -> impl IntoElement {
     let header = computed(move || build_header_model(ui));
     let latest_worktree = computed(move || {
@@ -1086,100 +1107,97 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
         .flex_1()
         .min_w(px(0.))
         .h_full()
+        .overflow_hidden()
         .pl_2()
         .pr_3()
         .flex_row()
         .items_center()
         .gap_2()
         .window_drag(true)
-        .child(dynamic(move || {
-            let h = header.get();
-            let mut left = view()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .min_w(px(0.))
-                .window_drag(false);
-            if let Some(task) = h.task_context {
-                left = left
-                    .child(
-                        muted(format!("#{}", task.card_number))
-                            .font_family(MONO_FONT)
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ACCENT)
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        label(h.title.clone())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.5))
-                            .truncate()
-                            .min_w(px(0.)),
-                    );
-                if !task.stage_name.is_empty() {
-                    left = left.child(
-                        view()
-                            .flex_shrink_0()
-                            .child(status(task.stage_name, Tone::Neutral)),
-                    );
-                }
-                if let Some(pr) = task.pr_number {
-                    left = left.child(
-                        view()
-                            .flex_shrink_0()
-                            .child(status(format!("PR #{pr}"), Tone::Info)),
-                    );
-                }
-            } else if let Some(ext) = h.external_channel {
-                let plat = ChannelPlatform::from_str_lossy(&ext.platform);
-                let trigger = if ext.trigger_mode.eq_ignore_ascii_case("always") {
-                    "Always"
-                } else {
-                    "Mention only"
-                };
-                left = left
-                    .child(
-                        icon_tinted(channel_platform_icon(plat), ACCENT)
-                            .w(px(14.))
-                            .h(px(14.))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        label(h.title.clone())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.5))
-                            .truncate()
-                            .min_w(px(0.)),
-                    )
-                    .child(
-                        muted(format!("· {trigger}"))
-                            .text_size(px(11.5))
-                            .flex_shrink_0(),
-                    );
-                if let Some(bot_lbl) = h.bound_bot_label {
-                    left = left.child(status(bot_lbl, Tone::Neutral));
-                }
-            } else {
-                left = left.child(
-                    label(h.title.clone())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(13.5))
-                        .truncate()
-                        .min_w(px(0.)),
-                );
-                if let Some(target) = h.picker_target {
-                    left = left.child(acp_runtime_dropdown_pill(
-                        ui,
-                        target,
-                        h.acp_pill_label,
-                        h.acp_agent_id,
-                    ));
-                }
-            }
-            left.into_element()
-        }))
-        .child(dynamic(move || {
+                .child(dynamic(move || {
+                    let h = header.get();
+                    let mut left = view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .window_drag(false);
+                    if let Some(task) = h.task_context {
+                        left = left
+                            .child(
+                                muted(format!("#{}", task.card_number))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ACCENT)
+                                    .flex_shrink_0(),
+                            )
+                            .child(chrome_title_label(h.title.clone()));
+                        if !task.stage_name.is_empty() {
+                            left = left.child(
+                                view()
+                                    .flex_shrink_0()
+                                    .child(status(task.stage_name, Tone::Neutral)),
+                            );
+                        }
+                        if let Some(pr) = task.pr_number {
+                            left = left.child(
+                                view()
+                                    .flex_shrink_0()
+                                    .child(status(format!("PR #{pr}"), Tone::Info)),
+                            );
+                        }
+                    } else if let Some(ext) = h.external_channel {
+                        let plat = ChannelPlatform::from_str_lossy(&ext.platform);
+                        let trigger = if ext.trigger_mode.eq_ignore_ascii_case("always") {
+                            "Always"
+                        } else {
+                            "Mention only"
+                        };
+                        left = left
+                            .child(
+                                icon_tinted(channel_platform_icon(plat), ACCENT)
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(chrome_title_label(h.title.clone()))
+                            .child(
+                                muted(format!("· {trigger}"))
+                                    .text_size(px(11.5))
+                                    .flex_shrink_0(),
+                            );
+                        if let Some(bot_lbl) = h.bound_bot_label {
+                            left = left.child(
+                                view().flex_shrink_0().child(status(bot_lbl, Tone::Neutral)),
+                            );
+                        }
+                    } else {
+                        left = left.child(chrome_title_label(h.title.clone()));
+                        if let Some(target) = h.picker_target {
+                            left = left.child(view().flex_shrink_0().child(
+                                acp_runtime_dropdown_pill(
+                                    ui,
+                                    target,
+                                    h.acp_pill_label,
+                                    h.acp_agent_id,
+                                ),
+                            ));
+                        }
+                    }
+                    left.into_element()
+                })),
+        )
+        .child(view().flex_shrink_0().child(dynamic(move || {
             let Some(wt) = latest_worktree.get() else {
                 return view().into_element();
             };
@@ -1193,9 +1211,8 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                     crate::files::sidebar::open_worktree_tab(ui, wt.clone(), WorkbenchTab::Diff);
                 }))
                 .into_element()
-        }))
-        .child(view().flex_1().h_full().window_drag(true))
-        .child(dynamic(move || {
+        })))
+        .child(view().flex_shrink_0().child(dynamic(move || {
             let h = header.get();
             if let Some(task) = h.task_context {
                 let cid = task.card_id;
@@ -1237,7 +1254,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                     }
                 }))
                 .into_element()
-        }))
+        })))
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
@@ -1466,6 +1483,7 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
                 .gap_1p5()
                 .min_w(px(0.))
                 .flex_1()
+                .overflow_hidden()
                 .children(is_pairing.then(|| {
                     let plat = act
                         .payload
@@ -1482,10 +1500,15 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
                     label(act.title)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(12.5))
-                        .truncate()
-                        .min_w(px(0.)),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 )
-                .children(host_offline.then(|| status("Offline", Tone::Neutral))),
+                .children(host_offline.then(|| {
+                    view()
+                        .flex_shrink_0()
+                        .child(status("Offline", Tone::Neutral))
+                })),
         )
         .child(actions_row)
 }
@@ -1511,6 +1534,7 @@ fn render_resolved_action_line(
                 .gap_1p5()
                 .min_w(px(0.))
                 .flex_1()
+                .overflow_hidden()
                 .child(
                     text("✓")
                         .text_size(px(12.))
@@ -1521,14 +1545,17 @@ fn render_resolved_action_line(
                 .child(
                     muted(title.to_owned())
                         .text_size(px(12.))
-                        .truncate()
-                        .min_w(px(0.)),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 ),
         )
         .children(resource_ref.map(|res| {
-            compact_action("Open", Variant::Quiet, move |_| {
-                state::open_resource_ref(ui, &res);
-            })
+            view()
+                .flex_shrink_0()
+                .child(compact_action("Open", Variant::Quiet, move |_| {
+                    state::open_resource_ref(ui, &res);
+                }))
         }))
 }
 
@@ -3874,7 +3901,8 @@ fn render_card_embed(ui: Ui, embed: &RichEmbed) -> View {
                     .items_center()
                     .gap_1p5()
                     .min_w(px(0.))
-                    .flex_1();
+                    .flex_1()
+                    .overflow_hidden();
                 if let Some(num) = number {
                     left = left.child(
                         muted(format!("#{num}"))
@@ -3887,8 +3915,9 @@ fn render_card_embed(ui: Ui, embed: &RichEmbed) -> View {
                     label(title)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(12.5))
-                        .truncate()
-                        .min_w(px(0.)),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 );
                 if !project_name.is_empty() {
                     left = left.child(muted(project_name).text_size(px(11.5)).flex_shrink_0());
@@ -4807,6 +4836,7 @@ pub(super) fn acp_agent_selector_list(
                                 .gap_2()
                                 .min_w(px(0.))
                                 .flex_1()
+                                .overflow_hidden()
                                 .child(
                                     icon_tinted(
                                         acp_runtime_icon(&rt.id),
@@ -4824,6 +4854,8 @@ pub(super) fn acp_agent_selector_list(
                                         } else {
                                             FontWeight::MEDIUM
                                         })
+                                        .flex_1()
+                                        .min_w(px(0.))
                                         .truncate(),
                                 ),
                         )

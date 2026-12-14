@@ -103,45 +103,69 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
         let current = mode.get();
         untracked(|| match current {
             ChromeMode::Board => crate::board::chrome_bar(ui).into_element(),
-            ChromeMode::FullCard => view()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .pl_2()
-                .window_drag(true)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w(px(0.))
-                        .window_drag(false)
-                        .child(compact_action("← Board", Variant::Quiet, move |_| {
-                            ui.close_card();
-                        }))
-                        .child(
-                            label(move || {
-                                let proj = ui
-                                    .current_project()
-                                    .map(|pr| ui.snapshot.with(|s| s.project_display_name(&pr.id)))
-                                    .unwrap_or_default();
-                                if let Some(c) = ui.current_card() {
-                                    format!("{proj} / Card #{} · {}", c.number, c.title)
-                                } else {
-                                    proj
-                                }
-                            })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.5))
-                            .truncate()
-                            .min_w(px(0.)),
-                        ),
-                )
-                .child(view().flex_1().h_full().window_drag(true))
-                .into_element(),
+            ChromeMode::FullCard => {
+                let full_card_title = computed(move || {
+                    let proj = ui
+                        .current_project()
+                        .map(|pr| ui.snapshot.with(|s| s.project_display_name(&pr.id)))
+                        .unwrap_or_default();
+                    if let Some(c) = ui.current_card() {
+                        format!("{proj} / Task #{} · {}", c.number, c.title)
+                    } else {
+                        proj
+                    }
+                });
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .overflow_hidden()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .pl_2()
+                    .window_drag(true)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .window_drag(false)
+                            .child(view().flex_shrink_0().child(compact_action(
+                                "← Board",
+                                Variant::Quiet,
+                                move |_| {
+                                    ui.close_card();
+                                },
+                            )))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .flex_row()
+                                    .items_center()
+                                    .tooltip(
+                                        hint_tooltip(move || {
+                                            SharedString::from(full_card_title.get())
+                                        })
+                                        .placement(Placement::Bottom),
+                                    )
+                                    .child(
+                                        label(move || full_card_title.get())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(13.5))
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate(),
+                                    ),
+                            ),
+                    )
+                    .into_element()
+            }
             ChromeMode::Subpage(p) => match p.as_str() {
                 "chats" | "inbox" | "terminals" | "terminal" => {
                     crate::chats::chrome_bar(ui).into_element()
@@ -401,11 +425,33 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
                     .child(crate::navigation::controls(ui))
                     .child(crate::panes::compact_switch(ui))
                     .on_press_down(move || ui.focus_pane())
-                    .child(route_chrome(ui))
-                    .children(left.then(|| crate::files::sidebar::button(ui)))
-                    .children(left.then(|| crate::hosts::trigger_pill(ui)))
-                    .children(left.then(|| crate::overview::trigger_pill(ui)))
-                    .children((!left).then(|| crate::panes::close_button(ui))),
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .overflow_hidden()
+                            .flex_row()
+                            .items_center()
+                            .child(route_chrome(ui)),
+                    )
+                    .children(left.then(|| {
+                        view()
+                            .flex_shrink_0()
+                            .child(crate::files::sidebar::button(ui))
+                    }))
+                    .children(
+                        left.then(|| view().flex_shrink_0().child(crate::hosts::trigger_pill(ui))),
+                    )
+                    .children(left.then(|| {
+                        view()
+                            .flex_shrink_0()
+                            .child(crate::overview::trigger_pill(ui))
+                    }))
+                    .children(
+                        (!left)
+                            .then(|| view().flex_shrink_0().child(crate::panes::close_button(ui))),
+                    ),
             )
             .child(
                 view()

@@ -4,10 +4,11 @@ use anyhow::{Context, Result, ensure};
 use canban_types::{
     Bot, BotScope, Card, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
     ChatSenderKind, ChatThreadSummary, HostConnectionState, HostSummary, MAIN_BOT_ID,
-    MAIN_THREAD_ID, PermissionPolicy, Project, ReviewPreview, Snapshot, ThreadOwner,
+    MAIN_THREAD_ID, PermissionPolicy, Project, ResourceRef, ReviewPreview, Snapshot, ThreadOwner,
 };
 use canban_ui::{
-    board, card, chats, hosts, overview, presenter::Ui, review, schedules, utilities, workflows,
+    board, card, chats, frame, hosts, overview, presenter::Ui, review, schedules, utilities,
+    workflows,
 };
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventMask, EventPayload, MountItem, NodeId, element::Root,
@@ -748,6 +749,38 @@ impl Mounted {
         anyhow::bail!("headless mount did not settle within 32 manual frames")
     }
 
+    fn pump_with_layout(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        clock: &Clock,
+    ) -> Result<Changes> {
+        let mut total_changes = Changes::default();
+        let mut events = Vec::new();
+        for _ in 0..8 {
+            let changes = self.pump(core, clock)?;
+            total_changes.created.extend(changes.created);
+            total_changes.detached.extend(changes.detached);
+            total_changes.deleted.extend(changes.deleted);
+            total_changes
+                .hover_tracking_lost
+                .extend(changes.hover_tracking_lost);
+            events.clear();
+            core.take_events(&mut events);
+            let mut dispatched = false;
+            for ev in events.drain(..) {
+                if let nsh_core::element::JsEvent::Event(id, kind, payload) = ev
+                    && kind == EventKind::Layout
+                {
+                    dispatched |= core.component_event(id, kind, &payload);
+                }
+            }
+            if !dispatched && !core.wants_frame() {
+                return Ok(total_changes);
+            }
+        }
+        Ok(total_changes)
+    }
+
     fn has_text(&self, expected: &str) -> bool {
         self.nodes.values().any(|node| node.text == expected)
     }
@@ -837,6 +870,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     }
     if let Err(error) = verify_chat_running_command_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Chat running-command geometry: {error:#}"));
+    }
+    if let Err(error) = verify_chrome_bar_long_title_geometry(now_ms, &mut trace) {
+        setup_errors.push(format!("Chrome bar long-title geometry: {error:#}"));
     }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
@@ -1404,6 +1440,253 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
         .to_string(),
     );
     record_coverage_hit(CHAT_RUNNING_CMD_COVERAGE);
+    Ok(())
+}
+
+const CHROME_BAR_LONG_TITLE_COVERAGE: &str = "desktop_ui.chrome_bar_long_title_bounded_verified";
+
+fn long_task_title_160() -> String {
+    let mut s =
+        "Eliminate top chrome bar horizontal overflow when rendering ultra-long task titles alongside badges and right-aligned actions ".to_owned();
+    while s.len() < 160 {
+        s.push('T');
+    }
+    s.truncate(160);
+    s
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ChromeBarLongTitleProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn ChromeBarLongTitleProbe(props: ChromeBarLongTitleProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let long_title = long_task_title_160();
+    let task_card_id = "long-title-task-card";
+    let task_thread_id = "thread:card:long-title-task-card";
+
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![
+        host("local", "Desktop", now_ms),
+        host("remote", "Build host", now_ms),
+    ]);
+
+    let mut snap = snapshot(now_ms);
+    snap.cards.push(fixture_card(
+        task_card_id,
+        PROJECT,
+        99,
+        &long_title,
+        "review",
+        now_ms - 12_000,
+    ));
+    snap.chat_threads.push(ChatThreadSummary {
+        id: task_thread_id.into(),
+        owner: ThreadOwner::Resource(ResourceRef::new("card", task_card_id, Some(PROJECT.into()))),
+        scope_id: Some(PROJECT.into()),
+        bot_id: None,
+        title: long_title,
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms - 5_000,
+        last_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        last_preview: Some("Working on chrome bar layout".into()),
+        active_acp_state: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms - 12_000,
+    });
+    ui.snapshot.set(snap);
+    ui.chats.selected_thread.set(task_thread_id.into());
+    ui.chats.threads.update(|map| {
+        map.insert(
+            task_thread_id.into(),
+            chats::state::ThreadMessagesState {
+                messages: vec![ChatMessage {
+                    id: "task-msg-1".into(),
+                    thread_id: task_thread_id.into(),
+                    sequence: 1,
+                    client_request_key: None,
+                    sender_kind: ChatSenderKind::User,
+                    sender_id: "user".into(),
+                    profile_id: None,
+                    external_sender: None,
+                    parts: vec![ChatContentPart::Text {
+                        text: "Verify chrome bar truncation".into(),
+                    }],
+                    status: ChatMessageStatus::Completed,
+                    created_at: now_ms - 5_000,
+                    updated_at: now_ms - 5_000,
+                }],
+                loading: false,
+                initialized: true,
+                highwater_sequence: 1,
+                error: String::new(),
+            },
+        );
+    });
+
+    view().w(px(1024.)).h(px(768.)).child(frame::screen(ui))
+}
+
+fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let long_title = long_task_title_160();
+    ensure!(long_title.len() == 160);
+    let viewport_w = 1024.0_f32;
+    let viewport_h = 768.0_f32;
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(viewport_h)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<ChromeBarLongTitleProbe>(move || {
+        ChromeBarLongTitleProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("initial mount of ChromeBarLongTitleProbe")?;
+
+    let title_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            if node.text == long_title
+                && let Some((_, y, _, _)) = mounted.abs_rect(id)
+                && y < 42.0
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .context("missing chrome bar Task title text node for 160-char title")?;
+
+    let open_task_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            if node.text == "Open Task ↗"
+                && let Some((_, y, _, _)) = mounted.abs_rect(id)
+                && y < 42.0
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .context("missing 'Open Task ↗' text node in chrome bar")?;
+
+    let mut cur = mounted.nodes[&open_task_text_id].parent;
+    let mut open_task_btn_id = None;
+    while let Some(pid) = cur {
+        if let Some(pnode) = mounted.nodes.get(&pid) {
+            if pnode.interactive() {
+                open_task_btn_id = Some(pid);
+                break;
+            }
+            cur = pnode.parent;
+        } else {
+            break;
+        }
+    }
+    let open_task_btn_id =
+        open_task_btn_id.context("missing interactive button ancestor for 'Open Task ↗'")?;
+
+    let workbench_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            if node
+                .label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("Toggle Workbench"))
+                && let Some((_, y, _, _)) = mounted.abs_rect(id)
+                && y < 42.0
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .context("missing right-side Workbench toggle button in chrome bar")?;
+
+    let title_rect = mounted
+        .abs_rect(title_id)
+        .context("missing frame for chrome bar Task title")?;
+    let open_task_rect = mounted
+        .abs_rect(open_task_btn_id)
+        .context("missing frame for 'Open Task ↗' button")?;
+    let workbench_rect = mounted
+        .abs_rect(workbench_btn_id)
+        .context("missing frame for Workbench toggle button")?;
+
+    let title_right = title_rect.0 + title_rect.2;
+    let open_task_left = open_task_rect.0;
+    let open_task_right = open_task_rect.0 + open_task_rect.2;
+    let workbench_btn_left = workbench_rect.0;
+    let workbench_btn_right = workbench_rect.0 + workbench_rect.2;
+
+    ensure!(
+        title_rect.2 > 0.0,
+        "chrome bar Task title collapsed to non-positive width {}; title={title_rect:?}, open_task={open_task_rect:?}, workbench={workbench_rect:?}",
+        title_rect.2
+    );
+    ensure!(
+        open_task_rect.2 > 0.0,
+        "'Open Task ↗' button collapsed to non-positive width {}",
+        open_task_rect.2
+    );
+    ensure!(
+        workbench_rect.2 > 0.0,
+        "Workbench toggle button collapsed to non-positive width {}",
+        workbench_rect.2
+    );
+    ensure!(
+        title_right <= open_task_left + 1.0,
+        "chrome bar Task title overflowed into 'Open Task ↗': title_right={title_right}, open_task_left={open_task_left}"
+    );
+    ensure!(
+        open_task_right <= workbench_btn_left + 1.0,
+        "'Open Task ↗' overflowed into Workbench toggle button: open_task_right={open_task_right}, workbench_btn_left={workbench_btn_left}"
+    );
+    ensure!(
+        workbench_btn_right <= viewport_w + 1.0,
+        "Workbench toggle button escaped 1024px viewport: workbench_btn_right={workbench_btn_right}, viewport_w={viewport_w}"
+    );
+
+    trace.record_actor(
+        101,
+        now_ms,
+        "Chrome",
+        "long-title geometry",
+        json!({
+            "viewport_w": viewport_w,
+            "title_right": title_right,
+            "open_task_left": open_task_left,
+            "open_task_right": open_task_right,
+            "workbench_btn_left": workbench_btn_left,
+            "workbench_btn_right": workbench_btn_right,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(CHROME_BAR_LONG_TITLE_COVERAGE);
     Ok(())
 }
 
