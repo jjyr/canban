@@ -2139,6 +2139,7 @@ impl AppServer {
             "channel.pairing.reject" => self.channel_pairing_reject_rpc(p),
             "acp.runtimes.list" => self.acp_runtimes_list_rpc(p),
             "acp.runtimes.set_default" => self.acp_runtimes_set_default_rpc(p),
+            "acp.commands.list" => self.acp_commands_list_rpc(p),
             "chat.thread.create" => self.chat_thread_create_rpc(p),
             "chat.thread.update" => self.chat_thread_update_rpc(p),
             "chat.thread.delete" => self.chat_thread_delete_rpc(p),

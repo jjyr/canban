@@ -1417,9 +1417,34 @@ impl AppServer {
         self.persist_capabilities_cache();
     }
 
+    /// Returns cached slash commands & skills for an ACP runtime backend (`acp_agent`).
+    pub fn runtime_available_commands(
+        &self,
+        raw_agent: &str,
+    ) -> (Vec<BotCommandInfo>, &'static str) {
+        let trimmed = raw_agent.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return (Vec::new(), "empty");
+        }
+        let norm_agent = canban_runtimes::AcpBackendKind::parse(&trimmed)
+            .map(|k| map_profile_backend(k).as_str().to_owned())
+            .unwrap_or(trimmed);
+        if let Some(cmds) = self
+            .acp_runtime
+            .runtime_commands
+            .lock()
+            .unwrap()
+            .get(&norm_agent)
+            .cloned()
+        {
+            return (cmds, "runtime_cache");
+        }
+        (Vec::new(), "empty")
+    }
+
     /// Returns cached slash commands & skills for `bot_id` and their source:
     /// 1. `"session"` if the bot has a per-bot `available_commands_update` cache entry,
-    /// 2. `"runtime_cache"` if another bot on the same `acp_agent` populated the runtime cache,
+    /// 2. `"runtime_cache"` if another session on the same `acp_agent` populated the runtime cache,
     /// 3. `"empty"` otherwise.
     pub fn bot_available_commands(&self, bot_id: &str) -> (Vec<BotCommandInfo>, &'static str) {
         let canonical = bots::canonical_bot_id(bot_id);
@@ -1453,34 +1478,77 @@ impl AppServer {
         {
             return (cmds, "session");
         }
-        if !acp_agent.is_empty() {
-            let norm_agent = canban_runtimes::AcpBackendKind::parse(&acp_agent)
-                .map(|k| k.as_str().to_owned())
-                .unwrap_or(acp_agent);
-            if let Some(cmds) = self
-                .acp_runtime
-                .runtime_commands
-                .lock()
-                .unwrap()
-                .get(&norm_agent)
-                .cloned()
-            {
-                return (cmds, "runtime_cache");
-            }
-        }
-        (Vec::new(), "empty")
+        self.runtime_available_commands(&acp_agent)
     }
 
-    pub(super) fn bot_commands_list_rpc(&self, p: Value) -> Result<Value> {
-        let raw_id = p
+    fn resolve_commands_query(
+        &self,
+        p: &Value,
+        default_to_main_bot: bool,
+    ) -> Result<(Option<String>, String, bool)> {
+        let cfg = self.config();
+        let explicit_agent = p
+            .get("acp_agent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(raw_agent) = explicit_agent {
+            let agent = crate::bots::normalize_acp_agent_from_input(raw_agent, &cfg)
+                .unwrap_or_else(|| raw_agent.to_ascii_lowercase());
+            return Ok((None, agent, true));
+        }
+
+        let raw_thread = p
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(raw_tid) = raw_thread {
+            let canonical_tid = bots::canonical_thread_id(raw_tid);
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            if let Some(thread) = db.get_chat_thread(canonical_tid)? {
+                if let Some(agent) = thread
+                    .acp_agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok((None, agent.to_owned(), true));
+                }
+                let thread_bot_id = thread.bot_id.as_deref().or(match &thread.owner {
+                    canban_bots::ThreadOwner::Bot { bot_id } => Some(bot_id.as_str()),
+                    _ => None,
+                });
+                if let Some(bid) = thread_bot_id {
+                    let cbid = bots::canonical_bot_id(bid);
+                    if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
+                        let agent = if !bot.acp_agent.trim().is_empty() {
+                            bot.acp_agent
+                        } else {
+                            bot.profile_id
+                        };
+                        return Ok((Some(bot.id), agent, false));
+                    }
+                }
+            }
+            let fallback = if !cfg.default_agent.trim().is_empty() {
+                cfg.default_agent
+            } else {
+                "agy".to_owned()
+            };
+            return Ok((None, fallback, true));
+        }
+
+        let raw_bot = p
             .get("bot_id")
             .or_else(|| p.get("id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(canban_bots::MAIN_BOT_ID);
-        let canonical = bots::canonical_bot_id(raw_id);
-        let (bot_id, acp_agent) = {
+            .or(default_to_main_bot.then_some(canban_bots::MAIN_BOT_ID));
+        if let Some(raw_id) = raw_bot {
+            let canonical = bots::canonical_bot_id(raw_id);
             let store = self.store.lock().unwrap();
             let db = store.db();
             let bot = db
@@ -1488,32 +1556,60 @@ impl AppServer {
                 .or(db.get_bot_by_slug(canonical)?)
                 .with_context(|| format!("Bot not found: {raw_id}"))?;
             let agent = if !bot.acp_agent.trim().is_empty() {
-                bot.acp_agent.clone()
+                bot.acp_agent
             } else {
-                bot.profile_id.clone()
+                bot.profile_id
             };
-            (bot.id, agent)
+            return Ok((Some(bot.id), agent, false));
+        }
+
+        let fallback = if !cfg.default_agent.trim().is_empty() {
+            cfg.default_agent
+        } else {
+            "agy".to_owned()
         };
-        let (commands, source) = if !self
+        Ok((None, fallback, true))
+    }
+
+    fn commands_list_inner(&self, p: Value, default_to_main_bot: bool) -> Result<Value> {
+        let (bot_id, acp_agent, runtime_only) =
+            self.resolve_commands_query(&p, default_to_main_bot)?;
+        let use_live_cache = !self
             .acp_runtime
             .custom_transport
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if use_live_cache {
             self.load_runtime_commands_cache_once();
-            let refreshed = self.bot_available_commands(&bot_id);
-            // Stale-while-revalidate: return cached commands immediately in 0ms, and refresh
-            // in the background if this runtime hasn't been probed in the last 10 minutes.
-            self.maybe_spawn_background_commands_probe(&acp_agent);
-            refreshed
+        }
+        let (commands, source) = if runtime_only {
+            self.runtime_available_commands(&acp_agent)
+        } else if let Some(ref bid) = bot_id {
+            self.bot_available_commands(bid)
         } else {
-            self.bot_available_commands(&bot_id)
+            self.runtime_available_commands(&acp_agent)
         };
-        Ok(json!({
-            "bot_id": bot_id,
+        if use_live_cache {
+            // Stale-while-revalidate: return cached commands immediately in 0ms, and refresh
+            // in the background if this runtime hasn't been probed recently.
+            self.maybe_spawn_background_commands_probe(&acp_agent);
+        }
+        let mut resp = json!({
             "acp_agent": acp_agent,
             "source": source,
             "commands": commands,
-        }))
+        });
+        if let Some(bid) = bot_id {
+            resp["bot_id"] = json!(bid);
+        }
+        Ok(resp)
+    }
+
+    pub(super) fn acp_commands_list_rpc(&self, p: Value) -> Result<Value> {
+        self.commands_list_inner(p, false)
+    }
+
+    pub(super) fn bot_commands_list_rpc(&self, p: Value) -> Result<Value> {
+        self.commands_list_inner(p, true)
     }
 
     fn runtime_commands_cache_path(&self) -> PathBuf {

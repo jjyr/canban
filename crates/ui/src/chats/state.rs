@@ -319,7 +319,7 @@ pub struct NewBotDraft {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BotCommandsState {
-    pub bot_id: String,
+    pub host_id: String,
     pub acp_agent: String,
     pub commands: Vec<BotCommandInfo>,
     pub loading: bool,
@@ -1110,15 +1110,16 @@ pub fn thread_effective_orchestrator(
     }
 }
 
-pub fn thread_acp_pill_label(
-    thread: &ChatThreadSummary,
-    bot: Option<&Bot>,
+pub fn format_acp_pill_label(
+    agent: String,
+    explicit_model: Option<String>,
+    effort: Option<String>,
+    orchestrator: Option<OrchestratorConfig>,
     runtimes: &AcpRuntimesState,
 ) -> String {
-    let agent = thread_effective_acp_agent(thread, bot, runtimes);
     let rt = runtimes.runtime(&agent);
     let caps = rt.and_then(|r| r.capabilities.as_ref());
-    let raw_model = thread_effective_acp_model(thread, bot).or_else(|| {
+    let raw_model = explicit_model.or_else(|| {
         caps.and_then(|c| c.current_model_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1127,10 +1128,9 @@ pub fn thread_acp_pill_label(
     if rt.is_some_and(|r| r.supports_orchestrator)
         && raw_model.as_deref().is_some_and(is_orchestrator_model_id)
     {
-        let eff_orch = thread_effective_orchestrator(thread, bot);
         return format!(
             "{agent} · {}",
-            OrchestratorConfig::format_summary(eff_orch.as_ref())
+            OrchestratorConfig::format_summary(orchestrator.as_ref())
         );
     }
     let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
@@ -1145,7 +1145,6 @@ pub fn thread_acp_pill_label(
     if let Some(m) = model_label {
         parts.push(m);
     }
-    let effort = thread_effective_reasoning_effort(thread, bot);
     let eff_src = effort
         .as_deref()
         .map(str::trim)
@@ -1155,6 +1154,37 @@ pub fn thread_acp_pill_label(
         parts.push(eff.to_owned());
     }
     parts.join(" · ")
+}
+
+pub fn effective_acp_agent_for_thread(
+    snapshot: &Snapshot,
+    thread_id: &str,
+    runtimes: &AcpRuntimesState,
+) -> String {
+    let thread = snapshot.chat_threads.iter().find(|t| t.id == thread_id);
+    let bot = bot_for_thread(snapshot, thread_id);
+    if let Some(t) = thread {
+        return thread_effective_acp_agent(t, bot.as_ref(), runtimes);
+    }
+    if let Some(b) = bot.as_ref() {
+        return bot_effective_acp_agent(b, runtimes);
+    }
+    if !runtimes.default_acp_agent.trim().is_empty() {
+        return runtimes.default_acp_agent.clone();
+    }
+    "agy".to_owned()
+}
+
+pub fn thread_acp_pill_label(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> String {
+    let agent = thread_effective_acp_agent(thread, bot, runtimes);
+    let model = thread_effective_acp_model(thread, bot);
+    let effort = thread_effective_reasoning_effort(thread, bot);
+    let orchestrator = thread_effective_orchestrator(thread, bot);
+    format_acp_pill_label(agent, model, effort, orchestrator, runtimes)
 }
 
 pub fn thread_supports_image(
@@ -2239,6 +2269,8 @@ pub fn update_conversation(
                     })
             } else if let Some(ref th) = thread_snap {
                 thread_effective_acp_agent(th, bot_snap.as_ref(), rt_state)
+            } else if !rt_state.default_acp_agent.trim().is_empty() {
+                rt_state.default_acp_agent.clone()
             } else {
                 "agy".to_owned()
             }
@@ -2317,6 +2349,53 @@ pub fn update_conversation(
                     if clear_orchestrator {
                         th.orchestrator = None;
                     }
+                } else if let Some(card) = card_for_thread(&snap, &tid).cloned() {
+                    let mut th = ChatThreadSummary {
+                        id: tid.clone(),
+                        owner: ThreadOwner::Resource(canban_types::ResourceRef::new(
+                            "card",
+                            card.id.clone(),
+                            Some(card.project_id.clone()),
+                        )),
+                        scope_id: Some(card.project_id.clone()),
+                        bot_id: None,
+                        title: trimmed_title.clone().unwrap_or(card.title),
+                        acp_agent: acp_agent.as_ref().and_then(|o| {
+                            o.as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        }),
+                        acp_model: if acp_agent.is_some() && acp_model.is_none() {
+                            None
+                        } else {
+                            acp_model.as_ref().and_then(|o| {
+                                o.as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                        },
+                        reasoning_effort: None,
+                        orchestrator: None,
+                        pinned: false,
+                        last_message_at: card.created_at,
+                        last_sequence: 0,
+                        last_read_sequence: 0,
+                        unread_count: 0,
+                        last_preview: None,
+                        archived: archived.unwrap_or(false),
+                        active_acp_state: None,
+                        external_channel: None,
+                        created_at: card.created_at,
+                    };
+                    if reset_effort {
+                        th.reasoning_effort = None;
+                    }
+                    if clear_orchestrator {
+                        th.orchestrator = None;
+                    }
+                    snap.chat_threads.push(th);
                 }
                 let _ = ui.snapshot.try_set(snap);
             }
@@ -2659,14 +2738,14 @@ pub fn init(ui: Ui) {
     }
 }
 
-/// Fetch slash commands & skills for `bot_id` via `bot.commands.list`, fenced by
-/// `(generation, bot_id, acp_agent)` so stale async responses never overwrite a newly
-/// selected Bot or switched ACP runtime.
-pub fn load_bot_commands(ui: Ui, bot_id: String, acp_agent: String) {
-    if bot_id.is_empty() {
+/// Fetch slash commands & skills for the active ACP runtime via `acp.commands.list`,
+/// fenced by `(generation, host_id, acp_agent)` so stale async responses never overwrite
+/// a newly selected thread, host, or switched ACP runtime.
+pub fn load_acp_commands(ui: Ui, host_id: String, acp_agent: String, thread_id: String) {
+    if acp_agent.trim().is_empty() {
         ui.chats.bot_commands.update(|s| {
             s.generation = s.generation.wrapping_add(1);
-            s.bot_id.clear();
+            s.host_id.clear();
             s.acp_agent.clear();
             s.commands.clear();
             s.loading = false;
@@ -2683,9 +2762,9 @@ pub fn load_bot_commands(ui: Ui, bot_id: String, acp_agent: String) {
     let switching = ui
         .chats
         .bot_commands
-        .with_untracked(|s| s.bot_id != bot_id || s.acp_agent != acp_agent);
+        .with_untracked(|s| s.host_id != host_id || s.acp_agent != acp_agent);
     ui.chats.bot_commands.update(|s| {
-        s.bot_id = bot_id.clone();
+        s.host_id = host_id.clone();
         s.acp_agent = acp_agent.clone();
         s.loading = true;
         s.generation = next_gen;
@@ -2693,17 +2772,22 @@ pub fn load_bot_commands(ui: Ui, bot_id: String, acp_agent: String) {
             s.commands.clear();
         }
     });
-    let expected_bot = bot_id.clone();
+    let expected_host = host_id.clone();
     let expected_agent = acp_agent.clone();
+    let mut params = json!({ "acp_agent": acp_agent });
+    if !thread_id.is_empty() {
+        params["thread_id"] = json!(thread_id);
+    }
+    if let Some(remote_host) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(remote_host);
+    }
     ui.spawn(async move {
-        let res = ui
-            .call_pane_rpc("bot.commands.list", json!({ "bot_id": bot_id }))
-            .await;
+        let res = ui.call_pane_rpc("acp.commands.list", params).await;
         let Some(mut current) = ui.chats.bot_commands.try_get() else {
             return;
         };
         if current.generation != next_gen
-            || current.bot_id != expected_bot
+            || current.host_id != expected_host
             || current.acp_agent != expected_agent
         {
             return;

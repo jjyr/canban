@@ -481,8 +481,10 @@ pub(super) fn verify_comment(
     let input = mounted
         .input_configs
         .iter()
-        .find_map(|(&id, cfg)| (cfg.placeholder == "Reply or @agent…").then_some(id))
-        .context("missing Card reply input")?;
+        .find_map(|(&id, cfg)| {
+            (cfg.placeholder == "Message #Task, #file, or /command…").then_some(id)
+        })
+        .context("missing Card conversation composer input")?;
     let focus = mounted.focus_changes();
     let mut draft = String::new();
     for (index, piece) in typing.iter().enumerate() {

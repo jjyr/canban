@@ -15,6 +15,30 @@ const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum base64-encoded length corresponding to `MAX_CHAT_IMAGE_BYTES`.
 const MAX_CHAT_IMAGE_BASE64_LEN: usize = (MAX_CHAT_IMAGE_BYTES / 3 + 2) * 4;
 
+fn build_default_card_thread(thread_id: &str, card: &Card, now_ms: u64) -> canban_bots::ChatThread {
+    canban_bots::ChatThread {
+        id: thread_id.to_owned(),
+        owner: ThreadOwner::Resource(canban_bots::ResourceRef::new(
+            "card",
+            card.id.clone(),
+            Some(card.project_id.clone()),
+        )),
+        scope_id: Some(card.project_id.clone()),
+        bot_id: None,
+        title: card.title.clone(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    }
+}
+
 #[derive(Deserialize)]
 struct ChatImageInput {
     #[serde(default)]
@@ -253,10 +277,20 @@ impl AppServer {
     pub(super) fn chat_thread_update_rpc(&self, p: Value) -> Result<Value> {
         let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?).to_owned();
         let cfg = self.config();
+        let now_ms = self.now_ms();
         let thread = self.store.lock().unwrap().write_topic("chat", |db| {
-            let mut thread = db
-                .get_chat_thread(&thread_id)?
-                .with_context(|| format!("Chat thread not found: {thread_id}"))?;
+            let mut thread = match db.get_chat_thread(&thread_id)? {
+                Some(th) => th,
+                None => {
+                    if let Some(card_id) = thread_id.strip_prefix("thread:card:")
+                        && let Ok(card) = db.get::<Card>(card_id)
+                    {
+                        build_default_card_thread(&thread_id, &card, now_ms)
+                    } else {
+                        anyhow::bail!("Chat thread not found: {thread_id}");
+                    }
+                }
+            };
             if let Some(title) = p.get("title").and_then(Value::as_str) {
                 let trimmed = title.trim();
                 ensure!(!trimmed.is_empty(), "Thread title cannot be empty");
@@ -378,9 +412,19 @@ impl AppServer {
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
         let store = self.store.lock().unwrap();
         let db = store.db();
-        let thread = db
-            .get_chat_thread(thread_id)?
-            .with_context(|| format!("Chat thread not found: {thread_id}"))?;
+        let Some(thread) = db.get_chat_thread(thread_id)? else {
+            if let Some(card_id) = thread_id.strip_prefix("thread:card:")
+                && let Ok(card) = db.get::<Card>(card_id)
+            {
+                let synthetic = build_default_card_thread(thread_id, &card, card.created_at);
+                return Ok(json!({
+                    "thread": synthetic,
+                    "messages": [],
+                    "read_cursor": Value::Null,
+                }));
+            }
+            anyhow::bail!("Chat thread not found: {thread_id}");
+        };
         let messages =
             db.list_chat_messages_page(&thread.id, before_sequence, after_sequence, limit)?;
         let read_cursor = db.get_chat_read(&thread.id)?;
@@ -501,27 +545,7 @@ impl AppServer {
                     if let Some(card_id) = thread_id.strip_prefix("thread:card:")
                         && let Ok(card) = db.get::<Card>(card_id)
                     {
-                        let created = canban_bots::ChatThread {
-                            id: thread_id.clone(),
-                            owner: ThreadOwner::Resource(canban_bots::ResourceRef::new(
-                                "card",
-                                card.id.clone(),
-                                Some(card.project_id.clone()),
-                            )),
-                            scope_id: Some(card.project_id.clone()),
-                            bot_id: None,
-                            title: card.title.clone(),
-                            acp_agent: None,
-                            acp_model: None,
-                            reasoning_effort: None,
-                            orchestrator: None,
-                            pinned: false,
-                            last_message_at: now_ms,
-                            last_sequence: 0,
-                            archived: false,
-                            external_channel: None,
-                            created_at: now_ms,
-                        };
+                        let created = build_default_card_thread(&thread_id, &card, now_ms);
                         db.save_chat_thread(&created)?;
                         created
                     } else {

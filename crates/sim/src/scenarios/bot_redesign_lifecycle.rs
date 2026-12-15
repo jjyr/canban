@@ -1997,6 +1997,76 @@ pub fn run(seed: u64) -> Result<u64> {
             "Codex skills/list discovery mismatch: {codex_cmds_list:?}"
         );
 
+        // Runtime-first `acp.commands.list` works directly by `acp_agent` and by `thread_id`
+        // (including Task Conversations `thread:card:<id>` without a bound `bot_id`), and
+        // `chat.thread.update` / `chat.messages.list` work cleanly before the first message.
+        let acp_agy_cmds = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "acp_agent": "agy" }),
+        )?;
+        let acp_agy_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(acp_agy_cmds["commands"].clone())?;
+        ensure!(
+            acp_agy_cmds["acp_agent"].as_str() == Some("agy")
+                && acp_agy_cmds["source"].as_str() == Some("runtime_cache")
+                && acp_agy_list.iter().any(|c| c.name == "plan")
+                && acp_agy_list.iter().any(|c| c.name == "dst"),
+            "acp.commands.list(acp_agent=agy) must return cached runtime commands independent of main bot runtime: {acp_agy_cmds}"
+        );
+        let cmd_card_res = world.server_call(
+            "local-server",
+            "card.create",
+            json!({
+                "project_id": pid,
+                "title": "Task Conversation Skills Parity",
+                "body": "Verify task thread shares Conversation engine & skills",
+            }),
+        )?;
+        let cmd_card_id = cmd_card_res["id"]
+            .as_str()
+            .context("cmd_card_id")?
+            .to_owned();
+        let cmd_card_tid = canban_types::resource_thread_id("card", &cmd_card_id);
+        let empty_card_msgs = world.server_call(
+            "local-server",
+            "chat.messages.list",
+            json!({ "thread_id": cmd_card_tid }),
+        )?;
+        ensure!(
+            empty_card_msgs["messages"]
+                .as_array()
+                .is_some_and(|a| a.is_empty()),
+            "chat.messages.list on unstarted task thread must return empty messages cleanly: {empty_card_msgs}"
+        );
+        let updated_card_thread = world.server_call(
+            "local-server",
+            "chat.thread.update",
+            json!({
+                "thread_id": cmd_card_tid,
+                "acp_agent": "codex",
+            }),
+        )?;
+        ensure!(
+            updated_card_thread["thread"]["acp_agent"].as_str() == Some("codex"),
+            "chat.thread.update must auto-ensure task thread and persist acp_agent: {updated_card_thread}"
+        );
+        let task_thread_cmds = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "thread_id": cmd_card_tid }),
+        )?;
+        let task_thread_cmds_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(task_thread_cmds["commands"].clone())?;
+        ensure!(
+            task_thread_cmds["acp_agent"].as_str() == Some("codex")
+                && task_thread_cmds["source"].as_str() == Some("runtime_cache")
+                && task_thread_cmds_list
+                    .iter()
+                    .any(|c| c.name == "dst" && c.kind.as_deref() == Some("skill")),
+            "acp.commands.list on task thread (no bot_id) must resolve thread.acp_agent skills: {task_thread_cmds}"
+        );
+
         world.hit("bot_redesign.acp_available_commands_and_cache");
 
         // Final quiescence & universal invariants.

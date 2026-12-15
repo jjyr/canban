@@ -526,7 +526,14 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
         m if m.starts_with("schedule.") => &["schedule_id", "schedule_run_id", "project_id"],
         m if m.starts_with("configuration.") => &["session_id", "project_id"],
         m if m.starts_with("merge_batch.") => &["batch_id", "project_id"],
-        m if m.starts_with("bot.") => &["bot_id", "schedule_id", "scope_id", "project_id", "id"],
+        m if m.starts_with("bot.") => &[
+            "bot_id",
+            "thread_id",
+            "schedule_id",
+            "scope_id",
+            "project_id",
+            "id",
+        ],
         m if m.starts_with("chat.") => &[
             "thread_id",
             "scope_id",
@@ -3291,6 +3298,8 @@ impl MultiHostClient {
                 | "viewer.presence"
                 | "chat.messages.list"
                 | "chat.threads.list"
+                | "acp.commands.list"
+                | "bot.commands.list"
         );
         if is_read_only {
             self.qualify_remote_response(host_id, res);

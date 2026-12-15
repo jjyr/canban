@@ -199,11 +199,9 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             ("Chats".to_owned(), String::new())
         };
 
-        let (picker_target, acp_pill_label, acp_agent_id) = if is_task_thread {
-            (None, String::new(), String::new())
-        } else {
+        let (picker_target, acp_pill_label, acp_agent_id) =
             ui.chats.acp_runtimes.with(|runtimes| {
-                if is_conversation {
+                if is_conversation || is_task_thread {
                     if let Some(t) = thread {
                         let agent = state::thread_effective_acp_agent(t, bot.as_ref(), runtimes);
                         let model = state::thread_effective_acp_model(t, bot.as_ref());
@@ -218,6 +216,22 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                                 model,
                                 reasoning_effort,
                                 orchestrator,
+                            }),
+                            label,
+                            agent,
+                        )
+                    } else if is_task_thread && !thread_id.is_empty() {
+                        let agent =
+                            state::effective_acp_agent_for_thread(snap, &thread_id, runtimes);
+                        let label =
+                            state::format_acp_pill_label(agent.clone(), None, None, None, runtimes);
+                        (
+                            Some(AcpPickerTarget::Conversation {
+                                thread_id: thread_id.clone(),
+                                acp_agent: agent.clone(),
+                                model: None,
+                                reasoning_effort: None,
+                                orchestrator: None,
                             }),
                             label,
                             agent,
@@ -242,8 +256,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                 } else {
                     (None, String::new(), String::new())
                 }
-            })
-        };
+            });
 
         HeaderModel {
             thread_id,
@@ -1156,6 +1169,16 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                     .flex_shrink_0()
                                     .child(status(format!("PR #{pr}"), Tone::Info)),
                             );
+                        }
+                        if let Some(target) = h.picker_target {
+                            left = left.child(view().flex_shrink_0().child(
+                                acp_runtime_dropdown_pill(
+                                    ui,
+                                    target,
+                                    h.acp_pill_label,
+                                    h.acp_agent_id,
+                                ),
+                            ));
                         }
                     } else if let Some(ext) = h.external_channel {
                         let plat = ChannelPlatform::from_str_lossy(&ext.platform);
@@ -5043,54 +5066,52 @@ fn composer(ui: Ui) -> impl IntoElement {
         Some(ui.chats.bot_commands),
     );
 
-    // Fetch `bot.commands.list` whenever the active Bot or its effective ACP runtime
-    // changes, or when a `bot_commands` event arrives for the active Bot.
-    let active_bot_key = computed(move || {
+    // Fetch `acp.commands.list` whenever the active host or effective ACP runtime
+    // changes (for Bots, Conversations, and Task Conversations alike), or when a
+    // `bot_commands` push event arrives.
+    let active_commands_key = computed(move || {
         let tid = ui.chats.selected_thread.get();
+        if tid.is_empty() {
+            return None;
+        }
         let runtimes = ui.chats.acp_runtimes.get();
         ui.snapshot.with(|snap| {
-            let bot = state::bot_for_thread(snap, &tid)?;
-            let thread = snap.chat_threads.iter().find(|t| t.id == tid);
-            let agent = match thread {
-                Some(t) => state::thread_effective_acp_agent(t, Some(&bot), &runtimes),
-                None => state::bot_effective_acp_agent(&bot, &runtimes),
-            };
-            Some((bot.id, agent))
+            let host = snap.host_of(&tid).to_owned();
+            let agent = state::effective_acp_agent_for_thread(snap, &tid, &runtimes);
+            Some((host, agent, tid.clone()))
         })
     });
-    let last_bot_key = stored(Option::<(String, String)>::None);
+    let last_commands_key = stored(Option::<(String, String)>::None);
     let last_cmd_event_seq = stored(0u64);
     effect(move || {
-        let key = active_bot_key.get();
-        let (ev_seq, ev_bot_id) = ui.chats.bot_commands_event.get();
+        let full_key = active_commands_key.get();
+        let cache_key = full_key
+            .as_ref()
+            .map(|(host, agent, _)| (host.clone(), agent.clone()));
+        let (ev_seq, _ev_bot_id) = ui.chats.bot_commands_event.get();
         let ready = ui.snapshot_ready.get();
-        let prev_key = last_bot_key.with(|k| k.clone());
+        let prev_key = last_commands_key.with(|k| k.clone());
         let prev_seq = last_cmd_event_seq.get();
 
-        let key_changed = prev_key != key;
-        let event_matches = ev_seq != prev_seq
-            && key.as_ref().is_some_and(|(bid, _)| match &ev_bot_id {
-                None => true,
-                Some(target) => {
-                    target == bid
-                        || state::strip_host_prefix(target) == state::strip_host_prefix(bid)
-                }
-            });
+        let key_changed = prev_key != cache_key;
+        let event_bumped = ev_seq != prev_seq && full_key.is_some();
 
         if key_changed {
-            last_bot_key.replace(key.clone());
+            last_commands_key.replace(cache_key);
         }
         if ev_seq != prev_seq {
             last_cmd_event_seq.replace(ev_seq);
         }
 
-        if !ready && key.is_none() {
+        if !ready && full_key.is_none() {
             return;
         }
-        if key_changed || event_matches {
-            match key {
-                Some((bot_id, acp_agent)) => state::load_bot_commands(ui, bot_id, acp_agent),
-                None => state::load_bot_commands(ui, String::new(), String::new()),
+        if key_changed || event_bumped {
+            match full_key {
+                Some((host_id, acp_agent, thread_id)) => {
+                    state::load_acp_commands(ui, host_id, acp_agent, thread_id)
+                }
+                None => state::load_acp_commands(ui, String::new(), String::new(), String::new()),
             }
         }
     });

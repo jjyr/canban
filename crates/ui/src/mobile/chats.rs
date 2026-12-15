@@ -1939,6 +1939,7 @@ struct ChatThreadViewModel {
     supports_image: bool,
     is_main: bool,
     is_conversation: bool,
+    is_task_thread: bool,
     scope_id: Option<String>,
     card_id: Option<String>,
     last_sequence: u64,
@@ -2018,7 +2019,12 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
     let has_acp_runtime = has_available_acp_runtime(&runtimes, &profiles);
     ui.snapshot.with(|s| {
         let thread = s.chat_threads.iter().find(|t| t.id == thread_id);
-        let is_conversation = thread.is_some_and(|t| t.owner.is_conversation());
+        let card_id = chat_state::card_id_for_thread(s, thread_id);
+        let is_task_thread = card_id.is_some();
+        let is_conversation = !is_task_thread
+            && (thread.is_some_and(|t| t.owner.is_conversation())
+                || strip_host_prefix(thread_id).starts_with("thread:conv-"));
+        let is_thread_configurable = is_conversation || is_task_thread;
         let owner_bot_id = thread.and_then(|t| match &t.owner {
             ThreadOwner::Bot { bot_id } => Some(bot_id.as_str()),
             _ => None,
@@ -2040,11 +2046,13 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                     None
                 }
             });
-        let is_main =
-            !is_conversation && (is_main_thread_id(thread_id) || bot.is_some_and(is_main_bot));
+        let is_main = !is_conversation
+            && !is_task_thread
+            && (is_main_thread_id(thread_id) || bot.is_some_and(is_main_bot));
         let scope_id = thread
             .and_then(|t| thread_conversation_project_id(t).map(str::to_owned))
             .or_else(|| thread.and_then(|t| t.scope_id.clone()))
+            .or_else(|| chat_state::card_for_thread(s, thread_id).map(|c| c.project_id.clone()))
             .or_else(|| bot.and_then(|b| b.scope_id.clone()));
         let subtitle = if is_conversation {
             let label = match scope_id.as_deref() {
@@ -2061,7 +2069,13 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         } else {
             None
         };
-        let title = if is_conversation {
+        let title = if let Some(card) = chat_state::card_for_thread(s, thread_id) {
+            if !card.title.trim().is_empty() {
+                card.title.clone()
+            } else {
+                format!("Task #{}", card.number)
+            }
+        } else if is_conversation {
             thread
                 .map(|t| t.title.clone())
                 .filter(|n| !n.trim().is_empty())
@@ -2087,7 +2101,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                     runtimes.default_acp_agent.clone()
                 }
             });
-        let bot_acp_agent = if is_conversation {
+        let bot_acp_agent = if is_thread_configurable {
             thread
                 .and_then(|t| t.acp_agent.as_deref())
                 .map(str::trim)
@@ -2097,17 +2111,28 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         } else {
             fallback_agent
         };
-        let bot_model = if is_conversation {
+        let bot_model = if is_thread_configurable {
             thread
                 .and_then(|t| t.acp_model.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .or_else(|| bot.and_then(|b| b.model.clone()))
+                .or_else(|| {
+                    if thread.is_some_and(|t| {
+                        t.acp_agent
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                    }) {
+                        None
+                    } else {
+                        bot.and_then(|b| b.model.clone())
+                    }
+                })
         } else {
             bot.and_then(|b| b.model.clone())
         };
-        let reasoning_effort = if is_conversation {
+        let reasoning_effort = if is_thread_configurable {
             thread
                 .and_then(|t| t.reasoning_effort.as_deref())
                 .map(str::trim)
@@ -2118,7 +2143,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         };
         let orchestrator = {
             let bot_orch = bot.and_then(|b| b.orchestrator.clone());
-            let merged = if is_conversation {
+            let merged = if is_thread_configurable {
                 match (thread.and_then(|t| t.orchestrator.clone()), bot_orch) {
                     (Some(t_orch), Some(b_orch)) => Some(t_orch.merge_fallback(&b_orch)),
                     (Some(t_orch), None) => Some(t_orch.normalized()),
@@ -2134,7 +2159,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                     .and_then(legacy_agy_orchestrator_preset)
             })
         };
-        let acp_label = if is_conversation {
+        let acp_label = if is_thread_configurable {
             format_thread_acp_label(
                 &bot_acp_agent,
                 bot_model.as_deref(),
@@ -2145,14 +2170,18 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             bot.map(|b| bot_acp_pill_label(b, &runtimes))
                 .unwrap_or_else(|| bot_acp_agent.clone())
         };
-        let supports_image = chat_state::bot_supports_image(&runtimes, bot);
-        let bot_enabled = if is_conversation {
+        let supports_image = match runtimes
+            .runtime(&bot_acp_agent)
+            .and_then(|r| r.capabilities.as_ref())
+        {
+            Some(caps) => caps.supports_image,
+            None => chat_state::bot_supports_image(&runtimes, bot),
+        };
+        let bot_enabled = if is_thread_configurable {
             true
         } else {
             bot.map(|b| b.enabled).unwrap_or(true)
         };
-        let card_id = thread
-            .and_then(|t| (t.owner.owner_kind() == "card").then(|| t.owner.owner_id().to_owned()));
         let active_acp_state = s
             .acp_sessions
             .iter()
@@ -2164,7 +2193,14 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .pending_actions
             .iter()
             .filter(|a| {
-                chat_state::is_visible_pending_action(s, a) && (is_main || a.thread_id == thread_id)
+                chat_state::is_visible_pending_action(s, a)
+                    && (is_main
+                        || a.thread_id == thread_id
+                        || card_id.as_deref().is_some_and(|cid| {
+                            a.resource_ref
+                                .as_ref()
+                                .is_some_and(|r| r.kind == "card" && r.id == cid)
+                        }))
             })
             .cloned()
             .collect();
@@ -2210,6 +2246,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             supports_image,
             is_main,
             is_conversation,
+            is_task_thread,
             scope_id,
             card_id,
             last_sequence: thread.map(|t| t.last_sequence).unwrap_or(0),
@@ -2229,7 +2266,7 @@ fn open_thread_settings(
     bot_settings_open: Signal<bool>,
 ) {
     chat_state::refresh_acp_runtimes(ui);
-    if m.is_conversation {
+    if m.is_conversation || m.is_task_thread {
         bot_settings_open.set(true);
     } else {
         let bid = m
@@ -2364,7 +2401,8 @@ fn thread_settings_sheet_body(
         let _ = ui.chats.drawer_open.try_set(false);
     });
 
-    if !m.is_conversation {
+    let is_task_thread = m.is_task_thread;
+    if !m.is_conversation && !is_task_thread {
         return view().into_element();
     }
 
@@ -2377,7 +2415,7 @@ fn thread_settings_sheet_body(
 
     let save_conv = move || {
         let new_title = title_sig.get_untracked().trim().to_owned();
-        if new_title.is_empty() || saving.get_untracked() {
+        if (!is_task_thread && new_title.is_empty()) || saving.get_untracked() {
             return;
         }
         let new_agent = agent_sig.get_untracked().trim().to_owned();
@@ -2440,7 +2478,6 @@ fn thread_settings_sheet_body(
         );
         let mut params = json!({
             "thread_id": tid_save,
-            "title": new_title,
             "acp_model": if new_model.is_empty() { Value::Null } else { json!(new_model) },
             "reasoning_effort": match new_effort {
                 Some(v) => json!(v),
@@ -2451,6 +2488,9 @@ fn thread_settings_sheet_body(
                 None => Value::Null,
             },
         });
+        if !is_task_thread {
+            params["title"] = json!(new_title);
+        }
         if !new_agent.is_empty() {
             params["acp_agent"] = json!(new_agent);
         }
@@ -2485,14 +2525,17 @@ fn thread_settings_sheet_body(
             move || !err_sig.with(String::is_empty),
             move || notice(move || err_sig.get(), Tone::Danger),
         ))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .gap_1p5()
-                .child(section_header("TITLE", None))
-                .child(mobile_field(title_sig, "Conversation title")),
-        )
+        .child(when(
+            move || !is_task_thread,
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1p5()
+                    .child(section_header("TITLE", None))
+                    .child(mobile_field(title_sig, "Conversation title"))
+            },
+        ))
         .child(
             view()
                 .w_full()
@@ -2536,110 +2579,119 @@ fn thread_settings_sheet_body(
             true,
         ))
         .child(
-            mobile_button("Save", Variant::Primary, move |_| save_conv())
-                .disabled(move || saving.get() || title_sig.with(|s| s.trim().is_empty())),
+            mobile_button("Save", Variant::Primary, move |_| save_conv()).disabled(move || {
+                saving.get() || (!is_task_thread && title_sig.with(|s| s.trim().is_empty()))
+            }),
         )
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .pt_2()
-                .border_t_1()
-                .border_color(BORDER)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child({
-                    let tid_arch_dis = tid_archive.clone();
-                    mobile_inline_button("Archive", Variant::Secondary, move |_| {
-                        archive_conversation(ui, state, tid_archive.clone(), open);
-                    })
-                    .disabled(move || saving.get() || ui.is_entity_pending(&tid_arch_dis))
-                })
-                .child(dynamic(move || {
-                    if confirm_delete.get() {
-                        let tid_d = tid_del.clone();
-                        let tid_d_dis = tid_del.clone();
-                        let close_d = close_del.clone();
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(mobile_inline_button("Cancel", Variant::Quiet, move |_| {
-                                confirm_delete.set(false)
-                            }))
-                            .child(
-                                mobile_inline_button(
-                                    "Confirm Delete",
-                                    Variant::Danger,
-                                    move |_| {
-                                        if !crate::backend::is_connected() {
-                                            let tid_local = tid_d.clone();
-                                            ui.snapshot.update(|s| {
-                                                s.chat_threads.retain(|t| t.id != tid_local);
-                                            });
-                                            close_d();
-                                            ui.notify("Conversation deleted");
-                                            state.pop();
-                                            return;
-                                        }
-                                        if ui.is_entity_pending_untracked(&tid_d) {
-                                            return;
-                                        }
-                                        let op_id = ui.begin_in_flight(
-                                            tid_d.clone(),
-                                            InFlightMutationKind::ThreadDelete,
-                                        );
-                                        close_d();
-                                        state.pop();
-                                        let mut params = json!({ "thread_id": tid_d });
-                                        if let Some(host) = remote_host_for_entity(ui, &tid_d) {
-                                            params["host_id"] = json!(host);
-                                        }
-                                        let tid_done = tid_d.clone();
-                                        dispatch_complete(
-                                            ui,
-                                            "chat.thread.delete",
-                                            params,
-                                            move |res| match res {
-                                                Ok(_) => {
-                                                    if let Some(mut map) =
-                                                        ui.chats.threads.try_get()
-                                                    {
-                                                        map.remove(&tid_done);
-                                                        let _ = ui.chats.threads.try_set(map);
-                                                    }
-                                                    ui.finish_in_flight(op_id, true, None);
-                                                    ui.notify("Conversation deleted");
-                                                }
-                                                Err(err) => {
-                                                    let _ = err_sig.try_set(err.clone());
-                                                    ui.finish_in_flight(
-                                                        op_id,
-                                                        false,
-                                                        Some(format!(
-                                                            "Failed to delete conversation: {err}"
-                                                        )),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    },
-                                )
-                                .disabled(move || saving.get() || ui.is_entity_pending(&tid_d_dis)),
-                            )
-                            .into_element()
-                    } else {
-                        let tid_del_btn_dis = tid_del.clone();
-                        mobile_inline_button("Delete", Variant::Danger, move |_| {
-                            confirm_delete.set(true);
+        .child(when(
+            move || !is_task_thread,
+            move || {
+                let tid_archive = tid_archive.clone();
+                let tid_del = tid_del.clone();
+                let close_del = close_del.clone();
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child({
+                        let tid_arch_dis = tid_archive.clone();
+                        mobile_inline_button("Archive", Variant::Secondary, move |_| {
+                            archive_conversation(ui, state, tid_archive.clone(), open);
                         })
-                        .disabled(move || saving.get() || ui.is_entity_pending(&tid_del_btn_dis))
-                        .into_element()
-                    }
-                })),
-        )
+                        .disabled(move || saving.get() || ui.is_entity_pending(&tid_arch_dis))
+                    })
+                    .child(dynamic(move || {
+                        if confirm_delete.get() {
+                            let tid_d = tid_del.clone();
+                            let tid_d_dis = tid_del.clone();
+                            let close_d = close_del.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(mobile_inline_button("Cancel", Variant::Quiet, move |_| {
+                                    confirm_delete.set(false)
+                                }))
+                                .child(
+                                    mobile_inline_button(
+                                        "Confirm Delete",
+                                        Variant::Danger,
+                                        move |_| {
+                                            if !crate::backend::is_connected() {
+                                                let tid_local = tid_d.clone();
+                                                ui.snapshot.update(|s| {
+                                                    s.chat_threads.retain(|t| t.id != tid_local);
+                                                });
+                                                close_d();
+                                                ui.notify("Conversation deleted");
+                                                state.pop();
+                                                return;
+                                            }
+                                            if ui.is_entity_pending_untracked(&tid_d) {
+                                                return;
+                                            }
+                                            let op_id = ui.begin_in_flight(
+                                                tid_d.clone(),
+                                                InFlightMutationKind::ThreadDelete,
+                                            );
+                                            close_d();
+                                            state.pop();
+                                            let mut params = json!({ "thread_id": tid_d });
+                                            if let Some(host) = remote_host_for_entity(ui, &tid_d) {
+                                                params["host_id"] = json!(host);
+                                            }
+                                            let tid_done = tid_d.clone();
+                                            dispatch_complete(
+                                                ui,
+                                                "chat.thread.delete",
+                                                params,
+                                                move |res| match res {
+                                                    Ok(_) => {
+                                                        if let Some(mut map) =
+                                                            ui.chats.threads.try_get()
+                                                        {
+                                                            map.remove(&tid_done);
+                                                            let _ = ui.chats.threads.try_set(map);
+                                                        }
+                                                        ui.finish_in_flight(op_id, true, None);
+                                                        ui.notify("Conversation deleted");
+                                                    }
+                                                    Err(err) => {
+                                                        let _ = err_sig.try_set(err.clone());
+                                                        ui.finish_in_flight(
+                                                            op_id,
+                                                            false,
+                                                            Some(format!(
+                                                                "Failed to delete conversation: {err}"
+                                                            )),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .disabled(move || {
+                                        saving.get() || ui.is_entity_pending(&tid_d_dis)
+                                    }),
+                                )
+                                .into_element()
+                        } else {
+                            let tid_del_btn_dis = tid_del.clone();
+                            mobile_inline_button("Delete", Variant::Danger, move |_| {
+                                confirm_delete.set(true);
+                            })
+                            .disabled(move || saving.get() || ui.is_entity_pending(&tid_del_btn_dis))
+                            .into_element()
+                        }
+                    }))
+            },
+        ))
         .into_element()
 }
 
@@ -2709,13 +2761,54 @@ fn handle_workbench_action(
     }
 }
 
+/// Reusable mobile Conversation body (ACP engine bar, Needs You strip, streaming feed,
+/// `/` slash command & skill picker, and unified Composer) shared by `pushed_page` and
+/// `mobile/card.rs` (`CardSegment::Conversation`).
+pub(super) fn embedded_thread_view(
+    ui: Ui,
+    state: MobileState,
+    thread_id: String,
+    top_slot: Option<AnyElement>,
+) -> View {
+    let model = computed({
+        let tid = thread_id.clone();
+        move || build_thread_view_model(ui, &tid)
+    });
+    let bot_settings_open = signal(false);
+    thread_view_inner(ui, state, thread_id, model, bot_settings_open, top_slot)
+}
+
 /// Pushed mobile Chat thread page (`MobileRoute::Chat { thread_id }`).
 pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoElement {
     let model = computed({
         let tid = thread_id.clone();
         move || build_thread_view_model(ui, &tid)
     });
+    let initial_drawer_open = if ui.chats.drawer_open.get_untracked() {
+        ui.chats.drawer_open.set(false);
+        let m_init = model.get_untracked();
+        if m_init.is_conversation || m_init.is_task_thread {
+            true
+        } else {
+            open_thread_settings(ui, state, &m_init, signal(false));
+            false
+        }
+    } else {
+        false
+    };
+    let bot_settings_open = signal(initial_drawer_open);
+    let body = thread_view_inner(ui, state, thread_id.clone(), model, bot_settings_open, None);
+    pushed_page_shell(ui, state, thread_id, model, bot_settings_open, body)
+}
 
+fn thread_view_inner(
+    ui: Ui,
+    state: MobileState,
+    thread_id: String,
+    model: Memo<ChatThreadViewModel>,
+    bot_settings_open: Signal<bool>,
+    top_slot: Option<AnyElement>,
+) -> View {
     let needs_you_expanded = signal(true);
     #[cfg(target_arch = "wasm32")]
     let initial_msgs = if crate::backend::is_connected() {
@@ -2796,19 +2889,6 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     let attached_images: Signal<Vec<MobileImageAttachment>> = signal(Vec::new());
     let queued: Signal<Vec<QueuedMobileMessage>> = signal(Vec::new());
     let expanded_tools: Signal<BTreeSet<String>> = signal(BTreeSet::new());
-    let initial_drawer_open = if ui.chats.drawer_open.get_untracked() {
-        ui.chats.drawer_open.set(false);
-        let m_init = model.get_untracked();
-        if m_init.is_conversation {
-            true
-        } else {
-            open_thread_settings(ui, state, &m_init, signal(false));
-            false
-        }
-    } else {
-        false
-    };
-    let bot_settings_open = signal(initial_drawer_open);
     let fetch_epoch = stored(0u64);
     let bot_commands: Signal<Vec<BotCommandInfo>> = signal(Vec::new());
     let commands_epoch = stored(0u64);
@@ -3192,7 +3272,8 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         });
     });
 
-    // Listen for `bot_commands` events for the active Bot so mobile slash suggestions update live.
+    // Listen for `bot_commands` events so mobile slash/skill suggestions update live
+    // for Bots, Conversations, and Task Conversations alike.
     if let Some(mut events_rx) = crate::backend::subscribe() {
         ui.spawn(async move {
             while let Some(first) = events_rx.recv().await {
@@ -3203,25 +3284,13 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                 let Some(cur_tick) = commands_event_tick.try_get() else {
                     break;
                 };
-                let Some(active_bot_id) =
-                    commands_key.try_with(|k| k.as_ref().map(|(id, _)| id.clone()))
-                else {
-                    break;
-                };
                 let matched = batch.iter().any(|ev| {
                     matches!(
                         ev.app_event(),
                         Some(AppEvent::Changed {
                             topic: "bot_commands" | "resync",
-                            card_id,
-                        }) if match (card_id, &active_bot_id) {
-                            (None, _) => true,
-                            (Some(target), Some(bid)) => {
-                                target == bid
-                                    || strip_host_prefix(target) == strip_host_prefix(bid)
-                            }
-                            (Some(_), None) => false,
-                        }
+                            ..
+                        })
                     )
                 });
                 if matched {
@@ -3243,14 +3312,19 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         });
     }
 
-    // Fetch `bot.commands.list` whenever the active Bot or its ACP runtime changes, or on event.
+    // Fetch `acp.commands.list` whenever the active host or effective ACP runtime
+    // changes (regardless of whether the thread has a bound Bot), or on push event.
     effect(move || {
         #[cfg(target_arch = "wasm32")]
         if !hydrated.get() {
             return;
         }
         let m = model.get();
-        let next_key = m.bot_id.map(|bid| (bid, m.bot_acp_agent));
+        let host = ui
+            .snapshot
+            .with_untracked(|s| s.host_of(&m.thread_id).to_owned());
+        let next_key =
+            (!m.bot_acp_agent.trim().is_empty()).then(|| (host, m.bot_acp_agent.clone()));
         let ev_tick = commands_event_tick.get();
         let prev_key = commands_key.with(|k| k.clone());
         let prev_tick = last_commands_event_tick.get();
@@ -3270,7 +3344,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         let ticket = commands_epoch.get().wrapping_add(1);
         commands_epoch.replace(ticket);
 
-        let Some((bid, _agent)) = next_key else {
+        let Some((_host_id, agent)) = next_key else {
             bot_commands.set(Vec::new());
             return;
         };
@@ -3280,14 +3354,17 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         if !crate::backend::is_connected() {
             return;
         }
+        let tid_req = m.thread_id.clone();
+        let remote_host = remote_host_for_entity(ui, &tid_req);
         ui.spawn(async move {
-            let bid_req = bid.clone();
-            let res = crate::backend::call_routed_async(
-                "bot.commands.list",
-                json!({ "bot_id": bid_req }),
-                None,
-            )
-            .await;
+            let mut params = json!({
+                "acp_agent": agent,
+                "thread_id": tid_req,
+            });
+            if let Some(h) = remote_host {
+                params["host_id"] = json!(h);
+            }
+            let res = crate::backend::call_routed_async("acp.commands.list", params, None).await;
             if commands_epoch.try_with(|v| *v) != Some(ticket) {
                 return;
             }
@@ -3549,7 +3626,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         }
     };
 
-    let body = view()
+    view()
         .size_full()
         .relative()
         .flex_col()
@@ -3758,6 +3835,7 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
                                 scroll_ref.scroll_to_end(false);
                             }
                         })
+                        .children(top_slot)
                         .child(when(
                             move || !load_error.with(String::is_empty),
                             move || {
@@ -4522,13 +4600,18 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         .child(dynamic(move || {
             if bot_settings_open.get() {
                 let m = model.get_untracked();
-                if m.is_conversation {
+                if m.is_conversation || m.is_task_thread {
                     let close_cb: Rc<dyn Fn()> = Rc::new(move || {
                         let _ = bot_settings_open.try_set(false);
                         let _ = ui.chats.drawer_open.try_set(false);
                     });
+                    let title = if m.is_task_thread {
+                        "Task Engine & Model".to_owned()
+                    } else {
+                        "Conversation Settings".to_owned()
+                    };
                     mobile_sheet(
-                        "Conversation Settings".to_owned(),
+                        title,
                         false,
                         close_cb,
                         thread_settings_sheet_body(ui, state, m, bot_settings_open),
@@ -4540,8 +4623,17 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
             } else {
                 view().hidden().into_element()
             }
-        }));
+        }))
+}
 
+fn pushed_page_shell(
+    ui: Ui,
+    state: MobileState,
+    thread_id: String,
+    model: Memo<ChatThreadViewModel>,
+    bot_settings_open: Signal<bool>,
+    body: View,
+) -> impl IntoElement {
     let mut page = nav_page()
         .key(format!("chat:{thread_id}"))
         .header_visible(true)

@@ -1,27 +1,24 @@
 //! Pushed mobile Card workspace: `Conversation | Diff | Shell` controlled by top
-//! `SegmentedControl`, flat hairline context & chat thread,
-//! Workflow Retry, Edit Card sheet, `@agent` quick-mention composer, and Rework sheet.
+//! `SegmentedControl`, reusing the shared Conversation thread & composer from `mobile/chats.rs`
+//! alongside Task workflow retry/review banners, Edit Card sheet, and Rework sheet.
 #[cfg(not(target_arch = "wasm32"))]
 use super::terminals;
 use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, empty_state, hairline_divider, is_ios, is_mobile_os, mobile_body,
-        mobile_button, mobile_field, mobile_footnote, mobile_inline_button,
-        mobile_segmented_control, mobile_subhead, mobile_title, offline_sync_banner,
-        section_header, surface_block, trigger_haptic,
+        MOBILE_BODY, empty_state, hairline_divider, is_ios, mobile_body, mobile_button,
+        mobile_field, mobile_footnote, mobile_inline_button, mobile_segmented_control,
+        mobile_subhead, mobile_title, offline_sync_banner, section_header, surface_block,
+        trigger_haptic,
     },
     diff,
 };
-use crate::{
-    card::timeline::entries as timeline_entries,
-    components::timeline_item::format_milestone_message, presenter::*,
-};
+use crate::presenter::*;
 #[cfg(not(target_arch = "wasm32"))]
 use canban_terminal::TerminalView;
-use canban_types::{Card, Event};
+use canban_types::Card;
 use canban_ui_kit::{tokens::*, *};
-use nsh_base::{MenuButtonItem, menu_button, nav_page};
+use nsh_base::nav_page;
 use nsh_core::{
     Haptic,
     element::{desktop::MenuItem, header::HeaderItem},
@@ -226,12 +223,6 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
     })
 }
 
-fn card_events(ui: Ui, card_id: &str) -> Vec<Event> {
-    ui.card_timelines
-        .with(|m| m.get(card_id).map(|st| st.events.clone()))
-        .unwrap_or_default()
-}
-
 fn deliver_card(ui: Ui, card_id: &str, rev: u64, has_deliver_run: bool) {
     trigger_haptic(Haptic::Selection);
     if !crate::backend::is_connected() {
@@ -252,1145 +243,268 @@ fn deliver_card(ui: Ui, card_id: &str, rev: u64, has_deliver_run: bool) {
     }
 }
 
-fn mobile_timeline_item(ui: Ui, event: Event, narrative: bool) -> AnyElement {
-    if !narrative {
-        let msg = format_milestone_message(&event);
-        let age = crate::components::activity::age(event.created_at);
-        return view()
-            .w_full()
-            .py_2p5()
-            .flex_row()
-            .items_center()
-            .gap_2p5()
-            .child(
-                view()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(MUTED)
-                    .flex_shrink_0(),
-            )
-            .child(
-                text(msg)
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .text_color(MUTED)
-                    .flex_1()
-                    .min_w(px(0.)),
-            )
-            .child(mobile_footnote(age).flex_shrink_0())
-            .into_element();
-    }
-
-    let card = event.card_id.clone();
-    let is_github_pr_narrative = matches!(
-        event.kind.as_str(),
-        "github.pr.commented" | "github.pr.reviewed"
-    );
-    let report_path = (!event.kind.starts_with("github."))
-        .then(|| event.data["path"].as_str().map(str::to_owned))
-        .flatten();
-    let report_version = crate::presenter::event_body_version(&event);
-    let cached_report = report_path
-        .as_deref()
-        .and_then(|p| ui.cached_report_body(&card, p, report_version));
-    let initial_body = cached_report
-        .clone()
-        .or_else(|| {
-            event.data["projected_body"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| event.message.clone());
-    let body = signal(initial_body);
-    let error = signal(String::new());
-    let expanded = signal(false);
-    let comment_id = event.id.clone();
-    let is_own_comment = event.kind == "comment.created" && event.actor == "user";
-    let was_edited = is_own_comment
-        && (event.data["edited_at"].is_u64() || event.data["revision"].as_u64().unwrap_or(1) > 1);
-    let can_edit = computed({
-        let card_id = card.clone();
-        move || {
-            is_own_comment
-                && ui
-                    .index
-                    .with(|idx| idx.cards.get(&card_id).is_some_and(|c| c.active()))
-        }
-    });
-    let is_editing = computed({
-        let cid = comment_id.clone();
-        move || can_edit.get() && ui.editing_comment.get().as_deref() == Some(cid.as_str())
-    });
-    let is_deleting = computed({
-        let cid = comment_id.clone();
-        move || can_edit.get() && ui.deleting_comment.get().as_deref() == Some(cid.as_str())
-    });
-    let edit_draft = signal(event.message.clone());
-    let edit_error = signal(String::new());
-    let delete_error = signal(String::new());
-    if cached_report.is_none()
-        && let Some(path) = report_path
-        && crate::backend::is_connected()
-    {
-        let card = card.clone();
-        ui.spawn(async move {
-            let fetch_card = card.clone();
-            let fetch_path = path.clone();
-            match blocking(move || {
-                crate::routed_call(
-                    "resource.read",
-                    json!({"card_id": fetch_card, "path": fetch_path}),
-                    None,
-                )
-            })
-            .await
-            {
-                Ok(Ok(value)) => {
-                    if let Some(text) = value["body"].as_str().or(value["text"].as_str()) {
-                        ui.store_report_body(card, path, report_version, text.to_owned());
-                        body.try_set(text.into());
-                    }
-                }
-                Ok(Err(e)) => {
-                    error.try_set(format!("Report unavailable: {e:#}"));
-                }
-                Err(e) => {
-                    error.try_set(e.to_string());
-                }
-            }
-        });
-    }
-
-    let actor = event
-        .actor
-        .strip_prefix("agent:")
-        .map(|a| format!("@{a}"))
-        .or_else(|| event.actor.strip_prefix("github:").map(|g| format!("@{g}")))
-        .unwrap_or_else(|| {
-            if event.actor == "user" {
-                "Me".into()
-            } else {
-                event.actor.clone()
-            }
-        });
-
-    let mut heading = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2();
-
-    let mut meta_left = view()
-        .flex_1()
-        .min_w(px(0.))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_1p5();
-    if is_github_pr_narrative {
-        meta_left = meta_left.child(icon_tinted(Icon::GitHub, MUTED).w(px(13.)).h(px(13.)));
-    }
-    meta_left = meta_left.child(
-        text(actor)
-            .text_size(px(14.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(TEXT),
-    );
-    if is_github_pr_narrative {
-        if event.kind == "github.pr.reviewed" {
-            let (badge_label, tone) = match event.data["state"].as_str() {
-                Some("APPROVED") => ("Approved", Tone::Success),
-                Some("CHANGES_REQUESTED") => ("Changes requested", Tone::Danger),
-                _ => ("Reviewed", Tone::Neutral),
-            };
-            meta_left = meta_left.child(status(badge_label, tone));
-        }
-        if let Some(number) = event.data["number"].as_u64().filter(|n| *n > 0) {
-            meta_left = meta_left.child(mobile_footnote(format!("PR #{number}")));
-        }
-    }
-    meta_left = meta_left.child(mobile_footnote(crate::components::activity::age(
-        event.created_at,
-    )));
-    if was_edited {
-        meta_left = meta_left.child(mobile_footnote("· edited"));
-    }
-    heading = heading.child(meta_left);
-
-    if is_own_comment {
-        let menu_cid = comment_id.clone();
-        heading = heading.child(when(
-            move || can_edit.get() && !is_editing.get() && !is_deleting.get(),
-            move || {
-                let cid = menu_cid.clone();
-                menu_button()
-                    .title("Comment")
-                    .accessibility_label(Some(SharedString::from("Comment actions")))
-                    .items(vec![
-                        MenuButtonItem::new("edit", "Edit comment"),
-                        MenuButtonItem::new("delete", "Delete comment…"),
-                    ])
-                    .on_select(move |action: &SharedString| {
-                        trigger_haptic(Haptic::Selection);
-                        let id = cid.clone();
-                        match action.as_ref() {
-                            "edit" => {
-                                let Some(cur_body) = body.try_get() else {
-                                    return;
-                                };
-                                batch(move || {
-                                    let _ = edit_draft.try_set(cur_body);
-                                    let _ = edit_error.try_set(String::new());
-                                    let _ = delete_error.try_set(String::new());
-                                    let _ = ui.deleting_comment.try_set(None);
-                                    let _ = ui.card_terminal_focused.try_set(false);
-                                    let _ = ui.editing_comment.try_set(Some(id));
-                                });
-                            }
-                            "delete" => {
-                                batch(move || {
-                                    let _ = delete_error.try_set(String::new());
-                                    let _ = ui.editing_comment.try_set(None);
-                                    let _ = ui.card_terminal_focused.try_set(false);
-                                    let _ = ui.deleting_comment.try_set(Some(id));
-                                });
-                            }
-                            _ => {}
-                        }
-                    })
-                    .child(
-                        view()
-                            .w(px(44.))
-                            .h(px(44.))
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(10.))
-                            .child(icon_tinted(Icon::More, MUTED).w(px(18.)).h(px(18.))),
-                    )
-            },
-        ));
-    }
-
-    let measured = signal(0f32);
-    let save_card_id = card.clone();
-    let save_comment_id = comment_id.clone();
-
-    view()
-        .w_full()
-        .py_3()
-        .gap_2()
-        .child(heading)
-        .child(when(move || is_deleting.get(), {
-            let del_card = save_card_id.clone();
-            let del_cid = save_comment_id.clone();
-            move || {
-                let cancel_cid = del_cid.clone();
-                let confirm_card = del_card.clone();
-                let confirm_cid = del_cid.clone();
-                view()
-                    .w_full()
-                    .p_3()
-                    .rounded(px(10.))
-                    .bg(DANGER_SURFACE)
-                    .gap_2()
-                    .child(
-                        text("Delete this comment?")
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(DANGER),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .gap_2()
-                            .child(
-                                mobile_inline_button("Cancel", Variant::Secondary, move |_| {
-                                    delete_error.set(String::new());
-                                    if ui.deleting_comment.get_untracked().as_deref()
-                                        == Some(cancel_cid.as_str())
-                                    {
-                                        ui.deleting_comment.set(None);
-                                    }
-                                })
-                                .flex_1()
-                                .disabled(move || ui.is_method_pending("comment.delete")),
-                            )
-                            .child(
-                                mobile_inline_button("Delete", Variant::Danger, move |_| {
-                                    delete_error.set(String::new());
-                                    if !crate::backend::is_connected() {
-                                        let card_id = confirm_card.clone();
-                                        let cid = confirm_cid.clone();
-                                        ui.card_timelines.update(|timelines| {
-                                            if let Some(st) = timelines.get_mut(&card_id)
-                                                && let Some(ev) =
-                                                    st.events.iter_mut().find(|e| e.id == cid)
-                                            {
-                                                ev.kind = "comment.deleted".into();
-                                                ev.message = "Comment deleted".into();
-                                                ev.data = json!({
-                                                    "comment_id": cid,
-                                                    "deleted_at": canban_types::now(),
-                                                });
-                                            }
-                                        });
-                                        ui.deleting_comment.set(None);
-                                        ui.notify("Comment deleted");
-                                        return;
-                                    }
-                                    let cid_done = confirm_cid.clone();
-                                    dispatch_complete(
-                                        ui,
-                                        "comment.delete",
-                                        json!({
-                                            "card_id": confirm_card,
-                                            "comment_id": confirm_cid,
-                                        }),
-                                        move |result| match result {
-                                            Ok(_) => {
-                                                delete_error.try_set(String::new());
-                                                if ui.deleting_comment.get_untracked().as_deref()
-                                                    == Some(cid_done.as_str())
-                                                {
-                                                    ui.deleting_comment.set(None);
-                                                }
-                                                ui.notify("Comment deleted");
-                                            }
-                                            Err(err) => {
-                                                delete_error.try_set(err);
-                                            }
-                                        },
-                                    );
-                                })
-                                .flex_1()
-                                .disabled(move || ui.is_method_pending("comment.delete")),
-                            ),
-                    )
-                    .child(when(
-                        move || !delete_error.get().is_empty(),
-                        move || notice(move || delete_error.get(), Tone::Danger),
-                    ))
-            }
-        }))
-        .child(dynamic(move || {
-            if is_editing.get() {
-                let save_card = save_card_id.clone();
-                let save_cid = save_comment_id.clone();
-                let cancel_cid = save_comment_id.clone();
-                let can_save = computed(move || {
-                    !ui.is_method_pending("comment.update")
-                        && !edit_draft.with(|s| s.trim().is_empty())
-                });
-                return view()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        nsh_base::input()
-                            .value(move || edit_draft.get())
-                            .on_change(move |v: &str| edit_draft.set(v.to_owned()))
-                            .multiline(true)
-                            .placeholder("Edit comment…")
-                            .min_h(px(96.))
-                            .px_3()
-                            .py_2p5()
-                            .rounded(px(10.))
-                            .bg(INSET)
-                            .border_1()
-                            .border_color(BORDER)
-                            .text_size(px(MOBILE_BODY))
-                            .text_color(TEXT)
-                            .focus(|s| s.border_color(ACCENT)),
-                    )
-                    .child(when(
-                        move || !edit_error.get().is_empty(),
-                        move || notice(move || edit_error.get(), Tone::Danger),
-                    ))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .gap_2()
-                            .child(
-                                mobile_inline_button("Cancel", Variant::Secondary, move |_| {
-                                    edit_error.set(String::new());
-                                    if ui.editing_comment.get_untracked().as_deref()
-                                        == Some(cancel_cid.as_str())
-                                    {
-                                        ui.editing_comment.set(None);
-                                    }
-                                })
-                                .flex_1()
-                                .disabled(move || ui.is_method_pending("comment.update")),
-                            )
-                            .child(
-                                mobile_inline_button("Save", Variant::Primary, move |_| {
-                                    let updated = edit_draft.get_untracked();
-                                    if updated.trim().is_empty() {
-                                        return;
-                                    }
-                                    if updated == body.get_untracked() {
-                                        edit_error.set(String::new());
-                                        ui.editing_comment.set(None);
-                                        return;
-                                    }
-                                    if !crate::backend::is_connected() {
-                                        body.set(updated.clone());
-                                        let card_id = save_card.clone();
-                                        let cid = save_cid.clone();
-                                        ui.card_timelines.update(|timelines| {
-                                            if let Some(st) = timelines.get_mut(&card_id)
-                                                && let Some(ev) =
-                                                    st.events.iter_mut().find(|e| e.id == cid)
-                                            {
-                                                let rev =
-                                                    ev.data["revision"].as_u64().unwrap_or(1) + 1;
-                                                ev.message = updated.clone();
-                                                ev.data["body"] = json!(updated);
-                                                ev.data["revision"] = json!(rev);
-                                                ev.data["edited_at"] = json!(canban_types::now());
-                                            }
-                                        });
-                                        edit_error.set(String::new());
-                                        ui.editing_comment.set(None);
-                                        return;
-                                    }
-                                    let mentions = crate::runtimes::addressed(
-                                        &updated,
-                                        &ui.mention_targets_untracked(),
-                                    );
-                                    edit_error.set(String::new());
-                                    let cid_done = save_cid.clone();
-                                    dispatch_complete(
-                                        ui,
-                                        "comment.update",
-                                        json!({
-                                            "card_id": save_card,
-                                            "comment_id": save_cid,
-                                            "body": updated,
-                                            "mentions": mentions,
-                                        }),
-                                        move |result| match result {
-                                            Ok(val) => {
-                                                if let Some(new_msg) = val["body"].as_str() {
-                                                    body.try_set(new_msg.into());
-                                                }
-                                                edit_error.try_set(String::new());
-                                                if ui.editing_comment.get_untracked().as_deref()
-                                                    == Some(cid_done.as_str())
-                                                {
-                                                    ui.editing_comment.set(None);
-                                                }
-                                            }
-                                            Err(err) => {
-                                                edit_error.try_set(err);
-                                            }
-                                        },
-                                    );
-                                })
-                                .flex_1()
-                                .disabled(move || !can_save.get()),
-                            ),
-                    )
-                    .into_element();
-            }
-
-            view()
-                .w_full()
-                .gap_2()
-                .child(
-                    view()
-                        .w_full()
-                        .max_h(move || px(if expanded.get() { f32::MAX } else { 280. }))
-                        .overflow_hidden()
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .on_layout(move |b: &Bounds<Points>| measured.set(b.size.height.0))
-                                .child(crate::links::reader(ui, move || body.get())),
-                        ),
-                )
-                .child(when(
-                    move || measured.get() > 256.,
-                    move || {
-                        mobile_inline_button(
-                            move || {
-                                if expanded.get() {
-                                    "Show less"
-                                } else {
-                                    "Read full report"
-                                }
-                            },
-                            Variant::Quiet,
-                            move |_| expanded.update(|v| *v = !*v),
-                        )
-                    },
-                ))
-                .child(when(
-                    move || !error.get().is_empty(),
-                    move || notice(error.get(), Tone::Attention),
-                ))
-                .into_element()
-        }))
-        .into_element()
-}
-
 fn conversation_view(
     ui: Ui,
     state: MobileState,
     card_id: String,
     model: Memo<Option<CardHeaderModel>>,
 ) -> impl IntoElement {
+    let thread_id = ui
+        .snapshot
+        .with_untracked(|s| crate::chats::state::resolve_card_thread_id(s, &card_id));
     let user_toggled_details = signal(Option::<bool>::None);
-    let draft = signal(String::new());
-    let sending = signal(false);
-    let show_mentions = signal(false);
-
-    let timeline_limit = signal(12_usize);
     #[cfg(target_arch = "wasm32")]
-    let (body_hydrated, timeline_hydrated, visible_timeline_count) = {
+    let body_hydrated = {
         let body_sig = signal(false);
-        let tl_sig = signal(false);
-        let count_sig = signal(3_usize);
         let body_timer = set_timeout(std::time::Duration::from_millis(50), move || {
             let _ = body_sig.try_set(true);
         });
-        let tl_timer = set_timeout(std::time::Duration::from_millis(100), move || {
-            let _ = tl_sig.try_set(true);
-        });
-        let slice_timers = [(160_u64, 6_usize), (220_u64, 9_usize), (280_u64, 12_usize)].map(
-            |(delay_ms, target)| {
-                set_timeout(std::time::Duration::from_millis(delay_ms), move || {
-                    if let Some(n) = count_sig.try_get()
-                        && n < target
-                    {
-                        let _ = count_sig.try_set(target);
-                    }
-                })
-            },
-        );
-        cleanup(move || {
-            drop(body_timer);
-            drop(tl_timer);
-            drop(slice_timers);
-        });
-        (body_sig, tl_sig, count_sig)
+        cleanup(move || drop(body_timer));
+        body_sig
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let (body_hydrated, timeline_hydrated, visible_timeline_count) =
-        (signal(true), signal(true), signal(usize::MAX));
-    let events_memo = computed({
-        let cid = card_id.clone();
-        move || {
-            if !timeline_hydrated.get() {
-                return Vec::new();
-            }
-            let raw = card_events(ui, &cid);
-            timeline_entries(&raw)
-        }
-    });
-
-    let open_actions_memo = computed({
-        let cid = card_id.clone();
-        let expected_tid = canban_types::resource_thread_id("card", &card_id);
-        move || {
-            ui.snapshot.with(|s| {
-                s.pending_actions
-                    .iter()
-                    .filter(|a| {
-                        a.status.is_open()
-                            && (a.thread_id == expected_tid
-                                || a.resource_ref
-                                    .as_ref()
-                                    .is_some_and(|r| r.kind == "card" && r.id == cid))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-        }
-    });
+    let body_hydrated = signal(true);
 
     let details_open = computed(move || {
-        user_toggled_details.get().unwrap_or_else(|| {
-            timeline_hydrated.get()
-                && !events_memo.with(|entries| entries.iter().any(|(_, narrative)| *narrative))
-                && model.get().is_some_and(|m| !m.body.trim().is_empty())
-        })
+        user_toggled_details
+            .get()
+            .unwrap_or_else(|| model.get().is_some_and(|m| !m.body.trim().is_empty()))
     });
 
-    let send_cid = card_id.clone();
-    let send_comment = move || {
-        let text_val = draft.get_untracked().trim().to_owned();
-        if text_val.is_empty() || sending.get_untracked() {
-            return;
-        }
-        trigger_haptic(Haptic::Selection);
-        show_mentions.set(false);
-        if !crate::backend::is_connected() {
-            let pid = model
-                .get_untracked()
-                .map(|m| m.project_id)
-                .unwrap_or_default();
-            let ev = Event {
-                id: format!("ev-{}", canban_types::id()),
-                project_id: pid,
-                card_id: send_cid.clone(),
-                sequence: 999,
-                kind: "comment.created".into(),
-                actor: "user".into(),
-                message: text_val,
-                data: json!({}),
-                created_at: ui.now_ms(),
+    let task_context_slot = dynamic(move || {
+        let Some(m) = model.get() else {
+            return mobile_subhead("Card not found").into_element();
+        };
+        let mut col = view().w_full().gap_4();
+
+        if let Some((retry_kind, err_msg)) = m.retry_info.clone() {
+            let cid_retry = m.id.clone();
+            let rev_retry = m.revision;
+            let btn_lbl = match &retry_kind {
+                WorkflowRetryKind::Deliver => "Retry auto-merge",
+                WorkflowRetryKind::Agent(_) => "Retry",
             };
-            ui.card_timelines.update(|m| {
-                m.entry(send_cid.clone()).or_default().events.push(ev);
-            });
-            draft.set(String::new());
-            return;
+            col = col.child(
+                surface_block()
+                    .bg(DANGER_SURFACE)
+                    .flex_row()
+                    .items_stretch()
+                    .child(view().w(px(3.)).bg(DANGER).flex_shrink_0())
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .p_3p5()
+                            .gap_2()
+                            .child(
+                                text("Workflow paused")
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(DANGER),
+                            )
+                            .child(mobile_body(err_msg))
+                            .child(mobile_inline_button(btn_lbl, Variant::Primary, move |_| {
+                                if !crate::backend::is_connected() {
+                                    ui.notify("Retrying workflow");
+                                    return;
+                                }
+                                match &retry_kind {
+                                    WorkflowRetryKind::Deliver => {
+                                        dispatch(
+                                            ui,
+                                            "workflow.deliver",
+                                            json!({
+                                                "card_id": cid_retry,
+                                                "revision": rev_retry,
+                                            }),
+                                        );
+                                    }
+                                    WorkflowRetryKind::Agent(tid) => {
+                                        dispatch(
+                                            ui,
+                                            "execution.retry",
+                                            json!({ "terminal_id": tid }),
+                                        );
+                                    }
+                                }
+                            })),
+                    ),
+            );
         }
-        sending.set(true);
-        let cid = send_cid.clone();
-        dispatch_complete(
-            ui,
-            "comment.add",
-            json!({"card_id": cid, "body": text_val}),
-            move |res| {
-                sending.try_set(false);
-                if res.is_ok() {
-                    draft.try_set(String::new());
-                    ui.ensure_card_timeline(cid);
-                }
-            },
-        );
-    };
 
-    view()
-        .flex_1()
-        .flex_col()
-        .min_h(px(0.))
-        .child(
-            scroll().flex_1().min_h(px(0.)).child(
-                view()
-                    .w_full()
-                    .p_4()
-                    .gap_4()
-                    .child(dynamic(move || {
-                        let Some(m) = model.get() else {
-                            return mobile_subhead("Card not found").into_element();
-                        };
-                        let mut col = view().w_full().gap_4();
-
-                        if let Some((retry_kind, err_msg)) = m.retry_info.clone() {
-                            let cid_retry = m.id.clone();
-                            let rev_retry = m.revision;
-                            let btn_lbl = match &retry_kind {
-                                WorkflowRetryKind::Deliver => "Retry auto-merge",
-                                WorkflowRetryKind::Agent(_) => "Retry",
-                            };
-                            col = col.child(
-                                surface_block()
-                                    .bg(DANGER_SURFACE)
-                                    .flex_row()
-                                    .items_stretch()
-                                    .child(view().w(px(3.)).bg(DANGER).flex_shrink_0())
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .p_3p5()
-                                            .gap_2()
-                                            .child(
-                                                text("Workflow paused")
-                                                    .text_size(px(14.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(DANGER),
-                                            )
-                                            .child(mobile_body(err_msg))
-                                            .child(mobile_inline_button(
-                                                btn_lbl,
-                                                Variant::Primary,
-                                                move |_| {
-                                                    if !crate::backend::is_connected() {
-                                                        ui.notify("Retrying workflow");
-                                                        return;
-                                                    }
-                                                    match &retry_kind {
-                                                        WorkflowRetryKind::Deliver => {
-                                                            dispatch(
-                                                                ui,
-                                                                "workflow.deliver",
-                                                                json!({
-                                                                    "card_id": cid_retry,
-                                                                    "revision": rev_retry,
-                                                                }),
-                                                            );
-                                                        }
-                                                        WorkflowRetryKind::Agent(tid) => {
-                                                            dispatch(
-                                                                ui,
-                                                                "execution.retry",
-                                                                json!({ "terminal_id": tid }),
-                                                            );
-                                                        }
-                                                    }
-                                                },
-                                            )),
-                                    ),
-                            );
-                        }
-
-                        if let Some(reason) = m.human_reason {
-                            let cid_rework = m.id.clone();
-                            let cid_deliver = m.id.clone();
-                            let run = m.approval_run.clone();
-                            let rev = m.revision;
-                            let mut bar = view().w_full().flex_row().gap_2();
-                            bar = bar.child(
-                                mobile_inline_button("Rework", Variant::Secondary, move |_| {
-                                    state.open_sheet(MobileSheet::Rework(cid_rework.clone()));
-                                })
-                                .flex_1(),
-                            );
-                            if let Some((run_id, visit, is_deliver)) = run {
-                                bar = bar.child(
-                                    mobile_inline_button(
-                                        if is_deliver { "Deliver" } else { "Approve" },
-                                        Variant::Primary,
-                                        move |_| {
-                                            if !crate::backend::is_connected() {
-                                                ui.notify("Approved");
-                                                return;
-                                            }
-                                            if is_deliver {
-                                                deliver_card(ui, &cid_deliver, rev, true);
-                                            } else {
-                                                dispatch(
-                                                    ui,
-                                                    "workflow.decide",
-                                                    json!({
-                                                        "run_id": run_id,
-                                                        "visit": visit,
-                                                        "revision": rev,
-                                                        "decision": "approve",
-                                                    }),
-                                                );
-                                            }
-                                        },
-                                    )
-                                    .flex_1(),
+        if let Some(reason) = m.human_reason {
+            let cid_rework = m.id.clone();
+            let cid_deliver = m.id.clone();
+            let run = m.approval_run.clone();
+            let rev = m.revision;
+            let mut bar = view().w_full().flex_row().gap_2();
+            bar = bar.child(
+                mobile_inline_button("Rework", Variant::Secondary, move |_| {
+                    state.open_sheet(MobileSheet::Rework(cid_rework.clone()));
+                })
+                .flex_1(),
+            );
+            if let Some((run_id, visit, is_deliver)) = run {
+                bar = bar.child(
+                    mobile_inline_button(
+                        if is_deliver { "Deliver" } else { "Approve" },
+                        Variant::Primary,
+                        move |_| {
+                            if !crate::backend::is_connected() {
+                                ui.notify("Approved");
+                                return;
+                            }
+                            if is_deliver {
+                                deliver_card(ui, &cid_deliver, rev, true);
+                            } else {
+                                dispatch(
+                                    ui,
+                                    "workflow.decide",
+                                    json!({
+                                        "run_id": run_id,
+                                        "visit": visit,
+                                        "revision": rev,
+                                        "decision": "approve",
+                                    }),
                                 );
                             }
-                            col = col.child(
-                                surface_block()
-                                    .bg(ATTENTION_SURFACE)
-                                    .flex_row()
-                                    .items_stretch()
-                                    .child(view().w(px(3.)).bg(ATTENTION).flex_shrink_0())
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .p_3p5()
-                                            .gap_2p5()
-                                            .child(
-                                                text("Needs review")
-                                                    .text_size(px(14.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(ATTENTION),
-                                            )
-                                            .child(mobile_body(reason))
-                                            .child(bar),
-                                    ),
-                            );
-                        }
-
-                        let sync_chip = m.sync_mark.map(|mark| {
-                            let (lbl, tone) = crate::hosts::sync_chip_spec(mark);
-                            status(lbl, tone)
-                        });
-                        let assignee_chip = m.assignee.as_ref().map(|a| {
-                            let ic = m
-                                .assignee_icon
-                                .unwrap_or_else(|| crate::runtimes::agent_icon(a));
-                            let (bg, fg) = tone_colors(Tone::Neutral);
-                            view()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(bg)
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
-                                .child(
-                                    text(format!("@{a}"))
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(fg),
-                                )
-                        });
-                        let context_body = m.body.clone();
-                        let has_body = !context_body.trim().is_empty();
-                        let branch_label = m.branch.clone();
-                        let stage_label = m
-                            .stages
-                            .iter()
-                            .find(|(sid, _)| sid == &m.stage)
-                            .map(|(_, sname)| sname.clone())
-                            .unwrap_or_else(|| m.stage.clone());
-
-                        let mut ctx = view().w_full().gap_2p5().child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(status(stage_label, Tone::Info))
-                                        .child(status(m.project_name.clone(), Tone::Neutral))
-                                        .children(assignee_chip)
-                                        .children(sync_chip)
-                                        .children(branch_label.map(|b| {
-                                            mobile_footnote(b).font_family(MONO_FONT).truncate()
-                                        })),
-                                )
-                                .children(has_body.then(|| {
-                                    press_target()
-                                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                                        .min_h(px(44.))
-                                        .min_w(px(44.))
-                                        .px_2p5()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .justify_center()
-                                        .active(|s| s.opacity(0.65).scale(0.96))
-                                        .child(
-                                            text(move || {
-                                                if details_open.get() {
-                                                    "Hide"
-                                                } else {
-                                                    "Details"
-                                                }
-                                            })
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(MUTED),
-                                        )
-                                        .on_press(move |_: &()| {
-                                            trigger_haptic(Haptic::Selection);
-                                            let next = !details_open.get_untracked();
-                                            user_toggled_details.set(Some(next));
-                                        })
-                                })),
-                        );
-                        if has_body {
-                            ctx = ctx.child(when(
-                                move || details_open.get() && body_hydrated.get(),
-                                move || {
-                                    view()
-                                        .w_full()
-                                        .p_3p5()
-                                        .rounded(px(10.))
-                                        .bg(SURFACE)
-                                        .child(read_text(context_body.clone()))
-                                },
-                            ));
-                        }
-                        ctx = ctx.child(hairline_divider());
-                        col = col.child(ctx);
-
-                        col.into_element()
-                    }))
-                    .child(dynamic(move || {
-                        let open_actions = open_actions_memo.get();
-                        if open_actions.is_empty() {
-                            return view().hidden().into_element();
-                        }
-                        let mut col = view().w_full().gap_4();
-                        for act in &open_actions {
-                            let synthetic = canban_types::ActionCard {
-                                action_id: act.id.clone(),
-                                kind: act.kind.clone(),
-                                title: act.title.clone(),
-                                body: act
-                                    .payload
-                                    .get("body")
-                                    .or_else(|| act.payload.get("summary"))
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                status: act.status.as_str().to_owned(),
-                                options: super::chats::pending_action_options(act),
-                                resource_ref: act.resource_ref.clone(),
-                                payload: act.payload.clone(),
-                            };
-                            col = col.child(super::chats::render_mobile_action_card(
-                                ui,
-                                &synthetic,
-                                Some(act),
-                            ));
-                        }
-                        col.into_element()
-                    }))
-                    .child(when(
-                        move || {
-                            timeline_hydrated.get()
-                                && events_memo.with(Vec::is_empty)
-                                && open_actions_memo.with(Vec::is_empty)
                         },
-                        || {
-                            view()
-                                .w_full()
-                                .py_6()
-                                .items_center()
-                                .child(mobile_footnote("No messages").text_center())
-                        },
-                    ))
-                    .child(when(
-                        move || {
-                            timeline_hydrated.get()
-                                && events_memo.with(Vec::len) > timeline_limit.get()
-                        },
-                        move || {
-                            press_target()
-                                .w_full()
-                                .min_h(px(44.))
-                                .rounded(px(10.))
-                                .bg(INSET)
-                                .items_center()
-                                .justify_center()
-                                .active(|s| s.opacity(0.72))
-                                .child(
-                                    text("Load earlier")
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ACCENT),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    batch(move || {
-                                        timeline_limit.update(|n| *n = n.saturating_add(20));
-                                        visible_timeline_count
-                                            .update(|n| *n = n.saturating_add(20));
-                                    });
-                                })
-                        },
-                    ))
-                    .child(view().w_full().child(each(
-                        move || {
-                            if !timeline_hydrated.get() {
-                                return Vec::new();
-                            }
-                            let limit = timeline_limit.get().min(visible_timeline_count.get());
-                            events_memo.with(|rows| {
-                                let start = rows.len().saturating_sub(limit);
-                                rows[start..].to_vec()
-                            })
-                        },
-                        |(ev, _): &(Event, bool)| ev.id.clone(),
-                        move |entry_sig, idx_sig| {
-                            view()
-                                .w_full()
-                                .child(when(move || idx_sig.get() > 0, hairline_divider))
-                                .child(dynamic(move || {
-                                    let (ev, narrative) = entry_sig.get();
-                                    mobile_timeline_item(ui, ev, narrative)
-                                }))
-                        },
-                    ))),
-            ),
-        )
-        .child(when(
-            move || {
-                show_mentions.get()
-                    && model.with(|m| m.as_ref().is_some_and(|cm| !cm.profiles.is_empty()))
-            },
-            move || {
-                let profiles = model.get().map(|m| m.profiles).unwrap_or_default();
-                view()
-                    .w_full()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .bg(BACKGROUND)
-                    .child(
-                        scroll().horizontal().scrollbar(false).w_full().child(
-                            view()
-                                .px_3p5()
-                                .py_2()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .children(profiles.into_iter().map(|(pid, ic)| {
-                                    let insert = pid.clone();
-                                    press_target()
-                                        .min_h(px(44.))
-                                        .min_w(px(44.))
-                                        .px_3()
-                                        .rounded_full()
-                                        .bg(SELECTED)
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap_1()
-                                        .active(|s| s.opacity(0.7))
-                                        .child(
-                                            icon_tinted(ic, ACCENT)
-                                                .w(px(13.))
-                                                .h(px(13.))
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            text(format!("@{pid}"))
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(ACCENT),
-                                        )
-                                        .on_press(move |_: &()| {
-                                            trigger_haptic(Haptic::Selection);
-                                            draft.update(|d| {
-                                                if !d.is_empty()
-                                                    && !d.ends_with(' ')
-                                                    && !d.ends_with('\n')
-                                                {
-                                                    d.push(' ');
-                                                }
-                                                d.push('@');
-                                                d.push_str(&insert);
-                                                d.push(' ');
-                                            });
-                                            show_mentions.set(false);
-                                        })
-                                })),
-                        ),
                     )
-            },
-        ))
-        .child(
+                    .flex_1(),
+                );
+            }
+            col = col.child(
+                surface_block()
+                    .bg(ATTENTION_SURFACE)
+                    .flex_row()
+                    .items_stretch()
+                    .child(view().w(px(3.)).bg(ATTENTION).flex_shrink_0())
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .p_3p5()
+                            .gap_2p5()
+                            .child(
+                                text("Needs review")
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ATTENTION),
+                            )
+                            .child(mobile_body(reason))
+                            .child(bar),
+                    ),
+            );
+        }
+
+        let sync_chip = m.sync_mark.map(|mark| {
+            let (lbl, tone) = crate::hosts::sync_chip_spec(mark);
+            status(lbl, tone)
+        });
+        let assignee_chip = m.assignee.as_ref().map(|a| {
+            let ic = m
+                .assignee_icon
+                .unwrap_or_else(|| crate::runtimes::agent_icon(a));
+            let (bg, fg) = tone_colors(Tone::Neutral);
+            view()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(bg)
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
+                .child(
+                    text(format!("@{a}"))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg),
+                )
+        });
+        let context_body = m.body.clone();
+        let has_body = !context_body.trim().is_empty();
+        let branch_label = m.branch.clone();
+        let stage_label = m
+            .stages
+            .iter()
+            .find(|(sid, _)| sid == &m.stage)
+            .map(|(_, sname)| sname.clone())
+            .unwrap_or_else(|| m.stage.clone());
+
+        let mut ctx = view().w_full().gap_2p5().child(
             view()
                 .w_full()
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(BORDER)
-                .bg(SURFACE)
-                .px_3()
-                .pt_2p5()
-                .pb(move || {
-                    if is_mobile_os() {
-                        px(keyboard_height().0.max(safe_area().bottom.0).max(10.))
-                    } else {
-                        px(10.)
-                    }
-                })
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .child(
                     view()
-                        .w_full()
-                        .min_h(px(44.))
-                        .rounded(px(24.))
-                        .bg(INSET)
-                        .pl_1()
-                        .pr_1()
-                        .py_1()
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex_row()
-                        .items_end()
-                        .gap_1()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(status(stage_label, Tone::Info))
+                        .child(status(m.project_name.clone(), Tone::Neutral))
+                        .children(assignee_chip)
+                        .children(sync_chip)
+                        .children(
+                            branch_label
+                                .map(|b| mobile_footnote(b).font_family(MONO_FONT).truncate()),
+                        ),
+                )
+                .children(has_body.then(|| {
+                    press_target()
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .min_h(px(44.))
+                        .min_w(px(44.))
+                        .px_2p5()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.65).scale(0.96))
                         .child(
-                            press_target()
-                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                                .w(px(44.))
-                                .h(px(44.))
-                                .rounded_full()
-                                .bg(move || {
-                                    if show_mentions.get() {
-                                        SELECTED.resolve()
-                                    } else {
-                                        CLEAR.resolve()
-                                    }
-                                })
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .active(|s| s.opacity(0.65).scale(0.94))
-                                .accessibility_label(Some(SharedString::from("Mention agent")))
-                                .child(
-                                    text("@")
-                                        .text_size(px(16.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || {
-                                            if show_mentions.get() {
-                                                ACCENT.resolve()
-                                            } else {
-                                                MUTED.resolve()
-                                            }
-                                        }),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    show_mentions.update(|v| *v = !*v);
-                                }),
+                            text(move || {
+                                if details_open.get() {
+                                    "Hide"
+                                } else {
+                                    "Details"
+                                }
+                            })
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(MUTED),
                         )
-                        .child(
-                            nsh_base::input()
-                                .app_class("canban-composer-ta")
-                                .value(move || draft.get())
-                                .on_change(move |v: &str| draft.set(v.to_owned()))
-                                .multiline(true)
-                                .placeholder("Reply or @agent…")
-                                .flex_1()
-                                .min_w(px(0.))
-                                .min_h(px(44.))
-                                .max_h(px(110.))
-                                .py_0()
-                                .text_size(px(MOBILE_BODY))
-                                .line_height(px(21.))
-                                .text_color(TEXT),
-                        )
-                        .child({
-                            let send_cb = send_comment.clone();
-                            let can_send =
-                                move || !sending.get() && !draft.with(|d| d.trim().is_empty());
-                            press_target()
-                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                                .w(px(44.))
-                                .h(px(44.))
-                                .rounded_full()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .bg(move || {
-                                    if can_send() {
-                                        ACCENT_FILL.resolve()
-                                    } else {
-                                        BORDER.resolve()
-                                    }
-                                })
-                                .active(|s| s.opacity(0.7).scale(0.94))
-                                .disabled(move || !can_send())
-                                .accessibility_label(Some(SharedString::from("Send reply")))
-                                .child(
-                                    icon_tinted(Icon::ArrowUp, ON_ACCENT)
-                                        .w(px(17.))
-                                        .h(px(17.))
-                                        .opacity(
-                                            move || if can_send() { 1.0_f32 } else { 0.45_f32 },
-                                        ),
-                                )
-                                .on_press(move |_: &()| send_cb())
-                        }),
-                ),
-        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            let next = !details_open.get_untracked();
+                            user_toggled_details.set(Some(next));
+                        })
+                })),
+        );
+        if has_body {
+            ctx = ctx.child(when(
+                move || details_open.get() && body_hydrated.get(),
+                move || {
+                    view()
+                        .w_full()
+                        .p_3p5()
+                        .rounded(px(10.))
+                        .bg(SURFACE)
+                        .child(read_text(context_body.clone()))
+                },
+            ));
+        }
+        ctx = ctx.child(hairline_divider());
+        col = col.child(ctx);
+        col.into_element()
+    })
+    .into_element();
+
+    super::chats::embedded_thread_view(ui, state, thread_id, Some(task_context_slot))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
