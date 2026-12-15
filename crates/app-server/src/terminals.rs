@@ -160,10 +160,7 @@ impl AppServer {
                 .get::<TerminalEntry>(terminal_id)
                 .ok();
             let expected_core = existing.as_ref().and_then(|item| {
-                if let Some(run) = &item.agent {
-                    (!run.finished() && run.terminal.is_none() && run.state != "starting")
-                        .then(|| run.core_id.clone())
-                } else if let Some(rt) = &item.runtime {
+                if let Some(rt) = &item.runtime {
                     (rt.state != "finished" && rt.terminal.is_none()).then(|| rt.core_id.clone())
                 } else {
                     None
@@ -173,7 +170,6 @@ impl AppServer {
                 .and_then(|core| self.find_orphan_terminal_binding(terminal_id, core.as_deref()))
         };
         let mut target = None;
-        let mut closing_agent = false;
         let saved = self.mutate("terminal.close", &p, |db| {
             let mut item: TerminalEntry = db.get(terminal_id)?;
             if let Ok(mut batch) = db.get::<canban_types::MergeBatch>(terminal_id)
@@ -209,90 +205,13 @@ impl AppServer {
                     db.save(&item)?;
                 }
             }
-            if let Some(run) = &mut item.agent {
-                if !run.finished() && run.terminal.is_some() {
-                    let now_ms = self.now_ms();
-                    let card_id = run.card_id.clone();
-                    let run_num = run.number;
-                    if run.connection_state == "replaced" {
-                        // Original Core was replaced; detach locally without ever sending
-                        // `terminal.kill` to the new Core.
-                        run.state = "cancelled".into();
-                        run.close_state = "closed".into();
-                        run.close_requested_at = Some(now_ms);
-                        db.save(&item)?;
-                        if let Ok(card) = db.get::<Card>(&card_id) {
-                            log(
-                                db,
-                                &card,
-                                "execution.close_requested",
-                                "user",
-                                "Detached terminal from replaced Herdr Core",
-                                Some(item.id.clone()),
-                                json!({"run_number":run_num,"core_replaced":true}),
-                                now_ms,
-                            )?;
-                        }
-                    } else {
-                        let core = run
-                            .core_id
-                            .clone()
-                            .context("Original Core binding unavailable")?;
-                        let terminal = run
-                            .terminal
-                            .clone()
-                            .context("Terminal is still starting; wait before closing")?;
-                        target = Some((core, terminal));
-                        run.close_state = "closing".into();
-                        run.close_requested_at = Some(now_ms);
-                        db.save(&item)?;
-                        let card: Card = db.get(&card_id)?;
-                        log(
-                            db,
-                            &card,
-                            "execution.close_requested",
-                            "user",
-                            "Terminal closed by user",
-                            Some(item.id.clone()),
-                            json!({"run_number":run_num}),
-                            now_ms,
-                        )?;
-                        closing_agent = true;
-                    }
-                } else if !run.finished() {
-                    ensure!(
-                        run.state != "starting",
-                        "Terminal is still starting; wait before closing"
-                    );
-                    let card_id = run.card_id.clone();
-                    let run_num = run.number;
-                    let now_ms = self.now_ms();
-                    if let Some((core, terminal)) = orphan_target.clone() {
-                        run.core_id = Some(core.clone());
-                        run.terminal = Some(terminal.clone());
-                        target = Some((core, terminal));
-                        run.close_state = "closing".into();
-                        run.close_requested_at = Some(now_ms);
-                        closing_agent = true;
-                    } else {
-                        run.state = "cancelled".into();
-                        run.close_state = "closed".into();
-                        run.close_requested_at = Some(now_ms);
-                    }
-                    db.save(&item)?;
-                    if let Ok(card) = db.get::<Card>(&card_id) {
-                        log(
-                            db,
-                            &card,
-                            "execution.close_requested",
-                            "user",
-                            "Terminal closed by user",
-                            Some(item.id.clone()),
-                            json!({"run_number":run_num}),
-                            now_ms,
-                        )?;
-                    }
-                }
+            if let Some(run) = &mut item.agent
+                && !run.finished()
+            {
+                run.state = "cancelled".into();
+                run.close_state = "closed".into();
+                run.close_requested_at = Some(self.now_ms());
+                db.save(&item)?;
             } else if let Some(runtime) = &mut item.runtime
                 && runtime.state != "finished"
             {
@@ -368,16 +287,7 @@ impl AppServer {
                     params![key, serde_json::to_string(&value)?],
                 )?;
             }
-            if closing_agent {
-                if let Err(e) = &result {
-                    let mut item: TerminalEntry = db.get(terminal_id)?;
-                    if let Some(run) = &mut item.agent {
-                        run.close_state = "error".into();
-                        run.error = Some(format!("Terminal close failed: {e:#}"));
-                        db.save(&item)?;
-                    }
-                }
-            } else if let Err(_e) = &result {
+            if let Err(_e) = &result {
                 let mut item: TerminalEntry = db.get(terminal_id)?;
                 if let Some(r) = &mut item.runtime {
                     r.state = "unknown".into();
@@ -416,22 +326,7 @@ impl AppServer {
         else {
             return Ok(saved);
         };
-        let (confirmed_closed, mark_runtime_finished) = if let Some(run) = &item.agent {
-            if run.finished() {
-                (true, false)
-            } else if run.close_state == "closing"
-                && let (Some(core), Some(addr)) = (&run.core_id, &run.terminal)
-                && self.verified_core_id().ok().as_deref() == Some(core.as_str())
-            {
-                let finished = self
-                    .herdr_client()
-                    .get(addr)
-                    .is_ok_and(|obs| obs["state"] == "finished");
-                (finished, false)
-            } else {
-                (false, false)
-            }
-        } else if let Some(rt) = &item.runtime {
+        let (confirmed_closed, mark_runtime_finished) = if let Some(rt) = &item.runtime {
             if rt.state == "finished" {
                 (true, false)
             } else if rt.state == "closing"
@@ -827,17 +722,11 @@ impl AppServer {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or_else(|| inherit_terminal_id.and_then(|id| self.live_terminal_cwd(id)));
-        let explicit_profile = p["profile_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let want_agent = p["agent"] == true || explicit_profile.is_some();
-        if want_agent {
-            ensure!(
-                p["execution"].is_null(),
-                "Standalone Agent CLI launch requires a user action"
-            );
-        }
+        let explicit_profile = p["profile_id"].as_str().filter(|s| !s.is_empty());
+        ensure!(
+            p["agent"] != true && explicit_profile.is_none(),
+            "Legacy PTY agent terminals have been removed; use ACP chat or agent.open"
+        );
         let explicit_project_arg = p["project_id"]
             .as_str()
             .is_some_and(|s| !s.trim().is_empty());
@@ -960,23 +849,6 @@ impl AppServer {
                     "Use at most 80 printable characters"
                 );
             }
-            let agent_profile = if want_agent {
-                let cfg = self.config();
-                Some(canban_scheduler::select_in_project(
-                    &cfg,
-                    project.as_ref(),
-                    explicit_profile.as_deref(),
-                )?)
-            } else {
-                None
-            };
-            let agent_engine = agent_profile.as_ref().map(|prof| {
-                let cmd = prof.command_name();
-                match cmd.as_str() {
-                    "codex" | "claude" => cmd,
-                    _ => prof.preset.clone().unwrap_or(cmd),
-                }
-            });
             let origin_card_id = if explicit_card_arg {
                 card.as_ref().map(|c| c.id.clone())
             } else {
@@ -1019,21 +891,16 @@ impl AppServer {
                 None => {
                     let mut snap = db.terminal_snapshot()?;
                     snap.terminal_contexts = self.terminal_contexts.lock().unwrap().clone();
-                    Some(snap.next_terminal_label(
-                        initial_project_id.as_deref(),
-                        agent_engine.as_deref(),
-                        None,
-                    ))
+                    Some(snap.next_terminal_label(initial_project_id.as_deref(), None, None))
                 }
             };
-            let prefix = if want_agent { "agent" } else { "shell" };
             let item = TerminalEntry {
-                id: format!("{prefix}-{}", self.next_id()),
+                id: format!("shell-{}", self.next_id()),
                 conversation_id: None,
                 number: db.counter("terminal-number")?,
                 name: resolved_name,
                 origin_card_id,
-                agent_engine,
+                agent_engine: None,
                 created_at: self.now_ms(),
                 runtime: Some(TerminalRuntime {
                     core_id: None,
@@ -1050,10 +917,6 @@ impl AppServer {
                 agent: None,
             };
             db.save(&item)?;
-            let project_dir = project
-                .as_ref()
-                .map(|proj| proj.directory.clone())
-                .unwrap_or_else(|| cwd.clone());
             // Seed an initial TerminalContext before emitting the `starting` snapshot so
             // newly created project/worktree terminals appear directly under their Project
             // in the sidebar instead of transiently landing in Other until discovery runs.
@@ -1112,20 +975,10 @@ impl AppServer {
                 None
             };
             // Persist the launch intent before network IO, but cwd is only an argument.
-            launch = Some((
-                item.clone(),
-                cwd,
-                project_dir,
-                agent_profile,
-                project,
-                card,
-                initial_context,
-            ));
+            launch = Some((item.clone(), cwd, project, card, initial_context));
             Ok(serde_json::to_value(item)?)
         })?;
-        let Some((mut item, cwd, project_dir, agent_profile, project, card, initial_context)) =
-            launch
-        else {
+        let Some((mut item, cwd, project, card, initial_context)) = launch else {
             return Ok(serde_json::to_value(TerminalEntry::from_json(saved)?)?);
         };
         let runtime = item.runtime.as_mut().unwrap();
@@ -1169,55 +1022,7 @@ impl AppServer {
                     );
                 }
             }
-            let argv = if let Some(profile) = &agent_profile {
-                env.insert("CANBAN_PROFILE_ID".into(), profile.id.clone());
-                let session_id = profile
-                    .command()
-                    .iter()
-                    .any(|s| s.contains("{session_id}"))
-                    .then(|| self.next_uuid());
-                if let Some(sid) = &session_id {
-                    env.insert("CANBAN_SESSION_ID".into(), sid.clone());
-                }
-                let mut argv = if let Some(prompt) = p["prompt"].as_str().filter(|s| !s.is_empty())
-                {
-                    canban_runtimes::command(
-                        profile,
-                        session_id.as_deref(),
-                        true,
-                        &[
-                            ("home", &self.home.to_string_lossy()),
-                            ("cwd", &cwd),
-                            ("project_dir", &project_dir),
-                            ("prompt", prompt),
-                            ("cli", &self.cli.to_string_lossy()),
-                        ],
-                    )?
-                } else {
-                    canban_runtimes::interactive_command(
-                        profile,
-                        session_id.as_deref(),
-                        &[
-                            ("home", &self.home.to_string_lossy()),
-                            ("cwd", &cwd),
-                            ("project_dir", &project_dir),
-                            ("cli", &self.cli.to_string_lossy()),
-                        ],
-                    )?
-                };
-                let is_herdr_template = profile
-                    .preset
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("herdr:"));
-                if !argv.is_empty() && !is_herdr_template {
-                    argv[0] = canban_runtimes::executable_with_runner(
-                        &argv[0],
-                        &client.config.hc_env,
-                        self.exec_runner.as_ref(),
-                    );
-                }
-                argv
-            } else {
+            let argv = {
                 let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
                 if let Some(argv) = p["setup_argv"].as_array() {
                     let c = self.config();
@@ -1240,7 +1045,7 @@ impl AppServer {
             };
             let receipt = if is_setup {
                 let spec = canban_runtimes::prepare_launch(canban_runtimes::LaunchRequest {
-                    profile: agent_profile.as_ref(),
+                    profile: None,
                     argv,
                     env,
                     cwd: cwd.clone(),
@@ -1259,7 +1064,7 @@ impl AppServer {
             } else {
                 let trust = card.as_ref().map(Card::trust_level).or(Some("local"));
                 self.launch_herdr_with_env(crate::env::HerdrLaunchRequest {
-                    profile: agent_profile.as_ref(),
+                    profile: None,
                     project: project.as_ref(),
                     protected_context: &env,
                     workflow_env: None,
@@ -1382,9 +1187,10 @@ impl AppServer {
             .unwrap()
             .db()
             .get(strp(&p, "terminal_id")?)?;
-        if item_check.agent.is_some() {
-            return self.control_agent(p, end);
-        }
+        ensure!(
+            item_check.agent.is_none(),
+            "Legacy PTY agent control has been removed; use ACP chat"
+        );
         let _gate = self.terminal_gate.lock().unwrap();
         let item = item_check;
         let runtime = item

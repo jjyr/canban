@@ -403,7 +403,7 @@ impl AppServer {
                             && a.card_id == card.id
                         {
                             let mut changed = false;
-                            if a.state == "queued" && canban_scheduler::automatic(a) {
+                            if a.state == "queued" && a.trigger.is_automatic() {
                                 a.state = "cancelled".into();
                                 changed = true;
                             }

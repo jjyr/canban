@@ -1317,13 +1317,6 @@ impl AppServer {
             self.exec_runner.clone(),
         )
     }
-    pub(crate) fn herdr_activity(
-        &self,
-        core: &str,
-        terminal: &str,
-    ) -> canban_pty::activity::Activity {
-        self.pty_backend.activity(core, terminal)
-    }
     pub(crate) fn herdr_builtin_status(&self) -> Value {
         let core_id = self
             .herdr_client()
@@ -2050,7 +2043,6 @@ pub mod startup_progress;
 mod state;
 pub use client::{AppClient, BackendOlder, ClientEndpoint, ClientPushEvent, ConnectProgress};
 mod activity;
-mod adoption;
 mod agents;
 mod authoring;
 mod configuration;

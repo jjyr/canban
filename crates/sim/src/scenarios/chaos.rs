@@ -4705,10 +4705,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             let tc = wf_cards[*card_pick % wf_cards.len()];
                             let (pid, cid) = (tc.pid.clone(), tc.cid.clone());
                             let raw_cid = strip_host_id(&cid);
-                            match kind % 6 {
+                            match kind % 3 {
                                 0 => {
-                                    // `agent.open` (+ optional `agent.bind` on fresh interactive session).
-                                    if let Some(opened) = check_expected_chaos_err(
+                                    // `agent.open` routed cleanly to ACP Bot session.
+                                    if check_expected_chaos_err(
                                         "agent.open",
                                         world.client_call(
                                             "agent.open",
@@ -4719,32 +4719,15 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             }),
                                             Some(&pid),
                                         ),
-                                    )? {
+                                    )?
+                                    .is_some()
+                                    {
                                         world.hit("chaos.agent_open");
                                         world.hit("chaos.agent_session_ops");
-                                        if let Some(tid) = opened["terminal_id"].as_str() {
-                                            let q_tid = if tid.contains("::") {
-                                                tid.to_owned()
-                                            } else {
-                                                canban_types::qualify_host_id(&wf_host, tid)
-                                            };
-                                            let _ = check_expected_chaos_err(
-                                                "agent.bind",
-                                                world.client_call(
-                                                    "agent.bind",
-                                                    json!({
-                                                        "terminal_id": q_tid,
-                                                        "session_id": format!("chaos-sess-{seed}-{tag}"),
-                                                        "request_key": format!("chaos-bind-{seed}-{tag}"),
-                                                    }),
-                                                    Some(&pid),
-                                                ),
-                                            )?;
-                                        }
                                     }
                                 }
                                 1 => {
-                                    // `@mention` comment triggering `Question` creation + `terminal.send`!
+                                    // `@mention` comment triggering `Question` creation.
                                     let body = format!("@codex chaos mention #{tag}");
                                     if check_expected_chaos_err(
                                         "comment.add(@mention)",
@@ -4782,7 +4765,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                         world.hit("chaos.agent_session_ops");
                                     }
                                 }
-                                2 => {
+                                _ => {
                                     let body = format!("@codex chaos follow-up #{tag}");
                                     if check_expected_chaos_err(
                                         "comment.add(@mention_fallback)",
@@ -4800,170 +4783,6 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     {
                                         world.hit("chaos.mention_comment");
                                         world.hit("chaos.agent_session_ops");
-                                    }
-                                }
-                                3 => {
-                                    // `agent.interrupt` on a running agent terminal on `wf_host`.
-                                    let running_tid = world
-                                        .server(&wf_host)
-                                        .and_then(|s| s.snapshot().ok())
-                                        .and_then(|snap| {
-                                            snap.terminals.into_iter().find(|t| {
-                                                t.agent.as_ref().is_some_and(|a| {
-                                                    a.state == "running" && a.terminal.is_some()
-                                                })
-                                            })
-                                        })
-                                        .map(|t| canban_types::qualify_host_id(&wf_host, &t.id));
-                                    if let Some(q_tid) = running_tid {
-                                        let _ = check_expected_chaos_err(
-                                            "agent.interrupt",
-                                            world.client_call(
-                                                "agent.interrupt",
-                                                json!({
-                                                    "terminal_id": q_tid,
-                                                    "request_key": format!("chaos-intr-{seed}-{tag}"),
-                                                }),
-                                                Some(&wf_pid),
-                                            ),
-                                        )?;
-                                        world.hit("chaos.agent_session_ops");
-                                    }
-                                }
-                                4 => {
-                                    // `agent.end` on a running agent terminal (or `execution.retry` on a failed one).
-                                    let snap =
-                                        world.server(&wf_host).and_then(|s| s.snapshot().ok());
-                                    if let Some(snap) = snap {
-                                        if let Some(retryable) = snap.terminals.iter().find(|t| {
-                                            t.agent.as_ref().is_some_and(|a| {
-                                                a.connection_state == "replaced"
-                                                    || (a.state == "failed"
-                                                        && a.observed.as_ref().is_some_and(|v| {
-                                                            matches!(
-                                                                v["state"].as_str(),
-                                                                Some("finished" | "missing")
-                                                            )
-                                                        }))
-                                            })
-                                        }) {
-                                            let q_tid = canban_types::qualify_host_id(
-                                                &wf_host,
-                                                &retryable.id,
-                                            );
-                                            let _ = check_expected_chaos_err(
-                                                "execution.retry",
-                                                world.client_call(
-                                                    "execution.retry",
-                                                    json!({
-                                                        "terminal_id": q_tid,
-                                                        "request_key": format!("chaos-retry-{seed}-{tag}"),
-                                                    }),
-                                                    Some(&wf_pid),
-                                                ),
-                                            )?;
-                                            world.hit("chaos.agent_session_ops");
-                                        } else if let Some(running) =
-                                            snap.terminals.iter().find(|t| {
-                                                t.agent.as_ref().is_some_and(|a| {
-                                                    a.state == "running" && a.terminal.is_some()
-                                                })
-                                            })
-                                        {
-                                            let q_tid = canban_types::qualify_host_id(
-                                                &wf_host,
-                                                &running.id,
-                                            );
-                                            let _ = check_expected_chaos_err(
-                                                "agent.end",
-                                                world.client_call(
-                                                    "agent.end",
-                                                    json!({
-                                                        "terminal_id": q_tid,
-                                                        "request_key": format!("chaos-end-{seed}-{tag}"),
-                                                    }),
-                                                    Some(&wf_pid),
-                                                ),
-                                            )?;
-                                            world.hit("chaos.agent_session_ops");
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    // `card.adopt`: launch a cardless agent terminal, then adopt it onto `cid`!
-                                    if !offline_herdr_hosts.contains(&wf_host)
-                                        && let Some(term_res) = check_expected_chaos_err(
-                                            "terminal.create(adopt)",
-                                            world.client_call(
-                                                "terminal.create",
-                                                json!({
-                                                    "project_id": pid,
-                                                    "agent": true,
-                                                    "profile_id": "codex",
-                                                    "cwd": wf_dir,
-                                                    "name": format!("Adopt PTY {tag}"),
-                                                }),
-                                                Some(&pid),
-                                            ),
-                                        )?
-                                        && let Some(tid) = term_res["id"].as_str()
-                                    {
-                                        let raw_tid = strip_host_id(tid);
-                                        world.advance(Duration::from_millis(200))?;
-                                        let runtime_addr = world
-                                            .server(&wf_host)
-                                            .and_then(|s| s.snapshot().ok())
-                                            .and_then(|snap| {
-                                                snap.terminals
-                                                    .into_iter()
-                                                    .find(|t| t.id == raw_tid)
-                                                    .and_then(|t| t.runtime)
-                                                    .and_then(|r| r.terminal)
-                                            });
-                                        if let Some(addr) = runtime_addr
-                                            && let Some(adopted) = check_expected_chaos_err(
-                                                "card.adopt",
-                                                world.client_call(
-                                                    "card.adopt",
-                                                    json!({
-                                                        "view": "full",
-                                                        "card_id": cid,
-                                                        "stage": "develop",
-                                                        "profile_id": "codex",
-                                                        "cwd": wf_dir,
-                                                        "runtime_terminal": addr,
-                                                        "runtime_session": "default",
-                                                        "request_key": format!("chaos-adopt-{seed}-{tag}"),
-                                                    }),
-                                                    Some(&pid),
-                                                ),
-                                            )?
-                                        {
-                                            if let Some(wf_rid) =
-                                                adopted["workflow_run"]["id"].as_str()
-                                            {
-                                                let raw_rid = strip_host_id(wf_rid);
-                                                if let Some(srv_run) = world
-                                                    .server(&wf_host)
-                                                    .and_then(|s| s.snapshot().ok())
-                                                    .and_then(|snap| {
-                                                        snap.workflow_runs
-                                                            .into_iter()
-                                                            .find(|r| r.id == raw_rid)
-                                                    })
-                                                {
-                                                    oracle.record_committed_workflow_run(
-                                                        &wf_host,
-                                                        &srv_run.id,
-                                                        &srv_run.project_id,
-                                                        &srv_run.workflow_id,
-                                                        srv_run.visit,
-                                                    );
-                                                }
-                                            }
-                                            world.hit("chaos.card_adopt");
-                                            world.hit("chaos.agent_session_ops");
-                                        }
                                     }
                                 }
                             }

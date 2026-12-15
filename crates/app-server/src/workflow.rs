@@ -67,68 +67,6 @@ fn start(
         db, config, card, flow, revision, entry, event, legacy, enqueue, now_ms,
     )
 }
-#[allow(clippy::too_many_arguments)]
-pub(super) fn adopt_stage(
-    db: Db<'_>,
-    config: &Config,
-    card: &mut Card,
-    terminal: Option<&mut TerminalEntry>,
-    stage: &str,
-    event: Option<String>,
-    now_ms: u64,
-) -> Result<Option<WorkflowRun>> {
-    let mut sources: Vec<_> = db
-        .list::<WorkflowSource>()?
-        .into_iter()
-        .filter(|s| s.project_id == card.project_id && s.enabled)
-        .collect();
-    sources.sort_by(|a, b| {
-        (a.filename != "development.yaml")
-            .cmp(&(b.filename != "development.yaml"))
-            .then_with(|| a.filename.cmp(&b.filename))
-    });
-    for source in sources {
-        let matched_entry = source
-            .rules
-            .iter()
-            .find(|(_, r)| {
-                r.enabled
-                    && r.event == "card.column_entered"
-                    && r.selector.column.as_deref() == Some(stage)
-                    && r.selector.origin.as_deref().is_none_or(|o| o == "local")
-            })
-            .map(|(k, _)| k.clone())
-            .or_else(|| {
-                source
-                    .rules
-                    .get(stage)
-                    .filter(|r| {
-                        r.enabled
-                            && r.event == "card.column_entered"
-                            && r.selector.column.as_deref().is_none_or(|c| c == stage)
-                    })
-                    .map(|_| stage.to_owned())
-            });
-        if let Some(entry) = matched_entry {
-            let w = published(db, &source.workflow_id)?;
-            let run = engine::start_adopted_at(
-                db,
-                config,
-                card,
-                w.definition,
-                w.revision,
-                &entry,
-                event,
-                w.workflow_id.starts_with("delivery:"),
-                terminal,
-                enqueue,
-                now_ms,
-            )?;
-            return Ok(Some(run));
-        }
-    }
-    Ok(None)
-}
 pub(super) fn published(db: Db<'_>, id: &str) -> Result<WorkflowRevision> {
     latest(db, id)
 }
@@ -1650,7 +1588,7 @@ impl AppServer {
                     && r.active()
                     && r.state == "waiting_approval"
             });
-            let gate = card
+            let _gate = card
                 .human_gate
                 .clone()
                 .context("Card is not waiting for human review")?;
@@ -1663,43 +1601,8 @@ impl AppServer {
                 let now_ms = self.now_ms();
                 if run.state == "waiting_approval" {
                     approve(db, &config, &mut card, &mut run, false, None, now_ms)?;
-                } else if let Some(tid) = gate.terminal_id {
-                    let mut prev_entry: TerminalEntry = db.get(&tid)?;
-                    let prev = prev_entry
-                        .agent
-                        .as_ref()
-                        .context("Terminal has no Agent assignment")?;
-                    if prev.state == "completed" {
-                        card.human_gate = None;
-                        card.attention = None;
-                        advance(db, &config, &mut card, Some(&prev_entry), now_ms)?;
-                    } else if run.step_is_deliver() {
-                        engine::requeue_delivery_at(db, &mut card, &mut run, now_ms)?;
-                    } else {
-                        let core_replaced = prev.connection_state == "replaced";
-                        ensure!(
-                            core_replaced
-                                || prev.terminal.is_none()
-                                || prev.observed.as_ref().is_some_and(|v| {
-                                    matches!(v["state"].as_str(), Some("finished" | "missing"))
-                                }),
-                            "Answer the live Agent first, or end it before retrying"
-                        );
-                        ensure!(
-                            core_replaced
-                                || matches!(
-                                    prev.state.as_str(),
-                                    "blocked" | "failed" | "needs_report" | "missing"
-                                ),
-                            "Inspect the uncertain execution before retrying"
-                        );
-                        crate::sessions::retry_agent(db, &card, &mut prev_entry, now_ms)?;
-                        run.terminal_id = Some(prev_entry.id);
-                        run.state = "waiting_agent".into();
-                        db.save(&run)?;
-                        card.human_gate = None;
-                        card.attention = None;
-                    }
+                } else if run.step_is_deliver() {
+                    engine::requeue_delivery_at(db, &mut card, &mut run, now_ms)?;
                 } else if run.state == "failed"
                     && run.step.as_ref().is_some_and(|k| {
                         matches!(
@@ -1748,38 +1651,6 @@ impl AppServer {
             } else {
                 card.human_gate = None;
                 card.attention = None;
-                if let Some(tid) = gate.terminal_id {
-                    let mut prev_entry: TerminalEntry = db.get(&tid)?;
-                    if let Some(prev) = &prev_entry.agent {
-                        ensure!(
-                            prev.state != "unknown",
-                            "Inspect uncertain launch before retrying"
-                        );
-                        let core_replaced = prev.connection_state == "replaced";
-                        if core_replaced
-                            || matches!(
-                                prev.state.as_str(),
-                                "blocked" | "failed" | "needs_report" | "missing"
-                            )
-                        {
-                            ensure!(
-                                core_replaced
-                                    || prev.terminal.is_none()
-                                    || prev
-                                        .observed
-                                        .as_ref()
-                                        .is_some_and(|v| v["state"] == "finished"),
-                                "Answer the live Agent first, or end it before retrying"
-                            );
-                            crate::sessions::retry_agent(
-                                db,
-                                &card,
-                                &mut prev_entry,
-                                self.now_ms(),
-                            )?;
-                        }
-                    }
-                }
             }
             card.revision += 1;
             if !approval_step {

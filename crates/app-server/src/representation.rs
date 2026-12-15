@@ -69,7 +69,6 @@ pub fn card_response(method: &str) -> bool {
             | "card.create"
             | "card.update"
             | "card.move"
-            | "card.adopt"
             | "card.restore"
             | "card.resolve"
             | "card.reopen"
@@ -96,7 +95,7 @@ pub fn validate(method: &str, p: &Value) -> Result<()> {
             p.get("view").is_none(),
             "fields and view are mutually exclusive"
         );
-        let allowed = if card_response(method) && method != "card.adopt" {
+        let allowed = if card_response(method) {
             CARD_FIELDS
         } else if matches!(method, "timeline.list" | "comment.add" | "comment.update") {
             EVENT_FIELDS
@@ -190,13 +189,6 @@ pub(super) fn render(method: &str, p: &Value, mut result: Value) -> Value {
             result = select(&result, &["id", "card_id", "sequence", "card_revision"]);
             result["accepted"] = json!(true);
         }
-    } else if method == "card.adopt" && p["view"] != "full" {
-        let card = &result["card"];
-        let mut receipt = select(card, &["id", "number", "stage", "revision"]);
-        receipt["adopted"] = result["adopted"].clone();
-        receipt["workflow_run_id"] = result["workflow_run"]["id"].clone();
-        receipt["accepted"] = json!(true);
-        result = receipt;
     } else if card_response(method) {
         let read = matches!(method, "card.get" | "card.show");
         let controls = select(&result, &["id", "number", "stage", "revision"]);

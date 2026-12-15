@@ -1,8 +1,6 @@
 pub mod timers;
 use anyhow::Result;
-use canban_types::{
-    AgentRun, Config, ExecutionTrigger, Lifecycle, Project, RuntimeConfig, TerminalEntry, now,
-};
+use canban_types::{AgentRun, Config, ExecutionTrigger, Lifecycle, Project, RuntimeConfig, now};
 /// Resolve an explicit runtime ID, otherwise the global default.
 pub fn select(config: &Config, explicit: Option<&str>) -> Result<RuntimeConfig> {
     select_in_project(config, None, explicit)
@@ -151,29 +149,13 @@ pub fn active_count(snapshot: &canban_types::Snapshot) -> usize {
 }
 
 /// Pure clock-injected variant of [`active_count`].
-pub fn active_count_at(snapshot: &canban_types::Snapshot, at: u64) -> usize {
+pub fn active_count_at(snapshot: &canban_types::Snapshot, _at: u64) -> usize {
     let active_acp = snapshot
         .acp_sessions
         .iter()
         .filter(|s| s.state.is_active())
         .count();
-    let bound = snapshot
-        .terminals
-        .iter()
-        .filter_map(|t| t.agent.as_ref())
-        .filter(|a| {
-            (a.terminal.is_some()
-                && !a.finished()
-                && (a.close_state == "closing"
-                    || !matches!(
-                        a.runtime_status_at(at),
-                        "closed" | "blocked" | "idle" | "done" | "error"
-                    )))
-                || (a.terminal.is_none() && matches!(a.state.as_str(), "starting" | "unknown"))
-        })
-        .count();
     active_acp
-        + bound
         + snapshot
             .configuration_sessions
             .iter()
@@ -212,159 +194,6 @@ pub fn active_count_at(snapshot: &canban_types::Snapshot, at: u64) -> usize {
             })
             .count()
 }
-pub fn automatic(agent: &AgentRun) -> bool {
-    agent.trigger.is_automatic()
-}
-/// Pure clock-injected idle hand-off eligibility check.
-pub fn can_hand_off_idle_at(
-    snapshot: &canban_types::Snapshot,
-    entry: &TerminalEntry,
-    now_ms: u64,
-) -> bool {
-    let Some(agent) = entry.agent.as_ref() else {
-        return false;
-    };
-    agent.pending.is_some()
-        && agent.terminal.is_some()
-        && agent.close_state.is_empty()
-        && !agent.finished()
-        && agent.connection_state == "connected"
-        && matches!(agent.runtime_status_at(now_ms), "idle" | "done")
-        && matches!(agent.state.as_str(), "completed" | "backlog")
-        && !snapshot
-            .questions
-            .iter()
-            .any(|q| q.terminal_id.as_deref() == Some(entry.id.as_str()) && q.state != "replied")
-}
-
-/// True when `entry` holds a live, completed, idle PTY that can accept a queued `pending`
-/// assignment in-place without spawning a new PTY.
-pub fn can_continue_in_place(snapshot: &canban_types::Snapshot, entry: &TerminalEntry) -> bool {
-    can_continue_in_place_at(snapshot, entry, canban_types::now())
-}
-
-/// Pure clock-injected variant of [`can_continue_in_place`].
-pub fn can_continue_in_place_at(
-    snapshot: &canban_types::Snapshot,
-    entry: &TerminalEntry,
-    now_ms: u64,
-) -> bool {
-    if !can_hand_off_idle_at(snapshot, entry, now_ms) {
-        return false;
-    }
-    let agent = entry.agent.as_ref().unwrap();
-    let pending = agent.pending.as_ref().unwrap();
-    let expected_directory = agent.directory.as_deref().or_else(|| {
-        snapshot
-            .projects
-            .iter()
-            .find(|p| p.id == agent.project_id)
-            .map(|p| p.directory.as_str())
-    });
-    let expected_env = pending
-        .workflow_run_id
-        .as_deref()
-        .and_then(|id| snapshot.workflow_runs.iter().find(|r| r.id == id))
-        .map(|run| run.custom_env_for_step(pending.workflow_step.as_deref()))
-        .unwrap_or_default();
-    agent.directory.as_deref() == expected_directory
-        && agent.profile.id == pending.profile.id
-        && agent.profile.command_name() == pending.profile.command_name()
-        && agent.applied_env == expected_env
-}
-fn queued_meta(agent: &AgentRun) -> Option<(&str, &ExecutionTrigger, Option<&str>, u64)> {
-    if let Some(p) = &agent.pending {
-        Some((
-            &p.stage,
-            &p.trigger,
-            p.workflow_run_id.as_deref(),
-            p.queued_at,
-        ))
-    } else if agent.state == "queued" {
-        Some((
-            &agent.stage,
-            &agent.trigger,
-            agent.workflow_run_id.as_deref(),
-            agent.updated_at,
-        ))
-    } else {
-        None
-    }
-}
-pub fn eligible(snapshot: &canban_types::Snapshot, entry: &TerminalEntry) -> bool {
-    eligible_at(snapshot, entry, canban_types::now())
-}
-
-/// Pure clock-injected variant of [`eligible`].
-pub fn eligible_at(snapshot: &canban_types::Snapshot, entry: &TerminalEntry, now_ms: u64) -> bool {
-    let Some(agent) = entry.agent.as_ref() else {
-        return false;
-    };
-    let Some((stage, trigger, workflow_run_id, _)) = queued_meta(agent) else {
-        return false;
-    };
-    let Some(card) = snapshot.cards.iter().find(|c| c.id == agent.card_id) else {
-        return false;
-    };
-    if card.removed_at.is_some()
-        || card.archived_at.is_some()
-        || (trigger.is_automatic()
-            && (card.resolved()
-                || card.human_gate.is_some()
-                || card.attention.is_some()
-                || card.stage != stage))
-    {
-        return false;
-    }
-    if trigger.is_automatic()
-        && let Some(id) = workflow_run_id
-        && !snapshot.workflow_runs.iter().any(|r| {
-            r.id == id
-                && r.active()
-                && r.terminal_id.as_deref() == Some(entry.id.as_str())
-                && r.state == "waiting_agent"
-        })
-    {
-        return false;
-    }
-    if agent.pending.is_some() {
-        can_hand_off_idle_at(snapshot, entry, now_ms)
-            || agent.finished()
-            || agent.terminal.is_none()
-    } else {
-        (agent.finished() || agent.terminal.is_none()) && agent.state != "unknown"
-    }
-}
-pub fn next(snapshot: &canban_types::Snapshot, max_agents: usize) -> Option<TerminalEntry> {
-    next_at(snapshot, max_agents, canban_types::now())
-}
-
-/// Pure clock-injected variant of [`next`].
-pub fn next_at(
-    snapshot: &canban_types::Snapshot,
-    max_agents: usize,
-    now_ms: u64,
-) -> Option<TerminalEntry> {
-    if active_count_at(snapshot, now_ms) >= max_agents {
-        return None;
-    }
-    snapshot
-        .terminals
-        .iter()
-        .filter(|t| eligible_at(snapshot, t, now_ms))
-        .min_by_key(|t| {
-            let a = t.agent.as_ref().unwrap();
-            let (stage, _, _, queued_at) = queued_meta(a).unwrap();
-            let depth = snapshot
-                .projects
-                .iter()
-                .find(|p| p.id == a.project_id)
-                .and_then(|p| p.workflow.stages.iter().position(|s| s.id == stage))
-                .unwrap_or(0);
-            (std::cmp::Reverse(depth), queued_at)
-        })
-        .cloned()
-}
 
 /// Workflow runs to release from `admit` gates, in admission order.
 pub fn admissions(snapshot: &canban_types::Snapshot, max_agents: usize) -> Vec<String> {
@@ -380,15 +209,10 @@ pub fn admissions_at(
     use canban_types::WorkflowStep;
     let card = |id: &str| snapshot.cards.iter().find(|c| c.id == id);
     let queued = snapshot
-        .terminals
+        .merge_batches
         .iter()
-        .filter(|t| eligible_at(snapshot, t, now_ms))
+        .filter(|b| b.state == "queued")
         .count()
-        + snapshot
-            .merge_batches
-            .iter()
-            .filter(|b| b.state == "queued")
-            .count()
         + snapshot
             .scheduled_runs
             .iter()

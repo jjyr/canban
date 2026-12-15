@@ -1035,228 +1035,6 @@ impl AppServer {
                 }
                 Ok(res)
             }
-            "card.adopt" => {
-                let pre_card_id = {
-                    let store = self.store.lock().unwrap();
-                    super::resolve_card(store.db(), &p)?.id
-                };
-                {
-                    let _gate = self.terminal_gate.lock().unwrap();
-                    let _ = self.ensure_card_worktree(&pre_card_id, None)?;
-                }
-                let caller_terminal = self.prepare_adopt_terminal(&p);
-                let mut emit_card = None;
-                let mut superseded_card_id: Option<String> = None;
-                let res = self.mutate(method, &p, |db| {
-                    let mut c = super::resolve_card(db, &p)?;
-                    if p.get("revision").is_some_and(|v| !v.is_null()) {
-                        revise(&c, &p)?;
-                    }
-                    ensure!(c.active(), "Restore the Card before adopting a stage");
-                    ensure!(!c.resolved(), "Resolved Cards cannot enter development");
-                    ensure!(
-                        c.human_gate.is_none(),
-                        "Human review must be approved by the user before moving this Card"
-                    );
-                    let target = p["stage"].as_str().unwrap_or("develop");
-                    let project = super::load_card_project(db, &self.home, &c.project_id)?;
-                    canban_workflow_engine::stage(&project.workflow, target)?;
-                    emit_card = Some(c.id.clone());
-                    let requested_prof = p["profile_id"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let now_ms = self.now_ms();
-                    let bound_entry = caller_terminal.as_ref().and_then(|caller| {
-                        crate::adoption::bind(db, &config, &c, &p, caller, now_ms)
-                    });
-                    let mut live_entry = bound_entry.or(db.list::<TerminalEntry>()?.into_iter().rev().find(|t| {
-                        t.agent.as_ref().is_some_and(|a| {
-                            a.card_id == c.id
-                                && !a.finished()
-                                && requested_prof.is_none_or(|pid| a.profile.id == pid)
-                        })
-                    }));
-                    let profile_label = live_entry
-                        .as_ref()
-                        .and_then(|t| t.agent.as_ref())
-                        .map(|a| a.profile.id.clone())
-                        .or_else(|| requested_prof.map(str::to_owned))
-                        .or_else(|| c.assignee.clone())
-                        .unwrap_or_else(|| config.default_agent.clone());
-                    let live_id = live_entry.as_ref().map(|t| t.id.clone());
-                    let backfilled_assignee = if c.assignee.is_none()
-                        && config
-                            .runtimes
-                            .iter()
-                            .any(|a| a.id == profile_label && a.enabled)
-                    {
-                        c.assignee = Some(profile_label.clone());
-                        true
-                    } else {
-                        false
-                    };
-
-                    let cancel_other_pending = |db: Db<'_>| -> Result<()> {
-                        for mut pending in db.list::<TerminalEntry>()? {
-                            if Some(pending.id.as_str()) == live_id.as_deref() {
-                                continue;
-                            }
-                            if let Some(a) = &mut pending.agent
-                                && a.card_id == c.id
-                            {
-                                let mut changed = false;
-                                if a.state == "queued" && canban_scheduler::automatic(a) {
-                                    a.state = "cancelled".into();
-                                    changed = true;
-                                }
-                                if a.pending.as_ref().is_some_and(|q| q.trigger.is_automatic()) {
-                                    a.pending = None;
-                                    changed = true;
-                                }
-                                if changed {
-                                    db.save(&pending)?;
-                                }
-                            }
-                        }
-                        Ok(())
-                    };
-
-                    if c.stage == target {
-                        if let Some(mut existing) = db
-                            .list::<WorkflowRun>()?
-                            .into_iter()
-                            .find(|r| {
-                                r.card_id.as_deref() == Some(c.id.as_str())
-                                    && r.active()
-                                    && r.state == "waiting_agent"
-                            })
-                        {
-                            if existing.terminal_id.is_none()
-                                && let Some(entry) = &mut live_entry
-                                && let Some(agent) = &mut entry.agent
-                            {
-                                agent.workflow_run_id = Some(existing.id.clone());
-                                agent.workflow_step = existing.step.as_ref().map(|step| format!("{step}:{}", existing.visit));
-                                agent.stage = target.into();
-                                db.save(entry)?;
-                                existing.terminal_id = Some(entry.id.clone());
-                                existing.updated_at = now_ms;
-                                db.save(&existing)?;
-                            }
-                            if backfilled_assignee {
-                                c.revision += 1;
-                                db.save(&c)?;
-                            }
-                            return Ok(json!({
-                                "card": c,
-                                "workflow_run": existing,
-                                "worktree": c.worktree,
-                                "branch": c.branch,
-                                "adopted": true,
-                            }));
-                        }
-                        if db
-                            .list::<WorkflowRun>()?
-                            .iter()
-                            .any(|r| r.card_id.as_deref() == Some(c.id.as_str()) && r.active())
-                        {
-                            workflow::stop_card(
-                                db,
-                                &self.herdr_client_with_config(config.clone()),
-                                &c.id,
-                                "superseded",
-                                now_ms,
-                            )?;
-                            superseded_card_id = Some(c.id.clone());
-                        }
-                        cancel_other_pending(db)?;
-                        let wf_run = workflow::adopt_stage(
-                            db,
-                            &config,
-                            &mut c,
-                            live_entry.as_mut(),
-                            target,
-                            None,
-                            now_ms,
-                        )?;
-                        if backfilled_assignee {
-                            c.revision += 1;
-                        }
-                        db.save(&c)?;
-                        return Ok(json!({
-                            "card": c,
-                            "workflow_run": wf_run,
-                            "worktree": c.worktree,
-                            "branch": c.branch,
-                            "adopted": true,
-                        }));
-                    }
-
-                    let from = c.stage.clone();
-                    cancel_other_pending(db)?;
-                    workflow::stop_card(
-                        db,
-                        &self.herdr_client_with_config(config.clone()),
-                        &c.id,
-                        "superseded",
-                        now_ms,
-                    )?;
-                    superseded_card_id = Some(c.id.clone());
-                    c.stage = target.into();
-                    c.board_order = None;
-                    canban_kanban::order::place(db, &mut c, None)?;
-                    c.revision += 1;
-                    c.attention = None;
-                    c.human_gate = None;
-                    db.save(&c)?;
-                    let mut event_data = json!({
-                        "from": from,
-                        "to": target,
-                        "reason": "agent_adopted_stage",
-                    });
-                    if let Some(tid) = &live_id {
-                        event_data["terminal_id"] = json!(tid);
-                    }
-                    let mut ev = canban_timeline::event_at(
-                        &c.project_id,
-                        &c.id,
-                        "card.stage_changed",
-                        &format!("agent:{profile_label}"),
-                        &format!("{from} → {target} (adopted by @{profile_label})"),
-                        event_data,
-                        now_ms,
-                    );
-                    ev.id = self.next_id();
-                    let event = db.append(ev)?;
-                    let wf_run = workflow::adopt_stage(
-                        db,
-                        &config,
-                        &mut c,
-                        live_entry.as_mut(),
-                        target,
-                        Some(event.id),
-                        now_ms,
-                    )?;
-                    db.save(&c)?;
-                    Ok(json!({
-                        "card": c,
-                        "workflow_run": wf_run,
-                        "worktree": c.worktree,
-                        "branch": c.branch,
-                        "adopted": true,
-                    }))
-                })?;
-                if let Some(cid) = superseded_card_id {
-                    self.cancel_card_workflow_turns(&cid);
-                }
-                if p["card_id"].is_null()
-                    && let Some(id) = emit_card
-                {
-                    self.emit("application", Some(id));
-                }
-                Ok(res)
-            }
             "card.move" => {
                 let mut stage_changed_card_id: Option<String> = None;
                 let res = self.mutate(method, &p, |db| {
@@ -1559,7 +1337,7 @@ impl AppServer {
                                 && a.profile.id == runtime.id
                                 && (!(c.human_gate.is_some()
                                     && a.state == "queued"
-                                    && canban_scheduler::automatic(a))
+                                    && a.trigger.is_automatic())
                                     && matches!(
                                         a.state.as_str(),
                                         "queued" | "starting" | "running" | "working" | "blocked"
@@ -1715,7 +1493,7 @@ impl AppServer {
                                     && a.profile.id == runtime.id
                                     && (!(c.human_gate.is_some()
                                         && a.state == "queued"
-                                        && canban_scheduler::automatic(a))
+                                        && a.trigger.is_automatic())
                                         && matches!(
                                             a.state.as_str(),
                                             "queued"
@@ -1941,111 +1719,40 @@ impl AppServer {
             "review.draft.set" => self.review_draft_set(p),
             "review.draft.clear" => self.review_draft_clear(p),
             "agent.open" => self.open_agent(p),
-            "agent.bind" => self.bind_session(p),
+            "agent.bind" => {
+                if p["schedule_run_id"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || p["terminal_id"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().starts_with("scheduled:"))
+                {
+                    self.schedule_bind(p)
+                } else if p["batch_id"].as_str().is_some_and(|s| !s.trim().is_empty())
+                    || p["terminal_id"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().starts_with("merge-queue:"))
+                {
+                    self.batch_bind(p)
+                } else {
+                    anyhow::bail!("Legacy PTY agent session binding has been removed; use ACP sessions")
+                }
+            }
             // Old in-flight hook commands can finish, but never drive lifecycle.
             "agent.turn_ended" => Ok(json!({"deprecated":true,"recorded":false,"source":"herdr"})),
             "profile.presets" => Ok(serde_json::to_value(canban_runtimes::presets(&self.home)?)?),
-            "agent.interrupt" => self.control_agent(p, false),
-            "agent.end" => self.control_agent(p, true),
+            "agent.interrupt" | "agent.end" => {
+                anyhow::bail!("Legacy PTY agent control has been removed; use ACP chat or terminal.interrupt / terminal.end")
+            }
             "batch.bind" => self.batch_bind(p),
             "batch.report" => self.batch_report(p),
             "execution.report" => self.report(p),
             "execution.retry" => self.mutate(method, &p, |db| {
-                let mut entry: TerminalEntry = db.get(strp(&p, "terminal_id")?)?;
+                let entry: TerminalEntry = db.get(strp(&p, "terminal_id")?)?;
                 if entry.id.starts_with("merge-queue:") {
                     return self.retry_merge_batch_runs(db, &p, &entry);
                 }
-                let prev = entry
-                    .agent
-                    .as_ref()
-                    .context("Terminal has no Agent assignment")?;
-                let mut c: Card = db.get(&prev.card_id)?;
-                let deliver_run = db.list::<WorkflowRun>()?.into_iter().find(|r| {
-                    r.card_id.as_deref() == Some(c.id.as_str())
-                        && r.active()
-                        && r.step_is_deliver()
-                        && (r.terminal_id.as_deref() == Some(entry.id.as_str())
-                            || prev.workflow_run_id.as_deref() == Some(r.id.as_str()))
-                });
-                ensure!(
-                    p["execution"].is_null(),
-                    "Retry requires an explicit user decision"
-                );
-                ensure!(c.archived_at.is_none(), "Restore the Card before retrying");
-                let core_replaced = prev.connection_state == "replaced";
-                ensure!(
-                    (core_replaced
-                        || !matches!(
-                            prev.state.as_str(),
-                            "queued" | "starting" | "running" | "working"
-                        ))
-                        && !(prev.state == "completed"
-                            && deliver_run
-                                .as_ref()
-                                .is_none_or(|r| r.state != "blocked")),
-                    "Execution is not retryable"
-                );
-                ensure!(
-                    core_replaced
-                        || prev.terminal.is_none()
-                        || prev.observed.as_ref().is_some_and(|v| {
-                            matches!(v["state"].as_str(), Some("finished" | "missing"))
-                        }),
-                    "End the previous Agent before retrying"
-                );
-                let now_ms = self.now_ms();
-                if let Some(mut wf_run) = deliver_run {
-                    if wf_run.state == "waiting_delivery" {
-                        c.hold_auto_merge = false;
-                        c.human_gate = None;
-                        c.attention = None;
-                        c.revision += 1;
-                        db.save(&c)?;
-                        return Ok(serde_json::to_value(entry)?);
-                    }
-                    if wf_run.state == "waiting_approval" {
-                        let config = self.config();
-                        canban_workflow_engine::runtime::approve_with_feedback_at(
-                            db, &config, &mut c, &mut wf_run, false, None, enqueue, now_ms,
-                        )?;
-                    } else {
-                        canban_workflow_engine::runtime::requeue_delivery_at(
-                            db,
-                            &mut c,
-                            &mut wf_run,
-                            now_ms,
-                        )?;
-                    }
-                    entry = db.get(&entry.id)?;
-                    log(
-                        db,
-                        &c,
-                        "execution.retry_queued",
-                        "user",
-                        "Queued in merge queue",
-                        Some(entry.id.clone()),
-                        json!({"terminal_id":entry.id,"workflow_run_id":wf_run.id,"queued_for_delivery":true}),
-                        now_ms,
-                    )?;
-                    return Ok(serde_json::to_value(entry)?);
-                }
-                crate::sessions::retry_agent(db, &c, &mut entry, now_ms)?;
-                let run_number = entry.agent.as_ref().map(|a| a.number).unwrap_or(1);
-                c.human_gate = None;
-                c.attention = None;
-                c.revision += 1;
-                db.save(&c)?;
-                log(
-                    db,
-                    &c,
-                    "execution.retry_queued",
-                    "user",
-                    "Fresh Agent run queued",
-                    Some(entry.id.clone()),
-                    json!({"terminal_id":entry.id,"run_number":run_number}),
-                    now_ms,
-                )?;
-                Ok(serde_json::to_value(entry)?)
+                anyhow::bail!("Legacy PTY agent retry has been removed; retry via workflow or ACP chat")
             }),
             "execution.output" | "terminal.output" => self.output(strp(&p, "terminal_id")?),
             "resource.read" => self.read_resource(strp(&p, "card_id")?, strp(&p, "path")?),

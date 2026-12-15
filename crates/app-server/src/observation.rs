@@ -387,112 +387,6 @@ impl AppServer {
         let stop_rx = self.stop_receiver();
         self.spawn_bg(observer_loop(weak, notify, stop_rx));
     }
-    pub(super) fn migrate_exit_failures(&self) -> Result<()> {
-        const REASONS: [&str; 2] = [
-            "Agent exited without an explicit outcome. Inspect the retained output before resuming.",
-            "Agent exited without an explicit outcome",
-        ];
-        self.store.lock().unwrap().write(|db| {
-            for mut t in db.list::<TerminalEntry>()? {
-                let Some(a) = &mut t.agent else {
-                    continue;
-                };
-                if !(a.state == "needs_report"
-                    && a.observed
-                        .as_ref()
-                        .is_some_and(|v| v["state"] == "finished"))
-                {
-                    continue;
-                }
-                a.state = "failed".into();
-                a.error = Some("Agent exited without reporting an outcome".into());
-                let card_id = a.card_id.clone();
-                let run_num = a.number;
-                db.save(&t)?;
-                let mut c: Card = db.get(&card_id)?;
-                if c.human_gate.as_ref().is_some_and(|g| {
-                    g.terminal_id.as_deref() == Some(&t.id) && REASONS.contains(&g.reason.as_str())
-                }) {
-                    c.human_gate = None;
-                    if c.attention
-                        .as_ref()
-                        .is_some_and(|s| REASONS.contains(&s.as_str()))
-                    {
-                        c.attention = None;
-                    }
-                    c.revision += 1;
-                    db.save(&c)?;
-                }
-                for mut n in db.list::<Notice>()?.into_iter().filter(|n| {
-                    n.card_id == c.id && REASONS.contains(&n.message.as_str()) && !n.read
-                }) {
-                    n.read = true;
-                    db.save(&n)?;
-                }
-                log(
-                    db,
-                    &c,
-                    "execution.failed",
-                    "system",
-                    "Migrated the automatic missing-report gate to a failed execution",
-                    Some(t.id.clone()),
-                    json!({"run_number":run_num,"migration":true}),
-                    self.now_ms(),
-                )?;
-            }
-            Ok(())
-        })
-    }
-    pub(super) fn runtime_missing(&self, entry: &TerminalEntry) -> Result<()> {
-        let Some(run) = &entry.agent else {
-            return Ok(());
-        };
-        if run.finished() {
-            return Ok(());
-        } // Retention cannot erase an already confirmed exit.
-        self.observe_lifecycle(entry, &json!({"state":"missing"}))?;
-        let card_id = run.card_id.clone();
-        self.store.lock().unwrap().write(|db| {
-            let mut current_entry: TerminalEntry = db.get(&entry.id)?;
-            let Some(a) = &mut current_entry.agent else {
-                return Ok(());
-            };
-            if a.state == "missing" {
-                return Ok(());
-            }
-            if !matches!(a.state.as_str(), "completed" | "backlog") {
-                a.state = "missing".into();
-            }
-            a.connection_state = "missing".into();
-            a.error = Some(
-                "Original Core no longer retains this Terminal; no exit code is available".into(),
-            );
-            a.close_state = "closed".into();
-            a.observed = Some(json!({"state":"missing"}));
-            let err_msg = a.error.clone().unwrap();
-            let run_num = a.number;
-            log(
-                db,
-                &db.get::<Card>(&card_id)?,
-                "execution.missing",
-                "herdr",
-                &err_msg,
-                Some(entry.id.clone()),
-                json!({"run_number":run_num}),
-                self.now_ms(),
-            )?;
-            db.save(&current_entry)
-        })?;
-        self.terminal_contexts
-            .lock()
-            .unwrap()
-            .retain(|c| c.terminal_id != entry.id);
-        self.request_deliveries();
-        self.request_scripts();
-        let _ = self.try_auto_archive_resolved(&card_id);
-        self.emit("runtime", Some(card_id));
-        Ok(())
-    }
     pub(super) fn start_runtime(self: &Arc<Self>) {
         let runtime_notify = Arc::new(tokio::sync::Notify::new());
         if !self.pty_backend_injected {
@@ -738,11 +632,7 @@ async fn delivery_worker_loop(
                     .admission_snapshot()
                     .unwrap_or_default();
                 if (delivered_changed || admitted_changed)
-                    && (s.terminals.iter().any(|t| {
-                        t.agent
-                            .as_ref()
-                            .is_some_and(|a| a.state == "queued" || a.pending.is_some())
-                    }) || s.merge_batches.iter().any(|b| b.state == "queued"))
+                    && s.merge_batches.iter().any(|b| b.state == "queued")
                 {
                     server.wake_runtime();
                 }
@@ -761,25 +651,6 @@ async fn delivery_worker_loop(
                     .any(|r| r.state == "waiting_delivery" && r.queue_pause_reason().is_some())
                 {
                     due(current_ms.saturating_add(2_000));
-                }
-                for t in &s.terminals {
-                    let Some(a) = &t.agent else {
-                        continue;
-                    };
-                    if a.terminal.is_some()
-                        && a.connection_state == "connected"
-                        && !a.agent_stopped()
-                        && let Some(run) = s.workflow_runs.iter().find(|r| {
-                            r.card_id.as_deref() == Some(a.card_id.as_str())
-                                && r.state == "waiting_delivery"
-                        })
-                    {
-                        let anchor = a
-                            .completed_at
-                            .max(Some(run.updated_at))
-                            .unwrap_or(t.created_at);
-                        due(anchor.saturating_add(AppServer::DELIVERY_AGENT_SETTLE_MS + 1));
-                    }
                 }
             }
             Some(wait)
@@ -905,72 +776,24 @@ async fn runtime_worker_loop(
                 // so the FIFO merge queue automatically drains once the checkout is clean.
                 due(current_ms.saturating_add(2_000));
             }
-            for t in &s.terminals {
-                let Some(a) = &t.agent else {
-                    continue;
-                };
-                if a.close_state == "closing"
-                    && let Some(at) = a.close_requested_at
-                {
-                    due(at.saturating_add(30_001));
-                }
-                if a.terminal.is_some()
-                    && a.connection_state == "connected"
-                    && !a.agent_stopped()
-                    && let Some(run) = s.workflow_runs.iter().find(|r| {
-                        r.card_id.as_deref() == Some(a.card_id.as_str())
-                            && r.state == "waiting_delivery"
-                    })
-                {
-                    let anchor = a
-                        .completed_at
-                        .max(Some(run.updated_at))
-                        .unwrap_or(t.created_at);
-                    due(anchor.saturating_add(AppServer::DELIVERY_AGENT_SETTLE_MS + 1));
-                }
-                if let Some(anchor) =
-                    canban_notifications::unreported_idle_anchor_at(&s, &t.id, a, current_ms)
-                {
-                    let activity = server.herdr_activity(
-                        a.core_id.as_deref().unwrap_or(""),
-                        a.terminal.as_deref().unwrap_or(""),
-                    );
-                    let deadline = anchor
-                        .max(activity.last_at)
-                        .saturating_add(canban_notifications::UNREPORTED_IDLE_ALERT_MS);
-                    if a.lifecycle.observed_at.unwrap_or(0) < deadline {
-                        due(deadline.saturating_add(1));
-                    }
-                }
-            }
             if let Some(at) = server.reclaim_wake_deadline(&s, current_ms) {
                 due(at);
             }
             // Only queued work awaiting a scheduler slot needs retry admission.
             let max_agents = server.config().scheduler.max_agents;
-            let retry_needed = canban_scheduler::next_at(&s, max_agents, current_ms).is_some()
-                || canban_scheduler::timers::next_scheduled_run_at(&s, max_agents, current_ms)
+            let retry_needed =
+                canban_scheduler::timers::next_scheduled_run_at(&s, max_agents, current_ms)
                     .is_some()
-                || (canban_scheduler::active_count_at(&s, current_ms) < max_agents
-                    && (s.merge_batches.iter().any(|b| b.state == "queued")
-                        || s.configuration_sessions.iter().any(|c| c.state == "queued")));
+                    || (canban_scheduler::active_count_at(&s, current_ms) < max_agents
+                        && (s.merge_batches.iter().any(|b| b.state == "queued")
+                            || s.configuration_sessions.iter().any(|c| c.state == "queued")));
             if retry_needed {
                 let mut current = s
-                    .terminals
+                    .merge_batches
                     .iter()
-                    .filter(|t| {
-                        t.agent
-                            .as_ref()
-                            .is_some_and(|a| a.state == "queued" || a.pending.is_some())
-                    })
-                    .map(|t| t.id.clone())
+                    .filter(|b| b.state == "queued")
+                    .map(|b| b.id.clone())
                     .collect::<Vec<_>>();
-                current.extend(
-                    s.merge_batches
-                        .iter()
-                        .filter(|b| b.state == "queued")
-                        .map(|b| b.id.clone()),
-                );
                 current.extend(
                     s.scheduled_runs
                         .iter()

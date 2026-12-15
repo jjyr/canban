@@ -144,7 +144,7 @@ enum Cmd {
     },
     Snapshot,
     Status,
-    /// Inspect, update, resolve, or adopt a workflow stage on the current task (Kanban card) from an Agent session.
+    /// Inspect, update, or resolve the current task (Kanban card) from an Agent session.
     #[command(visible_alias = "task")]
     Card {
         #[command(subcommand)]
@@ -639,17 +639,6 @@ enum CardCmd {
         /// Clear the task's assigned Bot or Runtime.
         #[arg(long, conflicts_with = "assignee")]
         unassign: bool,
-        #[arg(long, env = "CANBAN_CARD")]
-        card: u64,
-        #[arg(long, env = "CANBAN_PROJECT")]
-        project: Option<String>,
-        #[arg(long)]
-        request_key: Option<String>,
-    },
-    /// Move the current task (Kanban card) to a stage and adopt its workflow in this session without re-triggering scheduling.
-    Adopt {
-        #[arg(long, default_value = "develop")]
-        stage: String,
         #[arg(long, env = "CANBAN_CARD")]
         card: u64,
         #[arg(long, env = "CANBAN_PROJECT")]
@@ -1343,28 +1332,6 @@ fn run() -> Result<()> {
                     params["assignee"] = Value::Null;
                 }
                 ("card.update".into(), params)
-            }
-            CardCmd::Adopt {
-                stage,
-                card,
-                project,
-                request_key,
-            } => {
-                let mut params = card_scope(Some(card), project);
-                params["request_key"] = json!(request_key.unwrap_or_else(canban_types::id));
-                params["stage"] = json!(stage);
-                if let Ok(terminal) = std::env::var("HC_TERMINAL_ID")
-                    && !terminal.trim().is_empty()
-                {
-                    params["runtime_terminal"] = json!(terminal);
-                    if let Ok(session) = std::env::var("HC_SESSION") {
-                        params["runtime_session"] = json!(session);
-                    }
-                    if let Ok(cwd) = std::env::current_dir() {
-                        params["cwd"] = json!(cwd);
-                    }
-                }
-                ("card.adopt".into(), params)
             }
             CardCmd::Resolve {
                 message,
