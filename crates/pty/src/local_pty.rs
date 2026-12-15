@@ -1062,19 +1062,19 @@ fn open_pty_pair(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd)> {
 }
 
 fn encode_key_name(name: &str, out: &mut Vec<u8>) {
-    match name {
-        "Enter" | "Return" => out.push(b'\r'),
-        "Tab" => out.push(b'\t'),
-        "Escape" | "Esc" => out.push(0x1b),
-        "Backspace" => out.push(0x7f),
-        "Space" => out.push(b' '),
-        "Up" => out.extend_from_slice(b"\x1b[A"),
-        "Down" => out.extend_from_slice(b"\x1b[B"),
-        "Right" => out.extend_from_slice(b"\x1b[C"),
-        "Left" => out.extend_from_slice(b"\x1b[D"),
-        "Ctrl+C" | "C-c" => out.push(0x03),
-        "Ctrl+D" | "C-d" => out.push(0x04),
-        "Ctrl+Z" | "C-z" => out.push(0x1a),
-        other => out.extend_from_slice(other.as_bytes()),
+    match name.to_ascii_lowercase().as_str() {
+        "enter" | "return" => out.push(b'\r'),
+        "tab" => out.push(b'\t'),
+        "escape" | "esc" => out.push(0x1b),
+        "backspace" => out.push(0x7f),
+        "space" => out.push(b' '),
+        "up" => out.extend_from_slice(b"\x1b[A"),
+        "down" => out.extend_from_slice(b"\x1b[B"),
+        "right" => out.extend_from_slice(b"\x1b[C"),
+        "left" => out.extend_from_slice(b"\x1b[D"),
+        "ctrl+c" | "c-c" => out.push(0x03),
+        "ctrl+d" | "c-d" => out.push(0x04),
+        "ctrl+z" | "c-z" => out.push(0x1a),
+        _ => out.extend_from_slice(name.as_bytes()),
     }
 }

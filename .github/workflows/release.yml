@@ -61,16 +61,11 @@ jobs:
           cache-directories: ~/Library/Caches/canban
           shared-key: release-macos
           cache-on-failure: true
-      - name: Install build and integration test dependencies
-        env:
-          HC_VERSION: '0.1.21'
+      - name: Install build dependencies
         run: |
           if ! command -v rsvg-convert >/dev/null 2>&1; then
             brew install librsvg
           fi
-          mkdir -p "$HOME/.local/bin"
-          curl --retry 3 --retry-all-errors -fsSL https://releases.herdr.dev/core/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build release bundle
         run: mise run build-release
       - name: Package verified artifact
@@ -116,8 +111,6 @@ jobs:
           shared-key: release-linux
           cache-on-failure: true
       - name: Install Linux desktop build and test dependencies
-        env:
-          HC_VERSION: '0.1.21'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -127,9 +120,6 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             librsvg2-bin \
             zstd
-          mkdir -p "$HOME/.local/bin"
-          curl --retry 3 --retry-all-errors -fsSL https://releases.herdr.dev/core/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build Linux desktop release bundle and headless CLI
         run: mise run build-release
       - name: Run Linux installer regression tests

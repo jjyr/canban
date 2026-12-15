@@ -20,10 +20,9 @@ args = parser.parse_args()
 repo = Path(__file__).resolve().parents[1]
 tmp_root = '/private/tmp' if sys.platform == 'darwin' and Path('/private/tmp').is_dir() else None
 base = Path(tempfile.mkdtemp(prefix='cbd-', dir=tmp_root))
-env = {k:v for k,v in os.environ.items() if not k.startswith(('CANBAN_','HC_','GIT_'))}
-core = {'HC_SESSION':'dev-acceptance','HC_SOCKET':str(base/'hc.sock'),
-        'XDG_STATE_HOME':str(base/'state'),'XDG_CONFIG_HOME':str(base/'config')}
-env.update(core)
+env = {k:v for k,v in os.environ.items() if not k.startswith(('CANBAN_','HC_','HERDR_','GIT_'))}
+xdg = {'XDG_STATE_HOME':str(base/'state'),'XDG_CONFIG_HOME':str(base/'config')}
+env.update(xdg)
 log = (base/'acceptance.log').open('w')
 cli = repo/'target/debug/canban'
 
@@ -65,10 +64,7 @@ def info(path, extra=None):
 
 
 def seed(instance):
-    home=Path(instance['home']);(home/'config').mkdir(parents=True,exist_ok=True)
-    (home/'config/agents.json').write_text(json.dumps({'hc':shutil.which('hc'),
-        'hc_session':core['HC_SESSION'],'hc_env':core,'default_agent':'developer',
-        'profiles':[{'id':'developer','preset':'codex'},{'id':'reviewer','preset':'codex'}]}))
+    Path(instance['home']).mkdir(parents=True,exist_ok=True)
 
 
 def call(instance, method, params=None, check=True):
@@ -102,15 +98,28 @@ def stopped(instance):
         assert not (Path(instance['directory'])/(role+'.json')).exists()
 
 
+def wait_context_cwd(instance, terminal_id, expected_dir, timeout=15):
+    deadline=time.monotonic()+timeout
+    expected=Path(expected_dir).resolve()
+    while time.monotonic()<deadline:
+        ctx=call(instance,'terminal.context',{'terminal_id':terminal_id},check=False)
+        if isinstance(ctx,dict) and ctx.get('cwd') and Path(ctx['cwd']).resolve()==expected:
+            return ctx
+        time.sleep(.1)
+    raise RuntimeError(f'Timed out waiting for terminal.context cwd={expected}: {ctx}')
+
+
 paths=[]
 foreign=None
 try:
     a_repo=checkout('a');paths.append(a_repo)
     a, a_ping=start(a_repo)
+    status_a=call(a,'herdr.status')
+    assert status_a.get('builtin') is True and status_a.get('ready') is True, status_a
     terminal=call(a,'terminal.create',{'cwd':str(base)})
     binding=terminal['runtime']
-    def hc(*argv):return json.loads(command([shutil.which('hc'),*argv]).stdout)
-    before=hc('get',binding['terminal'],'--json')
+    assert binding['terminal'], terminal
+    wait_context_cwd(a,terminal['id'],base)
     call(a,'utilities.configure',{'theme':'dracula'})
     command(['git','-C',a_repo,'switch','-c','feature/editor'])
     b,b_ping=start(a_repo)
@@ -127,7 +136,7 @@ try:
     dev_bin_rel = 'CanbanDev.app/Contents/MacOS' if sys.platform == 'darwin' else 'CanbanDev/bin'
     packaged=Path(a['directory'])/dev_bin_rel/'canban'
     assert json.loads(command([packaged,'call','app.ping','{}']).stdout)['home']==a['home']
-    metadata=dict(base=str(base),checkout=str(a_repo),instances=[a,b],other=other,core=core)
+    metadata=dict(base=str(base),checkout=str(a_repo),instances=[a,b],other=other,xdg=xdg)
     (base/'native.json').write_text(json.dumps(metadata,indent=2))
     print('DEV_ACCEPTANCE_BASE='+str(base),flush=True)
     if args.native:
@@ -153,13 +162,17 @@ try:
         dev(a_repo,'stop');stopped(b)
     dev(a_repo,'stop')
     assert call(a,'app.ping')['pid']==a_ping['pid']
-    assert hc('get',binding['terminal'],'--json')['pid']==before['pid']
-    # Restart main after a branch switch; keep its records and PTY.
+    wait_context_cwd(a,terminal['id'],base)
+    # Restart main after a branch switch; keep its records and built-in PTY readiness.
     command(['git','-C',a_repo,'switch','main'])
     dev(a_repo,'start','--no-ui')
     assert call(a,'app.ping')['pid']!=a_ping['pid']
     assert call(a,'utilities.state')['preferences']['theme']=='dracula'
-    assert hc('get',binding['terminal'],'--json')['pid']==before['pid']
+    status_a_restarted=call(a,'herdr.status')
+    assert status_a_restarted.get('builtin') is True and status_a_restarted.get('ready') is True, status_a_restarted
+    terminal_restarted=call(a,'terminal.create',{'cwd':str(base)})
+    assert terminal_restarted['runtime']['terminal'], terminal_restarted
+    wait_context_cwd(a,terminal_restarted['id'],base)
     command(['git','-C',a_repo,'switch','feature/editor'])
     dev(a_repo,'start','--no-ui')
     b_current=ready(b)
@@ -215,7 +228,7 @@ try:
     result=dict(branch_isolation=True,checkout_isolation=True,branch_stop=True,
         stop_idempotent=True,all_scoped_to_checkout=True,unrecorded_server_preserved=True,
         wrong_process_record_preserved=True,endpoint_untouched=True,home_override=True,
-        pty_pid=before['pid'],pty_survived=True,native=args.native,paid_agents_started=0,
+        builtin_pty=True,pty_survived_sibling_stop=True,native=args.native,paid_agents_started=0,
         simultaneous_start_serialized=True,foreign_checkout_home_refused=True,
         finder_home_binding=args.native)
     (base/'results.json').write_text(json.dumps(result,indent=2))
@@ -232,5 +245,4 @@ finally:
     for path in paths:
         r=dev(path,'stop','--all',check=False)
         if r.returncode:print('Cleanup status: '+r.stderr,flush=True)
-    command([shutil.which('hc'),'server','stop'],check=False)
     log.close()

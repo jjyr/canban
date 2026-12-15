@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated regressions for scripts/install.sh (macOS & Linux desktop, --headless, Herdr PTY survival, systemd coordination, and safety guards)."""
+"""Isolated regressions for scripts/install.sh (macOS & Linux desktop, --headless, built-in PTY, systemd coordination, and safety guards)."""
 import argparse
 import hashlib
 import http.server
@@ -439,33 +439,16 @@ def main():
     if not (source_bundle / cli_rel).is_file():
         raise SystemExit(f"Packaged bundle not found at {source_bundle}; run `mise run build` first")
 
-    hc = shutil.which("hc") or next(
-        (
-            str(p)
-            for p in [
-                pathlib.Path.home() / ".local/bin/hc",
-                pathlib.Path("/opt/homebrew/bin/hc"),
-                pathlib.Path("/usr/local/bin/hc"),
-            ]
-            if p.is_file()
-        ),
-        None,
-    )
-    if not hc:
-        raise SystemExit("Herdr CLI `hc` is required in PATH for test-install.py")
-
     tmp_parent = "/private/tmp" if sys.platform == "darwin" and pathlib.Path("/private/tmp").is_dir() else None
     base = pathlib.Path(tempfile.mkdtemp(prefix="cb-install-test-", dir=tmp_parent))
     print(f"INSTALL_TEST_BASE={base}", flush=True)
 
     releases_store = {}
-    core_env = {
-        "HC_SESSION": "install-test",
-        "HC_SOCKET": str(base / "hc.sock"),
-        "XDG_STATE_HOME": str(base / "hc-state"),
-        "XDG_CONFIG_HOME": str(base / "hc-config"),
+    xdg_env = {
+        "XDG_STATE_HOME": str(base / "xdg-state"),
+        "XDG_CONFIG_HOME": str(base / "xdg-config"),
     }
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("CANBAN_", "HC_"))}
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("CANBAN_", "HC_", "HERDR_", "XDG_"))}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -532,7 +515,7 @@ def main():
     home = base / "home"
     inst_env = {
         **clean_env,
-        **core_env,
+        **xdg_env,
         "CANBAN_INSTALL_API": api_url,
         "CANBAN_INSTALL_REPO": "fixture/canban",
         "CANBAN_UPDATES_DISABLED": "1",
@@ -584,7 +567,7 @@ def main():
         assert not marker.exists(), "--force should replace bundle"
         print("2. Idempotency & --force OK", flush=True)
 
-        # 3a. Live upgrade (20261114-1 -> 20261114-2) with running AppServer + live Herdr PTY
+        # 3a. Live upgrade (20261114-1 -> 20261114-2) with running AppServer + built-in PTY
         releases_store["20261114-2"] = rel2
         log_file = (base / "server.log").open("w")
         old_server_proc = subprocess.Popen(
@@ -596,11 +579,17 @@ def main():
         old_ping = wait_until(lambda: rpc(home / "app.sock", "app.ping"), "initial AppServer")
         assert old_ping["pid"] == old_server_proc.pid
 
+        status_before = rpc(home / "app.sock", "herdr.status")
+        assert status_before.get("builtin") is True and status_before.get("ready") is True, status_before
         term = rpc(home / "app.sock", "terminal.create", {"cwd": str(base)})
-        term_id = term["runtime"]["terminal"]
-        term_pid_before = json.loads(
-            subprocess.check_output([hc, "get", term_id, "--json"], env={**clean_env, **core_env}, text=True)
-        )["pid"]
+        assert term["runtime"]["terminal"], term
+        ctx_before = wait_until(
+            lambda: (
+                c := rpc(home / "app.sock", "terminal.context", {"terminal_id": term["id"]})
+            ) and c.get("cwd") and c,
+            "initial built-in PTY context",
+        )
+        assert pathlib.Path(ctx_before["cwd"]).resolve() == base.resolve(), ctx_before
 
         (home / "updates").mkdir(parents=True, exist_ok=True)
         (home / "updates/state.json").write_text(json.dumps({
@@ -637,15 +626,22 @@ def main():
         upgraded_info = json.loads(subprocess.check_output([str(installed_cli), "build-info"], text=True))
         assert upgraded_info["version"] == "20261114-2", upgraded_info
 
-        term_pid_after = json.loads(
-            subprocess.check_output([hc, "get", term_id, "--json"], env={**clean_env, **core_env}, text=True)
-        )["pid"]
-        assert term_pid_after == term_pid_before, f"PTY PID changed: {term_pid_before} -> {term_pid_after}"
+        status_after = rpc(home / "app.sock", "herdr.status")
+        assert status_after.get("builtin") is True and status_after.get("ready") is True, status_after
+        term_after = rpc(home / "app.sock", "terminal.create", {"cwd": str(base)})
+        assert term_after["runtime"]["terminal"], term_after
+        ctx_after = wait_until(
+            lambda: (
+                c := rpc(home / "app.sock", "terminal.context", {"terminal_id": term_after["id"]})
+            ) and c.get("cwd") and c,
+            "upgraded built-in PTY context",
+        )
+        assert pathlib.Path(ctx_after["cwd"]).resolve() == base.resolve(), ctx_after
 
         state_after = json.loads((home / "updates/state.json").read_text())
         assert state_after["phase"] == "current" and state_after["available"] is None, state_after
         assert state_after["checked_at"] == 1700000000, state_after
-        print("3a. Live upgrade with AppServer + Herdr PTY preservation OK", flush=True)
+        print("3a. Live upgrade with AppServer + built-in PTY OK", flush=True)
 
         # Downgrade refusal (trying 20261114-1 while 20261114-2 is installed)
         downgrade = run_install("--version", "20261114-1", check=False)
@@ -702,7 +698,6 @@ def main():
                 time.sleep(0.5)
         except Exception:
             pass
-        subprocess.run([hc, "server", "stop"], env={**clean_env, **core_env}, capture_output=True)
         server.shutdown()
         shutil.rmtree(base, ignore_errors=True)
 

@@ -14,7 +14,7 @@ ps_bin='/bin/ps' if is_macos else (shutil.which('ps') or '/bin/ps')
 bin_sub=P('Contents/MacOS' if is_macos else 'bin')
 tmp_root='/private/tmp' if is_macos and P('/private/tmp').is_dir() else None
 base=P(tempfile.mkdtemp(prefix='cbb-',dir=tmp_root))
-env={k:v for k,v in os.environ.items() if not k.startswith(('CANBAN_','HC_'))}
+env={k:v for k,v in os.environ.items() if not k.startswith(('CANBAN_','HC_','HERDR_','XDG_'))}
 build=json.loads(subprocess.check_output([str(repo/'target/debug/canban'),'build-info'],env=env))
 current_schema=build['schema']
 requests=[];fail_http=False
@@ -51,9 +51,8 @@ def wait(fn,label,timeout=45,old=None):
  raise RuntimeError('Timed out '+label+'; evidence '+str(base))
 
 def bootstrap(name, quiet=True):
- root=base/name;home=root/'home';(home/'config').mkdir(parents=True)
- core={'HC_SESSION':'backend-acceptance','HC_SOCKET':str(root/'hc.sock'),'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'config')}
- (home/'config/agents.json').write_text(json.dumps({'hc':shutil.which('hc'),'hc_session':core['HC_SESSION'],'hc_env':core,'default_agent':'developer','profiles':[{'id':'developer','preset':'codex'},{'id':'reviewer','preset':'codex'}]}))
+ root=base/name;home=root/'home';home.mkdir(parents=True)
+ xdg={'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'config')}
  if quiet:
   (home/'updates').mkdir();(home/'updates/state.json').write_text(json.dumps({'phase':'current','available':None,'progress':0,'error':None,'checked_at':int(time.time()),'last_check_started_at':int(time.time())}))
  app_id='com.canban.backend.'+root.name
@@ -63,8 +62,8 @@ def bootstrap(name, quiet=True):
  else:
   bundle=root/'canban';shutil.copytree(repo/'.local/canban',bundle)
   p=bundle/'bundle.json';v=json.loads(p.read_text());v.update(app_id=app_id,name='Canban Backend Acceptance');p.write_text(json.dumps(v,indent=2)+'\n')
- environment={**env,**core,'CANBAN_HOME':str(home),'CANBAN_APP_ID':app_id,'CANBAN_UPDATE_API':api}
- return root,home,bundle,environment,core
+ environment={**env,**xdg,'CANBAN_HOME':str(home),'CANBAN_APP_ID':app_id,'CANBAN_UPDATE_API':api}
+ return root,home,bundle,environment,xdg
 
 def serve(bundle,environment,log):
  return subprocess.Popen([str(bundle/bin_sub/'canban'),'serve'],env=environment,stdout=log,stderr=log)
@@ -75,9 +74,7 @@ def stop(home,process):
   except (OSError,RuntimeError):pass
   process.wait(timeout=15)
 
-def core_stop(core):run([shutil.which('hc'),'server','stop'],{**env,**core},False)
-
-def cleanup(home,bundle,environment,core,processes):
+def cleanup(home,bundle,environment,processes):
  for process in processes:stop(home,process)
  journal=home/'updates/install.json'
  if journal.exists():
@@ -104,7 +101,6 @@ def cleanup(home,bundle,environment,core,processes):
   if command==expected or command.endswith(' '+expected):
    try:os.kill(int(pid),signal.SIGTERM)
    except ProcessLookupError:pass
- core_stop(core)
 
 def fake_ui(path):
  path.write_text('''#!/usr/bin/python3
@@ -139,8 +135,11 @@ def local_case(name,schema,native=False):
  cli=bundle/bin_sub/'canban';ui=None;old=None;seed=None;before_http=len(requests)
  try:
   seed=serve(bundle,environment,log);wait(lambda:rpc(home/'app.sock','app.ping'),'seed')
+  status_before=rpc(home/'app.sock','herdr.status')
+  assert status_before.get('builtin') is True and status_before.get('ready') is True, status_before
   terminal=rpc(home/'app.sock','terminal.create',{'cwd':str(root)})
-  terminal_pid=json.loads(run([shutil.which('hc'),'get',terminal['runtime']['terminal'],'--json'],{**env,**core}).stdout)['pid']
+  assert terminal['runtime']['terminal'], terminal
+  wait(lambda:rpc(home/'app.sock','terminal.context',{'terminal_id':terminal['id']}).get('cwd'),'seed terminal context')
   stop(home,seed)
   db=sqlite3.connect(home/'canban.sqlite');db.execute('CREATE TABLE keep(value TEXT)');db.execute("INSERT INTO keep VALUES('preserved')");db.commit();db.close()
   if schema<current_schema:run([cli,'database','--target',str(max(schema,8))],environment)
@@ -196,13 +195,17 @@ os.execv(str(Path(__file__).with_name('canban-real')),[str(Path(__file__).with_n
   assert len(calls)==(0 if schema==current_schema else 2 if expected=='manual_recovery' else 1),calls
   assert not (home/'updates/jobs'/journal()['token']/'database-before.sqlite').exists()
   db=sqlite3.connect(home/'canban.sqlite');assert db.execute('PRAGMA user_version').fetchone()[0]==current_schema;assert db.execute('SELECT * FROM keep').fetchall()==[('preserved',)];db.close()
-  assert json.loads(run([shutil.which('hc'),'get',terminal['runtime']['terminal'],'--json'],{**env,**core}).stdout)['pid']==terminal_pid
-  (root/'result.json').write_text(json.dumps(dict(schema_before=schema,migration_calls=len(calls),downloads=0,bundle_unchanged=True,pty_preserved=True,journal=journal()),indent=2))
+  status_after=rpc(home/'app.sock','herdr.status')
+  assert status_after.get('builtin') is True and status_after.get('ready') is True, status_after
+  term_after=rpc(home/'app.sock','terminal.create',{'cwd':str(root)})
+  assert term_after['runtime']['terminal'], term_after
+  wait(lambda:rpc(home/'app.sock','terminal.context',{'terminal_id':term_after['id']}).get('cwd'),'post-activation terminal context')
+  (root/'result.json').write_text(json.dumps(dict(schema_before=schema,migration_calls=len(calls),downloads=0,bundle_unchanged=True,builtin_pty_ready=True,journal=journal()),indent=2))
   print('LOCAL_'+name.upper().replace('-','_')+'_OK',flush=True)
  finally:
   if old and old.poll() is None:stop(home,old)
   if ui and ui.poll() is None:ui.terminate();ui.wait(timeout=15)
-  cleanup(home,bundle,environment,core,[])
+  cleanup(home,bundle,environment,[])
   log.close()
 
 def daily_case():
@@ -227,7 +230,7 @@ def daily_case():
   (root/'result.json').write_text(json.dumps(dict(first_check=1,restart_checks=0,manual_checks=2,overdue_checks=1),indent=2))
   print('DAILY_CHECK_OK',flush=True)
  finally:
-  fail_http=False;cleanup(home,bundle,environment,core,[server]);log.close()
+  fail_http=False;cleanup(home,bundle,environment,[server]);log.close()
 
 def newer_native():
  root,home,bundle,environment,core=bootstrap('newer');log=(root/'run.log').open('w')
@@ -263,7 +266,7 @@ def newer_native():
   except (OSError,RuntimeError):pass
   server.wait(timeout=15);done.set()
   if proxy:proxy.close()
-  core_stop(core);log.close()
+  log.close()
 
 try:
  if args.newer_native:newer_native()

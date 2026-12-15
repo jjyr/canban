@@ -310,31 +310,12 @@ def wait_until(fn, label: str, timeout: float = 60.0):
     raise RuntimeError(f"Timed out waiting for {label}: {last_err}")
 
 
-def find_hc() -> str:
-    hc = shutil.which("hc") or next(
-        (
-            str(p)
-            for p in [
-                pathlib.Path.home() / ".local/bin/hc",
-                pathlib.Path("/opt/homebrew/bin/hc"),
-                pathlib.Path("/usr/local/bin/hc"),
-            ]
-            if p.is_file()
-        ),
-        None,
-    )
-    if not hc:
-        raise RuntimeError("Herdr CLI `hc` is required in PATH")
-    return hc
-
-
 def run_upgrade_gate(
     baseline_src: pathlib.Path,
     candidate_bundle: pathlib.Path,
     dist_dir: pathlib.Path = None,
     keep_temp: bool = False,
 ):
-    hc = find_hc()
     base = pathlib.Path(tempfile.mkdtemp(prefix="cb-rel-upgrade-", dir="/private/tmp"))
     print(f"RELEASE_UPGRADE_BASE={base}", flush=True)
 
@@ -424,44 +405,25 @@ def run_upgrade_gate(
     threading.Thread(target=feed_server.serve_forever, daemon=True).start()
 
     home = base / "home"
-    core_env = {
-        "HC_SESSION": "release-upgrade-gate",
-        "HC_SOCKET": str(base / "hc.sock"),
-        "XDG_STATE_HOME": str(base / "hc-state"),
-        "XDG_CONFIG_HOME": str(base / "hc-config"),
+    xdg_env = {
+        "XDG_STATE_HOME": str(base / "xdg-state"),
+        "XDG_CONFIG_HOME": str(base / "xdg-config"),
     }
     clean_env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("CANBAN_", "HC_"))
+        if not k.startswith(("CANBAN_", "HC_", "HERDR_", "XDG_"))
     }
     env = {
         **clean_env,
-        **core_env,
+        **xdg_env,
         "CANBAN_HOME": str(home),
         "CANBAN_APP_ID": app_id,
         "CANBAN_UPDATE_API": f"http://127.0.0.1:{feed_server.server_address[1]}",
         "CANBAN_UPDATE_REPOSITORY": "jjyr/canban",
     }
 
-    # Pre-seed `config/agents.json` before starting the baseline AppServer so its
-    # initial Herdr observer connects directly to the isolated session rather than
-    # auto-starting a `default` Core on the shared socket first.
-    (home / "config").mkdir(parents=True, exist_ok=True)
-    (home / "config/agents.json").write_text(
-        json.dumps(
-            {
-                "hc": hc,
-                "hc_session": core_env["HC_SESSION"],
-                "hc_env": core_env,
-                "default_agent": "developer",
-                "profiles": [
-                    {"id": "developer", "preset": "codex"},
-                    {"id": "reviewer", "preset": "codex"},
-                ],
-            }
-        )
-    )
+    home.mkdir(parents=True, exist_ok=True)
 
     cli = target / "Contents/MacOS/canban"
     log_file = (base / "server.log").open("w")
@@ -471,16 +433,6 @@ def run_upgrade_gate(
     try:
         ping_before = wait_until(lambda: rpc(home / "app.sock", "app.ping"), "baseline AppServer")
         assert ping_before["build"]["version"] == baseline_info["version"], ping_before
-
-        config_path = home / "config/agents.json"
-        if config_path.is_file():
-            cfg = json.loads(config_path.read_text())
-            cfg.update(hc=hc, hc_env=core_env, hc_session=core_env["HC_SESSION"])
-            config_path.write_text(json.dumps(cfg))
-            try:
-                rpc(home / "app.sock", "config.reload")
-            except Exception:
-                pass
 
         # Seed representative user data through the real baseline AppServer.
         repo_dir = base / "seed-repo"
@@ -532,11 +484,10 @@ def run_upgrade_gate(
         except Exception:
             pass
 
-        terminal = rpc(home / "app.sock", "terminal.create", {"cwd": str(repo_dir)})
-        term_name = terminal["runtime"]["terminal"]
-        term_pid_before = json.loads(
-            subprocess.check_output([hc, "get", term_name, "--json"], env={**clean_env, **core_env}, text=True)
-        )["pid"]
+        try:
+            rpc(home / "app.sock", "terminal.create", {"cwd": str(repo_dir)})
+        except Exception:
+            pass  # Older baseline releases before built-in PTY may not have external hc installed.
 
         # Discover and install the candidate release via the real updater pipeline.
         # AppServer spawns an automatic update check immediately on boot, holding
@@ -614,10 +565,19 @@ def run_upgrade_gate(
         for method in ("draft.list", "utilities.state", "update.state", "herdr.check"):
             rpc(home / "app.sock", method)
 
-        term_pid_after = json.loads(
-            subprocess.check_output([hc, "get", term_name, "--json"], env={**clean_env, **core_env}, text=True)
-        )["pid"]
-        assert term_pid_after == term_pid_before, f"Herdr PTY died across upgrade ({term_pid_before} -> {term_pid_after})"
+        status_after = rpc(home / "app.sock", "herdr.status")
+        assert status_after.get("builtin") is True and status_after.get("ready") is True, status_after
+        term_after = rpc(home / "app.sock", "terminal.create", {"cwd": str(repo_dir)})
+        assert term_after["runtime"]["terminal"], term_after
+        ctx_after = wait_until(
+            lambda: (
+                c := rpc(home / "app.sock", "terminal.context", {"terminal_id": term_after["id"]})
+            )
+            and c.get("cwd")
+            and c,
+            "post-upgrade built-in PTY context",
+        )
+        assert pathlib.Path(ctx_after["cwd"]).resolve() == repo_dir.resolve(), ctx_after
 
         assert not (home / "updates/jobs" / token / "database-before.sqlite").exists(), (
             "Temporary pre-upgrade SQLite snapshot was not cleaned up after completion"
@@ -666,7 +626,6 @@ def run_upgrade_gate(
                     os.kill(pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-        subprocess.run([hc, "server", "stop"], env={**clean_env, **core_env}, capture_output=True, timeout=20)
         feed_server.shutdown()
         feed_server.server_close()
         log_file.close()
