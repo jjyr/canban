@@ -50,7 +50,7 @@ pub fn label(row: &OverviewRow) -> &'static str {
     }
 }
 pub fn resume(ui: Ui, id: &str) {
-    if ui.pending.get_untracked() {
+    if ui.is_method_pending("agent.open") {
         return;
     }
     let Some(row) = model::conversations(&ui.snapshot.get_untracked())

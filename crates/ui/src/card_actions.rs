@@ -87,7 +87,7 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
 }
 pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
     let inactive = card.archived_at.is_some() || card.removed_at.is_some();
-    let entity_busy = ui.is_entity_pending_untracked(&card.id) || ui.pending.get_untracked();
+    let entity_busy = ui.is_entity_pending_untracked(&card.id);
     let saved = card.clone();
     let mut items = vec![
         MenuItem::new(if inactive {
@@ -120,7 +120,11 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
         } else {
             "Open Card Terminal".to_owned()
         })
-        .disabled((inactive && !has_live_terminal) || ui.pending.get_untracked())
+        .disabled(
+            (inactive && !has_live_terminal)
+                || ui.is_method_pending("terminal.create")
+                || ui.is_method_pending("agent.open"),
+        )
         .on_select(move || crate::terminals::open_card_quick(ui, &terminal_card)),
     );
     insert_at += 1;
@@ -137,7 +141,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
                 let checked = card.assignee.as_deref() == Some(pid.as_str());
                 MenuItem::new(format!("@{label_id}"))
                     .checked(checked)
-                    .disabled(ui.pending.get_untracked())
+                    .disabled(entity_busy || ui.is_method_pending("card.update"))
                     .on_select(move || crate::presenter::assign_card(ui, &cid, Some(&pid)))
             })
             .collect();
@@ -148,7 +152,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
             }
             assign_items.push(
                 MenuItem::new("Unassign")
-                    .disabled(ui.pending.get_untracked())
+                    .disabled(entity_busy || ui.is_method_pending("card.update"))
                     .on_select(move || crate::presenter::assign_card(ui, &cid, None)),
             );
         }
@@ -162,7 +166,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
         items.insert(
             insert_at,
             MenuItem::new("Mark as Resolved")
-                .disabled(crate::card::resolve_busy(ui) || ui.pending.get_untracked())
+                .disabled(crate::card::resolve_busy(ui) || entity_busy)
                 .on_select(move || crate::card::resolve_start(ui, resolve_card.clone())),
         );
         insert_at += 1;
@@ -171,7 +175,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
         items.insert(
             insert_at,
             MenuItem::new("Reopen Card")
-                .disabled(crate::card::resolve_busy(ui) || ui.pending.get_untracked())
+                .disabled(crate::card::resolve_busy(ui) || entity_busy)
                 .on_select(move || crate::card::resolve_reopen(ui, reopen_card.clone())),
         );
         insert_at += 1;
@@ -185,7 +189,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
         items.insert(
             insert_at,
             MenuItem::new(format!("Agent Review PR (@{default_prof})"))
-                .disabled(ui.pending.get_untracked())
+                .disabled(entity_busy || ui.is_method_pending("review.run_agent"))
                 .on_select(move || crate::review::start_agent_review(ui, &review_cid, None, None)),
         );
     }
@@ -193,7 +197,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
     if card.removed_at.is_none() && card.github_issue().is_some() {
         items.push(
             MenuItem::new("Remove from Board")
-                .disabled(ui.pending.get_untracked())
+                .disabled(entity_busy)
                 .on_select(move || apply(ui, card.clone(), Action::Remove)),
         );
     }

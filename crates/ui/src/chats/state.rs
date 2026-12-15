@@ -4551,33 +4551,53 @@ pub fn save_bot_settings(ui: Ui) {
     if draft.bot_id.is_empty() {
         return;
     }
-    ui.chats.bot_settings.update(|s| {
-        s.saving = true;
-        s.error.clear();
-    });
+    if ui.is_entity_pending_untracked(&draft.bot_id) || ui.is_method_pending("bot.update") {
+        return;
+    }
     let is_orch = draft.model.as_deref().is_some_and(is_orchestrator_model_id);
-    let effort_val = if is_orch {
-        Value::Null
+    let effort_opt = if is_orch {
+        None
     } else {
         match draft.reasoning_effort.as_deref().map(str::trim) {
-            Some(v) if !v.is_empty() => json!(v),
-            _ => Value::Null,
+            Some(v) if !v.is_empty() => Some(v.to_owned()),
+            _ => None,
         }
     };
-    let orchestrator_val = if is_orch {
-        match draft
+    let effort_val = match effort_opt.as_deref() {
+        Some(v) => json!(v),
+        None => Value::Null,
+    };
+    let orch_opt = if is_orch {
+        draft
             .orchestrator
             .and_then(OrchestratorConfig::into_non_empty)
-        {
-            Some(cfg) => json!(cfg),
-            None => Value::Null,
-        }
     } else {
-        Value::Null
+        None
     };
+    let orchestrator_val = match &orch_opt {
+        Some(cfg) => json!(cfg),
+        None => Value::Null,
+    };
+    let trimmed_name = draft.name.trim().to_owned();
+    let op_id = ui.begin_in_flight(
+        draft.bot_id.clone(),
+        InFlightMutationKind::BotSettingsUpdate {
+            name: trimmed_name.clone(),
+            role_instruction: draft.role_instruction.clone(),
+            acp_agent: None,
+            model: None,
+            reasoning_effort: Some(effort_opt),
+            orchestrator: Some(orch_opt),
+        },
+    );
+    ui.chats.bot_settings.update(|s| {
+        s.saving = false;
+        s.dirty = false;
+        s.error.clear();
+    });
     let params = json!({
         "bot_id": draft.bot_id,
-        "name": draft.name.trim(),
+        "name": trimmed_name,
         "role_instruction": draft.role_instruction,
         "permission_policy": draft.permission_tier.to_policy(),
         "reasoning_effort": effort_val,
@@ -4585,6 +4605,7 @@ pub fn save_bot_settings(ui: Ui) {
     });
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
                 s.saving = false;
                 s.dirty = false;
@@ -4594,8 +4615,14 @@ pub fn save_bot_settings(ui: Ui) {
             ui.notify("Bot settings saved");
         }
         Err(err) => {
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to save bot settings: {err}")),
+            );
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
                 s.saving = false;
+                s.dirty = true;
                 s.error = err;
                 let _ = ui.chats.bot_settings.try_set(s);
             }

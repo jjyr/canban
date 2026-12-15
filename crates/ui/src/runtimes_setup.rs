@@ -2685,7 +2685,9 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                     );
                                 })
                                 .disabled(move || {
-                                    ui.pending.get() || enabled_set.with(BTreeSet::is_empty)
+                                    ui.is_method_pending("config.agents.save")
+                                        || ui.is_method_pending("agent.setup")
+                                        || enabled_set.with(BTreeSet::is_empty)
                                 }),
                             ),
                     ),

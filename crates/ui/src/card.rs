@@ -254,6 +254,20 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
             });
             return;
         }
+        let project_id = ui.snapshot.with_untracked(|s| {
+            s.cards
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| c.project_id.clone())
+                .unwrap_or_default()
+        });
+        let op_id = ui.begin_in_flight(
+            cid.clone(),
+            crate::presenter::submission::InFlightMutationKind::NotificationsRead {
+                project_id,
+                sequence: target_seq,
+            },
+        );
         ui.spawn(async move {
             let cid_rpc = cid.clone();
             let result = blocking(move || {
@@ -267,15 +281,15 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
             if let Ok(Ok(value)) = result
                 && let Ok(read) = serde_json::from_value::<canban_types::CardRead>(value)
             {
-                ui.snapshot.update(|s| {
-                    if let Some(old) = s.card_reads.iter_mut().find(|r| r.card_id == read.card_id) {
-                        old.sequence = old.sequence.max(read.sequence);
-                    } else {
-                        s.card_reads.push(read);
-                    }
-                });
-            } else if last_marked_read.get() == target_seq {
-                last_marked_read.replace(prev_marked);
+                let _ = ui
+                    .committed_writes
+                    .try_with(|w| w.record_card_reads(&[read]));
+                ui.finish_in_flight(op_id, true, None);
+            } else {
+                ui.finish_in_flight(op_id, false, None);
+                if last_marked_read.get() == target_seq {
+                    last_marked_read.replace(prev_marked);
+                }
             }
         });
     });

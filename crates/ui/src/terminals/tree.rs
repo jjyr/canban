@@ -510,7 +510,7 @@ fn scope_header(
                     .child(tree_icon_button(
                         Icon::Plus,
                         move || SharedString::from(format!("New terminal in {}", display_label.get())),
-                        move || ui.pending.get(),
+                        move || ui.is_method_pending("terminal.create"),
                         move |_| {
                             let plus_params = ui.closing_terminals.with_untracked(|closing| {
                                 ui.terminal_entries.with_untracked(|rows| {
@@ -738,10 +738,11 @@ fn row(ui: Ui, id: String, model: Memo<Option<TerminalRowModel>>) -> impl IntoEl
             move || hovered.get(),
             move || {
                 let close_target = close_id.clone();
+                let close_pending = close_id.clone();
                 view().pr_1().child(tree_icon_button(
                     Icon::Close,
                     move || SharedString::from(close_label.get()),
-                    move || ui.pending.get(),
+                    move || ui.closing_terminals.with(|s| s.contains(&close_pending)),
                     move |_| super::close_entry(ui, &close_target),
                 ))
             },
@@ -1289,7 +1290,7 @@ fn host_heading(ui: Ui, host_id: String, is_first: Memo<bool>) -> impl IntoEleme
                     SharedString::from(format!("New terminal on {}", host_name.get()))
                 }
             },
-            move || ui.pending.get() || is_offline.get(),
+            move || ui.is_method_pending("terminal.create") || is_offline.get(),
             move |_| {
                 let hid = host_for_plus.clone();
                 let anchor = plus_ref;
@@ -1513,13 +1514,13 @@ fn project_heading(ui: Ui, id: String, is_first: Memo<bool>) -> impl IntoElement
                     .child(tree_icon_button(
                         Icon::Branch,
                         "New branch worktree",
-                        move || ui.pending.get() || is_offline.get(),
+                        move || ui.is_method_pending("worktree.create") || is_offline.get(),
                         move |_| ui.worktree_modal.set(Some(pid_wt.clone())),
                     ))
                     .child(tree_icon_button(
                         Icon::Plus,
                         "New terminal",
-                        move || ui.pending.get() || is_offline.get(),
+                        move || ui.is_method_pending("terminal.create") || is_offline.get(),
                         move |_| create(ui, pid_new.clone(), None),
                     ))
             },
@@ -1625,7 +1626,7 @@ fn node_content(
             scope_header(ui, render_key, model).into_element()
         }
         TreeNode::Empty => action("New terminal", Variant::Quiet, move |_| new_tab(ui))
-            .disabled(move || ui.pending.get())
+            .disabled(move || ui.is_method_pending("terminal.create"))
             .into_element(),
     }
 }
@@ -1771,7 +1772,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                         .child(tree_icon_button(
                             Icon::Plus,
                             "New terminal…",
-                            move || ui.pending.get(),
+                            move || ui.is_method_pending("terminal.create"),
                             move |_| {
                                 if ui.snapshot.with_untracked(|s| s.has_remote_hosts()) {
                                     super::machine_menu(ui);

@@ -1131,7 +1131,7 @@ fn inspector_agent_row(ui: Ui, row: InspectorAgentRow) -> View {
                 .items_center()
                 .hover(|s| s.bg(CARD_HOVER))
                 .focus(|s| s.ring(px(1.)).ring_color(ATTENTION))
-                .disabled(move || ui.pending.get())
+                .disabled(move || ui.is_method_pending(method))
                 .disabled_style(|s| s.opacity(0.45))
                 .accessibility_label(|| Some("Interrupt Agent".into()))
                 .child(
@@ -1158,7 +1158,7 @@ fn inspector_agent_row(ui: Ui, row: InspectorAgentRow) -> View {
                 .items_center()
                 .hover(|s| s.bg(CARD_HOVER))
                 .focus(|s| s.ring(px(1.)).ring_color(DANGER))
-                .disabled(move || ui.pending.get())
+                .disabled(move || ui.is_method_pending("terminal.close"))
                 .disabled_style(|s| s.opacity(0.45))
                 .accessibility_label(|| Some("Close Agent terminal".into()))
                 .child(

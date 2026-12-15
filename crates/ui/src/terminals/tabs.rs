@@ -481,7 +481,7 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
                                 "New terminal in current worktree · {}",
                                 crate::commands::shortcuts::NEW_TERMINAL_DISPLAY
                             ),
-                            move || ui.pending.get(),
+                            move || ui.is_method_pending("terminal.create"),
                             move |_| new_tab(ui),
                         ))
                         .child(
@@ -494,7 +494,7 @@ pub fn header(ui: Ui, primary: bool) -> impl IntoElement {
                         .child(chrome_button_disabled(
                             Icon::Agent,
                             "Open Agent",
-                            move || ui.pending.get(),
+                            move || ui.is_method_pending("agent.open"),
                             move |_| open_ephemeral_agent(ui),
                         ))
                         .child(view().flex_1().min_w(px(0.)).h_full().window_drag(true)),
@@ -792,18 +792,14 @@ pub fn rename_dialog(ui: Ui) -> impl IntoElement {
                     error.set("Use at most 80 printable characters".into());
                     return;
                 }
-                if !crate::backend::is_connected() {
-                    ui.snapshot.update(|s| {
-                        let trimmed = next.trim();
-                        if !trimmed.is_empty() {
-                            if let Some(t) = s.terminals.iter_mut().find(|t| t.id == id) {
-                                t.name = Some(trimmed.into());
-                            }
-                        } else if let Some(target) =
-                            s.terminals.iter().find(|t| t.id == id).cloned()
-                        {
-                            let replacement = if target.conversation_id.is_none() {
-                                let pid = s.terminal_project_id(&target).map(str::to_owned);
+                let trimmed = next.trim();
+                let optimistic_name = if !trimmed.is_empty() {
+                    Some(trimmed.to_owned())
+                } else {
+                    ui.snapshot.with_untracked(|s| {
+                        s.terminals.iter().find(|t| t.id == id).and_then(|target| {
+                            if target.conversation_id.is_none() {
+                                let pid = s.terminal_project_id(target).map(str::to_owned);
                                 Some(s.next_terminal_label(
                                     pid.as_deref(),
                                     target.agent_engine.as_deref(),
@@ -811,30 +807,40 @@ pub fn rename_dialog(ui: Ui) -> impl IntoElement {
                                 ))
                             } else {
                                 None
-                            };
-                            if let Some(t) = s.terminals.iter_mut().find(|t| t.id == id) {
-                                t.name = replacement;
                             }
+                        })
+                    })
+                };
+                if !crate::backend::is_connected() {
+                    ui.snapshot.update(|s| {
+                        if let Some(t) = s.terminals.iter_mut().find(|t| t.id == id) {
+                            t.name = optimistic_name;
                         }
                     });
                     close_rename();
                     return;
                 }
-                let source = id.clone();
+                if ui.is_entity_pending_untracked(&id) || ui.is_method_pending("terminal.rename") {
+                    return;
+                }
+                let op_id = ui.begin_in_flight(
+                    id.clone(),
+                    crate::presenter::submission::InFlightMutationKind::TerminalRename {
+                        name: optimistic_name,
+                    },
+                );
+                close_rename();
                 dispatch_complete(
                     ui,
                     "terminal.rename",
                     json!({"terminal_id":id,"name":next}),
-                    move |r| {
-                        if ui.terminal_rename.get_untracked().as_deref() != Some(source.as_str()) {
-                            return;
-                        }
-                        match r {
-                            Ok(_) => close_rename(),
-                            Err(e) => {
-                                let _ = error.try_set(e);
-                            }
-                        }
+                    move |r| match r {
+                        Ok(_) => ui.finish_in_flight(op_id, true, None),
+                        Err(e) => ui.finish_in_flight(
+                            op_id,
+                            false,
+                            Some(format!("Failed to rename terminal: {e}")),
+                        ),
                     },
                 );
             };

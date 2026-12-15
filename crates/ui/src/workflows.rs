@@ -177,7 +177,9 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 ))
                 .child(
                     compact_action("Edit with agent", Variant::Primary, move |_| edit_agent(ui))
-                        .disabled(move || ui.pending.get() || state.loading.get()),
+                        .disabled(move || {
+                            ui.is_method_pending("configuration.open") || state.loading.get()
+                        }),
                 ),
         )
 }
@@ -841,8 +843,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         })
                         .bg(move || if state.selected.get() == name { SELECTED } else { CLEAR })
                 }))))
-                .child(action_with_icon(Icon::Plus, "New workflow", Variant::Quiet, move |_| new_workflow(ui)).w_full().justify_start().disabled(move || ui.pending.get() || state.loading.get()))
-                .child(action_with_icon(Icon::Clock, "New schedule", Variant::Quiet, move |_| new_scheduled_workflow(ui)).w_full().justify_start().disabled(move || ui.pending.get() || state.loading.get())))
+                .child(action_with_icon(Icon::Plus, "New workflow", Variant::Quiet, move |_| new_workflow(ui)).w_full().justify_start().disabled(move || ui.is_method_pending("workflow.apply") || state.loading.get()))
+                .child(action_with_icon(Icon::Clock, "New schedule", Variant::Quiet, move |_| new_scheduled_workflow(ui)).w_full().justify_start().disabled(move || ui.is_method_pending("workflow.apply") || state.loading.get())))
             .child(view().flex_1().min_w(px(0.)).min_h(px(0.)).gap_2()
                 .child(view().flex_row().items_center().gap_2()
                     .child(label(move || state.selected.get()).truncate().min_w(px(0.)).flex_1())
@@ -865,7 +867,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         let project = ui.project.get(); let name = state.selected.get();
                         !state.drafts.with(|d| d.get(&project).and_then(|d| d.base["sources"].as_array()).is_some_and(|rows| rows.iter().any(|r| r["filename"] == name && r["active"]["revision"].as_u64().is_some_and(|v| v > 0))))
                     }, move |_| show_history(ui)))
-                    .child(when(move || dirty.get() || !state.latest.get().is_null(), move || chrome_button_disabled(Icon::Undo, "Discard changes and reload", move || ui.pending.get() || state.loading.get(), move |_| load(ui, true)))))
+                    .child(when(move || dirty.get() || !state.latest.get().is_null(), move || chrome_button_disabled(Icon::Undo, "Discard changes and reload", move || ui.is_method_pending("workflow.apply") || state.loading.get(), move |_| load(ui, true)))))
                 .child(when(move || !state.latest.get().is_null(), move || view().gap_2()
                     .child(muted("Workflows changed elsewhere. Your edits are kept; discard to load the saved sources."))
                     .child(view().h(px(150.)).bg(INSET).rounded(px(RADIUS)).p_2().child(
@@ -1199,13 +1201,19 @@ pub fn agent_panel(ui: Ui) -> impl IntoElement {
                             Variant::Primary,
                             move |_| launch(ui, false),
                         )
-                        .disabled(move || ui.pending.get() || default_prof.get().is_empty()),
+                        .disabled(move || {
+                            ui.is_method_pending("configuration.open")
+                                || default_prof.get().is_empty()
+                        }),
                     )
                     .child(
                         action("New conversation", Variant::Quiet, move |_| {
                             launch(ui, true)
                         })
-                        .disabled(move || ui.pending.get() || default_prof.get().is_empty()),
+                        .disabled(move || {
+                            ui.is_method_pending("configuration.open")
+                                || default_prof.get().is_empty()
+                        }),
                     ),
             ),
         move || state.agent.set(false),

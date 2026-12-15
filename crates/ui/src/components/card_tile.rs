@@ -708,10 +708,11 @@ fn tag_pill(ui: Ui, project_id: &str, tag: &str, is_active: bool) -> impl IntoEl
 /// Quick action on merged Cards: archive immediately without waiting for tomorrow.
 #[cfg(not(target_arch = "wasm32"))]
 fn archive_button(ui: Ui, card: Card) -> View {
+    let cid = card.id.clone();
     chrome_button_disabled(
         Icon::Archive,
         "Archive Card",
-        move || ui.pending.get(),
+        move || ui.is_entity_pending(&cid),
         move |_| crate::card_actions::apply(ui, card.clone(), crate::card_actions::Action::Archive),
     )
     .w(px(22.))

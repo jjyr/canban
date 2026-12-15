@@ -174,14 +174,14 @@ pub fn embedded(ui: Ui, selected_id: Memo<String>) -> impl IntoElement {
                     let has_remote = ui.snapshot.with(|s| s.has_remote_hosts());
                     let mut row = view().flex_row().items_center().gap_2().child(
                         action("New terminal", Variant::Secondary, move |_| new_tab(ui))
-                            .disabled(move || ui.pending.get()),
+                            .disabled(move || ui.is_method_pending("terminal.create")),
                     );
                     if has_remote {
                         row = row.child(
                             action("New on Machine ▾", Variant::Quiet, move |_| {
                                 super::machine_menu(ui)
                             })
-                            .disabled(move || ui.pending.get()),
+                            .disabled(move || ui.is_method_pending("terminal.create")),
                         );
                     }
                     row

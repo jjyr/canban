@@ -109,6 +109,27 @@ pub fn document(ui: Ui, key: String, initial: Draft) -> Signal<Draft> {
 pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, params: Value) {
     let submitted = draft.get_untracked();
     let saved_key = key.clone();
+    let op_id = if method == "card.update" {
+        let card_id = params["card_id"].as_str().unwrap_or_default().to_owned();
+        if !card_id.is_empty() {
+            let mut optimistic = submitted.clone();
+            optimistic.editing = false;
+            optimistic.error.clear();
+            put(ui, key.clone(), optimistic.clone());
+            draft.try_set(optimistic);
+            Some(ui.begin_in_flight(
+                card_id,
+                crate::presenter::submission::InFlightMutationKind::CardUpdate {
+                    title: submitted.title.clone(),
+                    body: submitted.body.clone(),
+                },
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     dispatch_complete(ui, method, params, move |result| {
         let mut value = draft.try_get().unwrap_or_else(|| {
             ui.drafts
@@ -116,6 +137,9 @@ pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, par
         });
         match result {
             Ok(card) => {
+                if let Some(op_id) = op_id {
+                    ui.finish_in_flight(op_id, true, None);
+                }
                 value.base_title = if ui
                     .current_card()
                     .is_some_and(|c| c.github_issue().is_some())
@@ -132,7 +156,19 @@ pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, par
                     value.uploads.retain(|a| a.is_comment());
                 }
             }
-            Err(error) => value.error = error,
+            Err(error) => {
+                if let Some(op_id) = op_id {
+                    ui.finish_in_flight(
+                        op_id,
+                        false,
+                        Some(format!("Failed to save task: {error}")),
+                    );
+                }
+                value.error = error;
+                if method == "card.update" {
+                    value.editing = true;
+                }
+            }
         }
         put(ui, saved_key, value.clone());
         draft.try_set(value);
@@ -172,7 +208,8 @@ pub fn capture_scroll(ui: Ui, key: String, e: &ScrollEvent) {
 }
 pub fn save_card(ui: Ui, id: String, draft: Signal<Draft>) {
     let value = draft.get_untracked();
-    if ui.is_method_pending("card.update")
+    if ui.is_entity_pending_untracked(&id)
+        || ui.is_method_pending("card.update")
         || value.title.trim().is_empty()
         || crate::card::attachments::busy(draft, false)
     {

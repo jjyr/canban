@@ -88,39 +88,31 @@ pub fn mark_card_read(ui: Ui, card_id: String, sequence: u64) {
     if ui.is_method_pending("notifications.read") {
         return;
     }
-    let prev = ui
-        .snapshot
-        .with_untracked(|s| s.card_reads.iter().find(|r| r.card_id == card_id).cloned());
-    apply_card_read_local(ui, &card_id, sequence);
-    let rollback_id = card_id.clone();
+    let project_id = ui.snapshot.with_untracked(|s| {
+        s.cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .map(|c| c.project_id.clone())
+            .unwrap_or_default()
+    });
+    let op_id = ui.begin_in_flight(
+        card_id.clone(),
+        crate::presenter::submission::InFlightMutationKind::NotificationsRead {
+            project_id,
+            sequence,
+        },
+    );
     dispatch_complete(
         ui,
         "notifications.read",
         json!({"card_id": card_id, "sequence": sequence}),
-        move |res| {
-            if let Err(err) = res {
-                ui.snapshot.update(|s| {
-                    let should_rollback = s
-                        .card_reads
-                        .iter()
-                        .find(|r| r.card_id == rollback_id)
-                        .is_none_or(|cur| cur.sequence <= sequence);
-                    if should_rollback {
-                        if let Some(prev_read) = prev {
-                            if let Some(cur) =
-                                s.card_reads.iter_mut().find(|r| r.card_id == rollback_id)
-                            {
-                                *cur = prev_read;
-                            } else {
-                                s.card_reads.push(prev_read);
-                            }
-                        } else {
-                            s.card_reads.retain(|r| r.card_id != rollback_id);
-                        }
-                    }
-                });
-                ui.notify_error(format!("Failed to mark card read: {err}"));
-            }
+        move |res| match res {
+            Ok(_) => ui.finish_in_flight(op_id, true, None),
+            Err(err) => ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to mark card read: {err}")),
+            ),
         },
     );
 }
@@ -134,8 +126,44 @@ pub fn mark_all_read(ui: Ui, project_scope: Option<String>) {
     if ui.is_method_pending("notifications.read_all") {
         return;
     }
-    let prev_reads = ui.snapshot.with_untracked(|s| s.card_reads.clone());
-    let updated_reads = apply_all_cards_read_local(ui, project_scope.as_deref());
+    let updated_reads: Vec<canban_types::CardRead> = ui.snapshot.with_untracked(|s| {
+        s.cards
+            .iter()
+            .filter(|c| {
+                c.removed_at.is_none()
+                    && project_scope
+                        .as_deref()
+                        .is_none_or(|pid| c.project_id == pid)
+            })
+            .filter_map(|c| {
+                let max_seq = s
+                    .card_summaries
+                    .get(&c.id)
+                    .map(|summary| summary.last_event_seq)
+                    .unwrap_or(0);
+                (max_seq > 0).then(|| canban_types::CardRead {
+                    id: c.id.clone(),
+                    project_id: c.project_id.clone(),
+                    card_id: c.id.clone(),
+                    sequence: max_seq,
+                })
+            })
+            .collect()
+    });
+    let op_reads: Vec<(String, String, u64)> = updated_reads
+        .iter()
+        .map(|r| (r.card_id.clone(), r.project_id.clone(), r.sequence))
+        .collect();
+    let scope_entity = project_scope
+        .as_deref()
+        .map(|pid| format!("notifications:all:{pid}"))
+        .unwrap_or_else(|| "notifications:all".into());
+    let op_id = ui.begin_in_flight(
+        scope_entity,
+        crate::presenter::submission::InFlightMutationKind::NotificationsReadAll {
+            reads: op_reads,
+        },
+    );
     dispatch_complete(
         ui,
         "notifications.read_all",
@@ -145,32 +173,15 @@ pub fn mark_all_read(ui: Ui, project_scope: Option<String>) {
                 let _ = ui
                     .committed_writes
                     .try_with(|w| w.record_card_reads(&updated_reads));
+                ui.finish_in_flight(op_id, true, None);
                 ui.notify("Marked updates read");
             }
             Err(err) => {
-                ui.snapshot.update(|s| {
-                    for u in &updated_reads {
-                        let unchanged = s
-                            .card_reads
-                            .iter()
-                            .find(|r| r.card_id == u.card_id)
-                            .is_some_and(|cur| cur.sequence == u.sequence);
-                        if !unchanged {
-                            continue;
-                        }
-                        if let Some(prev_read) = prev_reads.iter().find(|r| r.card_id == u.card_id)
-                        {
-                            if let Some(cur) =
-                                s.card_reads.iter_mut().find(|r| r.card_id == u.card_id)
-                            {
-                                *cur = prev_read.clone();
-                            }
-                        } else {
-                            s.card_reads.retain(|r| r.card_id != u.card_id);
-                        }
-                    }
-                });
-                ui.notify_error(format!("Failed to mark updates read: {err}"));
+                ui.finish_in_flight(
+                    op_id,
+                    false,
+                    Some(format!("Failed to mark updates read: {err}")),
+                );
             }
         },
     );
@@ -2660,7 +2671,9 @@ fn render_prepared_overview_row(
                 close(ui);
                 crate::terminals::navigation::resume(ui, &id)
             })
-            .disabled(move || ui.pending.get()),
+            .disabled(move || {
+                ui.is_method_pending("agent.open") || ui.is_method_pending("terminal.create")
+            }),
         );
     }
     if !is_runtime_blocked && has_non_runtime_reason && has_binding {

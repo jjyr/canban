@@ -77,6 +77,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         }
     });
     let archived = computed(move || ui.current_card().is_none_or(|c| c.archived_at.is_some()));
+    let syncing_id = id.clone();
+    let card_syncing = computed(move || ui.is_entity_pending(&syncing_id));
     effect(move || {
         if archived.get() && draft.with_untracked(|d| d.editing) {
             draft.update(|d| d.editing = false);
@@ -96,6 +98,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 .items_center()
                 .gap_2()
                 .child(muted("Description"))
+                .child(when(move || card_syncing.get(), move || muted("Saving…")))
                 .child(view().flex_1().min_w(px(0.)))
                 .child(when(
                     move || !already_on_conversation.get(),
@@ -117,7 +120,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             reading.top();
                         },
                     )
-                    .disabled(move || editing.get() || archived.get()),
+                    .disabled(move || editing.get() || archived.get() || card_syncing.get()),
                 ),
         )
         .child(dynamic(move || {
@@ -181,7 +184,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                     ui.task_submit.update(|n| *n += 1)
                                 })
                                 .disabled(move || {
-                                    ui.pending.get()
+                                    card_syncing.get()
+                                        || ui.is_method_pending("card.update")
                                         || draft.with(|d| d.title.trim().is_empty())
                                         || super::attachments::busy(draft, false)
                                 }),

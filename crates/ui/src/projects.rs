@@ -1413,7 +1413,7 @@ pub fn new_project_form(
                                 });
                             })
                             .disabled(move || {
-                                ui.pending.get()
+                                ui.is_method_pending("project.create")
                                     || name.get().trim().is_empty()
                                     || directory.get().trim().is_empty()
                             }),

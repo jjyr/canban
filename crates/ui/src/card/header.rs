@@ -185,7 +185,8 @@ fn terminal_button(ui: Ui) -> View {
                 .focus(|s| s.border_1().border_color(ACCENT))
                 .selected(move || selected.get())
                 .disabled(move || {
-                    ui.pending.get()
+                    ui.is_method_pending("terminal.create")
+                        || ui.is_method_pending("agent.open")
                         || ui.current_card().is_none_or(|c| {
                             c.archived_at.is_some() && !selected.get() && !has_live.get()
                         })
@@ -1047,7 +1048,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         chrome_button_disabled(
                             Icon::Archive,
                             "Archive Card",
-                            move || ui.pending.get(),
+                            move || ui.current_card().is_some_and(|c| ui.is_entity_pending(&c.id)),
                             move |_| {
                                 if let Some(c) = ui.current_card() {
                                     crate::card_actions::apply(
@@ -1374,7 +1375,12 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                         },
                                     )
                                     .accessibility_label(|| Some("Mark Card as resolved".into()))
-                                    .disabled(move || resolve::busy(ui) || ui.pending.get()),
+                                    .disabled(move || {
+                                        resolve::busy(ui)
+                                            || ui
+                                                .current_card()
+                                                .is_some_and(|c| ui.is_entity_pending(&c.id))
+                                    }),
                                 ),
                         ),
                         HeaderResolutionModel::Reopen => Some(
@@ -1392,7 +1398,12 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                         },
                                     )
                                     .accessibility_label(|| Some("Reopen resolved Card".into()))
-                                    .disabled(move || resolve::busy(ui) || ui.pending.get()),
+                                    .disabled(move || {
+                                        resolve::busy(ui)
+                                            || ui
+                                                .current_card()
+                                                .is_some_and(|c| ui.is_entity_pending(&c.id))
+                                    }),
                                 ),
                         ),
                     }))

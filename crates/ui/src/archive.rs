@@ -420,7 +420,8 @@ fn card_row(ui: Ui, entry: model::Entry) -> impl IntoElement {
                 .items_center()
                 .min_w(px(0.))
                 .child(main)
-                .child(
+                .child({
+                    let cid = card.id.clone();
                     view().pr_1().flex_shrink_0().child(
                         compact_action("Restore", Variant::Quiet, move |_| {
                             crate::card_actions::apply(
@@ -429,9 +430,9 @@ fn card_row(ui: Ui, entry: model::Entry) -> impl IntoElement {
                                 crate::card_actions::Action::Restore,
                             )
                         })
-                        .disabled(move || ui.pending.get()),
-                    ),
-                ),
+                        .disabled(move || ui.is_entity_pending(&cid)),
+                    )
+                }),
         );
     if let Some(error) = archive_error {
         item = item.child(notice(error, Tone::Attention));

@@ -1079,20 +1079,27 @@ pub(crate) fn edit_card_sheet_body(
     card_id: String,
 ) -> impl IntoElement {
     let initial = untracked(|| {
-        ui.snapshot.with_untracked(|s| {
-            s.cards
-                .iter()
-                .find(|c| c.id == card_id)
-                .map(|c| (c.title.clone(), c.body.clone(), c.revision))
-        })
+        let draft_key = format!("card:{card_id}");
+        let card = ui
+            .snapshot
+            .with_untracked(|s| s.cards.iter().find(|c| c.id == card_id).cloned())?;
+        let draft_override = ui
+            .drafts
+            .with(|all| all.get(&draft_key).cloned())
+            .filter(|d| d.dirty());
+        let (init_title, init_body) = match draft_override {
+            Some(d) => (d.title, d.body),
+            None => (card.title, card.body),
+        };
+        Some((init_title, init_body, card.revision, card.project_id))
     });
-    let Some((init_title, init_body, init_rev)) = initial else {
+    let Some((init_title, init_body, init_rev, init_project_id)) = initial else {
         return view().child(mobile_subhead("Card unavailable"));
     };
 
     let title = signal(init_title);
     let body = signal(init_body);
-    let busy = signal(false);
+    let cid_disabled = card_id.clone();
 
     view()
         .w_full()
@@ -1128,55 +1135,92 @@ pub(crate) fn edit_card_sheet_body(
                 ),
         )
         .child(
-            mobile_button(
-                move || if busy.get() { "Saving…" } else { "Save" },
-                Variant::Primary,
-                move |_| {
-                    let t = title.get_untracked().trim().to_owned();
-                    if t.is_empty() || busy.get_untracked() {
-                        return;
-                    }
-                    let b = body.get_untracked();
-                    if !crate::backend::is_connected() {
-                        ui.snapshot.update(|s| {
-                            if let Some(c) = s.cards.iter_mut().find(|c| c.id == card_id) {
-                                c.title = t;
-                                c.body = b;
-                                c.revision += 1;
-                            }
-                        });
-                        state.close_sheet();
-                        ui.notify("Saved");
-                        return;
-                    }
-                    let rev = ui.snapshot.with_untracked(|s| {
-                        s.cards
-                            .iter()
-                            .find(|c| c.id == card_id)
-                            .map(|c| c.revision)
-                            .unwrap_or(init_rev)
+            mobile_button("Save", Variant::Primary, move |_| {
+                let t = title.get_untracked().trim().to_owned();
+                if t.is_empty()
+                    || ui.is_entity_pending_untracked(&card_id)
+                    || ui.is_method_pending("card.update")
+                {
+                    return;
+                }
+                let b = body.get_untracked();
+                if !crate::backend::is_connected() {
+                    ui.snapshot.update(|s| {
+                        if let Some(c) = s.cards.iter_mut().find(|c| c.id == card_id) {
+                            c.title = t;
+                            c.body = b;
+                            c.revision += 1;
+                        }
                     });
-                    busy.set(true);
-                    dispatch_complete(
-                        ui,
-                        "card.update",
-                        json!({
-                            "card_id": card_id,
-                            "revision": rev,
-                            "title": t,
-                            "body": b,
-                        }),
-                        move |res| {
-                            busy.try_set(false);
-                            if res.is_ok() {
-                                state.close_sheet();
-                                ui.notify("Saved");
-                            }
-                        },
-                    );
-                },
-            )
-            .disabled(move || busy.get() || title.get().trim().is_empty()),
+                    crate::drafts::remove(ui, &format!("card:{card_id}"));
+                    state.close_sheet();
+                    ui.notify("Saved");
+                    return;
+                }
+                let (rev, prev_title, prev_body) = ui.snapshot.with_untracked(|s| {
+                    s.cards
+                        .iter()
+                        .find(|c| c.id == card_id)
+                        .map(|c| (c.revision, c.title.clone(), c.body.clone()))
+                        .unwrap_or((init_rev, String::new(), String::new()))
+                });
+                let op_id = ui.begin_in_flight(
+                    card_id.clone(),
+                    crate::presenter::submission::InFlightMutationKind::CardUpdate {
+                        title: t.clone(),
+                        body: b.clone(),
+                    },
+                );
+                state.close_sheet();
+                let cid_cb = card_id.clone();
+                let pid_cb = init_project_id.clone();
+                let t_cb = t.clone();
+                let b_cb = b.clone();
+                dispatch_complete(
+                    ui,
+                    "card.update",
+                    json!({
+                        "card_id": card_id,
+                        "revision": rev,
+                        "title": t,
+                        "body": b,
+                    }),
+                    move |res| match res {
+                        Ok(_) => {
+                            ui.finish_in_flight(op_id, true, None);
+                            crate::drafts::remove(ui, &format!("card:{cid_cb}"));
+                            ui.notify("Saved");
+                        }
+                        Err(err) => {
+                            ui.finish_in_flight(
+                                op_id,
+                                false,
+                                Some(format!("Failed to save task: {err}")),
+                            );
+                            crate::drafts::put(
+                                ui,
+                                format!("card:{cid_cb}"),
+                                crate::drafts::Draft {
+                                    project_id: pid_cb,
+                                    title: t_cb,
+                                    body: b_cb,
+                                    base_title: prev_title,
+                                    base_body: prev_body,
+                                    revision: rev,
+                                    editing: true,
+                                    error: err,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    },
+                );
+            })
+            .disabled(move || {
+                ui.is_entity_pending(&cid_disabled)
+                    || ui.is_method_pending("card.update")
+                    || title.get().trim().is_empty()
+            }),
         )
 }
 

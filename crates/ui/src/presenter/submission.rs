@@ -48,6 +48,7 @@ pub fn immediate(method: &str) -> bool {
             | "github.issue.add"
             | "github.item.add"
             | "terminal.create"
+            | "terminal.rename"
             | "review.run_agent"
             | "review.send_agent"
             | "review.draft.set"
@@ -98,6 +99,7 @@ pub struct CommittedWrites {
     schedule_states: BTreeMap<String, ScheduleState>,
     deleted_schedules: BTreeSet<(String, String, String)>,
     terminals: BTreeMap<String, (TerminalEntry, String)>,
+    terminal_renames: BTreeMap<String, Option<String>>,
     terminal_hints: BTreeMap<String, TerminalContext>,
     last_terminal_contexts: BTreeMap<String, TerminalContext>,
     review_drafts: BTreeMap<String, (Option<ReviewDraft>, u64)>,
@@ -433,6 +435,11 @@ impl CommittedWrites {
             "terminal.create" | "execution.retry" => {
                 if let Ok(terminal) = serde_json::from_value::<TerminalEntry>(reply.clone()) {
                     self.record_terminal(terminal, host);
+                }
+            }
+            "terminal.rename" => {
+                if let Ok(terminal) = serde_json::from_value::<TerminalEntry>(reply.clone()) {
+                    self.terminal_renames.insert(terminal.id, terminal.name);
                 }
             }
             "agent.open" => {
@@ -780,6 +787,11 @@ impl CommittedWrites {
                 .entity_hosts
                 .insert(terminal.id.clone(), host.clone());
         }
+        for (tid, name) in &self.terminal_renames {
+            if let Some(existing) = snapshot.terminals.iter_mut().find(|t| &t.id == tid) {
+                existing.name = name.clone();
+            }
+        }
         for hint in self.terminal_hints.values() {
             if !hint_applies(snapshot, hint) {
                 continue;
@@ -1075,6 +1087,12 @@ impl CommittedWrites {
                 Some(snap) => terminal_is_newer(terminal, snap),
             }
         });
+        self.terminal_renames.retain(|id, name| {
+            snapshot
+                .terminals
+                .iter()
+                .any(|t| &t.id == id && &t.name != name)
+        });
         for (terminal, host) in self.terminals.values() {
             if let Some(existing) = snapshot.terminals.iter_mut().find(|t| t.id == terminal.id) {
                 if terminal_is_newer(terminal, existing) {
@@ -1086,6 +1104,11 @@ impl CommittedWrites {
             snapshot
                 .entity_hosts
                 .insert(terminal.id.clone(), host.clone());
+        }
+        for (tid, name) in &self.terminal_renames {
+            if let Some(existing) = snapshot.terminals.iter_mut().find(|t| &t.id == tid) {
+                existing.name = name.clone();
+            }
         }
         for hint in self.terminal_hints.values() {
             if !hint_applies(snapshot, hint) {
@@ -1122,6 +1145,12 @@ impl CommittedWrites {
                 None => true,
                 Some(snap) => terminal_is_newer(terminal, snap),
             }
+        });
+        self.terminal_renames.retain(|id, name| {
+            snapshot
+                .terminals
+                .iter()
+                .any(|t| &t.id == id && &t.name != name)
         });
         self.cards.retain(|id, card| {
             !snapshot
@@ -1328,6 +1357,10 @@ fn hint_applies(snapshot: &Snapshot, hint: &TerminalContext) -> bool {
 /// `Err` -> clean rollback to authoritative `Snapshot` + failure notification).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InFlightMutationKind {
+    CardUpdate {
+        title: String,
+        body: String,
+    },
     CardArchive {
         archived_at: u64,
     },
@@ -1375,6 +1408,14 @@ pub enum InFlightMutationKind {
     BotOrchestrator {
         orchestrator: Option<OrchestratorConfig>,
     },
+    BotSettingsUpdate {
+        name: String,
+        role_instruction: String,
+        acp_agent: Option<String>,
+        model: Option<Option<String>>,
+        reasoning_effort: Option<Option<String>>,
+        orchestrator: Option<Option<OrchestratorConfig>>,
+    },
     BotDelete,
     BotScheduleToggle {
         enabled: bool,
@@ -1389,6 +1430,17 @@ pub enum InFlightMutationKind {
         enabled: bool,
     },
     ScheduleDelete,
+    TerminalRename {
+        name: Option<String>,
+    },
+    NotificationsRead {
+        project_id: String,
+        sequence: u64,
+    },
+    NotificationsReadAll {
+        /// `(card_id, project_id, sequence)` tuples for every card marked read.
+        reads: Vec<(String, String, u64)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1444,6 +1496,13 @@ impl InFlightMutations {
     pub fn overlay(&self, snapshot: &mut Snapshot) {
         for entry in &self.entries {
             match &entry.kind {
+                InFlightMutationKind::CardUpdate { title, body } => {
+                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
+                    {
+                        card.title = title.clone();
+                        card.body = body.clone();
+                    }
+                }
                 InFlightMutationKind::CardArchive { archived_at } => {
                     if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
                     {
@@ -1596,6 +1655,32 @@ impl InFlightMutations {
                         bot.orchestrator = orchestrator.clone();
                     }
                 }
+                InFlightMutationKind::BotSettingsUpdate {
+                    name,
+                    role_instruction,
+                    acp_agent,
+                    model,
+                    reasoning_effort,
+                    orchestrator,
+                } => {
+                    if let Some(bot) = snapshot.bots.iter_mut().find(|b| b.id == entry.entity_id) {
+                        bot.name = name.clone();
+                        bot.role_instruction = role_instruction.clone();
+                        if let Some(agent) = acp_agent {
+                            bot.acp_agent = agent.clone();
+                            bot.profile_id = agent.clone();
+                        }
+                        if let Some(m) = model {
+                            bot.model = m.clone();
+                        }
+                        if let Some(eff) = reasoning_effort {
+                            bot.reasoning_effort = eff.clone();
+                        }
+                        if let Some(orch) = orchestrator {
+                            bot.orchestrator = orch.clone();
+                        }
+                    }
+                }
                 InFlightMutationKind::BotDelete => {
                     snapshot.bots.retain(|b| b.id != entry.entity_id);
                 }
@@ -1652,7 +1737,590 @@ impl InFlightMutations {
                 InFlightMutationKind::ScheduleDelete => {
                     snapshot.schedule_states.retain(|s| s.id != entry.entity_id);
                 }
+                InFlightMutationKind::TerminalRename { name } => {
+                    if let Some(term) = snapshot
+                        .terminals
+                        .iter_mut()
+                        .find(|t| t.id == entry.entity_id)
+                    {
+                        term.name = name.clone();
+                    }
+                }
+                InFlightMutationKind::NotificationsRead {
+                    project_id,
+                    sequence,
+                } => {
+                    if let Some(cur) = snapshot
+                        .card_reads
+                        .iter_mut()
+                        .find(|r| r.card_id == entry.entity_id)
+                    {
+                        cur.sequence = cur.sequence.max(*sequence);
+                    } else {
+                        snapshot.card_reads.push(CardRead {
+                            id: entry.entity_id.clone(),
+                            project_id: project_id.clone(),
+                            card_id: entry.entity_id.clone(),
+                            sequence: *sequence,
+                        });
+                    }
+                }
+                InFlightMutationKind::NotificationsReadAll { reads } => {
+                    for (card_id, project_id, sequence) in reads {
+                        if let Some(cur) = snapshot
+                            .card_reads
+                            .iter_mut()
+                            .find(|r| r.card_id == *card_id)
+                        {
+                            cur.sequence = cur.sequence.max(*sequence);
+                        } else {
+                            snapshot.card_reads.push(CardRead {
+                                id: card_id.clone(),
+                                project_id: project_id.clone(),
+                                card_id: card_id.clone(),
+                                sequence: *sequence,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+/// Classification of every mutating RPC method dispatched by `canban-ui`.
+///
+/// Interactive mutations MUST be [`MutationPolicy::Optimistic`] (0ms UI update
+/// via [`InFlightMutations`] or local optimistic state + rollback on error).
+/// Only server-side / side-effecting operations whose authoritative outcome
+/// cannot be synthesized locally may be [`MutationPolicy::ExplicitAsync`], with
+/// a documented reason and scoped (never global `ui.pending`) progress UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationPolicy {
+    /// Projects at t=0ms via `InFlightMutations` or local optimistic state and
+    /// rolls back cleanly on RPC error.
+    Optimistic,
+    /// Server-side side effect or creation whose authoritative result cannot be
+    /// synthesized locally; uses scoped (never global `ui.pending`) progress UI.
+    ExplicitAsync { reason: &'static str },
+}
+
+pub const MUTATION_POLICIES: &[(&str, MutationPolicy)] = &[
+    // Card mutations
+    ("card.update", MutationPolicy::Optimistic),
+    ("card.move", MutationPolicy::Optimistic),
+    ("card.archive", MutationPolicy::Optimistic),
+    ("card.restore", MutationPolicy::Optimistic),
+    ("card.remove", MutationPolicy::Optimistic),
+    ("card.resolve", MutationPolicy::Optimistic),
+    ("card.reopen", MutationPolicy::Optimistic),
+    ("card.hold_auto_merge", MutationPolicy::Optimistic),
+    (
+        "card.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server assigns card ID, sequence number, and optional worktree/branch",
+        },
+    ),
+    (
+        "card.continue",
+        MutationPolicy::ExplicitAsync {
+            reason: "Spawns an agent execution turn on the server",
+        },
+    ),
+    // Comment & notification mutations
+    ("comment.add", MutationPolicy::Optimistic),
+    ("comment.update", MutationPolicy::Optimistic),
+    ("comment.delete", MutationPolicy::Optimistic),
+    ("notifications.read", MutationPolicy::Optimistic),
+    ("notifications.read_all", MutationPolicy::Optimistic),
+    // Chat & thread mutations
+    ("chat.thread.update", MutationPolicy::Optimistic),
+    ("chat.thread.delete", MutationPolicy::Optimistic),
+    ("chat.mark_read", MutationPolicy::Optimistic),
+    ("chat.send", MutationPolicy::Optimistic),
+    ("chat.steer", MutationPolicy::Optimistic),
+    ("chat.cancel", MutationPolicy::Optimistic),
+    (
+        "chat.thread.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server allocates authoritative thread ID and initial ACP binding",
+        },
+    ),
+    // Pending action & approval mutations
+    ("action.resolve", MutationPolicy::Optimistic),
+    // Bot & bot schedule mutations
+    ("bot.update", MutationPolicy::Optimistic),
+    ("bot.delete", MutationPolicy::Optimistic),
+    ("bot.schedule.update", MutationPolicy::Optimistic),
+    ("bot.schedule.delete", MutationPolicy::Optimistic),
+    (
+        "bot.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server allocates bot ID, slug, and default conversation thread",
+        },
+    ),
+    (
+        "bot.memory.update",
+        MutationPolicy::ExplicitAsync {
+            reason: "Writes bot memory document to server disk and returns canonical revision",
+        },
+    ),
+    (
+        "bot.schedule.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates cron expression and allocates schedule ID",
+        },
+    ),
+    // Channel & pairing mutations
+    ("channel.account.delete", MutationPolicy::Optimistic),
+    ("channel.binding.delete", MutationPolicy::Optimistic),
+    ("channel.pairing.approve", MutationPolicy::Optimistic),
+    ("channel.pairing.reject", MutationPolicy::Optimistic),
+    (
+        "channel.account.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates credentials and allocates channel account ID",
+        },
+    ),
+    (
+        "channel.account.update",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates updated credentials and restarts channel transport",
+        },
+    ),
+    (
+        "channel.account.test",
+        MutationPolicy::ExplicitAsync {
+            reason: "Performs live remote platform connectivity probe",
+        },
+    ),
+    (
+        "channel.account.verify",
+        MutationPolicy::ExplicitAsync {
+            reason: "Performs live remote platform verification handshake",
+        },
+    ),
+    (
+        "channel.binding.upsert",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates channel route uniqueness and allocates binding ID",
+        },
+    ),
+    // Schedule mutations
+    ("schedule.toggle", MutationPolicy::Optimistic),
+    ("schedule.delete", MutationPolicy::Optimistic),
+    (
+        "schedule.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server writes workflow schedule YAML file and parses schedule rule",
+        },
+    ),
+    (
+        "schedule.run",
+        MutationPolicy::ExplicitAsync {
+            reason: "Triggers immediate server-side schedule execution run",
+        },
+    ),
+    (
+        "schedule.trigger",
+        MutationPolicy::ExplicitAsync {
+            reason: "Triggers immediate server-side workflow schedule execution",
+        },
+    ),
+    // Terminal & worktree mutations
+    ("terminal.rename", MutationPolicy::Optimistic),
+    ("terminal.close", MutationPolicy::Optimistic),
+    (
+        "terminal.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Spawns PTY process on host and returns terminal ID",
+        },
+    ),
+    (
+        "terminal.interrupt",
+        MutationPolicy::ExplicitAsync {
+            reason: "Delivers SIGINT/Ctrl-C signal to live host PTY",
+        },
+    ),
+    (
+        "terminal.send",
+        MutationPolicy::ExplicitAsync {
+            reason: "Writes raw input bytes directly to host PTY",
+        },
+    ),
+    (
+        "agent.open",
+        MutationPolicy::ExplicitAsync {
+            reason: "Spawns agent PTY session on host",
+        },
+    ),
+    (
+        "agent.interrupt",
+        MutationPolicy::ExplicitAsync {
+            reason: "Sends interrupt signal to running agent session",
+        },
+    ),
+    (
+        "execution.retry",
+        MutationPolicy::ExplicitAsync {
+            reason: "Spawns a new agent execution attempt on host",
+        },
+    ),
+    (
+        "configuration.open",
+        MutationPolicy::ExplicitAsync {
+            reason: "Starts interactive configuration PTY session on host",
+        },
+    ),
+    (
+        "worktree.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Runs git worktree add on host filesystem and spawns terminal",
+        },
+    ),
+    (
+        "worktree.promote",
+        MutationPolicy::ExplicitAsync {
+            reason: "Converts managed worktree into a server-assigned Card",
+        },
+    ),
+    (
+        "worktree.remove",
+        MutationPolicy::ExplicitAsync {
+            reason: "Runs git worktree remove and cleans up host filesystem",
+        },
+    ),
+    // Review, Git & Workflow mutations
+    (
+        "review.draft.set",
+        MutationPolicy::ExplicitAsync {
+            reason: "Persists structured review draft payload on server",
+        },
+    ),
+    (
+        "review.draft.clear",
+        MutationPolicy::ExplicitAsync {
+            reason: "Clears persisted review draft on server",
+        },
+    ),
+    (
+        "review.run_agent",
+        MutationPolicy::ExplicitAsync {
+            reason: "Spawns review agent session on host",
+        },
+    ),
+    (
+        "review.send_agent",
+        MutationPolicy::ExplicitAsync {
+            reason: "Dispatches review comments to agent session and records event",
+        },
+    ),
+    (
+        "review.merge",
+        MutationPolicy::ExplicitAsync {
+            reason: "Executes git merge and conflict detection on host repo",
+        },
+    ),
+    (
+        "git.stage",
+        MutationPolicy::ExplicitAsync {
+            reason: "Runs git add on host worktree and refreshes diff status",
+        },
+    ),
+    (
+        "git.unstage",
+        MutationPolicy::ExplicitAsync {
+            reason: "Runs git reset on host worktree and refreshes diff status",
+        },
+    ),
+    (
+        "git.commit",
+        MutationPolicy::ExplicitAsync {
+            reason: "Runs git commit on host worktree and produces commit SHA",
+        },
+    ),
+    (
+        "git.push",
+        MutationPolicy::ExplicitAsync {
+            reason: "Pushes git refs to remote origin",
+        },
+    ),
+    (
+        "git.discard",
+        MutationPolicy::ExplicitAsync {
+            reason: "Runs git checkout/clean to discard host worktree changes",
+        },
+    ),
+    (
+        "workflow.apply",
+        MutationPolicy::ExplicitAsync {
+            reason: "Validates and writes workflow YAML to host repository",
+        },
+    ),
+    (
+        "workflow.decide",
+        MutationPolicy::ExplicitAsync {
+            reason: "Advances server workflow state machine and spawns next stage run",
+        },
+    ),
+    (
+        "workflow.deliver",
+        MutationPolicy::ExplicitAsync {
+            reason: "Executes server-side delivery/merge pipeline",
+        },
+    ),
+    (
+        "workflow.start",
+        MutationPolicy::ExplicitAsync {
+            reason: "Starts server-side workflow run",
+        },
+    ),
+    (
+        "workflow.stop",
+        MutationPolicy::ExplicitAsync {
+            reason: "Stops active server-side workflow run",
+        },
+    ),
+    (
+        "workflow.default.set",
+        MutationPolicy::ExplicitAsync {
+            reason: "Persists default workflow selection in project config",
+        },
+    ),
+    (
+        "workflow.default.reset",
+        MutationPolicy::ExplicitAsync {
+            reason: "Resets default workflow selection in project config",
+        },
+    ),
+    // Project, GitHub, Host & Config mutations
+    (
+        "project.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Validates host git repository path and registers project",
+        },
+    ),
+    (
+        "project.update",
+        MutationPolicy::ExplicitAsync {
+            reason: "Persists project settings and refreshes server metadata",
+        },
+    ),
+    (
+        "project.archive",
+        MutationPolicy::ExplicitAsync {
+            reason: "Archives project and tears down active host resources",
+        },
+    ),
+    (
+        "project.restore",
+        MutationPolicy::ExplicitAsync {
+            reason: "Restores archived project and re-indexes host repository",
+        },
+    ),
+    (
+        "project.agents",
+        MutationPolicy::ExplicitAsync {
+            reason: "Persists per-project agent configuration",
+        },
+    ),
+    (
+        "project.github",
+        MutationPolicy::ExplicitAsync {
+            reason: "Links or unlinks GitHub repository integration on server",
+        },
+    ),
+    (
+        "env.save",
+        MutationPolicy::ExplicitAsync {
+            reason: "Encrypts and persists environment secrets on host",
+        },
+    ),
+    (
+        "tag.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Creates a new project tag record on server",
+        },
+    ),
+    (
+        "attachment.add",
+        MutationPolicy::ExplicitAsync {
+            reason: "Uploads attachment bytes to host storage and returns URI",
+        },
+    ),
+    (
+        "acp.runtimes.set_default",
+        MutationPolicy::ExplicitAsync {
+            reason: "Persists global default ACP runtime selection on server",
+        },
+    ),
+    (
+        "host.set_primary",
+        MutationPolicy::ExplicitAsync {
+            reason: "Transfers primary host role across cluster peers",
+        },
+    ),
+    (
+        "config.agents.save",
+        MutationPolicy::ExplicitAsync {
+            reason: "Validates and writes host agent configuration file",
+        },
+    ),
+    (
+        "config.reload",
+        MutationPolicy::ExplicitAsync {
+            reason: "Reloads host configuration from disk",
+        },
+    ),
+    (
+        "agent.setup",
+        MutationPolicy::ExplicitAsync {
+            reason: "Probes and configures local agent CLI binaries on host",
+        },
+    ),
+    (
+        "scheduler.configure",
+        MutationPolicy::ExplicitAsync {
+            reason: "Updates server scheduler concurrency settings",
+        },
+    ),
+    (
+        "host.env.refresh",
+        MutationPolicy::ExplicitAsync {
+            reason: "Re-probes host shell environment variables",
+        },
+    ),
+    (
+        "utilities.configure",
+        MutationPolicy::ExplicitAsync {
+            reason: "Persists host utility configuration",
+        },
+    ),
+    (
+        "utilities.awake",
+        MutationPolicy::ExplicitAsync {
+            reason: "Toggles host OS sleep-prevention assertion",
+        },
+    ),
+    (
+        "update.check",
+        MutationPolicy::ExplicitAsync {
+            reason: "Queries remote release endpoint for app updates",
+        },
+    ),
+    (
+        "update.install",
+        MutationPolicy::ExplicitAsync {
+            reason: "Downloads and applies application update binary",
+        },
+    ),
+    // GitHub remote mutations
+    (
+        "github.issue.add",
+        MutationPolicy::ExplicitAsync {
+            reason: "Imports remote GitHub issue and allocates local Card",
+        },
+    ),
+    (
+        "github.item.add",
+        MutationPolicy::ExplicitAsync {
+            reason: "Imports remote GitHub issue/PR and allocates local Card",
+        },
+    ),
+    (
+        "github.pr.merge",
+        MutationPolicy::ExplicitAsync {
+            reason: "Merges pull request via GitHub API",
+        },
+    ),
+    (
+        "github.pr.refresh",
+        MutationPolicy::ExplicitAsync {
+            reason: "Fetches latest PR status and checks from GitHub API",
+        },
+    ),
+    (
+        "github.reference.add",
+        MutationPolicy::ExplicitAsync {
+            reason: "Links external GitHub reference to Card on server",
+        },
+    ),
+    (
+        "github.remote.review",
+        MutationPolicy::ExplicitAsync {
+            reason: "Submits pull request review via GitHub API",
+        },
+    ),
+    (
+        "github.remote.comment.update",
+        MutationPolicy::ExplicitAsync {
+            reason: "Updates remote GitHub PR comment via GitHub API",
+        },
+    ),
+    (
+        "github.remote.comment.delete",
+        MutationPolicy::ExplicitAsync {
+            reason: "Deletes remote GitHub PR comment via GitHub API",
+        },
+    ),
+    (
+        "github.notification.read",
+        MutationPolicy::ExplicitAsync {
+            reason: "Marks remote GitHub notification read via GitHub API",
+        },
+    ),
+    (
+        "github.notification.done",
+        MutationPolicy::ExplicitAsync {
+            reason: "Marks remote GitHub notification done via GitHub API",
+        },
+    ),
+    (
+        "github.auth.begin",
+        MutationPolicy::ExplicitAsync {
+            reason: "Starts GitHub OAuth device flow",
+        },
+    ),
+    (
+        "github.auth.cancel",
+        MutationPolicy::ExplicitAsync {
+            reason: "Cancels in-progress GitHub OAuth flow",
+        },
+    ),
+    (
+        "github.auth.disconnect",
+        MutationPolicy::ExplicitAsync {
+            reason: "Revokes local GitHub OAuth credentials",
+        },
+    ),
+    (
+        "github.cache.clear",
+        MutationPolicy::ExplicitAsync {
+            reason: "Purges server-side GitHub metadata cache",
+        },
+    ),
+    (
+        "github.cli.login",
+        MutationPolicy::ExplicitAsync {
+            reason: "Authenticates using host gh CLI credentials",
+        },
+    ),
+    (
+        "github.source.disconnect",
+        MutationPolicy::ExplicitAsync {
+            reason: "Disconnects GitHub source integration on server",
+        },
+    ),
+    (
+        "github.sync.request",
+        MutationPolicy::ExplicitAsync {
+            reason: "Triggers background GitHub sync job on server",
+        },
+    ),
+];
+
+pub fn mutation_policy(method: &str) -> Option<MutationPolicy> {
+    MUTATION_POLICIES
+        .iter()
+        .find_map(|(m, policy)| (*m == method).then_some(*policy))
 }

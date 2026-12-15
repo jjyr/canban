@@ -1557,7 +1557,7 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
                     json!({"card_id": merge_cid, "revision": rev, "head": head}),
                 );
             })
-            .disabled(move || ui.pending.get()),
+            .disabled(move || ui.is_method_pending("github.pr.merge")),
         );
     }
 

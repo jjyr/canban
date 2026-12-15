@@ -14,10 +14,10 @@ use canban_types::{
     Bot, BotSchedule, BotScope, Card, CardEventSummary, CardResolution, ChannelAccountStatus,
     ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
     ChannelPolicyConfig, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThreadSummary, HostSummary, ManagedWorktree, PairingRequest, PairingStatus,
-    PendingAction, PendingActionStatus, PermissionPolicy, Project, ScheduleOverlap, ScheduleState,
-    Snapshot, SourceTrust, Stage, TerminalContext, TerminalEntry, TerminalGitSync,
-    TerminalGitWorktree, ThreadOwner, Workflow,
+    ChatSenderKind, ChatThreadSummary, HostSummary, ManagedWorktree, OrchestratorConfig,
+    PairingRequest, PairingStatus, PendingAction, PendingActionStatus, PermissionPolicy, Project,
+    ScheduleOverlap, ScheduleState, Snapshot, SourceTrust, Stage, TerminalContext, TerminalEntry,
+    TerminalGitSync, TerminalGitWorktree, ThreadOwner, Workflow,
 };
 use canban_ui::{
     card_actions,
@@ -26,7 +26,9 @@ use canban_ui::{
     frame, navigation,
     presenter::{
         Ui,
-        submission::{self, CommittedWrites, InFlightMutationKind, InFlightMutations},
+        submission::{
+            self, CommittedWrites, InFlightMutationKind, InFlightMutations, MutationPolicy,
+        },
     },
     review, terminals,
 };
@@ -1532,6 +1534,9 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         mk_card("card-opt-reopen", "Reopen target", true),
         mk_card("card-opt-hold", "Hold auto-merge target", false),
         mk_card("card-opt-assign", "Assign target", false),
+        mk_card("card-opt-update", "Original Update Title", false),
+        mk_card("card-opt-read", "Unread Card", false),
+        mk_card("card-opt-read-all", "Unread All Card", false),
     ]);
 
     let mk_thread =
@@ -1563,6 +1568,8 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         mk_thread("thread-opt-rename", "Original title", 1, 1, 0),
         mk_thread("thread-opt-delete", "Delete thread", 1, 1, 0),
         mk_thread("thread-opt-read", "Unread thread", 5, 2, 3),
+        mk_thread("thread-opt-orch", "Orchestrator thread", 1, 1, 0),
+        mk_thread("thread-opt-effort", "Effort thread", 1, 1, 0),
     ];
 
     snap.pending_actions = vec![PendingAction {
@@ -1612,6 +1619,9 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
     snap.bots = vec![
         mk_bot("bot-opt-toggle", "toggle-bot", "Toggle Bot"),
         mk_bot("bot-opt-delete", "delete-bot", "Delete Bot"),
+        mk_bot("bot-opt-acp", "acp-bot", "ACP Bot"),
+        mk_bot("bot-opt-orch", "orch-bot", "Orch Bot"),
+        mk_bot("bot-opt-settings", "settings-bot", "Settings Bot"),
     ];
 
     let mk_bot_sched = |id: &str, name: &str| BotSchedule {
@@ -1713,7 +1723,241 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         mk_sched("sched-opt-toggle", "rule-toggle"),
         mk_sched("sched-opt-delete", "rule-delete"),
     ];
+    snap.terminals.push(
+        serde_json::from_value::<TerminalEntry>(json!({
+            "id": "term-opt-rename",
+            "number": 1,
+            "name": "Old Shell",
+            "created_at": now_ms,
+        }))
+        .expect("terminal fixture"),
+    );
     snap
+}
+
+/// Exhaustive projection oracle over EVERY [`InFlightMutationKind`] variant.
+/// Adding a new variant to `InFlightMutationKind` without updating this match
+/// is a compile-time error.
+fn assert_in_flight_kind_projected(
+    kind: &InFlightMutationKind,
+    entity_id: &str,
+    snap: &Snapshot,
+    phase: &str,
+) -> Result<()> {
+    match kind {
+        InFlightMutationKind::CardUpdate { title, body } => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.title == *title && c.body == *body),
+            "[{phase}] card.update not optimistically projected"
+        ),
+        InFlightMutationKind::CardArchive { .. } => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.archived_at.is_some()),
+            "[{phase}] card.archive not optimistically projected"
+        ),
+        InFlightMutationKind::CardRestore => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.archived_at.is_none() && c.removed_at.is_none()),
+            "[{phase}] card.restore not optimistically projected"
+        ),
+        InFlightMutationKind::CardRemove { .. } => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.removed_at.is_some()),
+            "[{phase}] card.remove not optimistically projected"
+        ),
+        InFlightMutationKind::CardMove { stage } => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.stage == *stage),
+            "[{phase}] card.move not optimistically projected"
+        ),
+        InFlightMutationKind::CardResolve { .. } => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.resolution.is_some()),
+            "[{phase}] card.resolve not optimistically projected"
+        ),
+        InFlightMutationKind::CardReopen => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.resolution.is_none()),
+            "[{phase}] card.reopen not optimistically projected"
+        ),
+        InFlightMutationKind::CardHoldAutoMerge { hold } => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.hold_auto_merge == *hold),
+            "[{phase}] card.hold_auto_merge not optimistically projected"
+        ),
+        InFlightMutationKind::CardAssign { assignee } => ensure!(
+            snap.cards
+                .iter()
+                .find(|c| c.id == entity_id)
+                .is_some_and(|c| c.assignee == *assignee),
+            "[{phase}] card.assign not optimistically projected"
+        ),
+        InFlightMutationKind::ThreadArchive { archived } => ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == entity_id)
+                .is_some_and(|t| t.archived == *archived),
+            "[{phase}] chat.thread.update(archive) not optimistically projected"
+        ),
+        InFlightMutationKind::ThreadRename { title } => ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == entity_id)
+                .is_some_and(|t| t.title == *title),
+            "[{phase}] chat.thread.update(rename) not optimistically projected"
+        ),
+        InFlightMutationKind::ThreadDelete => ensure!(
+            !snap.chat_threads.iter().any(|t| t.id == entity_id),
+            "[{phase}] chat.thread.delete not optimistically projected"
+        ),
+        InFlightMutationKind::ThreadMarkRead => ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == entity_id)
+                .is_some_and(|t| t.unread_count == 0 && t.last_read_sequence >= t.last_sequence),
+            "[{phase}] chat.mark_read not optimistically projected"
+        ),
+        InFlightMutationKind::ThreadOrchestrator { orchestrator } => ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == entity_id)
+                .is_some_and(|t| t.orchestrator == *orchestrator),
+            "[{phase}] chat.thread.update(orchestrator) not optimistically projected"
+        ),
+        InFlightMutationKind::ThreadEffort { reasoning_effort } => ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == entity_id)
+                .is_some_and(|t| t.reasoning_effort == *reasoning_effort),
+            "[{phase}] chat.thread.update(effort) not optimistically projected"
+        ),
+        InFlightMutationKind::ActionResolve => ensure!(
+            snap.pending_actions
+                .iter()
+                .find(|a| a.id == entity_id)
+                .is_some_and(|a| a.status == PendingActionStatus::Resolved),
+            "[{phase}] action.resolve not optimistically projected"
+        ),
+        InFlightMutationKind::BotToggle { enabled } => ensure!(
+            snap.bots
+                .iter()
+                .find(|b| b.id == entity_id)
+                .is_some_and(|b| b.enabled == *enabled),
+            "[{phase}] bot.update(toggle) not optimistically projected"
+        ),
+        InFlightMutationKind::BotAcpConfig { acp_agent, .. } => ensure!(
+            snap.bots
+                .iter()
+                .find(|b| b.id == entity_id)
+                .is_some_and(|b| acp_agent.as_ref().is_none_or(|a| b.acp_agent == *a)),
+            "[{phase}] bot.update(acp) not optimistically projected"
+        ),
+        InFlightMutationKind::BotOrchestrator { orchestrator } => ensure!(
+            snap.bots
+                .iter()
+                .find(|b| b.id == entity_id)
+                .is_some_and(|b| b.orchestrator == *orchestrator),
+            "[{phase}] bot.update(orchestrator) not optimistically projected"
+        ),
+        InFlightMutationKind::BotSettingsUpdate {
+            name,
+            role_instruction,
+            ..
+        } => ensure!(
+            snap.bots
+                .iter()
+                .find(|b| b.id == entity_id)
+                .is_some_and(|b| b.name == *name && b.role_instruction == *role_instruction),
+            "[{phase}] bot.update(settings) not optimistically projected"
+        ),
+        InFlightMutationKind::BotDelete => ensure!(
+            !snap.bots.iter().any(|b| b.id == entity_id),
+            "[{phase}] bot.delete not optimistically projected"
+        ),
+        InFlightMutationKind::BotScheduleToggle { enabled } => ensure!(
+            snap.bot_schedules
+                .iter()
+                .find(|s| s.id == entity_id)
+                .is_some_and(|s| s.enabled == *enabled),
+            "[{phase}] bot.schedule.update(toggle) not optimistically projected"
+        ),
+        InFlightMutationKind::BotScheduleDelete => ensure!(
+            !snap.bot_schedules.iter().any(|s| s.id == entity_id),
+            "[{phase}] bot.schedule.delete not optimistically projected"
+        ),
+        InFlightMutationKind::ChannelBindingDelete => ensure!(
+            !snap.channel_bindings.iter().any(|b| b.id == entity_id),
+            "[{phase}] channel.binding.delete not optimistically projected"
+        ),
+        InFlightMutationKind::ChannelAccountDelete => ensure!(
+            !snap.channel_accounts.iter().any(|a| a.id == entity_id),
+            "[{phase}] channel.account.delete not optimistically projected"
+        ),
+        InFlightMutationKind::PairingResolve { approved } => ensure!(
+            snap.channel_pairings
+                .iter()
+                .find(|p| p.id == entity_id)
+                .is_some_and(|p| {
+                    p.status
+                        == if *approved {
+                            PairingStatus::Approved
+                        } else {
+                            PairingStatus::Rejected
+                        }
+                }),
+            "[{phase}] channel.pairing resolve not optimistically projected"
+        ),
+        InFlightMutationKind::ScheduleToggle { enabled } => ensure!(
+            snap.schedule_states
+                .iter()
+                .find(|sc| sc.id == entity_id)
+                .is_some_and(|sc| sc.enabled == *enabled),
+            "[{phase}] schedule.toggle not optimistically projected"
+        ),
+        InFlightMutationKind::ScheduleDelete => ensure!(
+            !snap.schedule_states.iter().any(|sc| sc.id == entity_id),
+            "[{phase}] schedule.delete not optimistically projected"
+        ),
+        InFlightMutationKind::TerminalRename { name } => ensure!(
+            snap.terminals
+                .iter()
+                .find(|t| t.id == entity_id)
+                .is_some_and(|t| t.name == *name),
+            "[{phase}] terminal.rename not optimistically projected"
+        ),
+        InFlightMutationKind::NotificationsRead { sequence, .. } => ensure!(
+            snap.card_reads
+                .iter()
+                .find(|r| r.card_id == entity_id)
+                .is_some_and(|r| r.sequence >= *sequence),
+            "[{phase}] notifications.read not optimistically projected"
+        ),
+        InFlightMutationKind::NotificationsReadAll { reads } => ensure!(
+            reads.iter().all(|(cid, _, seq)| snap
+                .card_reads
+                .iter()
+                .find(|r| r.card_id == *cid)
+                .is_some_and(|r| r.sequence >= *seq)),
+            "[{phase}] notifications.read_all not optimistically projected"
+        ),
+    }
+    Ok(())
 }
 
 fn optimistic_ux_and_desktop_invariants(
@@ -1762,9 +2006,22 @@ fn optimistic_ux_and_desktop_invariants(
     s.act(move |ui| ui.accept_snapshot(init_snap))?;
 
     // -------------------------------------------------------------------------
-    // 1. TTFF = 0ms across all 22 optimistic mutations + mid-RTT zero-flicker
+    // 1. TTFF = 0ms across ALL InFlightMutationKind variants + mid-RTT zero-flicker
     // -------------------------------------------------------------------------
+    let sample_orch = Some(OrchestratorConfig {
+        planner_model: Some("gpt-5".into()),
+        planner_effort: Some("high".into()),
+        worker_model: Some("gpt-5-mini".into()),
+        worker_effort: Some("medium".into()),
+    });
     let ops_to_begin: Vec<(&'static str, InFlightMutationKind)> = vec![
+        (
+            "card-opt-update",
+            InFlightMutationKind::CardUpdate {
+                title: "Optimistic Updated Title".into(),
+                body: "Optimistic Updated Body".into(),
+            },
+        ),
         (
             "card-opt-archive",
             InFlightMutationKind::CardArchive {
@@ -1813,10 +2070,48 @@ fn optimistic_ux_and_desktop_invariants(
         ),
         ("thread-opt-delete", InFlightMutationKind::ThreadDelete),
         ("thread-opt-read", InFlightMutationKind::ThreadMarkRead),
+        (
+            "thread-opt-orch",
+            InFlightMutationKind::ThreadOrchestrator {
+                orchestrator: sample_orch.clone(),
+            },
+        ),
+        (
+            "thread-opt-effort",
+            InFlightMutationKind::ThreadEffort {
+                reasoning_effort: Some("high".into()),
+            },
+        ),
         ("act-opt-1", InFlightMutationKind::ActionResolve),
         (
             "bot-opt-toggle",
             InFlightMutationKind::BotToggle { enabled: false },
+        ),
+        (
+            "bot-opt-acp",
+            InFlightMutationKind::BotAcpConfig {
+                acp_agent: Some("codex".into()),
+                model: Some(Some("gpt-5".into())),
+                reasoning_effort: Some(Some("high".into())),
+                clear_orchestrator: true,
+            },
+        ),
+        (
+            "bot-opt-orch",
+            InFlightMutationKind::BotOrchestrator {
+                orchestrator: sample_orch.clone(),
+            },
+        ),
+        (
+            "bot-opt-settings",
+            InFlightMutationKind::BotSettingsUpdate {
+                name: "Renamed Settings Bot".into(),
+                role_instruction: "Updated instructions".into(),
+                acp_agent: Some("codex".into()),
+                model: Some(Some("gpt-5".into())),
+                reasoning_effort: Some(Some("medium".into())),
+                orchestrator: Some(None),
+            },
         ),
         ("bot-opt-delete", InFlightMutationKind::BotDelete),
         (
@@ -1835,6 +2130,25 @@ fn optimistic_ux_and_desktop_invariants(
             InFlightMutationKind::ScheduleToggle { enabled: false },
         ),
         ("sched-opt-delete", InFlightMutationKind::ScheduleDelete),
+        (
+            "term-opt-rename",
+            InFlightMutationKind::TerminalRename {
+                name: Some("Renamed Shell".into()),
+            },
+        ),
+        (
+            "card-opt-read",
+            InFlightMutationKind::NotificationsRead {
+                project_id: "proj-1".into(),
+                sequence: 7,
+            },
+        ),
+        (
+            "notifications:all:proj-1",
+            InFlightMutationKind::NotificationsReadAll {
+                reads: vec![("card-opt-read-all".into(), "proj-1".into(), 9)],
+            },
+        ),
     ];
 
     let op_ids: Arc<Mutex<Vec<(&'static str, u64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1848,201 +2162,35 @@ fn optimistic_ux_and_desktop_invariants(
         }
     })?;
 
-    let assert_all_22_projected = |snap: &Snapshot, phase: &str| -> Result<()> {
-        ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == "card-opt-archive")
-                .is_some_and(|c| c.archived_at.is_some()),
-            "[{phase}] card.archive not optimistically projected"
-        );
-        ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == "card-opt-restore")
-                .is_some_and(|c| c.archived_at.is_none() && c.removed_at.is_none()),
-            "[{phase}] card.restore not optimistically projected"
-        );
-        ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == "card-opt-remove")
-                .is_some_and(|c| c.removed_at.is_some()),
-            "[{phase}] card.remove not optimistically projected"
-        );
-        ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == "card-opt-move")
-                .is_some_and(|c| c.stage == "in_progress"),
-            "[{phase}] card.move not optimistically projected"
-        );
-        ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == "card-opt-resolve")
-                .is_some_and(|c| c.resolution.is_some()),
-            "[{phase}] card.resolve not optimistically projected"
-        );
-        ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == "card-opt-reopen")
-                .is_some_and(|c| c.resolution.is_none()),
-            "[{phase}] card.reopen not optimistically projected"
-        );
-        ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == "card-opt-hold")
-                .is_some_and(|c| c.hold_auto_merge),
-            "[{phase}] card.hold_auto_merge not optimistically projected"
-        );
-        ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == "card-opt-assign")
-                .is_some_and(|c| c.assignee.as_deref() == Some("alice")),
-            "[{phase}] card.assign not optimistically projected"
-        );
-        ensure!(
-            snap.chat_threads
-                .iter()
-                .find(|t| t.id == "thread-opt-archive")
-                .is_some_and(|t| t.archived),
-            "[{phase}] chat.thread.update(archive) not optimistically projected"
-        );
-        ensure!(
-            snap.chat_threads
-                .iter()
-                .find(|t| t.id == "thread-opt-rename")
-                .is_some_and(|t| t.title == "Renamed Optimistic"),
-            "[{phase}] chat.thread.update(rename) not optimistically projected"
-        );
-        ensure!(
-            !snap
-                .chat_threads
-                .iter()
-                .any(|t| t.id == "thread-opt-delete"),
-            "[{phase}] chat.thread.delete not optimistically projected"
-        );
-        ensure!(
-            snap.chat_threads
-                .iter()
-                .find(|t| t.id == "thread-opt-read")
-                .is_some_and(|t| t.unread_count == 0 && t.last_read_sequence == 5),
-            "[{phase}] chat.mark_read not optimistically projected"
-        );
-        ensure!(
-            snap.pending_actions
-                .iter()
-                .find(|a| a.id == "act-opt-1")
-                .is_some_and(|a| a.status == PendingActionStatus::Resolved),
-            "[{phase}] action.resolve not optimistically projected"
-        );
-        ensure!(
-            snap.bots
-                .iter()
-                .find(|b| b.id == "bot-opt-toggle")
-                .is_some_and(|b| !b.enabled),
-            "[{phase}] bot.update(toggle) not optimistically projected"
-        );
-        ensure!(
-            !snap.bots.iter().any(|b| b.id == "bot-opt-delete"),
-            "[{phase}] bot.delete not optimistically projected"
-        );
-        ensure!(
-            snap.bot_schedules
-                .iter()
-                .find(|s| s.id == "bsched-opt-toggle")
-                .is_some_and(|s| !s.enabled),
-            "[{phase}] bot.schedule.update(toggle) not optimistically projected"
-        );
-        ensure!(
-            !snap
-                .bot_schedules
-                .iter()
-                .any(|s| s.id == "bsched-opt-delete"),
-            "[{phase}] bot.schedule.delete not optimistically projected"
-        );
-        ensure!(
-            !snap.channel_bindings.iter().any(|b| b.id == "bind-opt-1"),
-            "[{phase}] channel.binding.delete not optimistically projected"
-        );
-        ensure!(
-            !snap
-                .channel_accounts
-                .iter()
-                .any(|a| a.id == "acc-opt-delete"),
-            "[{phase}] channel.account.delete not optimistically projected"
-        );
-        ensure!(
-            snap.channel_pairings
-                .iter()
-                .find(|p| p.id == "pair-opt-resolve")
-                .is_some_and(|p| p.status == PairingStatus::Approved),
-            "[{phase}] channel.pairing.approve not optimistically projected"
-        );
-        ensure!(
-            snap.schedule_states
-                .iter()
-                .find(|sc| sc.id == "sched-opt-toggle")
-                .is_some_and(|sc| !sc.enabled),
-            "[{phase}] schedule.toggle not optimistically projected"
-        );
-        ensure!(
-            !snap
-                .schedule_states
-                .iter()
-                .any(|sc| sc.id == "sched-opt-delete"),
-            "[{phase}] schedule.delete not optimistically projected"
-        );
+    let assert_all_projected = |snap: &Snapshot, phase: &str| -> Result<()> {
+        for (entity_id, kind) in &ops_to_begin {
+            assert_in_flight_kind_projected(kind, entity_id, snap, phase)?;
+        }
         Ok(())
     };
 
     // Assert TTFF = 0ms: every entity is pending AND projected BEFORE any RPC reply!
-    let (count_t0, all_pending_t0, snap_t0) = s.read(|ui| {
+    let expected_count = ops_to_begin.len();
+    let expected_entities: Vec<&'static str> = ops_to_begin.iter().map(|(id, _)| *id).collect();
+    let (count_t0, all_pending_t0, snap_t0) = s.read(move |ui| {
         let count = ui.in_flight_mutation_count();
-        let all_pending = [
-            "card-opt-archive",
-            "card-opt-restore",
-            "card-opt-remove",
-            "card-opt-move",
-            "card-opt-resolve",
-            "card-opt-reopen",
-            "card-opt-hold",
-            "card-opt-assign",
-            "thread-opt-archive",
-            "thread-opt-rename",
-            "thread-opt-delete",
-            "thread-opt-read",
-            "act-opt-1",
-            "bot-opt-toggle",
-            "bot-opt-delete",
-            "bsched-opt-toggle",
-            "bsched-opt-delete",
-            "bind-opt-1",
-            "acc-opt-delete",
-            "pair-opt-resolve",
-            "sched-opt-toggle",
-            "sched-opt-delete",
-        ]
-        .iter()
-        .all(|id| ui.is_entity_pending_untracked(id));
+        let all_pending = expected_entities
+            .iter()
+            .all(|id| ui.is_entity_pending_untracked(id));
         (count, all_pending, ui.snapshot.get_untracked())
     })?;
     ensure!(
-        count_t0 == 22 && all_pending_t0,
-        "TTFF=0ms failed: expected 22 pending in-flight mutations, got count={count_t0}, all_pending={all_pending_t0}"
+        count_t0 == expected_count && all_pending_t0,
+        "TTFF=0ms failed: expected {expected_count} pending in-flight mutations, got count={count_t0}, all_pending={all_pending_t0}"
     );
-    assert_all_22_projected(&snap_t0, "ttff-0ms")?;
+    assert_all_projected(&snap_t0, "ttff-0ms")?;
     world.hit("ui_perf_async.optimistic_ttff_0ms_all_mutations");
 
-    // Mid-RTT stale poll injection: inject OLD unmutated server snapshot while all 22 are in-flight.
+    // Mid-RTT stale poll injection: inject OLD unmutated server snapshot while all are in-flight.
     let stale_mid = base_snap.clone();
     s.act(move |ui| ui.accept_snapshot(stale_mid))?;
     let snap_after_mid_stale = s.read(|ui| ui.snapshot.get_untracked())?;
-    assert_all_22_projected(&snap_after_mid_stale, "mid-rtt-stale-poll")?;
+    assert_all_projected(&snap_after_mid_stale, "mid-rtt-stale-poll")?;
 
     // -------------------------------------------------------------------------
     // 2. Receipt handoff (InFlightMutations -> CommittedWrites) + post-receipt zero-flicker
@@ -2263,6 +2411,113 @@ fn optimistic_ux_and_desktop_invariants(
             "local",
         );
 
+        let mut updated_card = base_for_receipts
+            .cards
+            .iter()
+            .find(|c| c.id == "card-opt-update")
+            .unwrap()
+            .clone();
+        updated_card.title = "Optimistic Updated Title".into();
+        updated_card.body = "Optimistic Updated Body".into();
+        updated_card.revision += 1;
+        ui.record_committed_write("card.update", &json!(updated_card), "local");
+
+        let mut orch_thread = base_for_receipts
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-orch")
+            .unwrap()
+            .clone();
+        orch_thread.orchestrator = sample_orch.clone();
+        ui.record_committed_write(
+            "chat.thread.update",
+            &json!({ "thread": orch_thread }),
+            "local",
+        );
+
+        let mut effort_thread = base_for_receipts
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-effort")
+            .unwrap()
+            .clone();
+        effort_thread.reasoning_effort = Some("high".into());
+        ui.record_committed_write(
+            "chat.thread.update",
+            &json!({ "thread": effort_thread }),
+            "local",
+        );
+
+        let mut acp_bot = base_for_receipts
+            .bots
+            .iter()
+            .find(|b| b.id == "bot-opt-acp")
+            .unwrap()
+            .clone();
+        acp_bot.acp_agent = "codex".into();
+        acp_bot.profile_id = "codex".into();
+        acp_bot.model = Some("gpt-5".into());
+        acp_bot.reasoning_effort = Some("high".into());
+        acp_bot.orchestrator = None;
+        acp_bot.updated_at = now_ms + 12;
+        ui.record_committed_write("bot.update", &json!({ "bot": acp_bot }), "local");
+
+        let mut orch_bot = base_for_receipts
+            .bots
+            .iter()
+            .find(|b| b.id == "bot-opt-orch")
+            .unwrap()
+            .clone();
+        orch_bot.orchestrator = sample_orch.clone();
+        orch_bot.updated_at = now_ms + 12;
+        ui.record_committed_write("bot.update", &json!({ "bot": orch_bot }), "local");
+
+        let mut settings_bot = base_for_receipts
+            .bots
+            .iter()
+            .find(|b| b.id == "bot-opt-settings")
+            .unwrap()
+            .clone();
+        settings_bot.name = "Renamed Settings Bot".into();
+        settings_bot.role_instruction = "Updated instructions".into();
+        settings_bot.acp_agent = "codex".into();
+        settings_bot.profile_id = "codex".into();
+        settings_bot.model = Some("gpt-5".into());
+        settings_bot.reasoning_effort = Some("medium".into());
+        settings_bot.orchestrator = None;
+        settings_bot.updated_at = now_ms + 12;
+        ui.record_committed_write("bot.update", &json!({ "bot": settings_bot }), "local");
+
+        let mut renamed_term = base_for_receipts
+            .terminals
+            .iter()
+            .find(|t| t.id == "term-opt-rename")
+            .unwrap()
+            .clone();
+        renamed_term.name = Some("Renamed Shell".into());
+        ui.record_committed_write("terminal.rename", &json!(renamed_term), "local");
+
+        ui.record_committed_write(
+            "notifications.read",
+            &json!({
+                "id": "card-opt-read",
+                "project_id": "proj-1",
+                "card_id": "card-opt-read",
+                "sequence": 7
+            }),
+            "local",
+        );
+        ui.record_committed_write(
+            "notifications.read",
+            &json!({
+                "id": "card-opt-read-all",
+                "project_id": "proj-1",
+                "card_id": "card-opt-read-all",
+                "sequence": 9
+            }),
+            "local",
+        );
+
         for (_, op_id) in recorded_ops {
             ui.finish_in_flight(op_id, true, None);
         }
@@ -2277,7 +2532,7 @@ fn optimistic_ux_and_desktop_invariants(
         in_flight_after_ok == 0,
         "expected 0 in-flight mutations after receipts, got {in_flight_after_ok}"
     );
-    assert_all_22_projected(&snap_after_post_stale, "post-receipt-stale-poll")?;
+    assert_all_projected(&snap_after_post_stale, "post-receipt-stale-poll")?;
     world.hit("ui_perf_async.optimistic_zero_flicker_monotonicity");
 
     // Feed a converged server snapshot reflecting all 22 mutations and verify CommittedWrites drains to 0.
@@ -3671,6 +3926,455 @@ fn desktop_workbench_tasks_ux_regressions(
     Ok(())
 }
 
+/// Real End-to-End 15,000ms WAN-Latency Headless UI Test for `card.update`:
+/// Mounts the real Board + Right Workbench `Task` tab (`card::render` / `drafts::save_card`),
+/// simulates a 15,000ms WAN RPC delay, verifies t=0ms optimistic projection + edit-mode exit +
+/// zero blocking of unrelated controls, verifies t=5,000ms stale snapshot zero-flicker,
+/// verifies t=15,000ms `Ok` handoff to `CommittedWrites`, and verifies t=15,000ms `Err` rollback
+/// with preserved user draft and failure toast.
+fn wan_card_edit_optimistic_and_unblocked(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    let mut snap = build_fixture(1, now_ms);
+    let card_a: Card = serde_json::from_value(json!({
+        "id": "card-wan-a",
+        "project_id": "proj-1",
+        "number": 501_u64,
+        "title": "WAN Task Original Title",
+        "body": "WAN Task Original Body",
+        "board_order": 100_i64,
+        "stage": "in_progress",
+        "revision": 1_u64,
+        "created_by": "main",
+        "created_at": now_ms.saturating_sub(60_000),
+        "updated_at": now_ms.saturating_sub(1_000),
+    }))
+    .expect("wan card A");
+    let card_b: Card = serde_json::from_value(json!({
+        "id": "card-wan-b",
+        "project_id": "proj-1",
+        "number": 502_u64,
+        "title": "Unrelated Resolved Task B",
+        "body": "Body B",
+        "board_order": 200_i64,
+        "stage": "done",
+        "revision": 1_u64,
+        "resolution": {
+            "resolved_at": now_ms.saturating_sub(10_000),
+            "kind": "manual",
+            "reason": Value::Null,
+            "actor": "user"
+        },
+        "created_by": "main",
+        "created_at": now_ms.saturating_sub(60_000),
+        "updated_at": now_ms.saturating_sub(1_000),
+    }))
+    .expect("wan card B");
+    snap.cards.insert(0, card_b);
+    snap.cards.insert(0, card_a.clone());
+
+    let mut s = PerfSession::new_with_size(
+        now_ms,
+        seed + 41,
+        snap.clone(),
+        "board",
+        true,
+        (1440.0, 900.0),
+    )?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    // Populate `base_snapshot` and open Card A in the Right Workbench `Task` tab.
+    let init_snap = snap.clone();
+    s.act(move |ui| {
+        ui.accept_snapshot(init_snap);
+        ui.open_card("card-wan-a".into());
+    })?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "card.timeline" => json!({ "events": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+
+    ensure!(
+        s.mounted.text("WAN Task Original Title") && s.mounted.text("WAN Task Original Body"),
+        "expected initial Card A title and body rendered in Right Workbench Task tab"
+    );
+
+    // 1. Click Edit -> modify title & body -> Save (hold RPC in flight for 15,000ms).
+    s.press("Edit")?;
+    s.act(|ui| {
+        let key = "card:card-wan-a".to_owned();
+        if let Some(mut d) = ui.drafts.with(|all| all.get(&key).cloned()) {
+            d.title = "WAN Task Optimistic Title".into();
+            d.body = "WAN Task Optimistic Body".into();
+            canban_ui::drafts::put(ui, key, d);
+        }
+    })?;
+    s.press("Save")?;
+
+    // Find the in-flight `card.update` RPC and DO NOT reply yet (simulating 15,000ms WAN latency).
+    let mut update_req = None;
+    for req in s.requests() {
+        if req.method == "card.update" {
+            update_req = Some(req);
+        } else {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+    }
+    let update_req = update_req.context("Save did not dispatch card.update RPC")?;
+
+    // At t=0ms (before RPC reply):
+    // (a) Global `ui.pending` is true (proving an RPC is in flight),
+    // (b) Edit mode closed immediately (`!editing`),
+    // (c) New title & body are rendered immediately (Task tab + Card header + Board tile),
+    // (d) Unrelated Archive button on Card B on the Board remains ENABLED (not disabled by global ui.pending!).
+    let (global_pending, card_a_pending, card_b_pending, draft_editing) = s.read(|ui| {
+        let editing = ui
+            .drafts
+            .with(|all| all.get("card:card-wan-a").is_some_and(|d| d.editing));
+        (
+            ui.pending.get_untracked(),
+            ui.is_entity_pending_untracked("card-wan-a"),
+            ui.is_entity_pending_untracked("card-wan-b"),
+            editing,
+        )
+    })?;
+    ensure!(
+        global_pending && card_a_pending && !card_b_pending,
+        "expected global_pending=true card_a_pending=true card_b_pending=false, got ({global_pending}, {card_a_pending}, {card_b_pending})"
+    );
+    ensure!(
+        !draft_editing,
+        "t=0ms: Save must close edit mode immediately without waiting for 15s WAN RTT"
+    );
+    ensure!(
+        s.mounted.text("WAN Task Optimistic Title")
+            && s.mounted.text("WAN Task Optimistic Body")
+            && !s.mounted.text("WAN Task Original Body"),
+        "t=0ms: optimistic title and body must appear immediately in rendered UI"
+    );
+    // Board tile (left of Right Workbench x < 800) must also show the optimistic title at t=0ms!
+    let board_tile_has_new_title = s.mounted.attached.iter().copied().any(|id| {
+        s.mounted.visible(id)
+            && s.mounted
+                .texts
+                .get(&id)
+                .is_some_and(|t| t.contains("WAN Task Optimistic Title"))
+            && s.mounted
+                .abs_rect(id)
+                .is_some_and(|(x, _, w, _)| w > 0.0 && x < 800.0)
+    });
+    ensure!(
+        board_tile_has_new_title,
+        "t=0ms: Board tile did not reflect optimistic CardUpdate title"
+    );
+    // Unrelated "Archive Card" button on Card B on the Board must remain enabled!
+    let archive_btn = s
+        .action_node("Archive Card")
+        .context("expected Archive Card button on unrelated resolved Card B")?;
+    ensure!(
+        !s.mounted.is_disabled(archive_btn),
+        "t=0ms: unrelated Archive Card button on Card B was disabled by global ui.pending during card.update on Card A"
+    );
+
+    // 2. At t=5,000ms: inject stale snapshot carrying old title/body -> ZERO flicker!
+    s.clock
+        .advance_to(s.clock.now() + Duration::from_millis(5_000));
+    let stale_mid = snap.clone();
+    s.act(move |ui| ui.accept_snapshot(stale_mid))?;
+    s.mounted
+        .no_flash(&["WAN Task Original Title", "WAN Task Original Body"])?;
+    ensure!(
+        s.mounted.text("WAN Task Optimistic Title") && s.mounted.text("WAN Task Optimistic Body"),
+        "t=5,000ms: stale snapshot poll clobbered optimistic card.update projection"
+    );
+
+    // 3. At t=15,000ms (`Ok`): clean handoff to CommittedWrites, zero flicker!
+    s.clock
+        .advance_to(s.clock.now() + Duration::from_millis(10_000));
+    let mut updated_card_v2 = card_a.clone();
+    updated_card_v2.title = "WAN Task Optimistic Title".into();
+    updated_card_v2.body = "WAN Task Optimistic Body".into();
+    updated_card_v2.revision = 2;
+    s.respond(update_req, Ok(json!(updated_card_v2)))?;
+    s.mounted
+        .no_flash(&["WAN Task Original Title", "WAN Task Original Body"])?;
+
+    // Inject another stale poll (revision 1) after Ok -> CommittedWrites must hold revision 2!
+    let stale_post = snap.clone();
+    s.act(move |ui| ui.accept_snapshot(stale_post))?;
+    s.mounted
+        .no_flash(&["WAN Task Original Title", "WAN Task Original Body"])?;
+    let (pending_after_ok, dirty_after_ok) = s.read(|ui| {
+        let dirty = ui
+            .drafts
+            .with(|all| all.get("card:card-wan-a").is_some_and(|d| d.dirty()));
+        (ui.is_entity_pending_untracked("card-wan-a"), dirty)
+    })?;
+    ensure!(
+        !pending_after_ok && !dirty_after_ok,
+        "t=15,000ms Ok: expected pending=false dirty=false, got ({pending_after_ok}, {dirty_after_ok})"
+    );
+    ensure!(
+        s.mounted.text("WAN Task Optimistic Title") && s.mounted.text("WAN Task Optimistic Body"),
+        "t=15,000ms Ok: CommittedWrites handoff lost updated title/body"
+    );
+
+    // 4. Repeat with `Err` at t=15,000ms: rollback + preserve draft + re-open edit mode + failure toast!
+    s.press("Edit")?;
+    s.act(|ui| {
+        let key = "card:card-wan-a".to_owned();
+        if let Some(mut d) = ui.drafts.with(|all| all.get(&key).cloned()) {
+            d.title = "WAN Failed Edit Title".into();
+            d.body = "WAN Failed Edit Body".into();
+            canban_ui::drafts::put(ui, key, d);
+        }
+    })?;
+    s.press("Save")?;
+
+    let mut fail_req = None;
+    for req in s.requests() {
+        if req.method == "card.update" {
+            fail_req = Some(req);
+        } else {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+    }
+    let fail_req = fail_req.context("second Save did not dispatch card.update RPC")?;
+
+    // At t=0ms of second save: optimistic title/body shown and edit mode closed.
+    ensure!(
+        s.mounted.text("WAN Failed Edit Title") && s.mounted.text("WAN Failed Edit Body"),
+        "second save t=0ms: optimistic title/body not rendered"
+    );
+
+    // Advance 15,000ms and fail the RPC.
+    s.clock
+        .advance_to(s.clock.now() + Duration::from_millis(15_000));
+    s.respond(fail_req, Err(anyhow!("WAN gateway timeout 504")))?;
+
+    let (rolled_back_card, draft_after_err, toast_msg) = s.read(|ui| {
+        let card = ui
+            .snapshot
+            .with_untracked(|sn| sn.cards.iter().find(|c| c.id == "card-wan-a").cloned());
+        let draft = ui.drafts.with(|all| all.get("card:card-wan-a").cloned());
+        let toast = ui.toast.get_untracked();
+        (card, draft, toast)
+    })?;
+    let rolled_back_card = rolled_back_card.context("card-wan-a missing after rollback")?;
+    let draft_after_err = draft_after_err.context("draft missing after rollback")?;
+    ensure!(
+        rolled_back_card.title == "WAN Task Optimistic Title"
+            && rolled_back_card.body == "WAN Task Optimistic Body",
+        "t=15,000ms Err: card did not roll back to pre-edit state: title={:?} body={:?}",
+        rolled_back_card.title,
+        rolled_back_card.body
+    );
+    ensure!(
+        draft_after_err.editing
+            && draft_after_err.title == "WAN Failed Edit Title"
+            && draft_after_err.body == "WAN Failed Edit Body"
+            && !draft_after_err.error.is_empty(),
+        "t=15,000ms Err: draft must re-open edit mode and preserve user edits with error message"
+    );
+    ensure!(
+        toast_msg.contains("Failed to save task") && toast_msg.contains("504"),
+        "t=15,000ms Err: expected failure toast containing 'Failed to save task' and '504', got {toast_msg:?}"
+    );
+
+    world.hit("ui_perf_async.wan_card_edit_optimistic_and_unblocked");
+    Ok(())
+}
+
+/// Mechanical `MutationPolicy` exhaustiveness gate:
+/// Ensures every mutating RPC method is explicitly classified in `submission::MUTATION_POLICIES`
+/// with no duplicates, non-empty `ExplicitAsync` reasons, and every P0 interactive mutation
+/// classified as `MutationPolicy::Optimistic`.
+fn mutation_policy_exhaustiveness_gate(world: &mut SimWorld) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (method, policy) in submission::MUTATION_POLICIES {
+        ensure!(
+            seen.insert(*method),
+            "duplicate method {method:?} in submission::MUTATION_POLICIES"
+        );
+        if let MutationPolicy::ExplicitAsync { reason } = policy {
+            ensure!(
+                !reason.trim().is_empty(),
+                "ExplicitAsync policy for {method:?} must have a non-empty reason"
+            );
+        }
+    }
+
+    // Every P0 interactive mutation MUST be Optimistic.
+    for method in [
+        "card.update",
+        "card.move",
+        "card.archive",
+        "card.restore",
+        "card.remove",
+        "card.resolve",
+        "card.reopen",
+        "card.hold_auto_merge",
+        "comment.add",
+        "comment.update",
+        "comment.delete",
+        "notifications.read",
+        "notifications.read_all",
+        "terminal.rename",
+        "terminal.close",
+        "chat.thread.update",
+        "chat.thread.delete",
+        "chat.mark_read",
+        "chat.send",
+        "chat.steer",
+        "chat.cancel",
+        "action.resolve",
+        "bot.update",
+        "bot.delete",
+        "bot.schedule.update",
+        "bot.schedule.delete",
+        "channel.account.delete",
+        "channel.binding.delete",
+        "channel.pairing.approve",
+        "channel.pairing.reject",
+        "schedule.toggle",
+        "schedule.delete",
+    ] {
+        ensure!(
+            submission::mutation_policy(method) == Some(MutationPolicy::Optimistic),
+            "interactive mutation {method:?} MUST be classified as MutationPolicy::Optimistic"
+        );
+    }
+
+    // Every immediate and config_only write method MUST have an explicit MutationPolicy entry.
+    for method in [
+        "card.create",
+        "card.update",
+        "card.move",
+        "card.archive",
+        "card.restore",
+        "card.remove",
+        "card.resolve",
+        "card.reopen",
+        "card.hold_auto_merge",
+        "card.continue",
+        "comment.add",
+        "comment.update",
+        "comment.delete",
+        "notifications.read",
+        "notifications.read_all",
+        "schedule.create",
+        "schedule.toggle",
+        "schedule.delete",
+        "schedule.run",
+        "schedule.trigger",
+        "github.issue.add",
+        "github.item.add",
+        "github.pr.merge",
+        "github.pr.refresh",
+        "github.reference.add",
+        "github.remote.review",
+        "github.remote.comment.update",
+        "github.remote.comment.delete",
+        "github.notification.read",
+        "github.notification.done",
+        "github.auth.begin",
+        "github.auth.cancel",
+        "github.auth.disconnect",
+        "github.cache.clear",
+        "github.cli.login",
+        "github.source.disconnect",
+        "github.sync.request",
+        "terminal.create",
+        "terminal.rename",
+        "terminal.close",
+        "terminal.interrupt",
+        "terminal.send",
+        "review.run_agent",
+        "review.send_agent",
+        "review.draft.set",
+        "review.draft.clear",
+        "review.merge",
+        "git.stage",
+        "git.unstage",
+        "git.commit",
+        "git.push",
+        "git.discard",
+        "agent.open",
+        "agent.interrupt",
+        "agent.setup",
+        "execution.retry",
+        "configuration.open",
+        "worktree.create",
+        "worktree.promote",
+        "worktree.remove",
+        "env.save",
+        "tag.create",
+        "attachment.add",
+        "project.create",
+        "project.update",
+        "project.archive",
+        "project.restore",
+        "project.agents",
+        "project.github",
+        "bot.create",
+        "bot.update",
+        "bot.delete",
+        "bot.memory.update",
+        "bot.schedule.create",
+        "bot.schedule.update",
+        "bot.schedule.delete",
+        "acp.runtimes.set_default",
+        "chat.thread.create",
+        "chat.thread.update",
+        "chat.thread.delete",
+        "chat.send",
+        "chat.steer",
+        "chat.cancel",
+        "chat.mark_read",
+        "action.resolve",
+        "channel.account.create",
+        "channel.account.update",
+        "channel.account.delete",
+        "channel.account.test",
+        "channel.account.verify",
+        "channel.binding.upsert",
+        "channel.binding.delete",
+        "channel.pairing.approve",
+        "channel.pairing.reject",
+        "host.set_primary",
+        "host.env.refresh",
+        "config.agents.save",
+        "config.reload",
+        "scheduler.configure",
+        "utilities.configure",
+        "utilities.awake",
+        "update.check",
+        "update.install",
+        "workflow.apply",
+        "workflow.decide",
+        "workflow.deliver",
+        "workflow.start",
+        "workflow.stop",
+        "workflow.default.set",
+        "workflow.default.reset",
+    ] {
+        ensure!(
+            submission::mutation_policy(method).is_some(),
+            "mutating RPC {method:?} is missing from submission::MUTATION_POLICIES"
+        );
+    }
+
+    world.hit("ui_perf_async.mutation_policy_exhaustive");
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let config = SimWorldConfig::desktop_default(seed, "ui_perf_async");
     run_with_world(config, |world| {
@@ -3686,6 +4390,8 @@ pub fn run(seed: u64) -> Result<u64> {
         startup_regressions(world, now_ms, seed)?;
         surface_switch_retention(world, now_ms, seed)?;
         optimistic_ux_and_desktop_invariants(world, now_ms, seed)?;
+        wan_card_edit_optimistic_and_unblocked(world, now_ms, seed)?;
+        mutation_policy_exhaustiveness_gate(world)?;
         desktop_chat_cache_gap_and_reload_regressions(world, now_ms, seed)?;
         desktop_workbench_tasks_ux_regressions(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;

@@ -2366,36 +2366,48 @@ pub(crate) fn bot_settings_sheet_body(
         } else {
             None
         };
+        let role_instruction = instruction.get_untracked();
         let params = json!({
             "bot_id": bid_save,
             "name": trimmed_name,
             "acp_agent": agent,
             "model": if mdl.is_empty() { serde_json::Value::Null } else { json!(mdl) },
             "reasoning_effort": match effort_val {
-                Some(v) => json!(v),
+                Some(ref v) => json!(v),
                 None => serde_json::Value::Null,
             },
             "orchestrator": match orch_val {
-                Some(cfg) => serde_json::to_value(&cfg).unwrap_or(serde_json::Value::Null),
+                Some(ref cfg) => serde_json::to_value(cfg).unwrap_or(serde_json::Value::Null),
                 None => serde_json::Value::Null,
             },
-            "role_instruction": instruction.get_untracked(),
+            "role_instruction": role_instruction,
             "permission_policy": serde_json::to_value(&policy).unwrap_or_default(),
         });
         let target_host = resolve_entity_host(ui, Some(&bid_save));
+        let op_id = ui.begin_in_flight(
+            bid_save.clone(),
+            InFlightMutationKind::BotSettingsUpdate {
+                name: trimmed_name,
+                role_instruction,
+                acp_agent: Some(agent),
+                model: Some((!mdl.is_empty()).then_some(mdl)),
+                reasoning_effort: Some(effort_val),
+                orchestrator: Some(orch_val),
+            },
+        );
+        let _ = saving.try_set(false);
+        state.close_sheet();
         ui.spawn(async move {
             let res = crate::backend::call_routed_async("bot.update", params, None).await;
-            let _ = saving.try_set(false);
             match res {
                 Ok(val) => {
                     ui.record_committed_write("bot.update", &val, &target_host);
+                    ui.finish_in_flight(op_id, true, None);
                     crate::presenter::refresh(ui);
-                    state.close_sheet();
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    let _ = error.try_set(msg.clone());
-                    ui.notify_error(format!("Failed to update Bot: {msg}"));
+                    ui.finish_in_flight(op_id, false, Some(format!("Failed to update Bot: {msg}")));
                 }
             }
         });

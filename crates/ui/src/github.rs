@@ -614,7 +614,8 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
     });
     let submit_key = key.clone();
     let can_create = computed(move || {
-        !ui.pending.get()
+        !ui.is_method_pending("card.create")
+            && !ui.is_method_pending("github.item.add")
             && !target.get().is_empty()
             && if kind.get() != "local" {
                 draft.get().selected_issue.is_some()
@@ -1293,7 +1294,7 @@ pub fn pr_panel(ui: Ui) -> impl IntoElement {
                         json!({"card_id":merge,"revision":cur_rev,"head":head}),
                     )
                 })
-                .disabled(move || ui.pending.get()),
+                .disabled(move || ui.is_method_pending("github.pr.merge")),
             );
         }
         area.into_element()

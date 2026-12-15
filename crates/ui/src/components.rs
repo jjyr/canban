@@ -78,7 +78,7 @@ pub fn run_panel(ui: Ui, entry: TerminalEntry) -> impl IntoElement {
                 action("Resume Agent", Variant::Secondary, move |_| {
                     crate::terminals::navigation::resume(ui, &row_id)
                 })
-                .disabled(move || ui.pending.get()),
+                .disabled(move || ui.is_method_pending("agent.open")),
             );
         }
     }
@@ -121,7 +121,7 @@ pub fn run_panel(ui: Ui, entry: TerminalEntry) -> impl IntoElement {
                 Variant::Secondary,
                 move |_| dispatch(ui, "execution.retry", json!({"terminal_id":retry_id})),
             )
-            .disabled(move || ui.pending.get()),
+            .disabled(move || ui.is_method_pending("execution.retry")),
         );
     }
     panel
