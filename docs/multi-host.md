@@ -2,18 +2,18 @@
 
 Status: **User-confirmed design and active implementation (reconciled 2026-12-10)**.
 
-This contract defines how one native `Canban.app` client connects simultaneously to its local `AppServer` (`canband`, invoked as `canban serve`) and one or more remote `canband` instances (such as an always-on home Linux server over Tailscale or an SSH-reachable host). See [Multi-machine execution](multi-machine.md) for the earlier single-server remote-Herdr layer.
+This contract defines how Canban clients connect simultaneously to a local `AppServer` (`canban serve`) and one or more remote `canband` instances (such as an always-on Linux server over Tailscale or an SSH-reachable host).
 
 ---
 
 ## 1. Product goals and core mental model
 
-1. **Offline-resilient autonomous progression:** Each host runs a self-contained `canband` daemon with built-in `canban-pty` (`openpty` backend; external `canban-herdr` retired), owning its own SQLite WAL database, Projects, Cards, Workflow Engine, Scheduler, and Git worktrees. When the user's MacBook sleeps or goes offline, remote `canband` hosts continue advancing Cards, collecting Agent reports, running Queue Merge, and polling linked GitHub repositories without interruption.
-2. **Simultaneous multi-host client (zero context-switching friction):** `Canban.app` connects to `This Mac` (`local`) and configured remote hosts concurrently—mirroring Herdr's multi-Core mental model. Local Projects remain live when offline; remote Projects seamlessly stream updates and surface `Needs you` / `Updates` items in the global **Activity & Notifications** (`Command+I`) popover as soon as connectivity returns.
-3. **One machine concept in the UI:** A Project lives on the `canband` host where it was created. Users no longer need to juggle separate "AppServer host" versus "Herdr execution machine" concepts in normal workflows: adding a machine connects (and optionally bootstraps) `canband` + `hc` on that host.
+1. **Offline-resilient autonomous progression:** Each host runs a self-contained `canband` daemon with 100% ACP agent execution and built-in `canban-pty` (`libghostty-vt`), owning its own SQLite WAL database, Projects, Tasks, Workflow Engine, Scheduler, and Git worktrees. When the user's laptop sleeps or goes offline, remote `canband` hosts continue advancing Tasks, collecting Agent reports, running Queue Merge, and polling linked GitHub repositories without interruption.
+2. **Simultaneous multi-host client (zero context-switching friction):** `Canban.app` connects to `This Mac` (`local`) and configured remote hosts concurrently. Local Projects remain live when offline; remote Projects seamlessly stream updates and surface `Needs you` / `Updates` items in the global **Activity & Notifications** (`Command+I`) popover as soon as connectivity returns.
+3. **One machine concept in the UI:** A Project lives on the `canband` host where it was created. Adding a machine connects (and optionally bootstraps) `canband` on that host directly.
 4. **Tailscale-first direct data plane with SSH discovery/bootstrap/fallback:**
    - Users select machines directly from discovered **Tailscale peers** (`tailscale status --json`) or **SSH hosts** (`~/.ssh/config` or `user@host`).
-   - Whenever a host is reachable over TCP (Tailscale, LAN, or another private/public route), JSON-RPC calls, `app.subscribe` push streams, and multiple concurrent `herdr.connect` live Terminal byte streams share a **single persistent TCP connection encrypted end-to-end with `Noise_XX_25519_ChaChaPoly_BLAKE2s`**, multiplexed with `yamux/1` (`transport.mux`), and authenticated by **Noise X25519 client public keys** (authorized via single-use `pair_...` codes, SSH pairing, or Tailscale `WhoIs` auto-auth)—avoiding SSH tunnel overhead and recovering immediately on laptop wake.
+   - Whenever a host is reachable over TCP (Tailscale, LAN, or another private/public route), JSON-RPC calls, `app.subscribe` push streams, and live manual Shell byte streams share a **single persistent TCP connection encrypted end-to-end with `Noise_XX_25519_ChaChaPoly_BLAKE2s`**, multiplexed with `yamux/1` (`transport.mux`), and authenticated by **Noise X25519 client public keys** (authorized via single-use `pair_...` codes, SSH pairing, or Tailscale `WhoIs` auto-auth)—avoiding SSH tunnel overhead and recovering immediately on laptop wake.
    - SSH is used both for **one-click remote bootstrap / pairing / daemon upgrades** (especially on Linux hosts) and as a **managed Unix-socket tunnel fallback** for non-Tailscale SSH hosts.
 5. **First-class Linux daemon support & built-in Diagnostics:** Remote `canband` runs headlessly on Linux (`x86_64` and `aarch64`) as well as macOS, with `systemd --user` (+ linger) service installation and an integrated **Settings → Diagnostics** page for end-to-end transport, version, runtime, toolchain, and log inspection.
 
@@ -64,7 +64,7 @@ This contract defines how one native `Canban.app` client connects simultaneously
     2. **Single-use pairing code (`TcpAuthMode::PairingCode("pair_...")`):** A valid, unexpired 5-minute code from `<home>/pairing_codes.json` (`0600`) is consumed once and atomically registers `client_pubkey` into `authorized_devices.json`.
     3. **Tailscale WhoIs same-account auto-auth (`TcpAuthMode::Tailscale`, default enabled):** `SystemTailscaleVerifier` verifies the source IP is in Tailscale CGNAT/ULA ranges (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`), checks matching personal `UserID` from `tailscale status --json` and `tailscale whois --json <peer_addr>`, and strictly rejects tagged nodes, unauthorized machines, and sharee nodes. `TailscaleSessionRegistry` tracks live WhoIs sessions in memory as `ts:<StableID>` (`auth_kind: "tailscale"`) alongside persistent `authorized_devices.json` entries in `device.list`.
   - **Dedicated transport crate (`crates/transport`, `canban-transport`):** Noise_XX handshakes & `NoiseStream` framing (with injectable `NoiseRngFactory` / `DeterministicNoiseRng` for DST), public-key / pairing / Tailscale WhoIs authorization, live device revocation broadcast (`RevocationBus`), Unix/TCP accept loops, client pooling/relay bridging, and single-connection `yamux/1` multiplexing (`transport.mux`) are isolated in `crates/transport`.
-  - **Single-connection `yamux/1` multiplexing (`transport.mux`):** Connected TCP clients run `yamux/1` inside `NoiseStream`, carrying concurrent JSON-RPC requests, `app.subscribe` push streams, and `herdr.connect` terminal relays over a single encrypted socket. Calling `device.revoke` (`canban device revoke <id>` or `Settings → Hosts → Revoke`) immediately kicks that device's active session.
+  - **Single-connection `yamux/1` multiplexing (`transport.mux`):** Connected TCP clients run `yamux/1` inside `NoiseStream`, carrying concurrent JSON-RPC requests, `app.subscribe` push streams, and PTY Shell relays over a single encrypted socket. Calling `device.revoke` (`canban device revoke <id>` or `Settings → Hosts → Revoke`) immediately kicks that device's active session.
   - **On-demand Tailnet discovery (`host.discover_canban`):** Once connected to at least one `canband` host, clients can invoke `host.discover_canban` (never background-polled) to probe linked hosts and online same-`UserID` Tailscale peers (up to 16 workers, 1.5s timeout).
 - **CLI pairing, device management & service commands:**
   - `canban pair [--port 7680] [--client-pubkey <b64>] [--device-name <name>] [--json]`: Ensures listener config is saved and prints either a 5-minute single-use `canban://<addr>:<port>?pk=<server_pubkey>#pair_...` pairing URI (default) or authorizes `--client-pubkey` directly (used by automated SSH pairing).
@@ -87,8 +87,8 @@ Project and known worktree invalidation as described in [Git workbench](git-work
 - **Host entries:**
   - `local`: Built-in `This Mac` connection over `<local-home>/app.sock`.
   - Remote hosts (`id`, `name`, `transport`, `ssh_target`, `enabled`, `server_id`):
-    - `Transport::Tcp { addr, server_pubkey }` — Direct Tailscale / private TCP connection encrypted with `Noise_XX_25519_ChaChaPoly_BLAKE2s`, authenticated by X25519 client public key (or Tailscale WhoIs), and multiplexed via `yamux/1` (`transport.mux`) for JSON-RPC, `app.subscribe`, and `herdr.connect` Shell relays.
-    - `Transport::Ssh { target, remote_home }` — Client-managed background `ssh -L` Unix-socket forwarder into a mode-`0600` local runtime socket directory, giving both JSON-RPC and `herdr.connect` transparent stream access without requiring Tailscale on pure-SSH servers.
+    - `Transport::Tcp { addr, server_pubkey }` — Direct Tailscale / private TCP connection encrypted with `Noise_XX_25519_ChaChaPoly_BLAKE2s`, authenticated by X25519 client public key (or Tailscale WhoIs), and multiplexed via `yamux/1` (`transport.mux`) for JSON-RPC, `app.subscribe`, and Shell PTY relays.
+    - `Transport::Ssh { target, remote_home }` — Client-managed background `ssh -L` Unix-socket forwarder into a mode-`0600` local runtime socket directory, giving both JSON-RPC and Shell relays transparent stream access without requiring Tailscale on pure-SSH servers.
 - **Loopback / duplicate-authority guard:** Connecting a remote host checks `server_id` from `host.probe` / `app.ping` against `local` and all existing hosts, preventing accidental self-connections (e.g., selecting the current MacBook from the Tailscale peer list) or cloned-home identity collisions.
 - **Connection state machine & offline cache:**
   - States per host: `Connecting`, `Connected { rtt_ms, api_version }`, `Updating { version }`, `Reconnecting { attempt, last_error }`, `ApiMismatch { server_api, app_api }`, `AuthFailed`, `Offline { last_error }`.
@@ -126,7 +126,7 @@ Accessible from the `Hosts` popover, `Settings → Hosts`, `+ New Project` host 
 2. **Probe & guided connection:**
    - Selecting a Tailscale peer checks `<tailscale-ip>:7680` reachability via `probe_tcp_reachable`:
      - **Running & same personal Tailscale account (`trust_tailscale_self` enabled):** Attempts **`ts_auto` Tailscale WhoIs auto-auth** directly over Noise_XX + `transport.mux` with zero SSH login or pairing code required (and omits storing `ssh_target` on automatic WhoIs connections). If WhoIs fails (cross-account peer, tagged server, or `trust_tailscale_self: false`), it falls back to **Pair automatically via SSH** (`canban pair --client-pubkey <b64> --json`) or **Paste pairing URI / code**.
-     - **Not running / not installed:** Offers **Install & Start via SSH** (detects remote OS/arch, installs `hc` + Linux/macOS `canban` binary under `~/.local/bin`, enables `systemd --user` / `launchd` with `--tailscale`, authorizes the client's X25519 public key or authenticates via Tailscale WhoIs, and connects over Noise_XX Tailscale TCP) alongside a collapsible manual one-liner command. Interactive SSH password/host-key prompts open in a live Workbench `>_` Shell setup session when non-interactive SSH cannot complete automatically.
+     - **Not running / not installed:** Offers **Install & Start via SSH** (detects remote OS/arch, installs the Linux/macOS `canban` binary under `~/.local/bin`, enables `systemd --user` / `launchd` with `--tailscale`, authorizes the client's X25519 public key or authenticates via Tailscale WhoIs, and connects over Noise_XX Tailscale TCP) alongside a collapsible manual one-liner command. Interactive SSH password/host-key prompts open in a live Workbench `>_` Shell setup session when non-interactive SSH cannot complete automatically.
 
 ### 3.3 Board, Activity & Notifications, Quick Open and Workbench Shell
 
@@ -146,8 +146,8 @@ Accessible from the `Hosts` popover, `Settings → Hosts`, `+ New Project` host 
   - `Updates` (desktop app updates + remote host backend version status)
 - **HOST SETTINGS (`[ Target: This Mac ▾ ]` selector):**
   - `Agent scheduling` (`max_agents`, `idle_minutes` on the selected `canband`)
-  - `Agents & Identities` (`agents.json` Profiles on the selected `canband`, plus **Copy profiles from This Mac** when configuring a remote host)
-  - `Runtime & Storage` (`hc` path/session and `<home>` path on the selected `canband`)
+  - `Agents & Runtimes` (ACP runtime catalog and model/effort configuration on the selected `canband`)
+  - `Runtime & Storage` (`<home>` path and embedded PTY status on the selected `canband`)
 - **SYSTEM:**
   - `Acknowledgements`
 
@@ -159,32 +159,21 @@ Dedicated diagnostic workspace for verifying and repairing multi-host setups:
 2. **Structured check groups:**
    - **Transport & Latency:** Socket/Tailscale TCP/SSH tunnel status, RTT (`ms`), reconnect count, last sync timestamp.
    - **Canban Service & Storage:** Daemon PID, platform, version & `DESKTOP_API` match, service manager state (`systemd --user` + linger / `launchd`), SQLite DB/WAL sizes.
-   - **Herdr Runtime:** Resolved `hc` binary, version, session, Core ID, active PTY count.
-   - **Execution Toolchain & Profiles:** `git`, `python3`, `tailscale`, and resolved executable status for each enabled Agent Profile (`@developer`, `codex`, `claude`, etc.).
+   - **PTY & ACP Runtime:** Embedded `canban-pty` active Shell count and ACP runtime catalog availability (`agy`, `codex`, `pi`, custom runtimes).
+   - **Execution Toolchain:** `git`, `python3`, `tailscale`, and resolved executable status for enabled ACP runtimes.
 3. **Quick actions & Live Logs:**
    - `Run Checks`, `Reconnect`, `Open Host Shell →`, `Bootstrap / Repair via SSH…`, and `Copy Diagnostic Report` (redacted JSON/Markdown summary).
    - Built-in log viewer switching between `server.log` and `updater.log` on the selected host via `diagnostics.logs`.
 
 ---
 
-## 4. Implementation milestones
+## 4. Implementation Summary
 
-1. **Milestone 1 — Daemon TCP/Tailscale transport, Noise_XX E2EE, public-key auth, Linux service & Diagnostics RPCs (`canban-transport`, `canban-app-server`, `canban-herdr`, `canban-cli`, `release`):**
-   - Bump `DESKTOP_API` in `crates/updater/src/lib.rs`.
-   - Add `config/server.json`, `noise.key`, `authorized_devices.json`, `pairing_codes.json`, `host.probe`, Noise_XX-encrypted `transport.mux` JSON-RPC + `herdr.connect` relay in `canban-transport` / `canban-app-server`, and TCP relay support in `canban-herdr` / `AppClient`.
-   - Add `diagnostics.status` and `diagnostics.logs` RPCs, plus Tailscale/SSH local discovery helpers.
-   - Add CLI `canban serve --tailscale / --listen`, `canban pair`, `canban device`, and `canban service install / status` (Linux `systemd --user` + macOS `launchd`), and extend `.github/workflows/release.yml` + `scripts/release.py` to publish headless Linux release archives (`canban-cli-linux-x86_64.tar.gz`, `canban-cli-linux-aarch64.tar.gz`).
-2. **Milestone 2 — Multi-Host client core (`HostRegistry`, merged snapshots, offline cache & routing):**
-   - Introduce `host_id` / `host_name` metadata on snapshot entities (`canban-types`).
-   - Implement `HostRegistry` (`config/hosts.json`, per-host connection state machine, SSH tunnel manager, disk snapshot cache, `server_id` duplicate guard, and multi-host event aggregation).
-   - Route UI presenter mutations, Project creation/directory browsing, Card views, Reminders, and Workbench `>_` Shell bindings to their owning `AppClient`.
-3. **Milestone 3 — Connection UX (`Hosts` chrome pill/popover & `Connect a Machine` wizard):**
-   - Build the top-chrome `Hosts` status pill & popover.
-   - Build the `Connect a Machine` modal with Tailscale peer discovery, SSH config discovery, `host.probe` auto-detection, SSH public-key auto-pairing / remote Linux bootstrap, and manual pairing URI (`?pk=...#pair_...`).
-   - Surface quiet host labels and offline banners on Board, Chats, Activity & Notifications, Quick Open, and Workbench `>_` Shell.
-4. **Milestone 4 — Per-Host `Settings`, `Diagnostics` workspace, Command Palette parity & Gallery/Integration verification:**
-   - Split `Settings` into `APP` vs `HOST SETTINGS` (with host selector + `Copy profiles from This Mac`) and add `Diagnostics` (`SectionId::Hosts`, `SectionId::Diagnostics`).
-   - Register all new host/diagnostic actions in `crates/ui/src/commands.rs`, add deterministic Gallery scenes in `examples/gallery`, and run multi-host automated & native acceptance checks.
+All four multi-host phases are shipped across `canban-transport`, `canban-client`, `canban-app-server`, `canban-cli`, and `canban-ui`:
+1. Daemon TCP/Tailscale listener, mandatory `Noise_XX` E2EE, X25519 public-key / `pair_...` / Tailscale `WhoIs` auth, `yamux/1` multiplexing, `canban service install` (`systemd --user` / `launchd`), and Diagnostics RPCs (`diagnostics.status`, `diagnostics.logs`).
+2. Unified `MultiHostClient` (`canban-client`), host-tagged entities, offline snapshot caching, and `canban-sync` offline outbox.
+3. Top-chrome `Hosts` pill/popover, `Connect a Machine` discovery/bootstrap wizard, and cross-host `Activity & Notifications`.
+4. Split `App` vs `Host Settings`, `Settings → Diagnostics`, Command Palette parity, and DST verification in `crates/sim`.
 
 ---
 

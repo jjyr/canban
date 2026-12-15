@@ -1,135 +1,141 @@
-# Canban architecture
+# Canban Architecture
 
-Current implementation: 2026-11-09. Rust/NSH owns the main interface, libghostty
-renders native Terminals, and WebView remains available for future embedded
-editors. AppServer is an independent service; earlier MVP co-hosting is superseded.
+Canban is a native Rust desktop application (built on NSH) with a standalone `AppServer` backend, a Mobile Web App (PWA) served by `canban-web` / `canban-web-app`, and remote Linux `canband` execution hosts over `Noise_XX`-encrypted `yamux/1` TCP.
 
 ```text
-Rust / NSH UI       Agent CLI        other UI clients
-     |                  |                  |
-     +----------- AppServer RPC -----------+
-                         |
-              +----------+-----------+
-              |      AppServer       |
-              | command/query/report |
-              | transactions/events  |
-              +----------+-----------+
-                         |
-        +----------------+------------------+
-        |                |                  |
-     Kanban       Workflow Engine       Scheduler
-     Cards        template progression  admission/priority
-     Projects     human review gates    global Agent budget
-        |                |                  |
-        +----------------+------------------+
-                         |
-       Context / Timeline / Notifications
-       Workspaces / Review / Profiles / Storage
-                         |
-                 Herdr protocol adapter
-                         |
-           gateway Core -> local/remote owning Cores
-                         |
-                 terminal programs
+Desktop UI (Rust/NSH)     Mobile Web App (PWA)     Agent CLI / Bots
+        |                          |                       |
+        +-------------------- AppServer RPC ---------------+
+                                   |
+                       +-----------+-----------+
+                       |       AppServer       |
+                       | command/query/report  |
+                       | transactions / events |
+                       +-----------+-----------+
+                                   |
+          +------------------------+------------------------+
+          |                        |                        |
+       Kanban               Workflow Engine            Scheduler
+       Projects & Tasks     schema: 14 YAML engine     admission & priority
+       Board columns        stages, jobs, approvals    cron & timers
+          |                        |                        |
+          +------------------------+------------------------+
+                                   |
+         Bots / Chat / Context / Timeline / Notifications / Usage
+         Workspaces / GitHub / Storage / Sync / Transport
+                                   |
+              +--------------------+--------------------+
+              |                                         |
+      ACP Runtime Layer                         Embedded PTY Layer
+      (canban-acp + canban-runtimes)            (canban-pty + canban-terminal)
+      100% ACP agents & @merger                 libghostty-vt for >_ Shell & scripts
 ```
 
-The AppServer crate composes domain modules and owns their transactional and
-runtime boundaries. It has no dependency on NSH, AppKit or UI component handles.
-The accepted next [unified engine](product/workflow-engine.md) interprets entries,
-steps and decisions independently of Board columns, replacing the current stage
-callback progression. It is implemented in the initial slice; see [workflow/event implementation](product/workflow-engine.md) for exact coverage.
-Scheduler determines when eligible work starts, using workflow depth and a
-configurable global budget. Herdr owns the programs and their runtime status;
-Canban owns durable context, task outcomes, human decisions and history.
+`canban-app-server` composes domain crates and owns their transactional and runtime boundaries. It has no dependency on NSH, AppKit, or UI handles. All AI agents (including `@bot`, task-scoped agents, and `@merger`) execute over **100% ACP** (`canban-acp`). Direct shell access (`>_ Shell` in the Right Workbench) and `uses: script` workflow steps run on embedded `canban-pty` (`libghostty-vt`) with zero external PTY daemon required.
 
-## Process and persistence boundaries
+## Process and Persistence Boundaries
 
-Desktop startup connects to `canban serve` or starts it as a separate process.
-Closing the UI preserves scheduling. A single-owner lock protects the service
-home. UI windows poll state through `AppClient`; their native Terminal streams
-upgrade a connection to a transparent Core relay. Explicit `CANBAN_ENDPOINT`
-can point to an SSH-forwarded socket without putting execution-host credentials
-in the UI. See [multi-machine execution](multi-machine.md).
+Desktop startup connects to `canban serve` or starts it as a separate process. Closing the UI preserves background scheduling, active ACP sessions, and bot connectors. A single-owner lock (`server.lock`) protects each Canban home.
 
 ```text
-~/.canban/                       remote execution host
-  server-id                      ~/.canban/executors/<server-id>/
-  app.sock                         bin/canban (thin CLI)
-  server.lock / server.log          rpc/ (private request/reply spool)
-  config/                          worktrees/<project>/<card>/
-  canban.sqlite (WAL)               projects/<project>/cards/<card>/
-  projects/<project>/cards/<card>/    runs/<request>/<attempt>/...
-    resources/                     provider state remains provider-owned
+~/.canban/                       remote canband host
+  server-id                        ~/.canban/ (or configured CANBAN_HOME)
+  app.sock                           canband Noise_XX + yamux/1 listener
+  server.lock / server.log           worktrees/<project>/<task>/
+  config/                            projects/<project>/tasks/<task>/
+  canban.sqlite (WAL)                provider state remains provider-owned
+  projects/<project>/tasks/<task>/
+    resources/
     runs/<request>/<attempt>/
-  archives/                       no remote product database
+  archives/
   worktrees/ (local execution)
 ```
 
-SQLite keeps structured product records and ordered Timeline metadata. Managed
-files keep large captures, reports, attachments and terminal output. Files publish
-before database references. Card archives include exported records and managed
-files in verified zstd packages. Archive remains separate from code delivery.
-Git worktree/branch operations execute where the saved workspace lives.
+SQLite (WAL mode) stores structured product records, durable events, and ordered Timeline metadata. Managed files store large captures, reports, attachments, and logs, published before database references are committed. Task archives package exported records and managed files into verified `zstd` archives. Git worktree and branch operations execute on the host where the workspace lives. See [Data Architecture](data-architecture.md) and [Multi-Host Architecture](multi-host.md).
 
-## Execution identity
+## Execution Identity
 
-A Project has one mutable current machine/directory. Starting admission snapshots
-that location onto the Card/profile `TerminalEntry` (`AgentRun`); it also saves its cwd, workspace and runtime/provider
-identity. Existing Resume and Review use their saved location. A changed Project
-setting affects future work and never silently moves an old result. Machine
-aliases are presentation/routes; stored remote Terminal addresses use owner IDs.
+A Project has a configured host and repository path. Task execution snapshots its location, worktree/branch, and runtime/model configuration onto the run record so existing resumes and reviews stay bound to their saved location. Changing Project settings affects future runs and never silently moves prior results.
 
 ```text
-Project.current_location -> new queued execution admission
-Card + Profile           -> Conversation (provider session) + TerminalEntry (`{card_id}:{profile_id}`)
-TerminalEntry.agent      -> AgentRun (trigger + frozen profile/task/callback + location/workspace + Core/PTY binding + optional pending QueuedAssignment)
-Report                   -> declared outcome + durable content + terminal_id / workflow_run_id
-human gate               -> explicit disposition before workflow continues
+Project location   -> new Task / queued execution admission
+Task + Bot/Agent   -> ACP thread / session (`canban-acp`) + optional manual Shell (`canban-pty`)
+Report / Outcome   -> declared outcome + durable report + workflow_run_id
+Human gate         -> explicit disposition (approve / request changes) before workflow continues
 ```
 
-A runtime permission wait and a task's reported blocked outcome are different
-signals. Both reach global Overview. Neither terminal disappearance nor idle
-means task completion. A later runtime done allows configured normal exit only
-after a report; remote completion uses root turns instead of comparing host clocks.
+A runtime permission prompt and a reported blocked outcome are distinct signals. Neither PTY exit nor idle output implies task completion; completion is driven by structured ACP turn completion and explicit Task reports/outcomes.
 
-## Crates and UI
+## Crate Boundaries
 
-Main crates remain `canban-app-server`, `canban-kanban`,
-`canban-workflow-engine`, `canban-scheduler` and `canban-ui`, with supporting
-crates for context, persistence, profiles, workspace/Git, Terminal transport,
-Timeline and notifications. Directory names omit the package prefix.
+Workspace packages use the `canban-` prefix in `Cargo.toml`, while directory names under `crates/` omit the prefix (e.g., `canban-scheduler` lives in `crates/scheduler`).
+
+| Component | Cargo package | Directory | Responsibility |
+| --- | --- | --- | --- |
+| AppServer | `canban-app-server` | `crates/app-server` | Shared RPC operations, composition, lifecycle, and routing to domain crates |
+| ACP | `canban-acp` | `crates/acp` | 100% ACP protocol client, session lifecycle, streaming turns, and tool/permission bridging |
+| Bots | `canban-bots` | `crates/bots` | Layer 1 Bot definitions, slugs, cross-bot trust routing, and WASM-safe channel/binding/pairing DTOs |
+| Bot Connector | `canban-bot-connector` | `crates/bot-connector` | Native outbound-only external messaging transports (Telegram, Discord, Slack, Feishu), deterministic inbound routing/policy, and formatting/chunking |
+| Chat | `canban-chat` | `crates/chat` | Bot chat threads, messages, streaming turns, and task-scoped conversations |
+| CLI | `canban-cli` | `crates/cli` | Thin CLI adapter (`canban`) and headless `canban serve` / `canband` entry points |
+| Client | `canban-client` | `crates/client` | Shared async client (`AppClient` / transport-agnostic RPC client) for desktop, CLI, and web |
+| Context | `canban-context` | `crates/context` | Notes, resources, attachments, and captured execution context |
+| Exec | `canban-exec` | `crates/exec` | Deterministic child-process and CLI probing abstraction (all subprocess launches route here) |
+| GitHub | `canban-github` | `crates/github` | GitHub repository/issue/PR integration and authentication |
+| iOS | `canban-ios` | `crates/ios` | Native iOS platform host bindings |
+| Kanban | `canban-kanban` | `crates/kanban` | Projects, Boards, Tasks (cards), columns, labels, priorities, and timing attributes |
+| MCP | `canban-mcp` | `crates/mcp` | Model Context Protocol integration for agent tools |
+| Notifications | `canban-notifications` | `crates/notifications` | Durable notifications, reminders, and attention routing |
+| Profiler | `canban-profiler` | `crates/profiler` | Memory and performance profiling instrumentation |
+| PTY | `canban-pty` | `crates/pty` | Embedded PTY lifecycle and `libghostty-vt` terminal backing for manual `>_ Shell` and script steps |
+| Runtimes | `canban-runtimes` | `crates/runtimes` | ACP runtime catalog (`agy`, `codex`, `pi`, custom ACP runtimes), model/effort detection, and execution modes |
+| Scheduler | `canban-scheduler` | `crates/scheduler` | Admission, priority ordering, cron/timed triggers, and concurrency budgets |
+| Sim (DST) | `canban-sim` | `crates/sim` | Deterministic Simulation Testing harness, chaos runner, failpoints, oracles, and regression corpus |
+| Storage | `canban-storage` | `crates/storage` | SQLite persistence, migrations, and managed file/attachment I/O |
+| Sync | `canban-sync` | `crates/sync` | Offline 3-way sync and snapshot reconciliation across hosts and clients |
+| Terminal | `canban-terminal` | `crates/terminal` | `libghostty-vt` view model, transport-agnostic `PtyTransport`, and platform renderer without domain dependencies |
+| Themes | `canban-themes` | `crates/themes` | Color palettes and theme definitions |
+| Timeline | `canban-timeline` | `crates/timeline` | Durable Task history, comments, reports, and paginated history queries |
+| Transport | `canban-transport` | `crates/transport` | Local Unix socket and remote `Noise_XX` + `yamux/1` TCP transport |
+| Types | `canban-types` | `crates/types` | Narrow shared boundary types: IDs, RPC payloads, events, and action DTOs |
+| UI | `canban-ui` | `crates/ui` | Product UI library, screens/presenters, `UiBackend` boundary, and desktop host |
+| UI Kit | `canban-ui-kit` | `crates/ui-kit` | Design tokens and reusable NSH controls; zero domain or AppServer dependencies |
+| Updater | `canban-updater` | `crates/updater` | `DESKTOP_API` compatibility checks, release discovery, and local backend activation |
+| Usage | `canban-usage` | `crates/usage` | Token, cost, and runtime usage accounting for Insights |
+| Web | `canban-web` | `crates/web` | HTTP/WebSocket server hosting the Mobile Web App (PWA) and web RPC bridge |
+| Web App | `canban-web-app` | `crates/web-app` | Mobile Web App (PWA) frontend compiled to WebAssembly |
+| Workflow Engine | `canban-workflow-engine` | `crates/workflow-engine` | `schema: 14` YAML workflow validation, sequential migrations, stage/job/approval interpretation, and FIFO merge queue |
+| Workspaces | `canban-workspaces` | `crates/workspaces` | Git/worktree preparation and reuse, diff/commit/merge operations, and Task archiving |
+
+## Acyclic Dependency Rule
+
+Runtime control flows contain feedback loops (for example: column transition -> Workflow Engine -> Scheduler -> ACP execution -> Workflow Engine -> column transition), but Cargo dependencies must remain strictly acyclic:
 
 ```text
-screens / presenters
-        |
-reusable product components (Machine picker, work location, Card, Timeline...)
-        |
-canban-ui-kit (tokens and styled controls)
-        |
-nsh-base -> nsh-core -> macOS platform
+canban-ui / canban-web-app -> canban-client -> canban-types
+canban-ui-kit              -> nsh-base / nsh-core (no domain or AppServer deps)
+
+canban-app-server
+  +-- canban-kanban
+  +-- canban-workflow-engine
+  +-- canban-scheduler
+  +-- canban-acp / canban-runtimes / canban-pty
+  +-- canban-bots / canban-bot-connector / canban-chat
+  +-- canban-context / canban-timeline / canban-notifications / canban-usage
+  +-- canban-workspaces / canban-github / canban-storage / canban-sync / canban-transport
+  +-- all domain crates -> canban-types (never back to canban-app-server or canban-ui)
 ```
 
-UI Kit has no domain/server dependency. Application and UI acceptance use an
-isolated `mise run dev` instance with a real Core. Compilation and screenshots
-alone do not establish interaction
-correctness. See [UI architecture](ui-architecture.md) and
-[implementation/acceptance](implementation.md).
+Domain crates do not import `canban-app-server` or `canban-ui`. Workflow Engine and Scheduler communicate via typed events and actions wired by `canban-app-server`.
 
-## Events and timers
+## Events and Timing Ownership
 
-Current AppServer topic-change channels invalidate client snapshots, while
-Timeline persists local history. The accepted next [event/subscription design](product/events-and-notifications.md)
-adds canonical durable facts, scoped selectors, delivery/checkpoint progress and
-recovery; channels remain advisory wake-ups. State changes and facts commit
-together; consumers persist effects/intents before acknowledgement. No separate
-broker or full event-sourced application is required.
+AppServer commits state transitions and canonical durable event facts in the same SQLite transaction. Advisory change channels wake subscribed clients and consumers; recovery always reconciles from durable checkpoints. See [Events and Notifications](product/events-and-notifications.md).
 
-Manual/event/column entries use the same Workflow Engine and existing Scheduler.
-Workflow-owned moves carry run/step causality so they do not start duplicate
-Agents. Agent/manual definitions share validation and a generic definition/run
-viewer. See the implementation contract for exact delivered coverage and runtime evidence. Detailed
-onboarding/settings Agent conversations and viewer interaction remain open.
+Timing responsibilities are split by domain:
+- **Kanban** persists Task-level timing fields (reminders, due metadata).
+- **Scheduler** owns deterministic clock waiting, cron schedules, and due-time readiness (always driven by injected `Clock`, never stray wall-clock sleeps).
+- **Workflow Engine** interprets and applies workflow actions when triggers fire.
+- **Notifications** delivers internal and channel-routed alerts.
 
-Card timing belongs to Kanban; readiness/time waiting belongs to Scheduler;
-Workflow Engine applies actions. Timer placement does not imply recurring jobs
-or a timer UI are implemented.
+All backend, sync, client, scheduler, workflow, and protocol behavior is verified through Deterministic Simulation Testing in `crates/sim`; see [DST Architecture](dst.md) and [Implementation Status](implementation.md).

@@ -1,6 +1,6 @@
 # Unified client architecture (`canban-client`)
 
-Status: **Implemented (2026-11-25) — Desktop UI, Mobile UI (`canban-ios`, `canban-android`), and CLI all run on the single `canban-client` layer; the legacy `HostRegistry` multi-host engine in `canban-app-server` and duplicate `LocalBackend` in `canban-ui` have been removed.**
+Status: **Implemented — Desktop UI, Mobile (`canban-ios` + Mobile Web App PWA), and CLI all run on the single `canban-client` layer.**
 
 ## Problem
 
@@ -14,10 +14,10 @@ Because protocol handshakes, authentication, and multi-host synchronization are 
 
 ## Target layering
 
-All clients—Desktop UI (macOS/Linux), Mobile UI (iOS/Android), and CLI (`canban`)—consume a single **`canban-client`** layer built directly on top of **`canban-transport`** and **`canban-sync`**:
+All clients—Desktop UI (macOS/Linux), Mobile (`canban-ios` and Mobile Web App PWA via `canban-web` / `canban-web-app`), and CLI (`canban`)—consume a single **`canban-client`** layer built directly on top of **`canban-transport`** and **`canban-sync`**:
 
 ```text
-  Desktop UI (macOS/Linux)       Mobile UI (iOS/Android)       CLI (`canban`)
+  Desktop UI (macOS/Linux)    Mobile (PWA / canban-ios)        CLI (`canban`)
               \                             |                        /
                ▼                            ▼                       ▼
                          canban-client (single client core)
@@ -54,7 +54,7 @@ Keep compile-time Cargo features and runtime capabilities strictly separated:
     - `ssh`: `SshConnector`, non-interactive SSH auto-pairing, and remote host bootstrap (via `canban-exec`).
     - `local-discovery`: local `tailscale status` CLI peer enumeration and `~/.ssh/config` parsing.
     - `updater`: desktop self-update and remote daemon upgrade checks (via `canban-updater`).
-  - Mobile builds (`canban-ios`, `canban-android`) compile `canban-client` with `--no-default-features` and remain completely free of `canban-app-server`, `rusqlite`, `canban-exec`, and `canban-updater`.
+  - Mobile builds (`canban-ios`) compile `canban-client` with `--no-default-features` and remain completely free of `canban-app-server`, `rusqlite`, `canban-exec`, and `canban-updater`.
 
 - **Runtime `ClientCapabilities` (UI & orchestration decisions):**
   - Instead of scattering `#[cfg(feature = "local-host")]` across UI widgets, `canban-client` exposes a small `Capabilities` descriptor and optional capability handles (e.g. `ssh()`, `local_discovery()`, `updater()`):
@@ -77,7 +77,7 @@ Short-lived CLI commands (such as Agent calls `canban card`, `canban reply`, `ca
 
 - **`HostStore` / `CredentialStore`:**
   - Desktop adapter persists host entries in `<home>/config/hosts.json` and caches under `<home>/cache/`.
-  - Mobile adapters persist hosts and sealed tokens via iOS Keychain or Android private app storage (`FileCredentialStore`).
+  - Mobile adapters persist hosts and sealed credentials via iOS Keychain or `FileCredentialStore` (and the Mobile Web App connects via `canban-web`).
   - Tests use `MemoryCredentialStore` and temporary directories.
 
 ## Staged migration plan

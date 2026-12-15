@@ -29,5 +29,5 @@
 
 - **Checks & DST**: Run `mise run check` (fmt + compile), `mise run lint` (Clippy `-D warnings`), and `canban-sim` (`corpus`, `run --seeds 1 --assert-coverage`, `random --scenario chaos --seeds 12 --jobs 4 --master-seed 2026 --assert-coverage`). Use `mise run test` only to ensure existing tests do not regress (`mise run test -- -E 'package(...)'`).
 - **UI & app validation**: Verify UI components and end-to-end app flows in an isolated `mise run dev` / `mise run dev-stop` instance (compilation alone is not acceptance).
-- **Strict isolation**: Never touch `~/.canban` or the user's live Herdr core (`hc server stop`/`restart`). Strip inherited `HC_*` and set isolated `HC_SESSION`, `HC_SOCKET`, `XDG_STATE_HOME`, and `XDG_CONFIG_HOME` for any Herdr/DST run ([development startup](docs/development-startup.md), [isolation gaps](docs/instance-isolation.md)).
+- **Strict isolation**: Never touch `~/.canban`. Use isolated temporary homes and isolated `XDG_STATE_HOME` / `XDG_CONFIG_HOME` for any dev or DST run ([development startup & isolation](docs/development-startup.md)).
 - **Install, release & machines**: Use `mise run install-app` for `/Applications/Canban.app`, `mise run release` to dispatch a GitHub Release, and keep machine-specific connection/deployment knowledge in `~/Workspace/Machines`.

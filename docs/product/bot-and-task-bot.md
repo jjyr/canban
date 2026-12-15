@@ -49,10 +49,10 @@ In the desktop `Chats` view, the collapsible right-hand Workbench separates Bot-
 
 ### Built-in `canban-pty` for manual `>_ Shell`
 
-- **External `canban-herdr` retired:** Canban embeds its own `openpty`-backed `canban-pty` runtime directly inside `canband`, replacing external `canban-herdr` PTY execution.
+- **Embedded `canban-pty` runtime:** Canban embeds its own `openpty`-backed `canban-pty` (`libghostty-vt`) runtime directly inside `canband`, with zero external PTY daemon required.
 - **Strictly manual human terminal operations:** `>_ Shell` (in the Project Workbench or a Card's `Shell` tab) is exclusively for ad-hoc human shell commands (running tests, inspecting git state, debugging). Agents never run inside `>_ Shell` PTYs; 100% of agent execution runs over ACP.
 
 ## Cross-platform alignment
 
-- **Desktop:** 42pt top chrome (with global `Activity & Notifications` pill), Left Rail (`Chats`, `Board`, `Git`, `Schedules`, `Insights`, `Settings`), and collapsible right-hand Workbench.
-- **Mobile (iOS / Android) & WebUI / PWA:** 3-tab root bar (`Chats | Board | Settings`, with `Schedules` pushed inside `Settings`). Opening a Card pushes the Card workspace (`Conversation | Diff | Shell` on native mobile; `Conversation | Diff` on WebUI/PWA) switched via the top `SegmentedControl` with no competing outer horizontal carousel. All clients consume incremental `chat.delta` patches, coalesced reconnects, and FIFO chat outbox delivery.
+- **Desktop:** 42pt top chrome (with global `Activity & Notifications` pill), collapsible `Machine -> Project` sidebar, and collapsible Right Workbench (`Tasks | Diff | Files | >_`).
+- **Mobile Web App (PWA) & iOS:** 3-tab root bar (`Chats | Board | Settings`, with `Schedules` pushed inside `Settings`). Opening a Task pushes the Task workspace (`Conversation | Diff | Shell` on native iOS; `Conversation | Diff` on WebUI/PWA) switched via the top `SegmentedControl` with no competing outer horizontal carousel. All clients consume incremental `chat.delta` patches, coalesced reconnects, and FIFO chat outbox delivery.

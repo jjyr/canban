@@ -39,6 +39,6 @@ Insights is a streamlined multi-day cockpit (`14D` default, `30D`, `90D`) focuse
 - **Storage, RPCs, and multi-host merging**: Segments persist in SQLite table `activity_segments` without foreign keys (so deleted Cards/Projects keep historical durations) and prune automatically after 400 days alongside event pruning. `activity.record` routes strictly to the local host, while `insights.activity` (`<= 8` days, boundary-clipped + live open intervals) and `insights.activity_buckets` (`<= 400` boundaries) query all connected hosts and merge local dwell with per-host Agent activity.
 - **Intentional omissions & scope**: Commit counts and token/cost usage statistics are intentionally omitted. Dwell records active Canban window focus and does not track time spent in external tools.
 
-## Verification surfaces
+## Verification
 
-Gallery scenes (`insights`, `insights-agents-model`, `insights-empty`, `insights-short-history`, and `insights-loading`) use a fixed clock (`INSIGHTS_NOW`) and production components with synthetic dwell/agent activity across multiple Profiles/Models, Projects, and hosts. Automated DST and storage/model tests cover `activity_segments`, `activity.record` / `insights.activity` / `insights.activity_buckets` RPCs, `DwellMachine` idle cutoffs and flush re-queueing, model aggregation, and interactive range/scope/group switching.
+DST (`canban-sim` `client_pages` and `chaos`) and retained model tests cover `activity_segments`, `activity.record`, `insights.activity`, `insights.activity_buckets`, `DwellMachine` idle cutoffs and flush re-queueing, model aggregation, and interactive range/scope/group switching. Verify UI charts and transitions in an isolated `mise run dev` / `mise run dev-stop` instance.

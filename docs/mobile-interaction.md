@@ -1,6 +1,6 @@
-# Mobile interaction design (iOS and Android)
+# Mobile Interaction Design (Mobile Web App PWA & iOS)
 
-Status: Active contract (reconciled 2026-12-10). Shared mobile UI (`crates/ui/src/mobile/`), streamlined 3-Tab (`Chats | Board | Settings`) navigation, Robot (ACP/Bot) Chats, Card detail (`Conversation | Diff | Shell`), iOS/Android shells, offline sync outbox, Noise_XX E2EE, Tailscale WhoIs auto-auth, and on-demand Tailnet discovery are implemented. Public app-store distribution and physical-device validation are tracked separately; see [implementation.md](implementation.md).
+Status: Active contract. Canban Mobile runs as a **Mobile Web App (PWA)** served by `canban-web` / `canban-web-app` (WebAssembly) alongside native `canban-ios` host bindings, sharing the streamlined 3-Tab (`Chats | Board | Settings`) navigation, 100% ACP Bot Chats, Task detail (`Conversation | Diff | Shell`), offline sync outbox, `Noise_XX` E2EE, Tailscale `WhoIs` auto-auth, and on-demand Tailnet discovery. See [Implementation Status](implementation.md).
 
 ## Scope
 
@@ -24,7 +24,7 @@ Canban Mobile uses a **Linear Mobile × Desktop Editorial** hybrid native style 
 - **No explanatory UI copy:** Show state, data, and actions directly without instructional captions or static gesture manuals.
 - **System outer chrome** via `nsh_core::mobile` and `nsh_base`:
   - Bottom **3-tab `TabBar` (`Chats`, `Board`, `Settings`)** with native `Chats` badge reflecting actionable/unread count. `Schedules` is accessed inside `Settings` (no dedicated `Terminals` or `Inbox` root tab).
-  - `nav_stack` / `nav_page` providing system navigation headers, iOS edge swipe-back, and Android predictive back.
+  - `nav_stack` / `nav_page` providing system navigation headers and edge swipe-back.
   - `Sheet` with `SheetDetent` stops (`Medium`, `Large`) and `keyboard_lift`.
   - Native `AlertDialog` and unified Canban tactile `mobile_segmented_control` / `switch` controls.
 - **Single horizontal gesture owner per screen** (zero competing horizontal gestures):
@@ -45,7 +45,7 @@ Canban Mobile uses a **Linear Mobile × Desktop Editorial** hybrid native style 
 | Drag Card across columns | Long-press `context_menu` -> `Move to…` | Reliable on narrow viewports |
 | `@agent` mention in Card composer | `@` button toggling quick `@profile` pill bar above composer | Zero-typing agent mentions |
 | Manual Shell PTY | `canban-terminal` portable renderer (`nsh_base::term` + `GhosttyEmulator`) | 1-RTT fast-attach + `zstd-s2c` stream compression; accessory bar + pinch zoom |
-| Platform dialogs and switches | `nsh_base::alert_dialog` + Canban tactile `mobile_segmented_control` / `switch` | Consistent across iOS, Android, and Gallery |
+| Platform dialogs and switches | `nsh_base::alert_dialog` + Canban tactile `mobile_segmented_control` / `switch` | Consistent across Mobile Web App (PWA) and iOS |
 
 ## Single-address pairing & transport security
 
@@ -55,20 +55,10 @@ Desktop, CLI (`canban pair`), and mobile share a unified single-address pairing 
 canban://<host:port>?pk=<server_pubkey>[&sid=<server_id>&name=<hostname>]#pair_<code...>
 ```
 
-- **Mandatory `Noise_XX_25519_ChaChaPoly_BLAKE2s` E2EE:** All JSON-RPC calls, secrets, `app.subscribe` streams, and `herdr.connect` Shell streams travel inside Noise AEAD transport ciphertexts (`CBN1` wire preface). Legacy `🔒` / `⚠ Not Tailscale` transport warning badges are removed.
+- **Mandatory `Noise_XX_25519_ChaChaPoly_BLAKE2s` E2EE:** All JSON-RPC calls, secrets, `app.subscribe` streams, and Shell PTY streams travel inside Noise AEAD transport ciphertexts (`CBN1` wire preface).
 - **Host-key pinning:** Non-Tailscale TCP URIs require `?pk=<base64url>` and abort before Noise Message 3 on mismatch (`HostConnectionState::KeyMismatch`). Tailscale endpoints accept bare addresses for first-time `WhoIs` TOFU and pin `server_pubkey` in `hosts.json`.
 - **Zero-QR Tailscale same-account sign-in & on-demand Tailnet discovery:** Bare Tailscale addresses (`host.ts.net`, `100.x.y.z`, `canban://host.ts.net`) authenticate via `tailscale whois --json` (`trust_tailscale_self: true`). After first-host pairing—and on demand from **Settings → Discover on Tailnet**—`host.discover_canban` surfaces reachable Tailnet Canban hosts for one-tap **Join** / **Join All**.
 
-## Gallery regression scenes
+## Verification
 
-Phone-viewport (`390×844` and `412×915`) regression scenes in [examples/gallery/mobile.rs](../examples/gallery/mobile.rs) cover production `canban-ui` mobile screens:
-
-1. `mobile-chats`: `Chats` root tab with Main & Custom Bots, actionable items, and streaming ACP thread view.
-2. `mobile-board`: Stage pills, hairline Card rows with Assignee/PR/status metadata, and horizontal `carousel` pager.
-3. `mobile-card-conversation`: Pushed Card `nav_page`, `SegmentedControl` (`Conversation | Diff | Shell`), Workflow Retry / approval banner, Edit action, Timeline, and `@agent` capsule composer.
-4. `mobile-diff`: Borderless single-column unified diff with file selector pills, line-wrap toggle, and sticky `Return for Rework` / `Deliver…` bar.
-5. `mobile-terminal`: Portable manual `Shell` view with accessory key bar (`Esc`, `Tab`, `Ctrl`, arrows, `^C`, `⤢`) and header Interrupt/Fullscreen controls.
-6. `mobile-settings`: Hairline `Schedules` entry, `Hosts`, `Preferences` (`Theme`, `Daily Cutoff`), and `Sync` sections.
-7. `mobile-pairing`: Single-address pairing confirmation with Noise host-key fingerprint and live reachability probe.
-8. `mobile-sync-conflicts`: Offline sync queue and field-level conflict resolution sheet.
-9. `mobile-offline-states`: Offline/queued banner and pending sync indicators.
+Mobile UI projections, offline outbox replay, and mounted mobile shell flows are verified in `canban-sim` (`client_pages`, `remote_faults`, `chaos`) and live PWA / iOS runs. See [DST Architecture](dst.md).

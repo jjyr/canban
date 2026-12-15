@@ -44,7 +44,7 @@ A standalone shared synchronization crate — **`crates/sync` (`canban-sync`)** 
 ### Server idempotency and compatibility
 
 - `AppServer` already persists RPC idempotency keys in SQLite `operations` (`request_key`); offline replay reuses `request_key` (setting `retry_same_params` when a connection drops mid-call) and accepts optional validated client-chosen `id` parameters on `card.create` (`kanban::create_with_id`) and `comment.add` so no ID translation map is needed across `outbox` replay or `HostRegistry`.
-- Client-chosen Card/comment IDs and offline sync capabilities were introduced at `DESKTOP_API = 77` and extended through subsequent protocol versions (currently `DESKTOP_API = 104` in `crates/updater/src/lib.rs`).
+- Client-chosen Card/comment IDs and offline sync capabilities were introduced at `DESKTOP_API = 77` and extended through subsequent protocol versions (see `crates/updater/src/lib.rs`).
 
 ## UI states and conflict resolution
 
@@ -74,7 +74,7 @@ Sync queue                              Field conflict (Card #142)
 ```
 
 - **Disjoint fields auto-merge:** If the server Card `revision` advanced while offline, but server edits modified different fields than the offline mutation (for example, server updated `stage` or status while the client edited `description` or appended a comment), the client automatically rebases onto the new `revision` and retries.
-- **Same-field conflicts:** When both server and offline edits changed the same field (such as `title` or `description`), the Sync screen opens a side-by-side / stacked comparison with `[Use server]`, `[Use mine]`, and `[Edit merged]`, reusing the existing explicit revision-adoption pattern in [Card creation and editing](card-editor.md#persistence-and-failure-handling).
+- **Same-field conflicts:** When both server and offline edits changed the same field (such as `title` or `description`), the Sync screen opens a side-by-side / stacked comparison with `[Use server]`, `[Use mine]`, and `[Edit merged]`.
 - **Rejected moves / archives:** If a queued stage move or resolve/archive cannot execute on reconnect (e.g., Card was deleted remotely, target column changed on workflow publication, or a workflow rule rejects the transition), the item moves to the Sync error/conflict list with clear server reason plus `[Retry]` and `[Discard]` actions.
 
 ## Offline cache bounds
@@ -89,8 +89,6 @@ Sync queue                              Field conflict (Card #142)
 - **Cache scope:** Cache all paired Projects' snapshots and Card timelines by default (within bounded pages and 64 MiB LRU byte budgets per host).
 - **Offline Diff cache:** Cache recently viewed Git Diff patches for read-only offline viewing within the same 64 MiB LRU cache; delivery actions remain online-only.
 
-### Acceptance (2026-11-22)
+## Verification
 
-- **Workspace checks and tests:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo nextest run --workspace --locked` passed (`806 passed, 2 skipped` where the 2 skipped tests are pre-existing `#[ignore]` targets in `crates/profiles/src/launch.rs` and `crates/ui/src/board/performance.rs`).
-- **Offline sync & UI coverage:** End-to-end tests in `crates/sync`, `crates/kanban`, `crates/app-server` (`multi_host::host_registry_merges_multi_host_routes_mutations_caches_offline_and_recovers`, `multi_host::host_registry_detects_same_field_conflict_and_resolves_via_use_mine`, `representations::client_chosen_card_and_comment_ids_validate_reject_duplicates_and_replay_idempotently`), and `crates/ui` (`presenter::tests::pending_synthetic_events_do_not_advance_timeline_highwater`, `components::card_tile::tests::card_tile_renders_local_number_and_sync_chips`, `hosts::tests::trigger_pill_and_offline_banner_reflect_multi_host_state`, `hosts::tests::sync_modal_renders_failed_and_conflict_actions`) verified offline queueing, read cache fallback, entity-ownership registration, reconnect FIFO drain, 3-way conflict detection/resolution (`UseMine`), UI chips (`Local`, `Not synced`, `Sync issue`), and the `Sync` modal.
-- **Gallery & isolated dev-app limits:** `mise run build-gallery` succeeded and `.local/CanbanGallery.app/Contents/MacOS/gallery` launched cleanly without panics; CUA `get_window_state` on `CanbanGallery` returned `elements=0` with no AX tree or screenshot captured in this environment. `mise run dev` compiled `canban-ui`, `canban-cli`, and `canban-updater`, then exited at `scripts/dev.py`'s safety guard (`CANBAN_ENDPOINT is attach-only; development commands will not manage that service`) because the session environment exports `CANBAN_ENDPOINT`; interactive dev GUI offline-reconnect driving was therefore not executed against the live window in this session.
+Offline queueing, read-cache fallback, FIFO replay, 3-way disjoint auto-merge, same-field conflict resolution (`UseMine`, `Retry`, `UseEdited`), torn `.outbox.json` crash recovery, and multi-client races are verified continuously in `canban-sim` (`remote_faults`, `multi_client_sync`, `client_pages`, `chaos`). See [DST Architecture](dst.md).
