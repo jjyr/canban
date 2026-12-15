@@ -140,6 +140,7 @@ fn reveal_split_inner(
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))
+                .gap(move || px(if wide.get() { 1. } else { 0. }))
                 .disabled(move || !wide.get())
                 .handle_class(move || {
                     if wide.get() {
@@ -301,6 +302,7 @@ pub fn reveal_left_split(
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))
+                .gap(move || px(if wide.get() { 1. } else { 0. }))
                 .disabled(move || !wide.get())
                 .handle_class(move || {
                     if wide.get() {
@@ -680,17 +682,18 @@ mod tests {
             }
         }
 
-        // 1. VERY FIRST commit (before any on_layout feedback!) must already allocate 1200 - 260 = 940pt.
+        // 1. VERY FIRST commit (before any on_layout feedback!) must already allocate
+        //    1200 - 260 - 1pt divider gap (nsh_base::h_resizable HANDLE_SIZE) = 939pt.
         let first_batch = core.commit().expect("initial commit batch");
         apply_batch(&first_batch, &mut frames, &mut test_ids);
         let right_id = test_ids["split-right"];
         let left_id = test_ids["split-left"];
         assert_eq!(frames[&left_id].size.width, px(260.0));
-        assert_eq!(frames[&right_id].size.width, px(940.0));
+        assert_eq!(frames[&right_id].size.width, px(939.0));
 
         // Drain layout events and verify no second-frame width jump occurs.
         drain_layout(&mut core, &mut frames, &mut test_ids);
-        assert_eq!(frames[&right_id].size.width, px(940.0));
+        assert_eq!(frames[&right_id].size.width, px(939.0));
 
         // 2. Collapsing sidebar expands right pane to full 1200pt.
         core.component_event(
