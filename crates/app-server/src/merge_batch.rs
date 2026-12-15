@@ -1192,6 +1192,10 @@ impl AppServer {
                 updated_at: started_ms,
             };
             let (saved_msg, saved_created) = db.append_chat_message(&msg)?;
+            batch.state = "running".into();
+            batch.started_at = Some(started_ms);
+            batch.error = None;
+            batch.updated_at = started_ms;
             db.save(&batch)?;
             Ok(Some((
                 batch,
@@ -1231,18 +1235,6 @@ impl AppServer {
         });
         match spawn_res {
             Ok(_) => {
-                let _ = self.store.lock().unwrap().write(|db| {
-                    if let Ok(mut cur) = db.get::<MergeBatch>(&batch.id)
-                        && cur.state == "queued"
-                    {
-                        cur.state = "running".into();
-                        cur.started_at = Some(started_ms);
-                        cur.error = None;
-                        cur.updated_at = started_ms;
-                        db.save(&cur)?;
-                    }
-                    Ok(())
-                });
                 self.emit("chat", None);
                 self.emit("review", None);
             }
@@ -1250,8 +1242,20 @@ impl AppServer {
                 let err_msg = err.to_string();
                 let is_busy = err_msg.contains("already has an active ACP turn")
                     || err_msg.contains("Agent concurrency budget reached");
-                if !is_busy {
-                    let fail_now = self.now_ms();
+                let fail_now = self.now_ms();
+                if is_busy {
+                    let _ = self.store.lock().unwrap().write(|db| {
+                        if let Ok(mut cur) = db.get::<MergeBatch>(&batch.id)
+                            && cur.state == "running"
+                        {
+                            cur.state = "queued".into();
+                            cur.started_at = None;
+                            cur.updated_at = fail_now;
+                            db.save(&cur)?;
+                        }
+                        Ok(())
+                    });
+                } else {
                     let ops = self.ops();
                     if let Ok(project) = self
                         .store

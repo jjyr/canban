@@ -2589,9 +2589,29 @@ impl AppServer {
                     .acp_sessions
                     .iter()
                     .any(|s| s.id == acp_session_id && s.state.is_active());
-                if !already_active_same_id && active >= max_agents {
+                let reserved_by_this_batch = req.merge_batch_id.as_deref().is_some_and(|bid| {
+                    admission.merge_batches.iter().any(|b| {
+                        b.id == bid
+                            && matches!(
+                                b.state.as_str(),
+                                "starting" | "unknown" | "running" | "working"
+                            )
+                            && !b.thread_id.as_deref().is_some_and(|tid| {
+                                admission
+                                    .acp_sessions
+                                    .iter()
+                                    .any(|s| s.thread_id == tid && s.state.is_active())
+                            })
+                    })
+                });
+                let effective_active = if reserved_by_this_batch {
+                    active.saturating_sub(1)
+                } else {
+                    active
+                };
+                if !already_active_same_id && effective_active >= max_agents {
                     anyhow::bail!(
-                        "Agent concurrency budget reached ({active}/{max_agents}); wait for an active run to finish"
+                        "Agent concurrency budget reached ({effective_active}/{max_agents}); wait for an active run to finish"
                     );
                 }
             }
