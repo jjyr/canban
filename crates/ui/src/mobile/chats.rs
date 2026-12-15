@@ -4455,10 +4455,8 @@ fn thread_view_inner(
                                             .filter(|s| !s.is_empty())
                                             .unwrap_or(&m.title);
                                         format!("Reply as @{handle} to {chat}…")
-                                    } else if is_mobile_os() {
-                                        "Message #Task, #file, or /command…".to_owned()
                                     } else {
-                                        "Enter to send · Shift+Enter for newline".to_owned()
+                                        "Message #Task, #file, or /command…".to_owned()
                                     }
                                 })
                                 .w_full()
