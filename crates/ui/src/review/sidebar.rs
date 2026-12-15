@@ -849,6 +849,170 @@ pub fn repository_picker(ui: Ui) -> impl IntoElement {
     )
 }
 
+pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
+    let st = ui.review_state;
+    let summary = computed(move || {
+        let base = st.base_ref.get();
+        let compare = st.compare_ref.get();
+        let base_disp = if base.is_empty() {
+            "HEAD"
+        } else {
+            base.as_str()
+        };
+        let compare_disp = match compare.as_str() {
+            "" | "UNCOMMITTED" | "WORKDIR" => "Working tree",
+            "STAGED" => "Staged",
+            "UNSTAGED" => "Unstaged",
+            other => other,
+        };
+        let file_count = st
+            .compare_data
+            .with(|d| d["files"].as_array().map_or(0, Vec::len));
+        (format!("{base_disp} → {compare_disp}"), file_count)
+    });
+
+    let files_btn = {
+        let files_open = computed(move || st.sidebar_open.get());
+        view()
+            .flex_shrink_0()
+            .tooltip(hint_tooltip("Toggle changed files").placement(Placement::Bottom))
+            .child(
+                canban_ui_kit::press_target()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .bg(move || if files_open.get() { SELECTED } else { CLEAR })
+                    .hover(|s| s.bg(INSET))
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .accessibility_label("Toggle changed files")
+                    .on_press(move |_: &()| st.sidebar_open.update(|v| *v = !*v))
+                    .child(
+                        icon_tinted(
+                            Icon::Note,
+                            move || if files_open.get() { ACCENT } else { MUTED },
+                        )
+                        .w(px(13.5))
+                        .h(px(13.5)),
+                    ),
+            )
+    };
+
+    let compare_btn = when(
+        move || st.mode.get() != "github_pr",
+        move || {
+            let cmp_open = computed(move || st.compare_open.get());
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Compare refs").placement(Placement::Bottom))
+                .child(
+                    canban_ui_kit::press_target()
+                        .w(px(26.))
+                        .h(px(26.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .bg(move || if cmp_open.get() { SELECTED } else { CLEAR })
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label("Compare refs")
+                        .on_press(move |_: &()| super::toggle_comparison(ui))
+                        .child(
+                            icon_tinted(
+                                Icon::Compare,
+                                move || if cmp_open.get() { ACCENT } else { MUTED },
+                            )
+                            .w(px(13.5))
+                            .h(px(13.5)),
+                        ),
+                )
+        },
+    );
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(BORDER)
+        .bg(SURFACE)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .h(px(34.))
+                .px_2p5()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            label(move || summary.with(|(refs, _)| refs.clone()))
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.))
+                                .text_color(MUTED)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate(),
+                        )
+                        .child(dynamic(move || {
+                            let count = summary.with(|(_, n)| *n);
+                            if count == 0 {
+                                view().into_element()
+                            } else {
+                                muted(format!("{count}f"))
+                                    .font_family(MONO_FONT)
+                                    .tabular_nums()
+                                    .text_size(px(10.5))
+                                    .flex_shrink_0()
+                                    .into_element()
+                            }
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_0p5()
+                        .flex_shrink_0()
+                        .child(files_btn)
+                        .child(compare_btn)
+                        .child(view().flex_shrink_0().child(render_refresh(ui))),
+                ),
+        )
+        .child(when(
+            move || st.compare_open.get() && st.mode.get() != "github_pr",
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .px_2p5()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(render_ref_picker(ui, true))
+                    .child(muted("→").text_size(px(11.)).flex_shrink_0())
+                    .child(render_ref_picker(ui, false))
+            },
+        ))
+}
+
 pub fn render_top_bar(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
     let project_anchor = element_ref();

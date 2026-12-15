@@ -483,6 +483,12 @@ pub fn render_compact(
         })
     });
     let card_meta = computed(move || ui.current_card().map(|c| (c.number, c.title)));
+    let status_icon_model = computed(move || {
+        let c = ui.current_card()?;
+        let ui_merging = ui.merging_cards.with(|ids| ids.contains(&c.id));
+        ui.snapshot
+            .with(|s| crate::files::sidebar::task_status_icon(s, &c, ui_merging))
+    });
 
     view()
         .w_full()
@@ -529,6 +535,11 @@ pub fn render_compact(
                             .tabular_nums()
                             .flex_shrink_0(),
                         )
+                        .child(dynamic(move || {
+                            status_icon_model
+                                .get()
+                                .map(crate::files::sidebar::render_task_status_icon)
+                        }))
                         .child(dynamic(move || {
                             let m = stage_picker_model.get()?;
                             let stage_anchor = element_ref();

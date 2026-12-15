@@ -150,47 +150,55 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
     let initial_loading = computed(move || {
         data.with(|v| v["files"].is_null()) && (st.refs_loading.get() || st.compare_loading.get())
     });
-    view().flex_1().min_w(px(0.)).min_h(px(0.)).child(
-        when(
-            move || initial_loading.get(),
-            move || {
-                view()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .p_6()
-                    .child(muted("Loading diff…"))
-            },
-        )
-        .otherwise(move || {
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .min_h(px(0.))
-                .flex_row()
-                .child(files_pane(ui, data))
-                .child(
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .overflow_hidden()
+        .child(
+            when(
+                move || initial_loading.get(),
+                move || {
                     view()
                         .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .child(muted("Loading diff…"))
+                },
+            )
+            .otherwise(move || {
+                let compact = computed(move || st.compact.get());
+                let diff_scroll_pane = move || {
+                    view()
+                        .flex_1()
+                        .w_full()
                         .min_h(px(0.))
                         .min_w(px(0.))
-                        .child(
-                            view()
-                                .h(px(36.))
-                                .px_3()
-                                .justify_center()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .child(
-                                    label("Changes")
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                ),
-                        )
+                        .overflow_hidden()
+                        .child(when(
+                            move || !compact.get(),
+                            move || {
+                                view()
+                                    .h(px(36.))
+                                    .px_3()
+                                    .justify_center()
+                                    .border_b_1()
+                                    .border_color(BORDER)
+                                    .child(
+                                        label("Changes")
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                            },
+                        ))
                         .child(
                             pull_refresh_scroll(
-                                scroll().min_w(px(0.)).child(
+                                scroll().w_full().min_w(px(0.)).child(
                                     view()
+                                        .w_full()
+                                        .min_w(px(0.))
                                         .element_ref(&viewport.content)
                                         .child(dynamic(move || {
                                             code_content(
@@ -207,10 +215,38 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
                                 move || git_ops::pull_refresh(ui, super::PullRefreshTarget::Diff),
                             )
                             .label("Git diff code"),
-                        ),
+                        )
+                };
+                when(
+                    move || compact.get(),
+                    move || {
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .overflow_hidden()
+                            .flex_col()
+                            .child(when(
+                                move || st.sidebar_open.get(),
+                                move || compact_files_pane(ui, data),
+                            ))
+                            .child(diff_scroll_pane())
+                    },
                 )
-        }),
-    )
+                .otherwise(move || {
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .overflow_hidden()
+                        .flex_row()
+                        .child(files_pane(ui, data))
+                        .child(diff_scroll_pane())
+                })
+            }),
+        )
 }
 
 pub(super) const FILES_PANE_WIDTH: f32 = 268.;
@@ -603,6 +639,41 @@ pub(super) fn render_all_files_row(
         ))
 }
 
+fn compact_files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
+    let st = ui.review_state;
+    let status_files = computed(move || {
+        data.with(|value| value["status_files"].as_array().cloned())
+            .or_else(|| {
+                st.refs_data
+                    .with(|value| value["status_files"].as_array().cloned())
+            })
+            .unwrap_or_default()
+    });
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .max_h(px(200.))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .border_b_1()
+        .border_color(BORDER)
+        .bg(SURFACE)
+        .child(
+            scroll()
+                .w_full()
+                .min_w(px(0.))
+                .label("Git files list")
+                .child(dynamic(move || {
+                    let d = data.get();
+                    if working_tree_mode(ui) {
+                        git_ops::render_working_tree_list(ui, &d, status_files.get())
+                    } else {
+                        standard_file_list(ui, &d)
+                    }
+                })),
+        )
+}
+
 fn files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
     let st = ui.review_state;
     let status_files = computed(move || {
@@ -832,7 +903,12 @@ fn code_content(
     };
 
     // Right main diff viewer
-    let mut diff_column = view().gap_3().p_3();
+    let is_compact = st.compact.get();
+    let mut diff_column = if is_compact {
+        view().w_full().min_w(px(0.)).gap_2().p_2()
+    } else {
+        view().w_full().min_w(px(0.)).gap_3().p_3()
+    };
     st.file_targets.replace(Default::default());
 
     if let Some(detail) = commit_detail {
@@ -1199,12 +1275,16 @@ fn render_file_card(
     });
 
     let file_btn_path = path.clone();
+    let is_compact = st.compact.get();
     let mut header = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_2()
-        .px_3()
+        .gap_1p5()
+        .px_2p5()
         .py_1p5()
         .bg(INSET)
         .border_b_1()
@@ -1221,12 +1301,14 @@ fn render_file_card(
         .child(if section.is_empty() {
             view().into_element()
         } else {
-            badge(if section == "staged" {
-                "Staged"
-            } else {
-                "Unstaged"
-            })
-            .into_element()
+            view()
+                .flex_shrink_0()
+                .child(badge(if section == "staged" {
+                    "Staged"
+                } else {
+                    "Unstaged"
+                }))
+                .into_element()
         })
         .child(diff_header_path(
             path.clone(),
@@ -1235,26 +1317,31 @@ fn render_file_card(
             true,
             Some(ui),
         ))
-        .child(badge(f_status))
+        .children((!is_compact).then(|| view().flex_shrink_0().child(badge(f_status))))
         .child(dynamic(move || {
             let count = file_pending_count.get();
             if count == 0 {
                 view().into_element()
             } else {
-                status(format!("{count} pending"), Tone::Info).into_element()
+                view()
+                    .flex_shrink_0()
+                    .child(status(format!("{count} pending"), Tone::Info))
+                    .into_element()
             }
         }))
         .child(
             label(format!("+{}", item.additions))
                 .text_size(px(11.5))
                 .font_family(MONO_FONT)
-                .text_color(SUCCESS),
+                .text_color(SUCCESS)
+                .flex_shrink_0(),
         )
         .child(
             label(format!("−{}", item.deletions))
                 .text_size(px(11.5))
                 .font_family(MONO_FONT)
-                .text_color(DANGER),
+                .text_color(DANGER)
+                .flex_shrink_0(),
         );
 
     if item.is_workdir_mode {
@@ -1376,6 +1463,8 @@ fn render_file_card(
     let expand_key = key;
     view()
         .element_ref(&target)
+        .w_full()
+        .min_w(px(0.))
         .rounded(px(RADIUS))
         .border_1()
         .border_color(BORDER)
@@ -1747,7 +1836,12 @@ fn render_file_body(
                 }
             }
 
-            rows.into_element()
+            scroll()
+                .horizontal()
+                .w_full()
+                .min_w(px(0.))
+                .child(rows.w_full())
+                .into_element()
         }
     };
 
@@ -1764,6 +1858,8 @@ fn render_file_body(
     }
 
     view()
+        .w_full()
+        .min_w(px(0.))
         .child(extra_composer)
         .child(unanchored_for_file)
         .child(body)
@@ -1873,8 +1969,7 @@ fn render_diff_line_row(
             )
             .child(
                 label(format!("{prefix} {}", dl.text))
-                    .flex_1()
-                    .min_w(px(0.))
+                    .flex_shrink_0()
                     .font_family(MONO_FONT)
                     .text_size(px(12.))
                     .text_color(text_col),

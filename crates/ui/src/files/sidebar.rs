@@ -310,7 +310,7 @@ pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
         )
 }
 
-fn workbench_panel(ui: Ui) -> impl IntoElement {
+pub fn workbench_panel(ui: Ui) -> impl IntoElement {
     let drilled_chat_card = signal(None::<String>);
     let chat_list_override = signal(false);
     let last_chat_thread = stored(ui.focused_pane().chats.selected_thread.get_untracked());
@@ -654,8 +654,10 @@ fn workbench_project_picker(ui: Ui) -> impl IntoElement {
 
     view()
         .flex_1()
+        .w_full()
         .min_h(px(0.))
         .min_w(px(0.))
+        .overflow_hidden()
         .flex_col()
         .child(
             view()
@@ -716,12 +718,334 @@ fn workbench_project_picker(ui: Ui) -> impl IntoElement {
         })))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskStatusTone {
+    Accent,
+    Success,
+    Attention,
+    Danger,
+    Highlight,
+    Muted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TaskStatusIcon {
+    pub(crate) icon: Icon,
+    pub(crate) tone: TaskStatusTone,
+    pub(crate) tooltip: String,
+}
+
+fn active_task_bot_state(
+    s: &canban_types::Snapshot,
+    card_id: &str,
+) -> Option<canban_types::AcpSessionState> {
+    let expected = canban_types::resource_thread_id("card", card_id);
+    let ctid = s
+        .chat_threads
+        .iter()
+        .find(|t| {
+            t.id == expected || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id)
+        })
+        .map(|t| t.id.as_str())
+        .unwrap_or(expected.as_str());
+    s.acp_sessions
+        .iter()
+        .find(|a| a.thread_id == ctid && a.state.is_active())
+        .map(|a| a.state)
+        .or_else(|| {
+            s.chat_threads
+                .iter()
+                .find(|t| t.id == ctid)
+                .and_then(|t| t.active_acp_state)
+                .filter(|st| st.is_active())
+        })
+}
+
+pub(crate) fn task_status_icon(
+    s: &canban_types::Snapshot,
+    card: &canban_types::Card,
+    ui_merging: bool,
+) -> Option<TaskStatusIcon> {
+    if card.resolved() {
+        return Some(TaskStatusIcon {
+            icon: Icon::Check,
+            tone: TaskStatusTone::Success,
+            tooltip: "Resolved".into(),
+        });
+    }
+
+    // 1. Conflict / Merge failed / Workflow failed / Agent failed
+    if let Some(att) = card
+        .attention
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        let lower = att.to_ascii_lowercase();
+        let is_failure = lower.contains("conflict")
+            || lower.contains("fail")
+            || lower.contains("error")
+            || lower.contains("merge");
+        if is_failure {
+            return Some(TaskStatusIcon {
+                icon: Icon::TriangleAlert,
+                tone: TaskStatusTone::Danger,
+                tooltip: att.to_owned(),
+            });
+        }
+    }
+    if s.workflow_runs
+        .iter()
+        .any(|r| r.card_id.as_deref() == Some(card.id.as_str()) && r.state == "failed")
+    {
+        return Some(TaskStatusIcon {
+            icon: Icon::TriangleAlert,
+            tone: TaskStatusTone::Danger,
+            tooltip: "Workflow failed".into(),
+        });
+    }
+    let mut latest_agents = std::collections::BTreeMap::new();
+    for attempt in s
+        .terminals
+        .iter()
+        .filter_map(|t| t.agent.as_ref())
+        .filter(|a| a.card_id == card.id && a.stage == card.stage)
+    {
+        let prev: Option<&&canban_types::AgentRun> = latest_agents.get(&attempt.profile.id);
+        if prev.is_none_or(|a| a.updated_at <= attempt.updated_at) {
+            latest_agents.insert(attempt.profile.id.clone(), attempt);
+        }
+    }
+    if let Some(failed) = latest_agents.values().find(|a| a.state == "failed") {
+        return Some(TaskStatusIcon {
+            icon: Icon::TriangleAlert,
+            tone: TaskStatusTone::Danger,
+            tooltip: format!("@{} failed", failed.profile.id),
+        });
+    }
+
+    // 2. Blocked / Needs approval / Needs attention
+    let tb_state = active_task_bot_state(s, &card.id);
+    if matches!(
+        tb_state,
+        Some(canban_types::AcpSessionState::WaitingPermission)
+    ) {
+        return Some(TaskStatusIcon {
+            icon: Icon::ShieldAlert,
+            tone: TaskStatusTone::Attention,
+            tooltip: "Blocked · Needs approval".into(),
+        });
+    }
+    let live_terminals = crate::components::activity::running_agents(s, card);
+    if live_terminals
+        .iter()
+        .any(|t| matches!(t.herdr_status(), canban_types::HerdrStatus::Blocked))
+    {
+        return Some(TaskStatusIcon {
+            icon: Icon::ShieldAlert,
+            tone: TaskStatusTone::Attention,
+            tooltip: "Blocked".into(),
+        });
+    }
+    if let Some(ref gate) = card.human_gate {
+        let is_review = card.stage == "review";
+        let tip = if !gate.reason.trim().is_empty() {
+            if is_review {
+                format!("Review · {}", gate.reason.trim())
+            } else {
+                format!("Blocked · {}", gate.reason.trim())
+            }
+        } else if is_review {
+            "Needs review".into()
+        } else {
+            "Blocked · Needs attention".into()
+        };
+        return Some(TaskStatusIcon {
+            icon: if is_review {
+                Icon::Eye
+            } else {
+                Icon::ShieldAlert
+            },
+            tone: TaskStatusTone::Attention,
+            tooltip: tip,
+        });
+    }
+    if let Some(att) = card
+        .attention
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        return Some(TaskStatusIcon {
+            icon: Icon::TriangleAlert,
+            tone: TaskStatusTone::Attention,
+            tooltip: att.to_owned(),
+        });
+    }
+
+    // 3. Running (Merging / Active Task Bot / Running script / Active Agent)
+    let queue = s.merge_queue_status(&card.id);
+    if card.active()
+        && let Some((batch, _, _)) = s.active_merge_batch_for_card(&card.id)
+    {
+        let (icon, tip) = match batch.state.as_str() {
+            "queued" => (Icon::Clock, "Batch queued".to_owned()),
+            "testing" => (Icon::GitMerge, "Testing merge batch".to_owned()),
+            "running" => (Icon::GitMerge, format!("Merging (@{})", batch.profile_id)),
+            _ => (Icon::GitMerge, "Merging".to_owned()),
+        };
+        return Some(TaskStatusIcon {
+            icon,
+            tone: TaskStatusTone::Accent,
+            tooltip: tip,
+        });
+    }
+    let merging = ui_merging
+        || queue.is_some_and(|(pos, _, head)| {
+            pos == 1 && head.state == "waiting_delivery" && head.queue_pause_reason().is_none()
+        })
+        || s.workflow_runs.iter().any(|r| {
+            r.card_id.as_deref() == Some(card.id.as_str())
+                && r.state == "waiting_delivery"
+                && r.queue_pause_reason().is_none()
+        });
+    if card.active() && merging {
+        return Some(TaskStatusIcon {
+            icon: Icon::GitMerge,
+            tone: TaskStatusTone::Accent,
+            tooltip: "Merging".into(),
+        });
+    }
+    if let Some(st) = tb_state {
+        let tip = match st {
+            canban_types::AcpSessionState::Starting => "Starting",
+            _ => "Running",
+        };
+        return Some(TaskStatusIcon {
+            icon: Icon::Zap,
+            tone: TaskStatusTone::Accent,
+            tooltip: tip.into(),
+        });
+    }
+    if !live_terminals.is_empty() {
+        return Some(TaskStatusIcon {
+            icon: Icon::Zap,
+            tone: TaskStatusTone::Accent,
+            tooltip: "Running".into(),
+        });
+    }
+    if card.active()
+        && s.workflow_runs.iter().any(|r| {
+            r.card_id.as_deref() == Some(card.id.as_str())
+                && r.active()
+                && r.state == "waiting_script"
+        })
+    {
+        return Some(TaskStatusIcon {
+            icon: Icon::Zap,
+            tone: TaskStatusTone::Accent,
+            tooltip: "Running script".into(),
+        });
+    }
+
+    // 4. Waiting / Queued
+    if card.active()
+        && !card.hold_auto_merge
+        && let Some((pos, _, head)) = queue
+    {
+        if pos == 1 && head.state == "waiting_delivery" && head.queue_pause_reason().is_some() {
+            return Some(TaskStatusIcon {
+                icon: Icon::Clock,
+                tone: TaskStatusTone::Attention,
+                tooltip: "Queue waiting".into(),
+            });
+        } else if pos > 1 {
+            return Some(TaskStatusIcon {
+                icon: Icon::Clock,
+                tone: TaskStatusTone::Muted,
+                tooltip: format!("Queued (#{pos})"),
+            });
+        }
+    }
+    if card.hold_auto_merge {
+        return Some(TaskStatusIcon {
+            icon: Icon::CirclePause,
+            tone: TaskStatusTone::Muted,
+            tooltip: "Merge held".into(),
+        });
+    }
+    if card.active()
+        && s.workflow_runs
+            .iter()
+            .any(|r| r.card_id.as_deref() == Some(card.id.as_str()) && r.active())
+    {
+        return Some(TaskStatusIcon {
+            icon: Icon::Clock,
+            tone: TaskStatusTone::Muted,
+            tooltip: "Waiting".into(),
+        });
+    }
+
+    // 5. Review stage
+    if card.stage == "review" {
+        return Some(TaskStatusIcon {
+            icon: Icon::Eye,
+            tone: TaskStatusTone::Highlight,
+            tooltip: "In review".into(),
+        });
+    }
+
+    None
+}
+
+pub(crate) fn render_task_status_icon(status: TaskStatusIcon) -> View {
+    let tip = status.tooltip.clone();
+    let a11y = status.tooltip;
+    let color = match status.tone {
+        TaskStatusTone::Accent => ACCENT,
+        TaskStatusTone::Success => SUCCESS,
+        TaskStatusTone::Attention => ATTENTION,
+        TaskStatusTone::Danger => DANGER,
+        TaskStatusTone::Highlight => HIGHLIGHT,
+        TaskStatusTone::Muted => MUTED,
+    };
+    view()
+        .w(px(18.))
+        .h(px(18.))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .label(a11y)
+        .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
+        .child(icon_tinted(status.icon, color).w(px(13.)).h(px(13.)))
+}
+
+fn compact_icon_button(ic: Icon, tip: &'static str, on_press: impl Fn() + 'static) -> View {
+    view()
+        .flex_shrink_0()
+        .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
+        .child(
+            press_target()
+                .w(px(26.))
+                .h(px(26.))
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .bg(CLEAR)
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .accessibility_label(tip)
+                .on_press(on_press)
+                .child(icon_tinted(ic, MUTED).w(px(13.5)).h(px(13.5))),
+        )
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct MiniCardRow {
     id: String,
     number: u64,
     title: String,
-    stage: String,
+    status_icon: Option<TaskStatusIcon>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -737,10 +1061,10 @@ struct BotCardRow {
     project_name: String,
     number: u64,
     title: String,
-    stage: String,
     branch: Option<String>,
     pr_number: Option<u64>,
-    task_bot_state: Option<canban_types::AcpSessionState>,
+    task_bot_active: bool,
+    status_icon: Option<TaskStatusIcon>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -810,30 +1134,6 @@ fn workbench_bot_cards(ui: Ui, on_select_task: std::rc::Rc<dyn Fn(String)>) -> i
             let bot_slug = bot.map(|b| b.slug.as_str()).unwrap_or("");
             let is_main = bot.is_none_or(crate::chats::state::is_main_bot);
 
-            let active_task_bot = |card_id: &str| -> Option<canban_types::AcpSessionState> {
-                let expected = canban_types::resource_thread_id("card", card_id);
-                let ctid = s
-                    .chat_threads
-                    .iter()
-                    .find(|t| {
-                        t.id == expected
-                            || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id)
-                    })
-                    .map(|t| t.id.as_str())
-                    .unwrap_or(expected.as_str());
-                s.acp_sessions
-                    .iter()
-                    .find(|a| a.thread_id == ctid && a.state.is_active())
-                    .map(|a| a.state)
-                    .or_else(|| {
-                        s.chat_threads
-                            .iter()
-                            .find(|t| t.id == ctid)
-                            .and_then(|t| t.active_acp_state)
-                            .filter(|st| st.is_active())
-                    })
-            };
-
             let matches_bot =
                 |c: &canban_types::Card, tb_state: Option<canban_types::AcpSessionState>| -> bool {
                     if let Some(ref pid) = scoped_pid
@@ -862,17 +1162,12 @@ fn workbench_bot_cards(ui: Ui, on_select_task: std::rc::Rc<dyn Fn(String)>) -> i
                 .iter()
                 .filter(|c| c.removed_at.is_none() && c.archived_at.is_none())
                 .filter_map(|c| {
-                    let tb = active_task_bot(&c.id);
+                    let tb = active_task_bot_state(s, &c.id);
                     if !matches_bot(c, tb) {
                         return None;
                     }
-                    let stage_name = s
-                        .projects
-                        .iter()
-                        .find(|p| p.id == c.project_id)
-                        .and_then(|p| p.workflow.stages.iter().find(|st| st.id == c.stage))
-                        .map(|st| st.name.clone())
-                        .unwrap_or_else(|| c.stage.clone());
+                    let ui_merging = ui.merging_cards.with(|ids| ids.contains(&c.id));
+                    let status_icon = task_status_icon(s, c, ui_merging);
                     let branch = c
                         .branch
                         .clone()
@@ -889,19 +1184,18 @@ fn workbench_bot_cards(ui: Ui, on_select_task: std::rc::Rc<dyn Fn(String)>) -> i
                         project_name: s.project_display_name(&c.project_id),
                         number: c.number,
                         title: c.title.clone(),
-                        stage: stage_name,
                         branch,
                         pr_number: c.pull_request.as_ref().map(|pr| pr.number),
-                        task_bot_state: tb,
+                        task_bot_active: tb.is_some(),
+                        status_icon,
                     })
                 })
                 .collect();
 
             // Sort actively executing Task Bots first, then newest card number.
             rows.sort_by(|a, b| {
-                b.task_bot_state
-                    .is_some()
-                    .cmp(&a.task_bot_state.is_some())
+                b.task_bot_active
+                    .cmp(&a.task_bot_active)
                     .then_with(|| b.number.cmp(&a.number))
             });
             rows.truncate(40);
@@ -950,15 +1244,11 @@ fn workbench_bot_cards(ui: Ui, on_select_task: std::rc::Rc<dyn Fn(String)>) -> i
                         .min_w(px(0.)),
                 )
                 .children(pid_open.map(|pid| {
-                    view().flex_shrink_0().child(compact_action(
-                        "Full Board",
-                        Variant::Quiet,
-                        move |_| {
-                            let pane = ui.focused_pane();
-                            pane.project.set(pid.clone());
-                            pane.open_board();
-                        },
-                    ))
+                    compact_icon_button(Icon::Board, "Open full board", move || {
+                        let pane = ui.focused_pane();
+                        pane.project.set(pid.clone());
+                        pane.open_board();
+                    })
                 }))
                 .into_element()
         }))
@@ -1030,18 +1320,7 @@ fn workbench_bot_cards(ui: Ui, on_select_task: std::rc::Rc<dyn Fn(String)>) -> i
                             );
                         }
 
-                        let mut badges = view().flex_row().items_center().gap_1().flex_shrink_0();
-                        if let Some(st) = card.task_bot_state {
-                            let (bot_label, tone) = match st {
-                                canban_types::AcpSessionState::Starting => ("Starting", Tone::Info),
-                                canban_types::AcpSessionState::WaitingPermission => {
-                                    ("Needs approval", Tone::Attention)
-                                }
-                                _ => ("Running", Tone::Info),
-                            };
-                            badges = badges.child(status(bot_label, tone));
-                        }
-                        badges = badges.child(status(card.stage, Tone::Neutral));
+                        let status_icon_el = card.status_icon.map(render_task_status_icon);
 
                         let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
                         if has_changes {
@@ -1109,7 +1388,7 @@ fn workbench_bot_cards(ui: Ui, on_select_task: std::rc::Rc<dyn Fn(String)>) -> i
                                                         .min_w(px(0.)),
                                                 ),
                                         )
-                                        .child(badges),
+                                        .children(status_icon_el),
                                 )
                                 .child(
                                     view()
@@ -1217,11 +1496,15 @@ fn workbench_board(
                                         && c.archived_at.is_none()
                                 })
                                 .take(40)
-                                .map(|c| MiniCardRow {
-                                    id: c.id.clone(),
-                                    number: c.number,
-                                    title: c.title.clone(),
-                                    stage: c.stage.clone(),
+                                .map(|c| {
+                                    let ui_merging =
+                                        ui.merging_cards.with(|ids| ids.contains(&c.id));
+                                    MiniCardRow {
+                                        id: c.id.clone(),
+                                        number: c.number,
+                                        title: c.title.clone(),
+                                        status_icon: task_status_icon(s, c, ui_merging),
+                                    }
                                 })
                                 .collect()
                         });
@@ -1308,10 +1591,8 @@ fn workbench_board(
                                                                 .min_w(px(0.)),
                                                         ),
                                                 )
-                                                .child(
-                                                    view()
-                                                        .flex_shrink_0()
-                                                        .child(status(card.stage, Tone::Neutral)),
+                                                .children(
+                                                    card.status_icon.map(render_task_status_icon),
                                                 ),
                                         );
                                     }
@@ -2001,18 +2282,23 @@ fn workbench_context_and_git_header(
         match cur_tab {
             WorkbenchTab::Board => {
                 let pid_open = target.project_id.clone();
-                right_actions =
-                    right_actions.child(compact_action("Full Board", Variant::Quiet, move |_| {
+                right_actions = right_actions.child(compact_icon_button(
+                    Icon::Board,
+                    "Open full board",
+                    move || {
                         let pane = ui.focused_pane();
                         pane.project.set(pid_open.clone());
                         pane.open_board();
-                    }));
+                    },
+                ));
             }
             WorkbenchTab::Diff => {
                 let pid_open = target.project_id.clone();
                 let wt_cwd = target.using_card_worktree.then(|| target.cwd.clone());
-                right_actions =
-                    right_actions.child(compact_action("Open Git", Variant::Quiet, move |_| {
+                right_actions = right_actions.child(compact_icon_button(
+                    Icon::Expand,
+                    "Open full Git view",
+                    move || {
                         let pane = ui.focused_pane();
                         pane.project.set(pid_open.clone());
                         if let Some(ref cwd) = wt_cwd {
@@ -2021,12 +2307,16 @@ fn workbench_context_and_git_header(
                         } else {
                             crate::review::open_compare(pane);
                         }
-                    }));
+                    },
+                ));
             }
             WorkbenchTab::Files | WorkbenchTab::Shell => {}
         }
 
         let context_row = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
             .px_3()
             .py_1p5()
             .border_b_1()
@@ -2046,16 +2336,23 @@ fn workbench_context_and_git_header(
                 .map(|(_, st)| st.clone())
         });
 
-        let mut header = view().flex_shrink_0().flex_col().child(context_row);
+        let mut header = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_shrink_0()
+            .flex_col()
+            .child(context_row);
 
         if let Some(st) = current_git {
             let offline = target.host_offline;
             let syncing = syncing_memo.get();
             let unavailable = st.unavailable_reason();
             let sync_disabled = syncing || offline || unavailable.is_some();
+            let has_diff = st.ahead > 0 || st.behind > 0;
             let sync_hint = if let Some(reason) = unavailable {
                 reason.to_owned()
-            } else {
+            } else if has_diff || syncing || offline {
                 crate::terminals::worktrees::sync_git_button_hint(
                     &st.branch,
                     u32::try_from(st.ahead).unwrap_or(u32::MAX),
@@ -2063,6 +2360,8 @@ fn workbench_context_and_git_header(
                     syncing,
                     offline,
                 )
+            } else {
+                format!("Sync {} (up to date)", st.branch)
             };
 
             let mut left_git = view()
@@ -2113,7 +2412,46 @@ fn workbench_context_and_git_header(
                 );
             }
 
-            if st.ahead > 0 || st.behind > 0 {
+            let target_sync = target.clone();
+            let st_sync = st.clone();
+            let a11y_label = sync_hint.clone();
+            let icon_color = if !sync_disabled && has_diff {
+                ACCENT
+            } else {
+                MUTED
+            };
+            let mut sync_btn = press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .min_w(px(26.))
+                .min_h(px(26.))
+                .px_1p5()
+                .rounded(px(5.))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .flex_shrink_0()
+                .bg(CLEAR)
+                .border_1()
+                .border_color(CLEAR)
+                .hover(|s| s.bg(INSET))
+                .active(|s| s.opacity(0.6))
+                .focus(|s| s.border_color(ACCENT))
+                .disabled_style(|s| s.opacity(0.4))
+                .disabled(move || sync_disabled)
+                .accessibility_label(move || Some(a11y_label.clone().into()))
+                .tooltip(hint_tooltip(sync_hint).placement(Placement::Bottom))
+                .on_press(move |_: &()| {
+                    sync_workbench_git(ui, target_sync.clone(), st_sync.clone());
+                })
+                .child(
+                    icon_tinted(Icon::Refresh, icon_color)
+                        .w(px(12.5))
+                        .h(px(12.5))
+                        .flex_shrink_0(),
+                );
+
+            if !syncing && has_diff {
                 let mut counts = String::new();
                 if st.ahead > 0 {
                     counts.push_str(&format!("↑{}", st.ahead));
@@ -2124,33 +2462,22 @@ fn workbench_context_and_git_header(
                     }
                     counts.push_str(&format!("↓{}", st.behind));
                 }
-                left_git = left_git.child(
-                    muted(counts)
+                sync_btn = sync_btn.child(
+                    text(counts)
                         .font_family(MONO_FONT)
-                        .text_size(px(11.))
                         .tabular_nums()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if sync_disabled { MUTED } else { TEXT })
                         .flex_shrink_0(),
                 );
             }
 
-            let target_sync = target.clone();
-            let st_sync = st.clone();
-            let sync_btn = view()
-                .flex_shrink_0()
-                .tooltip(hint_tooltip(sync_hint))
-                .child(
-                    compact_action(
-                        if syncing { "Syncing…" } else { "Sync" },
-                        Variant::Quiet,
-                        move |_| {
-                            sync_workbench_git(ui, target_sync.clone(), st_sync.clone());
-                        },
-                    )
-                    .disabled(move || sync_disabled),
-                );
-
             header = header.child(
                 view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .px_3()
                     .py_1()
                     .border_b_1()
@@ -2172,10 +2499,13 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
     let ctx = computed(move || resolve_workbench_project(ui));
     let diff_project = signal(String::new());
     let diff_card = signal(String::new());
+    let diff_review_state = crate::review::State::new();
+    diff_review_state.compact.set(true);
+    diff_review_state.sidebar_open.set(false);
     let diff_ui = Ui {
         project: diff_project,
         card: diff_card,
-        review_state: crate::review::State::new(),
+        review_state: diff_review_state,
         ..ui
     };
 
@@ -2246,8 +2576,10 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
 
     view()
         .flex_1()
+        .w_full()
         .min_h(px(0.))
         .min_w(px(0.))
+        .overflow_hidden()
         .flex_col()
         .child(dynamic(move || match ctx.get() {
             WorkbenchProjectContext::Unselected => workbench_project_picker(ui).into_element(),
@@ -2681,8 +3013,10 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
 
     view()
         .flex_1()
+        .w_full()
         .min_h(px(0.))
         .min_w(px(0.))
+        .overflow_hidden()
         .flex_col()
         .child(
             view()

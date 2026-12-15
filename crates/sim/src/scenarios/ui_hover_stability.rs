@@ -910,6 +910,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_task_merge_failure_attention_icon(now_ms, &mut trace) {
         setup_errors.push(format!("Task merge failure attention icon: {error:#}"));
     }
+    if let Err(error) = verify_workbench_diff_status_and_icons(now_ms, &mut trace) {
+        setup_errors.push(format!("Workbench diff, status & icons: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -4500,5 +4503,271 @@ fn verify_task_merge_failure_attention_icon(now_ms: u64, trace: &mut EventTrace)
         .to_string(),
     );
     record_coverage_hit(TASK_MERGE_FAILURE_ATTENTION_ICON_COVERAGE);
+    Ok(())
+}
+
+const WORKBENCH_DIFF_STATUS_AND_ICONS_COVERAGE: &str =
+    "desktop_ui.workbench_diff_status_and_icons_verified";
+
+const LONG_DIFF_LINE: &str = "pub fn execute_deterministic_workbench_diff_horizontal_scroll_verification_with_extremely_long_identifier_name_that_exceeds_380px_narrow_right_workbench_viewport_width() -> bool { true }";
+
+#[derive(Clone, PartialEq, Props)]
+struct WorkbenchNarrowProps {
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn WorkbenchNarrowProbe(props: WorkbenchNarrowProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("board".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+    let mut snap = snapshot(now_ms);
+    snap.terminal_contexts.push(fixture!({
+        "terminal_id": "active-terminal",
+        "core_id": "sim-core",
+        "terminal": "active-terminal",
+        "cwd": "/sim/desktop",
+        "directory_root": "/sim/desktop",
+        "project_id": PROJECT,
+        "card_id": null,
+        "branch": "main",
+        "dirty": true,
+        "ahead": 2,
+        "behind": 1,
+        "git": {
+            "root": "/sim/desktop",
+            "sync": "ready"
+        }
+    }));
+    ui.snapshot.set(snap);
+    ui.review.set(Some(fixture!({
+        "card_id": CARD,
+        "revision": 2,
+        "target_branch": "main",
+        "target_head": "base",
+        "card_head": "head",
+        "source_branch": "worker-changes",
+        "worktree": "/sim/desktop-review",
+        "files": ["crates/ui/src/files/very_long_workbench_diff_file_name.rs"],
+        "patch": format!(
+            "diff --git a/crates/ui/src/files/very_long_workbench_diff_file_name.rs b/crates/ui/src/files/very_long_workbench_diff_file_name.rs\n--- a/crates/ui/src/files/very_long_workbench_diff_file_name.rs\n+++ b/crates/ui/src/files/very_long_workbench_diff_file_name.rs\n@@ -1 +1 @@\n-fn old_fn() -> bool {{ false }}\n+{LONG_DIFF_LINE}\n"
+        ),
+        "truncated": false,
+        "dirty": false,
+        "conflicts": [],
+        "token": "review-token",
+        "merge_allowed": true,
+    })));
+    canban_ui::files::sidebar::open_tab(ui, canban_ui::files::sidebar::WorkbenchTab::Board);
+
+    view()
+        .w(px(380.))
+        .h(px(900.))
+        .overflow_hidden()
+        .child(canban_ui::files::sidebar::workbench_panel(ui))
+}
+
+fn verify_workbench_diff_status_and_icons(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let wb_width = 380.0_f32;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(wb_width), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<WorkbenchNarrowProbe>(move || {
+        WorkbenchNarrowProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("initial mount of WorkbenchNarrowProbe")?;
+
+    let check_bounded =
+        |mounted: &Mounted, id: NodeId, what: &str| -> Result<(f32, f32, f32, f32)> {
+            let rect = mounted
+                .abs_rect(id)
+                .with_context(|| format!("missing frame for {what} ({id})"))?;
+            ensure!(
+                rect.2 > 0.0 && rect.3 > 0.0,
+                "{what} ({id}) collapsed to non-positive size {}x{}",
+                rect.2,
+                rect.3
+            );
+            ensure!(
+                rect.0 >= -1.0 && rect.0 + rect.2 <= wb_width + 1.0,
+                "{what} ({id}) rect x={}..{} escaped 380px Right Workbench",
+                rect.0,
+                rect.0 + rect.2
+            );
+            Ok(rect)
+        };
+
+    // 1. Tasks tab: icon-only Full Board & Branch Sync buttons (zero text buttons) + status icons.
+    ensure!(
+        !mounted.has_text("Full Board") && !mounted.has_text("Full board"),
+        "Tasks tab must not render a 'Full board' text button"
+    );
+    ensure!(
+        !mounted.has_text("Sync"),
+        "Tasks tab must not render a 'Sync' text button"
+    );
+
+    let full_board_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some("Open full board")).then_some(id))
+        .context("missing icon-only 'Open full board' button in Tasks tab")?;
+    let full_board_rect = check_bounded(&mounted, full_board_id, "Open full board icon button")?;
+
+    let sync_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            node.label
+                .as_deref()
+                .is_some_and(|l| l.contains("main") && l.contains("Sync"))
+                .then_some(id)
+        })
+        .context("missing icon-only Branch Sync button in Tasks tab")?;
+    let sync_btn_rect = check_bounded(&mounted, sync_btn_id, "Branch Sync icon button")?;
+
+    let ahead_behind_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "↑2 ↓1").then_some(id))
+        .context("missing compact '↑2 ↓1' tabular badge beside Branch Sync icon")?;
+    let _ = check_bounded(&mounted, ahead_behind_id, "Branch Sync ↑2 ↓1 badge")?;
+
+    // Task live status icons (Running & Review) present with tooltips/a11y labels and NO text badges.
+    ensure!(
+        !mounted.has_text("Running") && !mounted.has_text("develop"),
+        "Tasks list rows must use compact status icons instead of text badges"
+    );
+    let running_icon_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some("Running")).then_some(id))
+        .context("missing compact 'Running' status icon in Tasks list")?;
+    let _ = check_bounded(&mounted, running_icon_id, "Running task status icon")?;
+
+    let review_icon_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some("Review · Review required")).then_some(id)
+        })
+        .context("missing compact 'Review · Review required' status icon in Tasks list")?;
+    let _ = check_bounded(&mounted, review_icon_id, "Review task status icon")?;
+
+    // 2. Click a Task row -> embedded Task detail header also shows status icon + truncated title bounded in 380px.
+    let review_title_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Review worker changes").then_some(id))
+        .context("missing 'Review worker changes' row in Tasks list")?;
+    let review_row_press = find_pressable_ancestor(&mounted, review_title_id)
+        .context("missing pressable ancestor for 'Review worker changes' row")?;
+    ensure!(
+        core.component_event(review_row_press, EventKind::Press, &EventPayload::None),
+        "Task row did not handle Press"
+    );
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after opening embedded Task detail")?;
+
+    let detail_status_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some("Review · Review required")).then_some(id)
+        })
+        .context("missing compact status icon in embedded Task detail header")?;
+    let _ = check_bounded(
+        &mounted,
+        detail_status_id,
+        "Embedded Task detail status icon",
+    )?;
+
+    // 3. Switch to Diff tab at 380px -> narrow toolbar controls unclipped & long diff line rendered.
+    let diff_tab_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Diff").then_some(id))
+        .context("missing 'Diff' segment tab in Workbench header")?;
+    let diff_tab_press = find_pressable_ancestor(&mounted, diff_tab_text_id)
+        .context("missing pressable ancestor for 'Diff' tab")?;
+    ensure!(
+        core.component_event(diff_tab_press, EventKind::Press, &EventPayload::None),
+        "'Diff' tab did not handle Press"
+    );
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after switching Workbench to Diff tab")?;
+
+    for (label_name, desc) in [
+        ("Toggle changed files", "Diff compact toolbar Files toggle"),
+        ("Compare refs", "Diff compact toolbar Compare toggle"),
+        (
+            "Refresh Git refs, log & diff",
+            "Diff compact toolbar Refresh button",
+        ),
+    ] {
+        let ctrl_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.label.as_deref() == Some(label_name)).then_some(id))
+            .with_context(|| format!("missing {desc} ('{label_name}') in narrow Diff tab"))?;
+        let _ = check_bounded(&mounted, ctrl_id, desc)?;
+    }
+
+    let diff_scroll_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some("Git diff code")).then_some(id))
+        .context("missing 'Git diff code' scroll container in narrow Diff tab")?;
+    let diff_scroll_rect = check_bounded(&mounted, diff_scroll_id, "Git diff code viewport")?;
+    ensure!(
+        diff_scroll_rect.2 >= 340.0,
+        "Diff code viewport width {} was squeezed by sidebars inside 380px Right Workbench",
+        diff_scroll_rect.2
+    );
+
+    let expected_long_line = format!("+ {LONG_DIFF_LINE}");
+    let long_line_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == expected_long_line).then_some(id))
+        .context("missing long diff line in narrow Workbench Diff tab")?;
+    let long_line_rect = mounted
+        .abs_rect(long_line_id)
+        .context("missing frame for long diff line")?;
+    ensure!(
+        long_line_rect.2 > wb_width,
+        "long diff line width {} should exceed 380px inside horizontal scroll container instead of clipping/squashing",
+        long_line_rect.2
+    );
+
+    trace.record_actor(
+        104,
+        now_ms,
+        "Workbench",
+        "workbench_diff_status_and_icons_verified",
+        json!({
+            "wb_width": wb_width,
+            "full_board_right": full_board_rect.0 + full_board_rect.2,
+            "sync_btn_right": sync_btn_rect.0 + sync_btn_rect.2,
+            "diff_viewport_w": diff_scroll_rect.2,
+            "long_line_w": long_line_rect.2,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(WORKBENCH_DIFF_STATUS_AND_ICONS_COVERAGE);
     Ok(())
 }

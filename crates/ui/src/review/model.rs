@@ -433,6 +433,7 @@ pub struct DiffViewport {
 
 #[derive(Clone, Copy)]
 pub struct State {
+    pub compact: Signal<bool>,
     pub sidebar_open: Signal<bool>,
     pub compare_open: Signal<bool>,
     pub collapsed_files: Signal<std::collections::BTreeSet<String>>,
@@ -540,6 +541,7 @@ impl Default for State {
 impl State {
     pub fn new() -> Self {
         Self {
+            compact: signal(false),
             sidebar_open: signal(true),
             compare_open: signal(false),
             collapsed_files: signal(Default::default()),

@@ -1671,27 +1671,39 @@ pub fn screen(ui: Ui) -> impl IntoElement {
 
     view()
         .flex_1()
+        .w_full()
         .min_h(px(0.))
         .min_w(px(0.))
+        .overflow_hidden()
         .bg(BACKGROUND)
-        .child(sidebar::render_top_bar(ui))
+        .child(
+            when(
+                move || st.compact.get(),
+                move || sidebar::render_compact_top_bar(ui),
+            )
+            .otherwise(move || sidebar::render_top_bar(ui)),
+        )
         .child(sidebar::repository_picker(ui))
         .child(crate::hosts::offline_banner(ui))
         .child(
             view()
                 .flex_1()
+                .w_full()
                 .min_h(px(0.))
                 .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .child(when(
-                    move || st.sidebar_open.get() && !ui.narrow.get(),
+                    move || st.sidebar_open.get() && !ui.narrow.get() && !st.compact.get(),
                     move || sidebar::render_left_sidebar(ui),
                 ))
                 .child(
                     view()
                         .flex_1()
+                        .w_full()
                         .min_w(px(0.))
                         .min_h(px(0.))
+                        .overflow_hidden()
                         .child(when(
                             move || st.mode.get() != "git",
                             move || sidebar::render_card_delivery_banner(ui),
