@@ -266,6 +266,203 @@ pub(crate) fn is_merging_indexed(
     })
 }
 
+fn terminal_agent_retryable(
+    snapshot: &canban_types::Snapshot,
+    card_id: &str,
+    terminal_id: Option<&str>,
+) -> bool {
+    let Some(tid) = terminal_id else {
+        return false;
+    };
+    snapshot
+        .terminals
+        .iter()
+        .find(|t| t.id == tid)
+        .and_then(|t| t.agent.as_ref())
+        .filter(|a| a.card_id == card_id)
+        .is_some_and(|a| {
+            let core_replaced = a.connection_state == "replaced";
+            let stopped = core_replaced
+                || a.terminal.is_none()
+                || a.observed
+                    .as_ref()
+                    .is_some_and(|v| matches!(v["state"].as_str(), Some("finished" | "missing")));
+            stopped
+                && (core_replaced
+                    || matches!(
+                        a.state.as_str(),
+                        "failed" | "blocked" | "needs_report" | "missing" | "unknown"
+                    ))
+        })
+}
+
+/// Concise English attention reason when a Task has a merge failure, merge conflict,
+/// workflow failure, blocked gate, or interrupted delivery that requires human action.
+pub fn task_needs_attention(
+    snapshot: &canban_types::Snapshot,
+    card: &canban_types::Card,
+) -> Option<String> {
+    if !card.active() || card.resolved() {
+        return None;
+    }
+
+    if let Some((batch, _, _)) = snapshot.active_merge_batch_for_card(&card.id)
+        && let Some(kind) = batch.failure_kind.as_deref()
+    {
+        return Some(if kind == "conflict" {
+            "Merge conflict — needs attention".to_owned()
+        } else {
+            "Auto-merge failed — needs attention".to_owned()
+        });
+    }
+
+    for run in snapshot
+        .workflow_runs
+        .iter()
+        .filter(|r| r.card_id.as_deref() == Some(card.id.as_str()) && r.active())
+    {
+        let is_deliver = run.step_is_deliver();
+        let active_agent_retryable =
+            terminal_agent_retryable(snapshot, &card.id, run.terminal_id.as_deref());
+        let deliver_retryable = is_deliver
+            && (matches!(run.state.as_str(), "failed" | "blocked")
+                || (run.state == "waiting_agent"
+                    && (run.error.is_some() || active_agent_retryable)));
+        let agent_retryable = !is_deliver
+            && active_agent_retryable
+            && matches!(run.state.as_str(), "waiting_agent" | "running" | "blocked");
+
+        if is_deliver {
+            let conflict_exhausted = run
+                .step
+                .as_deref()
+                .and_then(|k| run.definition.steps.get(k))
+                .is_some_and(|st| match st {
+                    canban_types::WorkflowStep::Deliver {
+                        max_conflict_attempts,
+                        ..
+                    } => {
+                        *max_conflict_attempts > 0
+                            && run.inputs["conflict_attempts"].as_u64().unwrap_or(0)
+                                >= u64::from(*max_conflict_attempts)
+                    }
+                    _ => false,
+                });
+            let mentions_conflict = run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("conflict"))
+                || card
+                    .attention
+                    .as_deref()
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("conflict"));
+            if conflict_exhausted
+                || ((deliver_retryable || matches!(run.state.as_str(), "failed" | "blocked"))
+                    && mentions_conflict)
+            {
+                return Some("Merge conflict — needs attention".to_owned());
+            }
+            if deliver_retryable || run.state == "failed" {
+                return Some("Auto-merge failed — needs attention".to_owned());
+            }
+            if run.state == "waiting_delivery" && run.queue_pause_reason().is_some() {
+                return Some("Auto-merge paused — needs attention".to_owned());
+            }
+            if run.state == "stale" {
+                return Some("Auto-merge stalled — needs attention".to_owned());
+            }
+        } else {
+            if run.state == "failed" || agent_retryable {
+                return Some("Workflow failed — needs attention".to_owned());
+            }
+            if run.state == "blocked" {
+                return Some("Blocked — needs attention".to_owned());
+            }
+            if run.state == "stale" {
+                return Some("Workflow stalled — needs attention".to_owned());
+            }
+            if run.state == "waiting_approval" {
+                return Some("Review required — needs attention".to_owned());
+            }
+        }
+    }
+
+    if let Some(att) = card
+        .attention
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lower = att.to_ascii_lowercase();
+        if lower.contains("conflict") {
+            return Some("Merge conflict — needs attention".to_owned());
+        }
+        if lower.contains("merge") || lower.contains("deliver") {
+            return Some("Auto-merge failed — needs attention".to_owned());
+        }
+        return Some("Needs attention".to_owned());
+    }
+
+    if card.human_gate.is_some() {
+        return Some(if card.stage == "review" {
+            "Review required — needs attention".to_owned()
+        } else {
+            "Blocked — needs attention".to_owned()
+        });
+    }
+
+    let mut latest = std::collections::BTreeMap::new();
+    for attempt in snapshot
+        .terminals
+        .iter()
+        .filter_map(|t| t.agent.as_ref())
+        .filter(|a| a.card_id == card.id && a.stage == card.stage)
+    {
+        let previous: Option<&&canban_types::AgentRun> = latest.get(&attempt.profile.id);
+        if previous.is_none_or(|a| a.updated_at <= attempt.updated_at) {
+            latest.insert(attempt.profile.id.clone(), attempt);
+        }
+    }
+    if latest.values().any(|a| a.state == "failed") {
+        return Some("Workflow failed — needs attention".to_owned());
+    }
+
+    None
+}
+
+/// Semantic icon tint for a `task_needs_attention` tooltip string.
+pub fn task_attention_color(reason: &str) -> ThemeColor {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("failed") || lower.contains("conflict") {
+        DANGER
+    } else {
+        ATTENTION
+    }
+}
+
+/// Compact warning icon with tooltip and accessible label for Tasks requiring human action.
+pub fn task_attention_icon_with_placement(reason: String, size: f32, placement: Placement) -> View {
+    let color = task_attention_color(&reason);
+    let a11y = reason.clone();
+    view()
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .tooltip(hint_tooltip(reason).placement(placement))
+        .label(a11y)
+        .child(
+            icon_tinted(Icon::TriangleAlert, color)
+                .w(px(size))
+                .h(px(size)),
+        )
+}
+
+/// Compact warning icon with default top tooltip placement.
+pub fn task_attention_icon(reason: String, size: f32) -> View {
+    task_attention_icon_with_placement(reason, size, Placement::Top)
+}
+
 /// Semantic status descriptors `(label, tone, live)` for a Card on the Board.
 pub fn card_status_specs(
     snapshot: &canban_types::Snapshot,

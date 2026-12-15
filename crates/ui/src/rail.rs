@@ -58,6 +58,7 @@ struct ConversationRow {
     title: String,
     card_id: Option<String>,
     card_number: Option<u64>,
+    attention_tooltip: Option<String>,
     unread_count: usize,
     streaming: bool,
     created_at: u64,
@@ -312,6 +313,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                         title,
                         card_id: None,
                         card_number: None,
+                        attention_tooltip: None,
                         unread_count: t.unread_count as usize,
                         streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
                         created_at: t.created_at,
@@ -362,6 +364,9 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     title,
                     card_id: Some(card.id.clone()),
                     card_number: Some(card.number),
+                    attention_tooltip: crate::components::activity::task_needs_attention(
+                        snap, card,
+                    ),
                     unread_count: t.unread_count as usize,
                     streaming,
                     created_at: t.created_at,
@@ -696,6 +701,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         card_id.to_owned(),
                         card_number,
                         conv.title,
+                        conv.attention_tooltip,
                         selected,
                         conv.unread_count,
                         conv.streaming,
@@ -812,6 +818,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                                 card_id.to_owned(),
                                 card_number,
                                 conv.title,
+                                conv.attention_tooltip,
                                 selected,
                                 conv.unread_count,
                                 conv.streaming,
@@ -1318,6 +1325,7 @@ fn task_conversation_item(
     card_id: String,
     card_number: u64,
     title: String,
+    attention_tooltip: Option<String>,
     selected: bool,
     unread_count: usize,
     streaming: bool,
@@ -1371,6 +1379,16 @@ fn task_conversation_item(
                         .truncate(),
                 ),
         );
+    if let Some(tip) = attention_tooltip {
+        main_row = main_row.child(
+            crate::components::activity::task_attention_icon_with_placement(
+                tip,
+                12.5,
+                Placement::Right,
+            )
+            .key("task-attention"),
+        );
+    }
     if streaming {
         main_row = main_row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
     } else {

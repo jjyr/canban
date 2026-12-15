@@ -155,6 +155,7 @@ fn mobile_card_row(
         github_cached,
         tags,
         active_tags,
+        attention_tooltip,
         status_specs,
         running,
         ephemeral_agents,
@@ -245,6 +246,10 @@ fn mobile_card_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(MUTED)
                         .tabular_nums(),
+                )
+                .children(
+                    attention_tooltip
+                        .map(|tip| crate::components::activity::task_attention_icon(tip, 13.0)),
                 )
                 .children(top_chips),
         )

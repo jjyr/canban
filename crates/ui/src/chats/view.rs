@@ -41,6 +41,7 @@ struct TaskHeaderContext {
     card_number: u64,
     stage_name: String,
     pr_number: Option<u64>,
+    attention_tooltip: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -117,6 +118,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                 card_number: card.number,
                 stage_name,
                 pr_number: card.pull_request.as_ref().map(|pr| pr.number),
+                attention_tooltip: crate::components::activity::task_needs_attention(snap, card),
             }
         });
         let is_conversation = !is_task_thread
@@ -1268,6 +1270,12 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                 view()
                                     .flex_shrink_0()
                                     .child(status(task.stage_name, Tone::Neutral)),
+                            );
+                        }
+                        if let Some(tip) = task.attention_tooltip {
+                            left = left.child(
+                                crate::components::activity::task_attention_icon(tip, 13.5)
+                                    .key("task-attention"),
                             );
                         }
                         if let Some(pr) = task.pr_number {

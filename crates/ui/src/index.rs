@@ -28,6 +28,7 @@ pub struct RunningAgentBadge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CardStatusDigest {
     pub is_merging: bool,
+    pub attention_tooltip: Option<String>,
     pub specs_normal: Vec<(String, Tone, bool)>,
     pub specs_ui_merging: Vec<(String, Tone, bool)>,
     pub running: Vec<RunningAgentBadge>,
@@ -297,6 +298,7 @@ pub fn build_card_status(snapshot: &Snapshot) -> BTreeMap<String, CardStatusDige
     for c in snapshot.cards.iter().filter(|c| c.active()) {
         let queue = queue_status.get(c.id.as_str()).copied();
         let is_merging = crate::components::activity::is_merging_indexed(snapshot, c, queue);
+        let attention_tooltip = crate::components::activity::task_needs_attention(snapshot, c);
         let specs_normal =
             crate::components::activity::card_status_specs_indexed(snapshot, c, false, queue);
         let specs_ui_merging = if c.resolved() || is_merging {
@@ -314,6 +316,7 @@ pub fn build_card_status(snapshot: &Snapshot) -> BTreeMap<String, CardStatusDige
             c.id.clone(),
             CardStatusDigest {
                 is_merging,
+                attention_tooltip,
                 specs_normal,
                 specs_ui_merging,
                 running,

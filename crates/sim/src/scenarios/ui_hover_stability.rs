@@ -907,6 +907,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_branch_diff_summary_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Branch diff summary geometry: {error:#}"));
     }
+    if let Err(error) = verify_task_merge_failure_attention_icon(now_ms, &mut trace) {
+        setup_errors.push(format!("Task merge failure attention icon: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -4176,5 +4179,326 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
         .to_string(),
     );
     record_coverage_hit(BRANCH_DIFF_SUMMARY_COVERAGE);
+    Ok(())
+}
+
+const TASK_MERGE_FAILURE_ATTENTION_ICON_COVERAGE: &str =
+    "desktop_ui.task_merge_failure_attention_icon_verified";
+const TASK_ATTENTION_SWITCH_CONFLICT: &str = "__sim_task_attention_switch_conflict";
+const TASK_ATTENTION_CLEAR: &str = "__sim_task_attention_clear";
+
+#[derive(Clone, PartialEq, Props)]
+struct TaskAttentionIconProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn TaskAttentionIconProbe(props: TaskAttentionIconProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let card_id = "merge-fail-card-204";
+    let thread_id = "thread:card:merge-fail-card-204";
+
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+    ui.chats.selected_thread.set(thread_id.into());
+
+    let mut card = fixture_card(
+        card_id,
+        PROJECT,
+        204,
+        "Deliver queue merge with long descriptive title for overflow check across surfaces",
+        "review",
+        now_ms - 40_000,
+    );
+    card.worktree = Some("/sim/desktop-204".into());
+    card.branch = Some("feat/attention-204".into());
+
+    let failed_deliver_run: canban_types::WorkflowRun = fixture!({
+        "id": "run-deliver-204",
+        "project_id": PROJECT,
+        "card_id": card_id,
+        "workflow_id": "delivery",
+        "definition_revision": 1,
+        "definition": {
+            "id": "delivery",
+            "name": "Delivery",
+            "entries": {"review": "deliver"},
+            "steps": {
+                "deliver": {
+                    "type": "deliver",
+                    "sync_upstream": true,
+                    "max_conflict_attempts": 3,
+                    "next": "done"
+                },
+                "done": {"type": "complete"}
+            }
+        },
+        "state": "failed",
+        "step": "deliver",
+        "visit": 1,
+        "terminal_id": null,
+        "trigger_event_id": null,
+        "input_digest": "d204",
+        "inputs": {"queued_at": now_ms - 30_000},
+        "outputs": {},
+        "history": [],
+        "error": "Auto-merge failed: test suite exited with code 1",
+        "created_at": now_ms - 30_000,
+        "updated_at": now_ms - 5_000
+    });
+
+    let mut snap = Snapshot {
+        projects: vec![project(PROJECT, "Desktop")],
+        cards: vec![card],
+        workflow_runs: vec![failed_deliver_run],
+        chat_threads: vec![ChatThreadSummary {
+            id: thread_id.into(),
+            owner: ThreadOwner::Resource(ResourceRef {
+                kind: "card".into(),
+                id: card_id.into(),
+                scope_id: Some(PROJECT.into()),
+            }),
+            scope_id: Some(PROJECT.into()),
+            bot_id: None,
+            title: "Task #204".into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms - 5_000,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: Some("Auto-merge failed".into()),
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms - 40_000,
+        }],
+        ..Snapshot::default()
+    };
+    snap.bots = snapshot(now_ms).bots;
+    ui.snapshot.set(snap);
+
+    view()
+        .size_full()
+        .flex_row()
+        .overflow_hidden()
+        .child(
+            view()
+                .absolute()
+                .label(TASK_ATTENTION_SWITCH_CONFLICT)
+                .on_press(move |_: &()| {
+                    ui.snapshot.update(|s| {
+                        s.workflow_runs.clear();
+                        s.merge_batches.push(fixture!({
+                            "id": "batch-204",
+                            "project_id": PROJECT,
+                            "profile_id": "merger",
+                            "target_branch": "main",
+                            "target_head": "abc1234",
+                            "worktree": "/sim/batch-204",
+                            "state": "running",
+                            "failure_kind": "conflict",
+                            "conflict_card_number": 204,
+                            "conflict_files": ["crates/ui/src/rail.rs"],
+                            "items": [{
+                                "card_id": card_id,
+                                "card_number": 204,
+                                "workflow_run_id": "run-deliver-204",
+                                "branch": "feat/attention-204",
+                                "worktree": "/sim/desktop-204",
+                                "base_head": "abc1234",
+                                "evicted": false
+                            }],
+                            "prompt": "Resolve merge conflict",
+                            "created_at": now_ms - 4_000,
+                            "updated_at": now_ms - 2_000
+                        }));
+                    });
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(TASK_ATTENTION_CLEAR)
+                .on_press(move |_: &()| {
+                    ui.snapshot.update(|s| {
+                        s.workflow_runs.clear();
+                        s.merge_batches.clear();
+                        for c in &mut s.cards {
+                            if c.id == card_id {
+                                c.attention = None;
+                                c.human_gate = None;
+                            }
+                        }
+                    });
+                }),
+        )
+        .child(canban_ui::sidebar(ui))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(42.))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(chats::chrome_bar(ui)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .overflow_hidden()
+                        .child(board::screen(ui)),
+                ),
+        )
+}
+
+fn verify_task_merge_failure_attention_icon(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let viewport_w = 1280.0_f32;
+    let viewport_h = 820.0_f32;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(viewport_h)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<TaskAttentionIconProbe>(move || {
+        TaskAttentionIconProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of TaskAttentionIconProbe")?;
+
+    let assert_attention_on_all_three_surfaces = |mounted: &Mounted,
+                                                  expected_label: &str|
+     -> Result<(usize, usize, usize)> {
+        let mut sidebar_hits = 0usize;
+        let mut chrome_hits = 0usize;
+        let mut board_hits = 0usize;
+        for (&id, node) in &mounted.nodes {
+            if node.label.as_deref() != Some(expected_label) {
+                continue;
+            }
+            let (x, y, w, h) = mounted
+                .abs_rect(id)
+                .with_context(|| format!("attention icon '{expected_label}' missing frame"))?;
+            ensure!(
+                w >= 10.0 && h >= 10.0,
+                "attention icon '{expected_label}' collapsed to {w}x{h}"
+            );
+            if x < 240.5 {
+                ensure!(
+                    x >= -0.5 && x + w <= 240.5,
+                    "sidebar attention icon overflowed 240px rail: x={x}, w={w}"
+                );
+                sidebar_hits += 1;
+            } else if y < 44.0 {
+                ensure!(
+                    x >= 239.5 && x + w <= viewport_w + 0.5,
+                    "chrome bar attention icon overflowed viewport {viewport_w}: x={x}, w={w}"
+                );
+                chrome_hits += 1;
+            } else {
+                ensure!(
+                    x >= 239.5 && x + w <= viewport_w + 0.5,
+                    "board tile attention icon overflowed viewport {viewport_w}: x={x}, w={w}"
+                );
+                board_hits += 1;
+            }
+        }
+        ensure!(
+            sidebar_hits >= 1 && chrome_hits >= 1 && board_hits >= 1,
+            "expected '{expected_label}' icon on sidebar ({sidebar_hits}), chrome bar ({chrome_hits}), and board ({board_hits})"
+        );
+        Ok((sidebar_hits, chrome_hits, board_hits))
+    };
+
+    // 1. Failed auto-merge renders warning icon on all 3 surfaces with zero horizontal overflow.
+    let (s1, c1, b1) =
+        assert_attention_on_all_three_surfaces(&mounted, "Auto-merge failed — needs attention")?;
+
+    // 2. Switching to active MergeBatch conflict updates all 3 surfaces to Merge conflict tooltip.
+    let switch_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some(TASK_ATTENTION_SWITCH_CONFLICT)).then_some(id)
+        })
+        .context("missing TASK_ATTENTION_SWITCH_CONFLICT trigger")?;
+    ensure!(
+        core.component_event(switch_id, EventKind::Press, &EventPayload::None),
+        "TASK_ATTENTION_SWITCH_CONFLICT did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after switching to merge conflict")?;
+    let (s2, c2, b2) =
+        assert_attention_on_all_three_surfaces(&mounted, "Merge conflict — needs attention")?;
+    ensure!(
+        !mounted
+            .nodes
+            .values()
+            .any(|node| node.label.as_deref() == Some("Auto-merge failed — needs attention")),
+        "old 'Auto-merge failed — needs attention' icon must clear once state switches to conflict"
+    );
+
+    // 3. Clearing the failure removes the warning icon from all 3 surfaces.
+    let clear_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some(TASK_ATTENTION_CLEAR)).then_some(id))
+        .context("missing TASK_ATTENTION_CLEAR trigger")?;
+    ensure!(
+        core.component_event(clear_id, EventKind::Press, &EventPayload::None),
+        "TASK_ATTENTION_CLEAR did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after clearing task attention")?;
+    for stale_label in [
+        "Auto-merge failed — needs attention",
+        "Merge conflict — needs attention",
+    ] {
+        ensure!(
+            !mounted
+                .nodes
+                .values()
+                .any(|node| node.label.as_deref() == Some(stale_label)),
+            "attention icon '{stale_label}' must disappear across all surfaces once failure clears"
+        );
+    }
+
+    trace.record_actor(
+        104,
+        now_ms,
+        "TaskAttention",
+        "task_merge_failure_attention_icon_verified",
+        json!({
+            "failed_hits": [s1, c1, b1],
+            "conflict_hits": [s2, c2, b2],
+        })
+        .to_string(),
+    );
+    record_coverage_hit(TASK_MERGE_FAILURE_ATTENTION_ICON_COVERAGE);
     Ok(())
 }

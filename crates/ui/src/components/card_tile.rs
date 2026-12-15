@@ -35,6 +35,7 @@ pub(crate) struct CardTileModel {
     pub github_cached: Option<(String, String)>,
     pub tags: Vec<String>,
     pub active_tags: Vec<String>,
+    pub attention_tooltip: Option<String>,
     pub status_specs: Vec<(String, Tone, bool)>,
     pub running: Vec<crate::index::RunningAgentBadge>,
     pub ephemeral_agents: Vec<EphemeralAgentBadge>,
@@ -155,7 +156,7 @@ impl CardTileModel {
             let known_tags = known_index.for_project(Some(&card.project_id));
             crate::tags::card_tags(&card, &known_tags)
         };
-        let (mut status_specs, running) = if matches_indexed
+        let (attention_tooltip, mut status_specs, running) = if matches_indexed
             && let Some(digest) = card_status.get(&card.id)
         {
             let specs = if ui_merging {
@@ -163,8 +164,14 @@ impl CardTileModel {
             } else {
                 digest.specs_normal.clone()
             };
-            (specs, digest.running.clone())
+            (
+                digest.attention_tooltip.clone(),
+                specs,
+                digest.running.clone(),
+            )
         } else {
+            let attention_tooltip =
+                crate::components::activity::task_needs_attention(snapshot, &card);
             let specs = crate::components::activity::card_status_specs(snapshot, &card, ui_merging);
             let running = crate::components::activity::running_agents(snapshot, &card)
                 .into_iter()
@@ -190,7 +197,7 @@ impl CardTileModel {
                     })
                 })
                 .collect();
-            (specs, running)
+            (attention_tooltip, specs, running)
         };
         let sync_mark = snapshot.pending_sync.get(&card.id).cloned();
         if let Some(mark) = sync_mark {
@@ -208,6 +215,7 @@ impl CardTileModel {
             github_cached,
             tags,
             active_tags,
+            attention_tooltip,
             status_specs,
             running,
             ephemeral_agents,
@@ -264,6 +272,7 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
         github_cached,
         tags,
         active_tags,
+        attention_tooltip,
         status_specs,
         running,
         ephemeral_agents,
@@ -359,6 +368,10 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
                         .tabular_nums()
                         .flex_shrink_0(),
                     )
+                    .children(attention_tooltip.map(|tip| {
+                        crate::components::activity::task_attention_icon(tip, 13.0)
+                            .key("task-attention")
+                    }))
                     .children(chips),
             )
             .child(
