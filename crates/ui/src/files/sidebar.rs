@@ -45,6 +45,10 @@ pub fn active_worktree_path(ui: Ui) -> Option<String> {
         .map(|wt| wt.worktree_path)
 }
 
+pub fn pending_diff_file(ui: Ui) -> Option<String> {
+    ui.files.workbench_diff_file.get_untracked()
+}
+
 pub fn toggle(ui: Ui) {
     let open = !ui.files.sidebar_open.get_untracked();
     if open {
@@ -83,6 +87,9 @@ pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
         // Mutual exclusion: opening right Workbench closes Bot Drawer.
         ui.chats.drawer_open.set(false);
         ui.focused_pane().chats.drawer_open.set(false);
+        if tab == WorkbenchTab::Diff {
+            ui.files.workbench_diff_file.set(None);
+        }
         ui.files.workbench_tab.set(tab);
         ui.files.sidebar_open.set(true);
         ui.files.sidebar_focused.set(true);
@@ -94,8 +101,8 @@ pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
 
 pub fn open_diff_file(ui: Ui, path: String) {
     batch(move || {
-        ui.files.workbench_diff_file.set(Some(path));
         open_tab(ui, WorkbenchTab::Diff);
+        ui.files.workbench_diff_file.set(Some(path));
     });
 }
 
@@ -2204,12 +2211,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                 let _ = diff_ui.review_state.compare_ref.try_set(String::new());
                 let _ = diff_ui.review_state.three_dot.try_set(false);
                 let _ = diff_ui.review_state.log_branch.try_set(String::new());
-                let pending_file = ui
-                    .files
-                    .workbench_diff_file
-                    .get_untracked()
-                    .unwrap_or_default();
-                let _ = diff_ui.review_state.selected_file.try_set(pending_file);
+                let _ = diff_ui.review_state.selected_file.try_set(String::new());
                 let _ = diff_ui.review_state.active_line.try_set(None);
                 let _ = diff_ui.review_state.error.try_set(String::new());
             });
@@ -2223,8 +2225,8 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
     let last_git_rev = stored(ui.files.workbench_git_revision.get_untracked());
     effect(move || {
         if let Some(path) = ui.files.workbench_diff_file.get() {
-            let _ = diff_ui.review_state.selected_file.try_set(path);
-            let _ = diff_ui.review_state.active_line.try_set(None);
+            let _ = ui.files.workbench_diff_file.try_set(None);
+            crate::review::focus_file(diff_ui, path);
         }
     });
     effect(move || {

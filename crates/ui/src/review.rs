@@ -897,12 +897,24 @@ pub fn toggle_file(ui: Ui, key: String) {
 /// Reveal a file in the continuous Changes view without filtering out its peers.
 pub fn focus_file(ui: Ui, key: String) {
     let st = ui.review_state;
-    let index = st.compare_data.with_untracked(|v| {
-        v["files"]
-            .as_array()
-            .and_then(|files| files.iter().position(|f| model::file_key(f) == key))
+    let matched = st.compare_data.with_untracked(|v| {
+        v["files"].as_array().and_then(|files| {
+            files
+                .iter()
+                .enumerate()
+                .find_map(|(idx, f)| {
+                    let fk = model::file_key(f);
+                    (fk == key).then_some((idx, fk))
+                })
+                .or_else(|| {
+                    files.iter().enumerate().find_map(|(idx, f)| {
+                        (f["filename"].as_str() == Some(key.as_str()))
+                            .then(|| (idx, model::file_key(f)))
+                    })
+                })
+        })
     });
-    let Some(index) = index else {
+    let Some((index, resolved_key)) = matched else {
         st.pending_file.replace(key);
         return;
     };
@@ -920,10 +932,10 @@ pub fn focus_file(ui: Ui, key: String) {
             .collect::<Vec<_>>()
     });
     batch(|| {
-        st.selected_file.set(key.clone());
+        st.selected_file.set(resolved_key.clone());
         st.collapsed_files.update(|files| {
             files.extend(deferred);
-            files.remove(&key);
+            files.remove(&resolved_key);
         });
         st.visible_file_limit
             .update(|limit| *limit = (*limit).max(index + 1));
@@ -934,10 +946,13 @@ pub fn focus_file(ui: Ui, key: String) {
     ui.spawn(async move {
         next_frame().await;
         next_frame().await;
-        if st.selected_file.try_get().as_ref() != Some(&key) {
+        if st.selected_file.try_get().as_ref() != Some(&resolved_key) {
             return;
         }
-        let Some(target) = st.file_targets.with(|targets| targets.get(&key).copied()) else {
+        let Some(target) = st
+            .file_targets
+            .with(|targets| targets.get(&resolved_key).copied())
+        else {
             return;
         };
         let target = target.measure().await;

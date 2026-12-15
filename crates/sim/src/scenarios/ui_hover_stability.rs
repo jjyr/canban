@@ -3709,6 +3709,9 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
 
 const BRANCH_DIFF_SUMMARY_COVERAGE: &str = "desktop_ui.branch_diff_summary_verified";
 
+const DIFF_WB_INSPECT: &str = "Inspect branch diff workbench state";
+const DIFF_FOCUS_CHECK: &str = "Verify section-prefixed focus_file";
+
 #[derive(Clone, PartialEq, Props)]
 struct BranchDiffSummaryProps {
     now_ms: Prop<u64>,
@@ -3719,6 +3722,8 @@ fn BranchDiffSummaryProbe(props: BranchDiffSummaryProps) -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let now_ms = props.now_ms.get_untracked();
     let ui = Ui::with_clock(move || now_ms);
+    let wb_status = signal(String::new());
+    let focus_status = signal(String::new());
     ui.page.set("chats".into());
     ui.project.set(PROJECT.into());
     ui.onboarded.set(true);
@@ -3797,7 +3802,61 @@ fn BranchDiffSummaryProbe(props: BranchDiffSummaryProps) -> impl IntoElement {
         );
     });
 
-    view().w(px(640.)).h(px(900.)).child(chats::screen(ui))
+    view()
+        .w(px(640.))
+        .h(px(900.))
+        .child(
+            view()
+                .absolute()
+                .label(DIFF_WB_INSPECT)
+                .on_press(move |_: &()| {
+                    let open = canban_ui::files::sidebar::is_open(ui);
+                    let tab = canban_ui::files::sidebar::active_tab(ui);
+                    let file = canban_ui::files::sidebar::pending_diff_file(ui).unwrap_or_default();
+                    wb_status.set(format!("__wb__:open={open}:tab={tab:?}:file={file}"));
+                })
+                .child(text(move || wb_status.get()).text_size(px(1.))),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(DIFF_FOCUS_CHECK)
+                .on_press(move |_: &()| {
+                    let section_files: Vec<Value> = (0..5)
+                        .map(|i| {
+                            json!({
+                                "section": "unstaged",
+                                "filename": format!("crates/ui/src/dummy_{i}.rs"),
+                                "status": "modified"
+                            })
+                        })
+                        .chain(std::iter::once(json!({
+                            "section": "staged",
+                            "filename": "crates/ui/src/chats/view.rs",
+                            "status": "modified"
+                        })))
+                        .collect();
+                    ui.review_state
+                        .compare_data
+                        .set(json!({ "files": section_files }));
+                    ui.review_state.visible_file_limit.set(4);
+                    ui.review_state.collapsed_files.update(|set| {
+                        set.insert("staged\0crates/ui/src/chats/view.rs".into());
+                    });
+                    review::focus_file(ui, "crates/ui/src/chats/view.rs".into());
+                    let sel = ui.review_state.selected_file.get_untracked();
+                    let still_collapsed = ui
+                        .review_state
+                        .collapsed_files
+                        .with_untracked(|s| s.contains("staged\0crates/ui/src/chats/view.rs"));
+                    let limit = ui.review_state.visible_file_limit.get_untracked();
+                    focus_status.set(format!(
+                        "__focus__:sel={sel}:collapsed={still_collapsed}:limit={limit}"
+                    ));
+                })
+                .child(text(move || focus_status.get()).text_size(px(1.))),
+        )
+        .child(chats::screen(ui))
 }
 
 fn find_pressable_ancestor(mounted: &Mounted, start: NodeId) -> Option<NodeId> {
@@ -3987,6 +4046,88 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
             .values()
             .any(|node| node.text == "Show 2 more files ▸"),
         "'Show 2 more files ▸' row must disappear once all files are shown"
+    );
+
+    // 3b. Click a file row ('view.rs') -> opens Right Workbench Diff targeting that file.
+    let wb_inspect_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some(DIFF_WB_INSPECT)).then_some(id))
+        .context("missing DIFF_WB_INSPECT probe node")?;
+    let focus_check_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some(DIFF_FOCUS_CHECK)).then_some(id))
+        .context("missing DIFF_FOCUS_CHECK probe node")?;
+
+    let view_rs_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "view.rs").then_some(id))
+        .context("missing 'view.rs' row before clicking to open Diff")?;
+    let view_rs_press_id = find_pressable_ancestor(&mounted, view_rs_text_id)
+        .context("missing pressable ancestor for 'view.rs' file row")?;
+    ensure!(
+        core.component_event(view_rs_press_id, EventKind::Press, &EventPayload::None),
+        "'view.rs' file row did not handle Press"
+    );
+    ensure!(
+        core.component_event(wb_inspect_id, EventKind::Press, &EventPayload::None),
+        "DIFF_WB_INSPECT probe did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after clicking 'view.rs' file row")?;
+
+    ensure!(
+        mounted
+            .nodes
+            .values()
+            .any(|node| node.text == "__wb__:open=true:tab=Diff:file=crates/ui/src/chats/view.rs"),
+        "clicking 'view.rs' row must open Workbench Diff with pending file 'crates/ui/src/chats/view.rs'"
+    );
+
+    // Clicking 'Open Diff' clears any stale pending file target.
+    let open_diff_now_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Open Diff").then_some(id))
+        .context("missing 'Open Diff' button before clear check")?;
+    let open_diff_press_id = find_pressable_ancestor(&mounted, open_diff_now_id)
+        .context("missing pressable ancestor for 'Open Diff' button")?;
+    ensure!(
+        core.component_event(open_diff_press_id, EventKind::Press, &EventPayload::None),
+        "'Open Diff' button did not handle Press"
+    );
+    ensure!(
+        core.component_event(wb_inspect_id, EventKind::Press, &EventPayload::None),
+        "DIFF_WB_INSPECT probe did not handle Press after Open Diff"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after clicking 'Open Diff'")?;
+    ensure!(
+        mounted
+            .nodes
+            .values()
+            .any(|node| node.text == "__wb__:open=true:tab=Diff:file="),
+        "clicking 'Open Diff' must clear any previous pending file focus target"
+    );
+
+    // Verify review::focus_file resolves raw DiffFileStat path to section-prefixed HEAD..UNCOMMITTED file_key,
+    // uncollapses it, and bumps visible_file_limit beyond the default 4.
+    ensure!(
+        core.component_event(focus_check_id, EventKind::Press, &EventPayload::None),
+        "DIFF_FOCUS_CHECK probe did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after DIFF_FOCUS_CHECK")?;
+    ensure!(
+        mounted.nodes.values().any(|node| {
+            node.text == "__focus__:sel=staged\0crates/ui/src/chats/view.rs:collapsed=false:limit=6"
+        }),
+        "review::focus_file must resolve raw path to section-prefixed file_key, uncollapse it, and bump visible_file_limit to 6"
     );
 
     // 4. Click toggle again -> collapses cleanly.
