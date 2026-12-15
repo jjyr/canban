@@ -69,18 +69,8 @@ fn compare_conversation_rows(a: &ConversationRow, b: &ConversationRow) -> std::c
         .then_with(|| a.thread_id.cmp(&b.thread_id))
 }
 
-fn archive_task_conversation(ui: Ui, thread_id: &str, card_id: &str) {
-    let pane = ui.focused_pane();
-    let was_selected = pane.chats.selected_thread.try_get().as_deref() == Some(thread_id);
-    crate::card_actions::archive(pane, card_id);
-    if was_selected {
-        if pane.page.get_untracked() == "chats" {
-            state::open_main(pane);
-        } else if let Some(snap) = pane.snapshot.try_get() {
-            let main_tid = state::find_main_thread_id(&snap);
-            let _ = pane.chats.selected_thread.try_set(main_tid);
-        }
-    }
+fn archive_task_conversation(ui: Ui, card_id: &str) {
+    crate::card_actions::archive(ui.focused_pane(), card_id);
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -700,7 +690,6 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                 if let (Some(card_id), Some(card_number)) =
                     (conv.card_id.as_deref(), conv.card_number)
                 {
-                    let tid_archive = conv.thread_id.clone();
                     let cid_archive = card_id.to_owned();
                     col = col.child(task_conversation_item(
                         ui,
@@ -711,7 +700,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         conv.unread_count,
                         conv.streaming,
                         move || state::open_thread(ui.focused_pane(), tid.clone()),
-                        move || archive_task_conversation(ui, &tid_archive, &cid_archive),
+                        move || archive_task_conversation(ui, &cid_archive),
                     ));
                 } else {
                     let tid_rename = conv.thread_id.clone();
@@ -817,7 +806,6 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         let row_el = if let (Some(card_id), Some(card_number)) =
                             (conv.card_id.as_deref(), conv.card_number)
                         {
-                            let tid_archive = conv.thread_id.clone();
                             let cid_archive = card_id.to_owned();
                             task_conversation_item(
                                 ui,
@@ -828,7 +816,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                                 conv.unread_count,
                                 conv.streaming,
                                 move || state::open_thread(ui.focused_pane(), tid.clone()),
-                                move || archive_task_conversation(ui, &tid_archive, &cid_archive),
+                                move || archive_task_conversation(ui, &cid_archive),
                             )
                             .into_element()
                         } else {

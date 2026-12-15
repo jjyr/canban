@@ -12,6 +12,23 @@ pub enum Action {
     Restore,
 }
 
+fn selected_card_thread_id(ui: Ui, card_id: &str) -> Option<String> {
+    let tid = ui.chats.selected_thread.try_get()?;
+    let matches = ui.snapshot.with_untracked(|s| {
+        crate::chats::state::card_id_for_thread(s, &tid).as_deref() == Some(card_id)
+    });
+    matches.then_some(tid)
+}
+
+fn fallback_archived_card_thread(ui: Ui) {
+    if ui.page.get_untracked() == "chats" {
+        crate::chats::state::open_main(ui);
+    } else if let Some(snap) = ui.snapshot.try_get() {
+        let main_tid = crate::chats::state::find_main_thread_id(&snap);
+        let _ = ui.chats.selected_thread.try_set(main_tid);
+    }
+}
+
 /// Optimistically archive a Card by its (possibly host-prefixed) ID.
 pub fn archive(ui: Ui, card_id: &str) {
     let Some(card) = ui
@@ -31,6 +48,9 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
     let id = card.id.clone();
     let now_ms = ui.now_ms();
     if !ui.has_rpc_dispatcher() {
+        let prev_thread = matches!(action, Action::Archive | Action::Remove)
+            .then(|| selected_card_thread_id(ui, &id))
+            .flatten();
         ui.snapshot.update(|s| {
             if let Some(c) = s.cards.iter_mut().find(|c| c.id == id) {
                 match action {
@@ -44,6 +64,9 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
                 c.revision += 1;
             }
         });
+        if prev_thread.is_some() {
+            fallback_archived_card_thread(ui);
+        }
         if matches!(action, Action::Remove) {
             ui.card.set(String::new());
             ui.page.set("board".into());
@@ -68,8 +91,14 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
     let prev_card = ui.card.get_untracked();
     let prev_page = ui.page.get_untracked();
     let prev_standalone = ui.card_standalone.get_untracked();
+    let prev_thread = matches!(action, Action::Archive | Action::Remove)
+        .then(|| selected_card_thread_id(ui, &id))
+        .flatten();
     let closed_view = prev_card == id && matches!(action, Action::Remove);
     let op_id = ui.begin_in_flight(id.clone(), kind);
+    if prev_thread.is_some() {
+        fallback_archived_card_thread(ui);
+    }
     if closed_view {
         ui.card.set(String::new());
         ui.page.set("board".into());
@@ -87,6 +116,13 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
             Ok(_) => ui.finish_in_flight(op_id, true, None),
             Err(err) => {
                 ui.finish_in_flight(op_id, false, Some(format!("Failed to {verb} Card: {err}")));
+                if let Some(tid) = prev_thread {
+                    if ui.page.get_untracked() == "chats" {
+                        crate::chats::state::open_thread(ui, tid);
+                    } else {
+                        let _ = ui.chats.selected_thread.try_set(tid);
+                    }
+                }
                 if closed_view && ui.card.get_untracked().is_empty() {
                     ui.card_standalone.set(prev_standalone);
                     ui.card.set(prev_card);

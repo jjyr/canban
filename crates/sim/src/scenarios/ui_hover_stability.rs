@@ -3200,16 +3200,48 @@ const RAIL_STABLE_ORDER_AND_TASK_ARCHIVE_COVERAGE: &str =
     "desktop_ui.rail_stable_order_and_task_archive_verified";
 const RAIL_BUMP_OLDER_APPLY: &str = "__sim_rail_bump_older";
 
+struct RailArchiveRpcRequest {
+    method: &'static str,
+    params: Value,
+    response: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Clone, Default)]
+struct RailArchiveRpcQueue(Arc<Mutex<VecDeque<RailArchiveRpcRequest>>>);
+
+impl PartialEq for RailArchiveRpcQueue {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Local for RailArchiveRpcQueue {}
+
+impl JsValue for RailArchiveRpcQueue {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "never".into()
+    }
+    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+        Err(PropError("Rust-only simulation RPC queue".into()))
+    }
+    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+        Err(PropError("Rust-only simulation RPC queue".into()))
+    }
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct RailOrderArchiveProps {
     #[prop(default)]
     now_ms: Prop<u64>,
+    #[prop(default)]
+    rpc: Prop<RailArchiveRpcQueue>,
 }
 
 #[component]
 fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let now_ms = props.now_ms.get_untracked();
+    let rpc = props.rpc.get_untracked();
     let long_task_title = long_title_120("LongTaskConversationTitleForPinnedArchiveCheck-", 'T');
     let task_card_id = "rail-archive-task-card";
     let task_thread_id = "thread:card:rail-archive-task-card";
@@ -3219,6 +3251,25 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
     let newer_proj_id = "thread:conv:proj-newer";
 
     let ui = Ui::with_clock(move || now_ms);
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(now_ms),
+        move |method, params, _| {
+            let queue = rpc.0.clone();
+            async move {
+                if method == "card.archive" {
+                    let (response, receive) = oneshot::channel();
+                    queue.lock().unwrap().push_back(RailArchiveRpcRequest {
+                        method,
+                        params,
+                        response,
+                    });
+                    receive.await?
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
+            }
+        },
+    );
     ui.page.set("chats".into());
     ui.project.set(PROJECT.into());
     ui.onboarded.set(true);
@@ -3379,6 +3430,10 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
 fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
     let long_task_title = long_title_120("LongTaskConversationTitleForPinnedArchiveCheck-", 'T');
     ensure!(long_task_title.len() == 120);
+    let task_card_id = "rail-archive-task-card";
+    let task_thread_id = "thread:card:rail-archive-task-card";
+    let rpc = RailArchiveRpcQueue::default();
+    let rpc_prop = rpc.clone();
 
     let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
     let _clock = clock.enter();
@@ -3388,6 +3443,7 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
     core.mount_root(&Root::new::<RailOrderArchiveProbe>(move || {
         RailOrderArchiveProps {
             now_ms: now_ms.into(),
+            rpc: rpc_prop.clone().into(),
         }
     }));
     let mut mounted = Mounted::default();
@@ -3518,23 +3574,106 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
         "'Archive task' button rect {archive_btn_rect:?} escaped 240px sidebar [{sidebar_left}, {sidebar_right}]"
     );
 
-    // Click 'Archive task' -> disappears immediately from sidebar at t=0ms and falls back selection.
+    // Click 'Archive task' -> connected InFlightMutationKind::CardArchive removes #77 at t=0ms
+    // while the RPC is still in-flight, and falls back selection to main thread on chats.
     ensure!(
         core.component_event(archive_btn_id, EventKind::Press, &EventPayload::None),
         "'Archive task' button did not handle press"
     );
     mounted
         .pump(&mut core, &clock)
-        .context("pump after clicking 'Archive task'")?;
+        .context("pump after clicking 'Archive task' (in-flight)")?;
+
+    let req1 = rpc
+        .0
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("clicking 'Archive task' must dispatch connected card.archive RPC")?;
+    ensure!(
+        req1.method == "card.archive" && req1.params["card_id"].as_str() == Some(task_card_id),
+        "unexpected card.archive RPC params: method={}, params={}",
+        req1.method,
+        req1.params
+    );
 
     ensure!(
         !mounted.has_text("#77") && !mounted.has_text(&long_task_title),
-        "archived task #77 must disappear immediately from sidebar at t=0ms"
+        "archived task #77 must disappear immediately from sidebar at t=0ms while RPC is in-flight"
     );
-    let expected_state = format!("__sel:{MAIN_THREAD_ID}|page:chats");
+    let expected_fallback_state = format!("__sel:{MAIN_THREAD_ID}|page:chats");
     ensure!(
-        mounted.has_text(&expected_state),
-        "archiving selected task conversation must fall back to main thread on chats page (expected {expected_state:?})"
+        mounted.has_text(&expected_fallback_state),
+        "archiving selected task conversation must fall back to main thread on chats page at t=0ms (expected {expected_fallback_state:?})"
+    );
+
+    // Simulate card.archive RPC failure -> rolls back BOTH the #77 row AND chats.selected_thread.
+    let _ = req1
+        .response
+        .send(Err(anyhow::anyhow!("simulated card.archive failure")));
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after card.archive RPC error rollback")?;
+
+    ensure!(
+        mounted.has_text("#77") && mounted.has_text(&long_task_title),
+        "failed card.archive RPC must restore task #77 in the sidebar"
+    );
+    let expected_restored_state = format!("__sel:{task_thread_id}|page:chats");
+    ensure!(
+        mounted.has_text(&expected_restored_state),
+        "failed card.archive RPC must roll back chats.selected_thread to task thread (expected {expected_restored_state:?})"
+    );
+    assert_stable_order(&mounted, "after-archive-error-rollback")?;
+
+    // Second click -> connected optimistic archive -> RPC Ok handoff keeps #77 archived.
+    let archive_btn_id_2 = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some("Archive task")).then_some(id))
+        .context("missing 'Archive task' button after rollback")?;
+    ensure!(
+        core.component_event(archive_btn_id_2, EventKind::Press, &EventPayload::None),
+        "'Archive task' button did not handle second press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after second 'Archive task' press")?;
+
+    let req2 = rpc
+        .0
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("second 'Archive task' click must dispatch card.archive RPC")?;
+    ensure!(
+        !mounted.has_text("#77") && !mounted.has_text(&long_task_title),
+        "archived task #77 must disappear immediately on second press"
+    );
+    let mut archived_card = fixture_card(
+        task_card_id,
+        PROJECT,
+        77,
+        &long_task_title,
+        "develop",
+        now_ms - 80_000,
+    );
+    archived_card.archived_at = Some(now_ms);
+    archived_card.revision = 3;
+    let _ = req2
+        .response
+        .send(Ok(serde_json::to_value(&archived_card)?));
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after card.archive RPC Ok completion")?;
+
+    ensure!(
+        !mounted.has_text("#77") && !mounted.has_text(&long_task_title),
+        "archived task #77 must remain removed after card.archive RPC Ok"
+    );
+    ensure!(
+        mounted.has_text(&expected_fallback_state),
+        "selected thread must remain on main thread on chats page after card.archive RPC Ok"
     );
     let newer_proj_y = text_y(&mounted, "Newer Project Thread")?;
     let older_proj_y = text_y(&mounted, "Older Project Thread")?;
@@ -3556,7 +3695,8 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
                 archive_btn_rect.2,
                 archive_btn_rect.3,
             ],
-            "fallback_state": expected_state,
+            "fallback_state": expected_fallback_state,
+            "restored_state": expected_restored_state,
         })
         .to_string(),
     );
