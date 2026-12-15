@@ -197,7 +197,6 @@ pub(super) struct ContextQueue {
     results: BTreeMap<Key, Cached>,
     cache: Arc<Mutex<canban_workspaces::context::ContextCache>>,
     mapping: Option<(String, Arc<Snapshot>)>,
-    watcher: Option<RecommendedWatcher>,
     watched: BTreeSet<WatchTarget>,
     pending_watches: BTreeSet<WatchTarget>,
     coalescer: StatusInvalidationCoalescer,
@@ -503,7 +502,7 @@ impl AppServer {
             })
             .ok()
         };
-        self.contexts.lock().unwrap().watcher = watcher;
+        *self.context_watcher.lock().unwrap() = watcher;
         let weak = Arc::downgrade(self);
         let notify = self.context_notify.clone();
         let stop_rx = self.stop_receiver();
@@ -564,18 +563,21 @@ enum WorkerStep {
     Wait(Option<Duration>),
 }
 
-fn register_watch_target(q: &mut ContextQueue, target: WatchTarget) {
-    if !q.watched.insert(target.clone()) {
+fn register_watch_targets(watcher: &Mutex<Option<RecommendedWatcher>>, targets: Vec<WatchTarget>) {
+    if targets.is_empty() {
         return;
     }
-    if let Some(w) = &mut q.watcher {
-        let mode = if target.recursive {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-        if let Err(e) = w.watch(&target.path, mode) {
-            eprintln!("Canban context watcher {}: {e}", target.path.display());
+    let mut guard = watcher.lock().unwrap();
+    if let Some(w) = guard.as_mut() {
+        for target in targets {
+            let mode = if target.recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            if let Err(e) = w.watch(&target.path, mode) {
+                eprintln!("Canban context watcher {}: {e}", target.path.display());
+            }
         }
     }
 }
@@ -594,12 +596,13 @@ async fn context_worker_loop(
                 return None;
             }
             let mut wake_runtime = false;
-            let next = {
+            let (new_watches, next) = {
                 let mut q = server.contexts.lock().unwrap();
                 let pending_watches = std::mem::take(&mut q.pending_watches);
-                for target in pending_watches {
-                    register_watch_target(&mut q, target);
-                }
+                let new_watches = pending_watches
+                    .into_iter()
+                    .filter(|t| q.watched.insert(t.clone()))
+                    .collect::<Vec<_>>();
                 let now_ms = server.now_ms();
                 if q.coalescer.poll_flush(now_ms) {
                     q.cache.lock().unwrap().invalidate_branches();
@@ -607,7 +610,7 @@ async fn context_worker_loop(
                     q.generation += 1;
                     wake_runtime = true;
                 }
-                if !q.running
+                let next = if !q.running
                     && let Some(key) = q.pending.keys().next().cloned()
                 {
                     let job = q.pending.remove(&key).unwrap();
@@ -620,8 +623,10 @@ async fn context_worker_loop(
                         .next_deadline()
                         .map(|due| Duration::from_millis(due.saturating_sub(now_ms)));
                     Err(wait)
-                }
+                };
+                (new_watches, next)
             };
+            register_watch_targets(&server.context_watcher, new_watches);
             let (key, job, cache) = match next {
                 Ok(work) => work,
                 Err(wait) => {
@@ -645,6 +650,7 @@ async fn context_worker_loop(
             let mut q = server.contexts.lock().unwrap();
             q.running = false;
             let mut changed = false;
+            let mut resolved_watches = Vec::new();
             if job.generation == q.generation
                 && let Ok(resolved) = result
             {
@@ -694,7 +700,9 @@ async fn context_worker_loop(
                 }
                 let watch_targets = cache.lock().unwrap().watch_targets();
                 for target in watch_targets {
-                    register_watch_target(&mut q, target);
+                    if q.watched.insert(target.clone()) {
+                        resolved_watches.push(target);
+                    }
                 }
             }
             let more = !q.pending.is_empty();
@@ -704,6 +712,7 @@ async fn context_worker_loop(
                 .next_deadline()
                 .map(|due| Duration::from_millis(due.saturating_sub(now_ms)));
             drop(q);
+            register_watch_targets(&server.context_watcher, resolved_watches);
             if wake_runtime {
                 server.wake_runtime();
             }

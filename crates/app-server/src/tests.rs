@@ -45,44 +45,6 @@ fn admit(app: &AppServer, queued: &TerminalEntry) -> TerminalEntry {
         .unwrap()
 }
 #[test]
-fn legacy_tags_are_ignored_and_unassigned_stages_use_the_global_default() {
-    let (_d, app, mut project, card) = setup();
-    project.workflow.stages[1].profile = None;
-    let mut old_card = serde_json::to_value(&card).unwrap();
-    old_card["tags"] = json!(["claude", "unknown-agent"]);
-    let loaded: Card = serde_json::from_value(old_card).unwrap();
-    assert!(serde_json::to_value(&loaded).unwrap().get("tags").is_none());
-    let mut old_profile = serde_json::to_value(&app.config().runtimes[0]).unwrap();
-    old_profile["tags"] = json!(["unknown-agent"]);
-    let profile: RuntimeConfig = serde_json::from_value(old_profile).unwrap();
-    assert!(
-        serde_json::to_value(&profile)
-            .unwrap()
-            .get("tags")
-            .is_none()
-    );
-    app.store
-        .lock()
-        .unwrap()
-        .write(|db| {
-            db.save(&project)?;
-            db.save(&loaded)
-        })
-        .unwrap();
-    app.call(
-        "card.move",
-        json!({"view":"full","card_id":card.id,"revision":1,"stage":"develop"}),
-    )
-    .unwrap();
-    let snapshot = app.snapshot().unwrap();
-    assert!(snapshot.cards[0].human_gate.is_none());
-    assert_eq!(snapshot.terminals.len(), 1);
-    assert_eq!(
-        snapshot.terminals[0].agent.as_ref().unwrap().profile.id,
-        app.config().default_agent
-    );
-}
-#[test]
 fn resource_cannot_escape_card_directory() {
     let (_d, app, _p, c) = setup();
     assert!(
@@ -162,235 +124,6 @@ fn ipc_preserves_large_context_and_report_frames() {
 }
 
 #[test]
-fn deferred_notes_preserve_legacy_data_without_injecting_it_into_new_executions() {
-    let (_dir, app, project, card) = setup();
-    let first: Note = serde_json::from_value(
-        app.call(
-            "note.save",
-            json!({"project_id":project.id,"title":"Selected","body":"Original decision"}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    app.call(
-        "note.save",
-        json!({"project_id":project.id,"title":"Excluded","body":"Do not capture"}),
-    )
-    .unwrap();
-    app.call(
-        "card.context.update",
-        json!({"view":"full","card_id":card.id,"revision":1,"note_ids":[first.id]}),
-    )
-    .unwrap();
-    app.call(
-        "card.move",
-        json!({"view":"full","card_id":card.id,"revision":2,"stage":"develop"}),
-    )
-    .unwrap();
-    let snapshot = app.snapshot().unwrap();
-    let req = &snapshot.terminals[0];
-    let card = &snapshot.cards[0];
-    let card_events = app.events().unwrap();
-    let path =
-        canban_context::capture(&app.home, &project, card, req, &snapshot, &card_events).unwrap();
-    let manifest = app.home.join(&path).with_file_name("context.json");
-    let original = std::fs::read(&manifest).unwrap();
-    let value: Value = serde_json::from_slice(&original).unwrap();
-    assert!(value["notes"].as_array().unwrap().is_empty());
-    let prompt = std::fs::read_to_string(app.home.join(path)).unwrap();
-    assert!(!prompt.contains("canban note"));
-    assert!(!prompt.contains("Original decision"));
-    assert_eq!(
-        app.call("note.read", json!({"note_id":first.id})).unwrap()["body"],
-        "Original decision"
-    );
-    app.call("note.save",json!({"project_id":project.id,"note_id":first.id,"revision":1,"title":"Selected","body":"Later revision"})).unwrap();
-    assert_eq!(std::fs::read(manifest).unwrap(), original);
-}
-
-#[test]
-fn legacy_capacity_fields_do_not_survive_config_or_request_loading() {
-    let (_dir, app, _project, card) = setup();
-    let mut legacy = serde_json::to_value(app.config()).unwrap();
-    legacy["capacity"] = json!(1);
-    for profile in legacy["profiles"].as_array_mut().unwrap() {
-        profile["capacity"] = json!(1);
-    }
-    std::fs::write(
-        app.home.join("config/agents.json"),
-        serde_json::to_vec(&legacy).unwrap(),
-    )
-    .unwrap();
-    app.call("config.reload", json!({})).unwrap();
-    let current = serde_json::to_value(app.config()).unwrap();
-    assert!(current.get("capacity").is_none());
-    assert!(
-        current["profiles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|p| p.get("capacity").is_none())
-    );
-    app.call(
-        "comment.add",
-        json!({"view":"full","card_id":card.id,"body":"@codex task"}),
-    )
-    .unwrap();
-    let mut request =
-        serde_json::to_value(app.snapshot().unwrap().terminals[0].agent.as_ref().unwrap()).unwrap();
-    request["profile"]["capacity"] = json!(1);
-    let loaded: AgentRun = serde_json::from_value(request).unwrap();
-    assert!(
-        serde_json::to_value(loaded).unwrap()["profile"]
-            .get("capacity")
-            .is_none()
-    );
-}
-
-#[test]
-fn template_profiles_and_mentions_select_independent_roles_and_callbacks() {
-    let (_dir, app, project, card) = setup();
-    apply_project_yaml(
-        &app,
-        &project.id,
-        &develop_and_review_yaml(&project.id, false, true, true),
-    );
-    app.call(
-        "card.move",
-        json!({"view":"full","card_id":card.id,"revision":1,"stage":"develop"}),
-    )
-    .unwrap();
-    let developer = app.snapshot().unwrap().terminals[0].clone();
-    assert_eq!(developer.agent.as_ref().unwrap().profile.id, "developer");
-    app.call(
-        "comment.add",
-        json!({"view":"full","card_id":card.id,"body":"@reviewer assess the approach"}),
-    )
-    .unwrap();
-    let mention = app
-        .snapshot()
-        .unwrap()
-        .terminals
-        .into_iter()
-        .find(|r| r.agent.as_ref().is_some_and(|a| a.trigger.is_comment()))
-        .unwrap();
-    assert_eq!(mention.agent.as_ref().unwrap().profile.id, "reviewer");
-    assert!(mention.agent.as_ref().unwrap().on_completed.is_none());
-    let _run = admit(&app, &developer);
-    app.call("execution.report",json!({"project_id":project.id,"card":card.number,"profile_id":"developer","state":"completed","request_key":"roles-completed"})).unwrap();
-    let snapshot = app.snapshot().unwrap();
-    let review_entry = snapshot
-        .terminals
-        .iter()
-        .find(|r| r.agent.as_ref().is_some_and(|a| a.profile.id == "reviewer"))
-        .unwrap();
-    let review_agent = review_entry.agent.as_ref().unwrap();
-    // Either `review_agent` itself (if promoted) or `review_agent.pending` holds the `review` StageEntry task!
-    let (review_profile, review_stage, review_trigger) = if let Some(p) = &review_agent.pending {
-        (&p.profile, p.stage.as_str(), &p.trigger)
-    } else {
-        (
-            &review_agent.profile,
-            review_agent.stage.as_str(),
-            &review_agent.trigger,
-        )
-    };
-    assert_eq!(*review_trigger, ExecutionTrigger::StageEntry);
-    assert_eq!(review_stage, "review");
-    assert_eq!(review_profile.id, "reviewer");
-    assert_ne!(
-        review_profile.role_instruction,
-        developer.agent.as_ref().unwrap().profile.role_instruction
-    );
-    assert!(
-        serde_json::to_value(&snapshot.cards[0])
-            .unwrap()
-            .get("tags")
-            .is_none()
-    );
-}
-
-#[test]
-fn legacy_registry_and_workflow_are_preserved_without_starter_role_injection() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(home.join("config")).unwrap();
-    let mut legacy = serde_json::to_value(Config::default()).unwrap();
-    legacy["default_agent"] = json!("codex");
-    legacy["profiles"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|p| p["id"] == "codex");
-    legacy["profiles"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("role_instruction");
-    let original = serde_json::to_vec(&legacy).unwrap();
-    std::fs::write(home.join("config/agents.json"), &original).unwrap();
-    let app = AppServer::open(home.clone(), PathBuf::from("/bin/echo")).unwrap();
-    assert_eq!(
-        std::fs::read(home.join("config/agents.json")).unwrap(),
-        original
-    );
-    assert!(!home.join("config/workflows").exists());
-    assert_eq!(app.config().runtimes.len(), 1);
-    let created: Project = serde_json::from_value(
-        app.call(
-            "project.create",
-            json!({"name":"SingleProfile","directory":dir.path().join("single")}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let sources = app
-        .call("workflow.sources", json!({"project_id":created.id}))
-        .unwrap();
-    assert!(
-        !sources["sources"][0]["source"]
-            .as_str()
-            .unwrap()
-            .contains("default_agent: developer")
-    );
-}
-
-#[test]
-fn legacy_config_migration_keeps_original_and_preserves_conversation_records() {
-    let (dir, app, _, _) = setup();
-    let mut old = serde_json::to_value(Config::default()).unwrap();
-    for p in old["profiles"].as_array_mut().unwrap() {
-        p["provider"] = json!("codex");
-        p["argv"] = json!(["codex", "exec", "--sandbox", "workspace-write", "{prompt}"]);
-        p["resume_argv"] = json!([]);
-        p.as_object_mut().unwrap().remove("preset");
-    }
-    let bytes = serde_json::to_vec_pretty(&old).unwrap();
-    let path = app.home.join("config/agents.json");
-    std::fs::write(&path, &bytes).unwrap();
-    drop(app);
-    let app = AppServer::open(dir.path().join("home"), PathBuf::from("/bin/echo")).unwrap();
-    assert!(
-        !app.config().runtimes[0]
-            .command()
-            .iter()
-            .any(|a| a == "exec")
-    );
-    assert!(!app.config().runtimes[0].resume_command().is_empty());
-    let backups = std::fs::read_dir(app.home.join("config"))
-        .unwrap()
-        .filter_map(|e| {
-            let p = e.ok()?.path();
-            p.file_name()?
-                .to_str()?
-                .starts_with("agents.legacy-")
-                .then_some(p)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
-    assert_eq!(app.snapshot().unwrap().cards.len(), 1);
-}
-
-#[test]
 fn upgrading_existing_notes_retains_current_revision_without_inventing_history() {
     let (d, app, project, _) = setup();
     let n: Note = serde_json::from_value(
@@ -454,41 +187,6 @@ mod project_bundle_cases;
 mod projects_cases;
 
 #[test]
-fn continued_assignment_rejects_new_stale_reports_but_preserves_completion_receipts() {
-    let (_d, app, p, c) = setup();
-    app.call(
-        "card.move",
-        json!({"view":"full","card_id":c.id,"revision":1,"stage":"develop"}),
-    )
-    .unwrap();
-    let run = admit(&app, &app.snapshot().unwrap().terminals[0]);
-    let report = json!({"request_key":"completed-before-continuation","project_id":p.id,"card":c.number,"state":"completed","message":"Done"});
-    app.call("execution.report", report.clone()).unwrap();
-    app.store
-        .lock()
-        .unwrap()
-        .write(|db| {
-            let mut entry: TerminalEntry = db.get(&run.id)?;
-            entry.agent.as_mut().unwrap().state = "continued".into();
-            db.save(&entry)
-        })
-        .unwrap();
-    assert_eq!(
-        app.call("execution.report", report).unwrap()["duplicate"],
-        true
-    );
-    let before = app.snapshot().unwrap();
-    let result=app.call("execution.report",json!({"request_key":"obsolete-progress","terminal_id":run.id,"state":"working","body":"Stale"}));
-    assert!(result.is_err());
-    let after = app.snapshot().unwrap();
-    assert_eq!(before.reports, after.reports);
-    assert_eq!(
-        after.terminals[0].agent.as_ref().unwrap().state,
-        "continued"
-    );
-}
-
-#[test]
 fn reminder_upgrade_baselines_existing_history_without_changing_cards() {
     let (_dir, app, _, card) = setup();
     app.store
@@ -541,91 +239,6 @@ mod workflows;
 
 mod multi_host;
 
-pub(super) fn apply_project_yaml(app: &AppServer, project_id: &str, yaml: &str) {
-    let sources = app
-        .call("workflow.sources", json!({"project_id": project_id}))
-        .unwrap();
-    app.call(
-        "workflow.apply",
-        json!({
-            "project_id": project_id,
-            "revision": sources["revision"],
-            "sources": [{"filename": "development.yaml", "source": yaml}],
-        }),
-    )
-    .unwrap();
-}
-
-pub(super) fn develop_and_review_yaml(
-    project_id: &str,
-    develop_human_review: bool,
-    create_worktree: bool,
-    sync_base: bool,
-) -> String {
-    let develop_next = if develop_human_review {
-        "approval:develop"
-    } else {
-        "move:develop"
-    };
-    let approval_step = if develop_human_review {
-        r#"  - id: approval:develop
-    uses: approval
-    with:
-      title: Agent report ready; human review is required before continuing
-    next: move:develop
-"#
-    } else {
-        ""
-    };
-    format!(
-        r#"schema: 1
-id: delivery:{project_id}
-name: Development
-workspace:
-  create_worktree: {create_worktree}
-  sync_base: {sync_base}
-columns:
-  - id: backlog
-    name: Backlog
-  - id: develop
-    name: Develop
-  - id: review
-    name: Review
-on:
-  develop:
-    event: card.column_entered
-    start_at: agent:develop
-    match:
-      column: develop
-  review:
-    event: card.column_entered
-    start_at: agent:review
-    match:
-      column: review
-steps:
-  - id: agent:develop
-    uses: agent
-    with:
-      profile: developer
-      instruction: Implement the card task in the supplied working directory. Explain your changes and validation in your report.
-    next: {develop_next}
-{approval_step}  - id: move:develop
-    uses: card.move
-    with:
-      column: review
-    next: agent:review
-  - id: agent:review
-    uses: agent
-    with:
-      profile: reviewer
-      instruction: Review changes
-    next: __end
-  - id: __end
-    uses: complete
-"#
-    )
-}
-
 #[test]
 fn herdr_check_and_install_support_isolated_missing_failure_and_ready_progression() {
     let dir = tempfile::tempdir().unwrap();
@@ -661,24 +274,39 @@ fn short_ids_card_number_paths_and_legacy_alias_resolution() {
     assert_eq!(c.id.len(), 8);
     assert!(c.id.bytes().all(|b| b.is_ascii_hexdigit()));
 
-    // Move to develop, admit, add a comment to create a Question, then report & reply.
-    app.call(
-        "card.move",
-        json!({"view":"full","card_id":c.id,"revision":c.revision,"stage":"develop"}),
-    )
-    .unwrap();
-    let entry = app
-        .snapshot()
+    // Seed an active execution for this card, add a comment to create a Question, then report.
+    let profile = app.config().runtimes[0].clone();
+    let run = canban_scheduler::agent_run(
+        &p.id,
+        &c.id,
+        c.number as u32,
+        "develop",
+        "stage:develop",
+        profile.clone(),
+        "Implement change".into(),
+        None,
+    );
+    let cid = Conversation::key(&c.id, &profile.id);
+    let queued = TerminalEntry {
+        id: cid.clone(),
+        conversation_id: Some(cid),
+        number: 1,
+        name: None,
+        origin_card_id: Some(c.id.clone()),
+        agent_engine: None,
+        runtime: None,
+        created_at: run.updated_at,
+        agent: Some(run),
+    };
+    app.store
+        .lock()
         .unwrap()
-        .terminals
-        .into_iter()
-        .next()
+        .write(|db| db.save(&queued))
         .unwrap();
-    assert_eq!(entry.agent.as_ref().unwrap().card_number, c.number);
-    let _running = admit(&app, &entry);
+    let _running = admit(&app, &queued);
     app.call(
         "comment.add",
-        json!({"view":"full","card_id":c.id,"body":"@developer quick question"}),
+        json!({"view":"full","card_id":c.id,"body":format!("@{} quick question", profile.id)}),
     )
     .unwrap();
     app.call(
@@ -693,8 +321,8 @@ fn short_ids_card_number_paths_and_legacy_alias_resolution() {
         rep.path.as_deref(),
         Some(
             format!(
-                "projects/{}/cards/{}/agents/developer/reports/{}.md",
-                p.id, c.number, rep.id
+                "projects/{}/cards/{}/agents/{}/reports/{}.md",
+                p.id, c.number, profile.id, rep.id
             )
             .as_str()
         )

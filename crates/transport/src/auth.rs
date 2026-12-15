@@ -410,6 +410,19 @@ impl AuthorizedDeviceStore {
             .read(|data| data.devices.iter().any(|d| d.id == device_id))
     }
 
+    /// Read-only check whether `pubkey_b64` belongs to an authorized device.
+    pub fn is_authorized_pubkey(&self, pubkey_b64: &str) -> bool {
+        let Ok(raw_pk) = decode_pubkey(pubkey_b64) else {
+            return false;
+        };
+        let normalized_pk = encode_pubkey(&raw_pk);
+        self.file.read(|data| {
+            data.devices
+                .iter()
+                .any(|d| ct_eq(&d.pubkey, &normalized_pk))
+        })
+    }
+
     pub fn list(&self) -> Vec<PairedDevice> {
         self.file.read(|data| {
             let mut items: Vec<PairedDevice> =

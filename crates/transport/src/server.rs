@@ -6,7 +6,10 @@ use crate::{
         self, AuthorizedDeviceStore, NoiseAuthOutcome, PairingCodeStore, RevocationBus,
         TailscalePeerVerifier, TailscaleSessionRegistry,
     },
-    framing::{AsyncIo, PrefixedStream, TransportStream, read_bounded_line, write_json_line_async},
+    framing::{
+        AsyncIo, MAX_FRAME_BYTES, PrefixedStream, TransportStream, read_bounded_line,
+        write_json_line_async,
+    },
     noise::{NoiseKeypair, NoiseRngFactory, ServerHandshakeOutcome, server_handshake_xx},
 };
 use anyhow::Result;
@@ -262,12 +265,17 @@ where
     let client_pubkey_b64 = noise_stream.remote_pubkey_b64();
 
     const PRE_AUTH_MAX_FRAME_BYTES: usize = 64 * 1024;
+    let first_frame_limit = if cfg.device_store.is_authorized_pubkey(&client_pubkey_b64) {
+        MAX_FRAME_BYTES
+    } else {
+        PRE_AUTH_MAX_FRAME_BYTES
+    };
     let (read_half, mut writer) = tokio::io::split(noise_stream);
     let mut reader = tokio::io::BufReader::new(read_half);
     let line_opt = tokio::select! {
         biased;
         _ = stop_rx.changed() => return Ok(()),
-        res = tokio::time::timeout(Duration::from_secs(45), read_bounded_line(&mut reader, PRE_AUTH_MAX_FRAME_BYTES)) => {
+        res = tokio::time::timeout(Duration::from_secs(45), read_bounded_line(&mut reader, first_frame_limit)) => {
             match res {
                 Ok(Ok(opt)) => opt,
                 Ok(Err(e)) => return Err(e.into()),

@@ -3693,9 +3693,6 @@ mod tests {
                 "terminal.create",
                 json!({
                     "project_id": pid,
-                    "agent": true,
-                    "profile_id": "developer",
-                    "prompt": "verify zero shell probe"
                 }),
                 Some(&pid),
             )

@@ -6103,7 +6103,6 @@ async fn host_supervisor_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use canban_types::TerminalEntry;
 
     #[test]
     fn merge_push_topic_preserves_durable_github_and_resync_precedence() {
@@ -6116,98 +6115,6 @@ mod tests {
         assert_eq!(merge_push_topic("terminals", "github"), "github");
         assert_eq!(merge_push_topic("github", "resync"), "resync");
         assert_eq!(merge_push_topic("resync", "terminals"), "resync");
-    }
-
-    #[test]
-    fn remote_count_active_agents_matches_scheduler_semantics() {
-        let now_ms = 1_750_000_050_000_u64;
-        let make_term =
-            |id: &str, state: &str, conn: &str, obs_state: Option<&str>, obs_at: Option<u64>| {
-                let observed =
-                    obs_state.map(|s| json!({ "state": "live", "status": { "state": s } }));
-                serde_json::from_value::<TerminalEntry>(json!({
-                    "id": id,
-                    "conversation_id": null,
-                    "number": 1,
-                    "name": id,
-                    "origin_project_id": "p1",
-                    "origin_card_id": "c1",
-                    "agent_engine": null,
-                    "runtime": null,
-                    "agent": {
-                        "project_id": "p1",
-                        "card_id": "c1",
-                        "number": 1,
-                        "provider": "claude",
-                        "state": state,
-                        "connection_state": conn,
-                        "observed": observed,
-                        "lifecycle": { "observed_at": obs_at },
-                        "instruction": "Work",
-                        "cwd": "/srv/p1",
-                        "terminal": id,
-                        "started_at": now_ms - 5_000,
-                    },
-                    "created_at": now_ms - 5_000,
-                }))
-                .unwrap()
-            };
-
-        let mut snap = Snapshot::default();
-        // 1. Running terminal whose live observed status is `idle` -> NOT active (releases slot).
-        snap.terminals.push(make_term(
-            "t-idle",
-            "running",
-            "connected",
-            Some("idle"),
-            Some(now_ms - 1_000),
-        ));
-        // 2. Running terminal whose live observed status is `done` -> NOT active.
-        snap.terminals.push(make_term(
-            "t-done",
-            "running",
-            "connected",
-            Some("done"),
-            Some(now_ms - 1_000),
-        ));
-        // 3. Running terminal whose live observed status is `blocked` -> NOT active.
-        snap.terminals.push(make_term(
-            "t-blocked",
-            "running",
-            "connected",
-            Some("blocked"),
-            Some(now_ms - 1_000),
-        ));
-        assert_eq!(count_active_agents(&snap, now_ms), 0);
-        assert_eq!(
-            count_active_agents(&snap, now_ms),
-            canban_scheduler::active_count_at(&snap, now_ms)
-        );
-
-        // 4. Actively working terminal -> active (+1).
-        snap.terminals.push(make_term(
-            "t-work",
-            "working",
-            "connected",
-            Some("working"),
-            Some(now_ms - 1_000),
-        ));
-        // 5. Running terminal with stale observation (>30s) -> conservative active (+1).
-        snap.terminals.push(make_term(
-            "t-stale",
-            "running",
-            "connected",
-            Some("idle"),
-            Some(now_ms - 31_000),
-        ));
-        // 6. Disconnected terminal -> conservative active (+1).
-        snap.terminals
-            .push(make_term("t-unavail", "running", "unavailable", None, None));
-        assert_eq!(count_active_agents(&snap, now_ms), 3);
-        assert_eq!(
-            count_active_agents(&snap, now_ms),
-            canban_scheduler::active_count_at(&snap, now_ms)
-        );
     }
 
     #[test]

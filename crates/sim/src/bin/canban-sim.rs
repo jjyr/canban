@@ -2843,8 +2843,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            262,
-            "full suite coverage gate must require 262 properties"
+            264,
+            "full suite coverage gate must require 264 properties"
         );
         assert_eq!(
             unique.len(),

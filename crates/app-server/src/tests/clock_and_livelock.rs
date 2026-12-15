@@ -367,29 +367,49 @@ fn runtime_and_delivery_workers_park_cleanly_without_livelock() {
                 )
                 .unwrap();
 
-                let term1 = app
-                    .snapshot()
-                    .unwrap()
-                    .terminals
-                    .into_iter()
-                    .find(|t| t.agent.as_ref().is_some_and(|a| a.card_id == c1.id))
-                    .unwrap();
                 let now_ms = app.now_ms();
                 app.store
                     .lock()
                     .unwrap()
                     .write(|db| {
-                        let mut t: TerminalEntry = db.get(&term1.id)?;
-                        let a = t.agent.as_mut().unwrap();
-                        a.state = "running".into();
-                        a.number = 1;
-                        a.core_id = Some("core-live".into());
-                        a.terminal = Some("t-busy".into());
-                        a.connection_state = "connected".into();
-                        a.started_at = Some(now_ms);
-                        a.observed = Some(json!({"state": "live", "status": {"state": "working"}}));
-                        a.lifecycle.observed_at = Some(now_ms);
-                        db.save(&t)
+                        let owner = canban_types::ThreadOwner::conversation(
+                            format!("{}:developer", c1.id),
+                            project.id.clone(),
+                        );
+                        let thread_id = format!("thread-{}", c1.id);
+                        let thread = canban_types::ChatThread {
+                            id: thread_id.clone(),
+                            owner: owner.clone(),
+                            scope_id: None,
+                            bot_id: None,
+                            title: "Busy".into(),
+                            acp_agent: None,
+                            acp_model: None,
+                            reasoning_effort: None,
+                            orchestrator: None,
+                            pinned: false,
+                            last_message_at: now_ms,
+                            last_sequence: 0,
+                            archived: false,
+                            external_channel: None,
+                            created_at: now_ms,
+                        };
+                        db.save_chat_thread(&thread)?;
+                        let session = canban_types::AcpSessionRecord {
+                            id: "acp-busy".into(),
+                            thread_id,
+                            profile_id: "developer".into(),
+                            backend_kind: "claude".into(),
+                            provider_session_id: None,
+                            cwd: repo.to_string_lossy().into_owned(),
+                            state: canban_types::AcpSessionState::Running,
+                            owner,
+                            generation: 1,
+                            last_error: None,
+                            created_at: now_ms,
+                            updated_at: now_ms,
+                        };
+                        db.save_acp_session(&session)
                     })
                     .unwrap();
             }
