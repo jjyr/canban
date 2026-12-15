@@ -357,7 +357,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
 fn compact_mode(ui: Ui, width: Signal<f32>, stages: usize) -> Memo<bool> {
     computed(move || {
         let page = ui.page.get();
-        let pane = (page == "new-card" || page == "card" && !ui.card.get().is_empty())
+        let pane = page == "card"
+            && !ui.card.get().is_empty()
             && !ui.narrow.get()
             && !ui.card_standalone.get();
         let needed =

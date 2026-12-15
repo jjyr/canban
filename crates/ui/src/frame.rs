@@ -711,6 +711,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         })
         .child(dynamic(move || {
             let target = ui.focused_pane();
+            crate::github::new_card_modal(target)
+        }))
+        .child(dynamic(move || {
+            let target = ui.focused_pane();
             quick_open::overlay(target)
         }))
         .child(crate::utilities::overlay(ui))

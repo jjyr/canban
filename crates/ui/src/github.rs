@@ -804,27 +804,8 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
             instructions_suppressed.set(next);
         }
     });
-    let height = signal(280.);
+    let height = signal(220.);
     let active = computed(move || ui.page.get() == "new-card");
-    let escape_active =
-        computed(move || ui.page.get() == "new-card" && ui.open_popovers.get() == 0);
-    effect(move || {
-        if !escape_active.get() {
-            return;
-        }
-        on_key_with(
-            "escape",
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                ..Default::default()
-            },
-            move |_| {
-                if ui.page.get_untracked() == "new-card" && !ui.has_blocking_overlay() {
-                    ui.navigate("board");
-                }
-            },
-        );
-    });
     let on_local_mention: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |id| {
         draft.update(|d| {
             d.suppressed_recipients.retain(|p| p != &id);
@@ -878,15 +859,17 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         .min_h(px(0.))
         .min_w(px(0.))
         .bg(canban_ui_kit::tokens::SURFACE)
-        .on_layout(move |b: &Bounds<Points>| height.set((b.size.height.0 - 350.).max(150.)))
+        .on_layout(move |b: &Bounds<Points>| height.set((b.size.height.0 - 300.).clamp(140., 360.)))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_1()
-                .p_3()
-                .child(heading("New Card").flex_1())
-                .child(crate::editor::expand(ui))
+                .gap_2()
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_color(canban_ui_kit::tokens::BORDER)
+                .child(heading("New Task").flex_1())
                 .child(chrome_button(Icon::Close, "Close", move |_| {
                     ui.navigate("board")
                 })),
@@ -1164,7 +1147,10 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         )
         .child(
             view()
-                .p_3()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(canban_ui_kit::tokens::BORDER)
                 .flex_row()
                 .flex_wrap()
                 .items_center()
@@ -1199,6 +1185,50 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                     .disabled(move || !can_create.get()),
                 ),
         )
+}
+
+/// Centered flat modal dialog for creating a new Task, completely decoupled from
+/// the Right Workbench drawer.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn new_card_modal(ui: Ui) -> impl IntoElement {
+    let open = computed(move || (ui.page.get() == "new-card").then(|| ui.new_draft.get()));
+    dynamic(move || {
+        let Some(_draft_key) = open.get() else {
+            return view().into_element();
+        };
+        nsh_base::dialog()
+            .animation(canban_ui_kit::motion::modal)
+            .close_on_escape(true)
+            .close_on_backdrop_press(true)
+            .on_cancel(move || {
+                if ui.page.get_untracked() == "new-card" && !ui.has_blocking_overlay() {
+                    ui.navigate("board");
+                }
+            })
+            .child(
+                view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .bg(rgba(0x00000055))
+                    .child(
+                        view()
+                            .w(px(640.))
+                            .max_w(Percentage(0.92))
+                            .max_h(Percentage(0.86))
+                            .min_h(px(360.))
+                            .rounded(px(10.))
+                            .bg(canban_ui_kit::tokens::SURFACE)
+                            .border_1()
+                            .border_color(canban_ui_kit::tokens::BORDER)
+                            .overflow_hidden()
+                            .label("New Task")
+                            .child(untracked(|| new_card(ui))),
+                    ),
+            )
+            .into_element()
+    })
 }
 
 pub fn pr_panel(ui: Ui) -> impl IntoElement {

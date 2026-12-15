@@ -88,7 +88,7 @@ pub const SEND_COMMENT: Command = Command {
     id: "send-comment",
     title: "Send comment",
     key: shortcuts::SUBMIT_KEY,
-    display: shortcuts::SUBMIT_DISPLAY,
+    display: platform_str!("Enter / ⌘Enter", "Enter / Ctrl+Enter"),
     context: "Card comment",
     keywords: "reply",
 };

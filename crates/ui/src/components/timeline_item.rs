@@ -987,7 +987,7 @@ fn render_narrative(
                     edit_draft,
                     computed(move || proj_id.clone()),
                     "Edit comment",
-                    "Edit comment… @Agent, #Task or #tag",
+                    "Edit comment… Enter to save · Shift+Enter for newline",
                 );
                 let accept_proj = edit_project_id.clone();
                 let source = source.on_completion_accept(
@@ -1044,7 +1044,7 @@ fn render_narrative(
                                 .accessibility_label(|| {
                                     Some(
                                         format!(
-                                            "Save comment · {}",
+                                            "Save comment (Enter / {} · Shift+Enter for newline)",
                                             crate::commands::shortcuts::SUBMIT_DISPLAY
                                         )
                                         .into(),

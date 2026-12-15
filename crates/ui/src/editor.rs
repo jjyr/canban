@@ -13,7 +13,7 @@ fn configure_editor(
         computed(move || ui.quick_open.get() || !ui.utility_popup.get().is_empty()),
         active,
     );
-    editor.on_submit(
+    editor.on_mod_submit(
         move || {
             active.get()
                 && !ui.quick_open.get()

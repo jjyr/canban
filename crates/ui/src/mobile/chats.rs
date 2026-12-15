@@ -4377,6 +4377,24 @@ fn thread_view_inner(
                 }
 
                 let send_btn = send_submit.clone();
+                let send_enter = send_submit.clone();
+                let send_mod_enter = send_submit.clone();
+                let composer_focused = signal(false);
+                effect(move || {
+                    if !composer_focused.get() {
+                        return;
+                    }
+                    let send = send_mod_enter.clone();
+                    on_key_with(
+                        "mod+enter",
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            over_focused: nsh_core::keymap::OverFocused::Always,
+                            ..Default::default()
+                        },
+                        move |_| send(),
+                    );
+                });
                 let tid_cancel = tid_for_stop.clone();
                 #[cfg(not(target_arch = "wasm32"))]
                 let attach_btn = supports_image.then(|| {
@@ -4416,7 +4434,11 @@ fn thread_view_inner(
                                 .app_class("canban-composer-ta")
                                 .value(move || draft.get())
                                 .on_change(move |v: &str| draft.set(v.to_owned()))
+                                .on_focus(move |_: &()| composer_focused.set(true))
+                                .on_blur(move |_: &()| composer_focused.set(false))
                                 .multiline(true)
+                                .submit_behavior(SubmitBehavior::Submit)
+                                .on_submit(move |_: &str| send_enter())
                                 .placeholder(move || {
                                     let m = model.get();
                                     if let Some(ext) = m.external_channel {
@@ -4433,8 +4455,10 @@ fn thread_view_inner(
                                             .filter(|s| !s.is_empty())
                                             .unwrap_or(&m.title);
                                         format!("Reply as @{handle} to {chat}…")
-                                    } else {
+                                    } else if is_mobile_os() {
                                         "Message #Task, #file, or /command…".to_owned()
+                                    } else {
+                                        "Enter to send · Shift+Enter for newline".to_owned()
                                     }
                                 })
                                 .w_full()

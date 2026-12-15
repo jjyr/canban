@@ -397,31 +397,79 @@ impl MarkdownInput {
             }
         });
     }
-    /// Reclaims Cmd+Enter over the focused editor for the host's submit intent
-    /// while preserving NSH's Enter/Tab completion acceptance and Enter/Shift+Enter
-    /// newlines. The binding belongs to this effect and disappears on blur, hold,
-    /// or disposal.
+    /// Reclaims plain `Enter` and `Cmd+Enter` / `Ctrl+Enter` (`mod+enter`) over the focused
+    /// editor for chat & comment submit intent while preserving `Shift+Enter` newlines,
+    /// NSH's Enter/Tab completion acceptance (which binds after focus when completions open),
+    /// and native IME composition guards. The bindings belong to this effect and disappear on
+    /// blur, hold, or disposal.
     pub fn on_submit(self, allowed: impl Fn() -> bool + 'static, submit: impl Fn() + 'static) {
         let submit = std::rc::Rc::new(submit);
         effect(move || {
+            let _ = self.focus_epoch.get();
             if !self.active.get() || self.held.get() || !allowed() {
                 return;
             }
-            let submit = submit.clone();
-            on_key_with(
-                "mod+enter",
-                KeyOptions {
-                    when: nsh_core::keymap::When::Always,
-                    over_focused: nsh_core::keymap::OverFocused::Always,
-                    ..Default::default()
-                },
-                move |_| {
-                    if let Some(api) = self.editor.api::<EditorApi>() {
-                        api.hide_completions();
+            let bind_submit = {
+                let submit = submit.clone();
+                move || {
+                    for key in ["enter", "mod+enter"] {
+                        let submit = submit.clone();
+                        on_key_with(
+                            key,
+                            KeyOptions {
+                                when: nsh_core::keymap::When::Always,
+                                over_focused: nsh_core::keymap::OverFocused::Always,
+                                ..Default::default()
+                            },
+                            move |_| {
+                                if let Some(api) = self.editor.api::<EditorApi>() {
+                                    api.hide_completions();
+                                }
+                                submit();
+                            },
+                        );
                     }
-                    submit();
-                },
-            );
+                }
+            };
+            // Bind synchronously for immediate availability, and re-bind on the next
+            // microtask so our Enter / mod+enter handlers always win over Editor's
+            // internal bind_keys() effect registered on focus (while still yielding to
+            // Editor's completion popup Enter binding when completions open later).
+            bind_submit();
+            set_timeout(std::time::Duration::ZERO, bind_submit);
+        });
+    }
+    /// Reclaims `Cmd+Enter` / `Ctrl+Enter` (`mod+enter`) only, leaving plain `Enter` as a
+    /// newline for multi-paragraph markdown documents (e.g. Task descriptions).
+    pub fn on_mod_submit(self, allowed: impl Fn() -> bool + 'static, submit: impl Fn() + 'static) {
+        let submit = std::rc::Rc::new(submit);
+        effect(move || {
+            let _ = self.focus_epoch.get();
+            if !self.active.get() || self.held.get() || !allowed() {
+                return;
+            }
+            let bind_submit = {
+                let submit = submit.clone();
+                move || {
+                    let submit = submit.clone();
+                    on_key_with(
+                        "mod+enter",
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            over_focused: nsh_core::keymap::OverFocused::Always,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            if let Some(api) = self.editor.api::<EditorApi>() {
+                                api.hide_completions();
+                            }
+                            submit();
+                        },
+                    );
+                }
+            };
+            bind_submit();
+            set_timeout(std::time::Duration::ZERO, bind_submit);
         });
     }
     /// Answers retain NSH's caret filtering, Enter/Tab/click acceptance and stale-request checks.

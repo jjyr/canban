@@ -36,12 +36,18 @@ pub fn bounded_queue_tooltip_preview(normalized: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn send_tooltip(note_mode: bool) -> String {
     let label = if note_mode { "Add Note" } else { "Send" };
-    format!("{label} ({})", crate::commands::shortcuts::SUBMIT_DISPLAY)
+    format!(
+        "{label} (Enter / {} · Shift+Enter for newline)",
+        crate::commands::shortcuts::SUBMIT_DISPLAY
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn queue_tooltip() -> String {
-    format!("Queue ({})", crate::commands::shortcuts::SUBMIT_DISPLAY)
+    format!(
+        "Queue (Enter / {} · Shift+Enter for newline)",
+        crate::commands::shortcuts::SUBMIT_DISPLAY
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -740,16 +746,34 @@ mod tests {
     fn composer_tooltips_include_platform_shortcuts() {
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(send_tooltip(false), "Send (⌘Enter)");
-            assert_eq!(send_tooltip(true), "Add Note (⌘Enter)");
-            assert_eq!(queue_tooltip(), "Queue (⌘Enter)");
+            assert_eq!(
+                send_tooltip(false),
+                "Send (Enter / ⌘Enter · Shift+Enter for newline)"
+            );
+            assert_eq!(
+                send_tooltip(true),
+                "Add Note (Enter / ⌘Enter · Shift+Enter for newline)"
+            );
+            assert_eq!(
+                queue_tooltip(),
+                "Queue (Enter / ⌘Enter · Shift+Enter for newline)"
+            );
             assert_eq!(steer_tooltip(), "Steer now (⇧⌘Enter)");
         }
         #[cfg(not(target_os = "macos"))]
         {
-            assert_eq!(send_tooltip(false), "Send (Ctrl+Enter)");
-            assert_eq!(send_tooltip(true), "Add Note (Ctrl+Enter)");
-            assert_eq!(queue_tooltip(), "Queue (Ctrl+Enter)");
+            assert_eq!(
+                send_tooltip(false),
+                "Send (Enter / Ctrl+Enter · Shift+Enter for newline)"
+            );
+            assert_eq!(
+                send_tooltip(true),
+                "Add Note (Enter / Ctrl+Enter · Shift+Enter for newline)"
+            );
+            assert_eq!(
+                queue_tooltip(),
+                "Queue (Enter / Ctrl+Enter · Shift+Enter for newline)"
+            );
             assert_eq!(steer_tooltip(), "Steer now (Ctrl+Shift+Enter)");
         }
         assert_eq!(STOP_TOOLTIP, "Stop");

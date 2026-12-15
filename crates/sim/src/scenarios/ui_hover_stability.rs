@@ -683,6 +683,7 @@ impl Node {
 struct Mounted {
     nodes: BTreeMap<NodeId, Node>,
     order: Vec<NodeId>,
+    keymap: Arc<nsh_core::keymap::Keymap>,
 }
 
 #[derive(Default)]
@@ -754,6 +755,7 @@ impl Mounted {
                         node.max_lines = text.max_lines;
                         node.ellipsize = Some(text.ellipsize);
                     }
+                    MountItem::Keymap(keys) => self.keymap = keys,
                     MountItem::Frame { id, frame } => {
                         self.nodes.entry(id).or_default().frame = Some(frame);
                     }
@@ -912,6 +914,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     }
     if let Err(error) = verify_workbench_diff_status_and_icons(now_ms, &mut trace) {
         setup_errors.push(format!("Workbench diff, status & icons: {error:#}"));
+    }
+    if let Err(error) = verify_shortcuts_and_new_task_modal(now_ms, &mut trace) {
+        setup_errors.push(format!("Shortcuts & New Task modal: {error:#}"));
     }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
@@ -4769,5 +4774,335 @@ fn verify_workbench_diff_status_and_icons(now_ms: u64, trace: &mut EventTrace) -
         .to_string(),
     );
     record_coverage_hit(WORKBENCH_DIFF_STATUS_AND_ICONS_COVERAGE);
+    Ok(())
+}
+
+const SHORTCUTS_AND_NEW_TASK_MODAL_COVERAGE: &str =
+    "desktop_ui.shortcuts_and_new_task_modal_verified";
+const SHORTCUT_FOCUS_TRIGGER: &str = "__probe_focus_composer__";
+const NEW_TASK_OPEN_TRIGGER: &str = "__probe_open_new_task__";
+
+#[derive(Clone, PartialEq, Props)]
+struct ComposerShortcutProbeProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn ComposerShortcutProbe(props: ComposerShortcutProbeProps) -> impl IntoElement {
+    let _ = props.now_ms.get_untracked();
+    canban_ui_kit::tokens::install_theme();
+    let editor = canban_ui_kit::markdown::MarkdownInput::new();
+    let draft = signal("hello".to_owned());
+    let submits = signal(0_u32);
+    editor.on_submit(|| true, move || submits.update(|n| *n += 1));
+
+    let source = editor.embedded_source(
+        draft,
+        "Chat composer",
+        "Enter to send · Shift+Enter for newline",
+        6,
+    );
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(SHORTCUT_FOCUS_TRIGGER)
+                .on_press(move |_: &()| {
+                    editor.focus();
+                }),
+        )
+        .child(text(move || format!("__submits__:{}", submits.get())))
+        .child(text(move || {
+            format!("__newlines__:{}", draft.with(|s| s.matches('\n').count()))
+        }))
+        .child(canban_ui::components::composer::desktop_composer_card(editor).child(source))
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct NewTaskModalProbeProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn NewTaskModalProbe(props: NewTaskModalProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("board".into());
+    ui.project.set(PROJECT.into());
+    ui.card.set(CARD.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.snapshot.set(snapshot(now_ms));
+    ui.utility_clock.set(now_ms / 1_000 - 55);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+    canban_ui::files::sidebar::open_tab(ui, canban_ui::files::sidebar::WorkbenchTab::Board);
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(NEW_TASK_OPEN_TRIGGER)
+                .on_press(move |_: &()| {
+                    ui.new_card();
+                }),
+        )
+        .child(
+            view().absolute().child(
+                text(move || {
+                    format!(
+                        "__wb_state__:open={}:page={}",
+                        canban_ui::files::sidebar::is_open(ui),
+                        ui.page.get()
+                    )
+                })
+                .text_size(px(1.)),
+            ),
+        )
+        .child(frame::screen(ui))
+}
+
+fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    // 1. Verify unified shortcut contract on MarkdownInput (Chat Composer & Card Comment Edit):
+    //    - Shift+Enter inserts a newline without submitting.
+    //    - Plain Enter submits.
+    //    - Cmd+Enter (mod+enter) submits.
+    let send_tip = canban_ui::components::composer::send_tooltip(false);
+    let queue_tip = canban_ui::components::composer::queue_tooltip();
+    ensure!(
+        send_tip.contains("Enter") && send_tip.contains("Shift+Enter for newline"),
+        "send_tooltip must document Enter and Shift+Enter for newline, got {send_tip:?}"
+    );
+    ensure!(
+        queue_tip.contains("Enter") && queue_tip.contains("Shift+Enter for newline"),
+        "queue_tooltip must document Enter and Shift+Enter for newline, got {queue_tip:?}"
+    );
+
+    {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let _clock_guard = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(760.0), px(320.0)));
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::MacOs,
+            idiom: nsh_core::platform::Idiom::Desktop,
+            ..Default::default()
+        });
+        core.set_components(nsh_base::registry());
+        let mut mounted = Mounted::default();
+        core.mount_root(&Root::new::<ComposerShortcutProbe>(move || {
+            ComposerShortcutProbeProps {
+                now_ms: Prop::new(now_ms),
+            }
+        }));
+        mounted
+            .pump_with_layout(&mut core, &clock)
+            .context("initial ComposerShortcutProbe mount")?;
+
+        let focus_trigger = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| {
+                (node.label.as_deref() == Some(SHORTCUT_FOCUS_TRIGGER)).then_some(id)
+            })
+            .context("missing SHORTCUT_FOCUS_TRIGGER probe node")?;
+        ensure!(
+            core.component_event(focus_trigger, EventKind::Press, &EventPayload::None),
+            "SHORTCUT_FOCUS_TRIGGER did not handle Press"
+        );
+        // Simulate native focus event on the Editor's input sink so Editor::bind_keys()
+        // and MarkdownInput's on_focus / focus_epoch both run identically to desktop.
+        for (&id, node) in &mounted.nodes {
+            if node.events.contains(EventKind::Focus) {
+                let _ = core.component_event(id, EventKind::Focus, &EventPayload::None);
+            }
+        }
+        mounted
+            .pump(&mut core, &clock)
+            .context("pump after focusing ComposerShortcutProbe editor")?;
+
+        let dispatch_key = |chord: &str,
+                            core: &mut Core<ApproxTextEngine>,
+                            mounted: &mut Mounted,
+                            clock: &Clock|
+         -> Result<()> {
+            let stroke = nsh_core::keymap::Keystroke::parse_with(chord, true)
+                .expect("valid macOS keystroke");
+            let nsh_core::keymap::KeyMatch::Fire(id) = mounted.keymap.find(stroke, true, false)
+            else {
+                anyhow::bail!("shortcut {chord:?} did not match any active keymap binding");
+            };
+            ensure!(
+                core.component_event(
+                    nsh_core::ROOT_ID,
+                    EventKind::KeyCommand,
+                    &EventPayload::Value(nsh_core::PayloadValue::Number(id as f64)),
+                ),
+                "KeyCommand for {chord:?} was not handled"
+            );
+            mounted
+                .pump(core, clock)
+                .with_context(|| format!("pump after dispatching {chord:?}"))?;
+            Ok(())
+        };
+
+        // Shift+Enter -> inserts newline, MUST NOT submit.
+        dispatch_key("shift+enter", &mut core, &mut mounted, &clock)?;
+        ensure!(
+            mounted.has_text("__submits__:0"),
+            "Shift+Enter must not submit the composer"
+        );
+        ensure!(
+            mounted.has_text("__newlines__:1"),
+            "Shift+Enter must insert a newline into the composer"
+        );
+
+        // Plain Enter -> submits!
+        dispatch_key("enter", &mut core, &mut mounted, &clock)?;
+        ensure!(
+            mounted.has_text("__submits__:1"),
+            "Plain Enter must submit the composer"
+        );
+
+        // Cmd+Enter (mod+enter) -> submits!
+        dispatch_key("mod+enter", &mut core, &mut mounted, &clock)?;
+        ensure!(
+            mounted.has_text("__submits__:2"),
+            "Cmd+Enter (mod+enter) must submit the composer"
+        );
+    }
+
+    // 2. Verify New Task modal (#199) renders as a centered flat dialog decoupled
+    //    from the Right Workbench with zero overlap/clipping.
+    let (modal_rect, create_rect, discard_rect) = {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let _clock_guard = clock.enter();
+        let viewport_w = 1440.0_f32;
+        let viewport_h = 900.0_f32;
+        let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(viewport_h)));
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::MacOs,
+            idiom: nsh_core::platform::Idiom::Desktop,
+            ..Default::default()
+        });
+        core.set_components(nsh_base::registry());
+        let mut mounted = Mounted::default();
+        core.mount_root(&Root::new::<NewTaskModalProbe>(move || {
+            NewTaskModalProbeProps {
+                now_ms: Prop::new(now_ms),
+            }
+        }));
+        mounted
+            .pump_with_layout(&mut core, &clock)
+            .context("initial NewTaskModalProbe mount")?;
+
+        ensure!(
+            mounted.has_text("__wb_state__:open=true:page=board"),
+            "expected Right Workbench open on board before opening New Task"
+        );
+
+        let open_trigger = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| {
+                (node.label.as_deref() == Some(NEW_TASK_OPEN_TRIGGER)).then_some(id)
+            })
+            .context("missing NEW_TASK_OPEN_TRIGGER probe node")?;
+        ensure!(
+            core.component_event(open_trigger, EventKind::Press, &EventPayload::None),
+            "NEW_TASK_OPEN_TRIGGER did not handle Press"
+        );
+        mounted
+            .pump_with_layout(&mut core, &clock)
+            .context("pump after opening New Task modal")?;
+
+        ensure!(
+            mounted.has_text("__wb_state__:open=true:page=new-card"),
+            "Right Workbench must remain open and decoupled when New Task modal opens"
+        );
+        ensure!(
+            mounted.has_text("New Task"),
+            "New Task modal must display strictly English title 'New Task'"
+        );
+
+        let modal_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.label.as_deref() == Some("New Task")).then_some(id))
+            .context("missing centered 'New Task' modal container")?;
+        let modal_rect = mounted
+            .abs_rect(modal_id)
+            .context("missing layout rect for 'New Task' modal container")?;
+        let modal_cx = modal_rect.0 + modal_rect.2 / 2.0;
+        let modal_cy = modal_rect.1 + modal_rect.3 / 2.0;
+        ensure!(
+            modal_rect.2 >= 400.0 && modal_rect.2 <= 641.0,
+            "New Task modal width out of expected centered range: {modal_rect:?}"
+        );
+        ensure!(
+            modal_rect.3 >= 350.0 && modal_rect.3 <= viewport_h * 0.86 + 2.0,
+            "New Task modal height out of expected centered range: {modal_rect:?}"
+        );
+        ensure!(
+            (modal_cx - viewport_w / 2.0).abs() <= 4.0,
+            "New Task modal must be horizontally centered in {viewport_w}px viewport, got center={modal_cx:.1} rect={modal_rect:?}"
+        );
+        ensure!(
+            (modal_cy - viewport_h / 2.0).abs() <= 4.0,
+            "New Task modal must be vertically centered in {viewport_h}px viewport, got center={modal_cy:.1} rect={modal_rect:?}"
+        );
+        ensure!(
+            modal_rect.0 >= 0.0
+                && modal_rect.1 >= 0.0
+                && modal_rect.0 + modal_rect.2 <= viewport_w + 0.5
+                && modal_rect.1 + modal_rect.3 <= viewport_h + 0.5,
+            "New Task modal clipped outside viewport: {modal_rect:?}"
+        );
+
+        let create_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.text == "Create").then_some(id))
+            .context("missing 'Create' button inside New Task modal")?;
+        let discard_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.text == "Discard").then_some(id))
+            .context("missing 'Discard' button inside New Task modal")?;
+        let create_rect = mounted
+            .abs_rect(create_id)
+            .context("missing rect for 'Create' button")?;
+        let discard_rect = mounted
+            .abs_rect(discard_id)
+            .context("missing rect for 'Discard' button")?;
+        for (name, r) in [("Create", create_rect), ("Discard", discard_rect)] {
+            ensure!(
+                r.0 >= modal_rect.0 - 0.5
+                    && r.1 >= modal_rect.1 - 0.5
+                    && r.0 + r.2 <= modal_rect.0 + modal_rect.2 + 0.5
+                    && r.1 + r.3 <= modal_rect.1 + modal_rect.3 + 0.5,
+                "modal button '{name}' rect {r:?} clipped outside modal rect {modal_rect:?}"
+            );
+        }
+        (modal_rect, create_rect, discard_rect)
+    };
+
+    trace.record_actor(
+        104,
+        now_ms,
+        "DesktopUI",
+        "shortcuts_and_new_task_modal_verified",
+        json!({
+            "modal_rect": modal_rect,
+            "create_rect": create_rect,
+            "discard_rect": discard_rect,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(SHORTCUTS_AND_NEW_TASK_MODAL_COVERAGE);
     Ok(())
 }
