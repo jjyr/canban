@@ -41,6 +41,12 @@ jobs:
           if ! command -v rsvg-convert >/dev/null 2>&1; then
             brew install librsvg
           fi
+          if ! clang --target=wasm32-unknown-unknown -x c -c /dev/null -o /dev/null 2>/dev/null; then
+            brew install llvm
+            LLVM_PREFIX="$(brew --prefix llvm)"
+            echo "CC_wasm32_unknown_unknown=${LLVM_PREFIX}/bin/clang" >> "$GITHUB_ENV"
+            echo "AR_wasm32_unknown_unknown=${LLVM_PREFIX}/bin/llvm-ar" >> "$GITHUB_ENV"
+          fi
       - name: Run lint
         run: mise run lint
       - name: Check Mobile Web App WASM compilation

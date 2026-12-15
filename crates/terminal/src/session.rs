@@ -1883,8 +1883,10 @@ mod tests {
 
     #[test]
     fn pool_reuses_same_transport_and_evicts_on_transport_relay_or_epoch_change() {
-        let make_transport = || {
-            let (_tx, rx) = mpsc::channel();
+        let mut _keep_alive = Vec::new();
+        let mut make_transport = || {
+            let (tx, rx) = mpsc::channel();
+            _keep_alive.push(tx);
             Arc::new(MockTransport {
                 written: Arc::new(Mutex::new(Vec::new())),
                 resizes: Arc::new(Mutex::new(Vec::new())),
