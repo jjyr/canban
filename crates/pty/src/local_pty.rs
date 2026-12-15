@@ -25,10 +25,11 @@ use std::{
     path::Path,
     process::{Child, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, TrySendError},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -36,6 +37,10 @@ use std::{
 const MAX_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
 /// Quiet period after last PTY output before transitioning `working` -> `idle`.
 const IDLE_QUIET_MS: u64 = 2_000;
+/// Periodic foreground process & cwd poll interval while live PTY sessions exist.
+const FOREGROUND_POLL_INTERVAL_MS: u64 = 80;
+/// Minimum interval between output-driven wakeups of the foreground watcher.
+const FOREGROUND_OUTPUT_WAKE_MIN_MS: u64 = 50;
 /// Bounded control-plane subscriber queue capacity.
 const SUBSCRIBER_CHANNEL_CAPACITY: usize = 256;
 /// Bounded per-viewer stream event channel capacity.
@@ -123,6 +128,7 @@ struct PtyMeta {
     cols: u16,
     rows: u16,
     labels: BTreeMap<String, String>,
+    foreground: Option<Value>,
     exit_code: Option<i32>,
     signal: Option<i32>,
     reason: Option<String>,
@@ -158,6 +164,9 @@ impl PtySession {
             "status_ms": m.status_ms,
             "labels": m.labels,
         });
+        if let Some(fg) = &m.foreground {
+            rec["foreground"] = fg.clone();
+        }
         if let Some(code) = m.exit_code {
             rec["exit_code"] = json!(code);
         }
@@ -296,6 +305,7 @@ impl PtySession {
                 m.state = "finished".to_owned();
                 m.status_state = final_status_state.to_owned();
                 m.status_ms = now_ms;
+                m.foreground = None;
                 m.exit_code = exit_code;
                 m.signal = signal;
                 m.reason = Some(reason.clone());
@@ -322,15 +332,49 @@ impl PtySession {
             );
         }
     }
+
+    fn poll_foreground(&self, inner: &BackendInner) {
+        if inner.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let fg_pgrp = {
+            let w = self.master_writer.lock().unwrap();
+            foreground_pgrp(w.as_raw_fd()).unwrap_or(self.pgid)
+        };
+        let Some(info) = observe_foreground(fg_pgrp, self.pid, self.pgid) else {
+            return;
+        };
+        let fg_val = info.to_json();
+        let changed = {
+            let mut m = self.meta.lock().unwrap();
+            if m.state != "live" || m.foreground.as_ref() == Some(&fg_val) {
+                false
+            } else {
+                m.foreground = Some(fg_val.clone());
+                if !info.cwd.is_empty() {
+                    m.cwd = info.cwd;
+                }
+                true
+            }
+        };
+        if changed && !inner.shutting_down.load(Ordering::SeqCst) {
+            inner.emit_event("foreground", &self.address, fg_val);
+        }
+    }
 }
 
 struct LocalSessionInput {
     session: Arc<PtySession>,
+    inner: Weak<BackendInner>,
 }
 
 impl LocalPtyInput for LocalSessionInput {
     fn write_input(&self, data: &[u8]) -> Result<()> {
-        self.session.write_bytes(data)
+        self.session.write_bytes(data)?;
+        if let Some(inner) = self.inner.upgrade() {
+            inner.wake_foreground_watcher();
+        }
+        Ok(())
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<()> {
@@ -356,9 +400,17 @@ struct BackendInner {
     clock: Arc<dyn Clock>,
     shutting_down: AtomicBool,
     state: Mutex<BackendState>,
+    fg_wake: (Mutex<bool>, Condvar),
 }
 
 impl BackendInner {
+    fn wake_foreground_watcher(&self) {
+        let (lock, cvar) = &self.fg_wake;
+        let mut woken = lock.lock().unwrap();
+        *woken = true;
+        cvar.notify_all();
+    }
+
     fn emit_event(&self, kind: &str, terminal: &str, data: Value) {
         let mut st = self.state.lock().unwrap();
         st.seq += 1;
@@ -389,6 +441,7 @@ impl BackendInner {
 /// Self-contained in-process Unix PTY backend implementing [`PtyBackend`].
 pub struct LocalPtyBackend {
     inner: Arc<BackendInner>,
+    fg_watcher: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl LocalPtyBackend {
@@ -410,8 +463,24 @@ impl LocalPtyBackend {
                     terminals: BTreeMap::new(),
                     subscribers: Vec::new(),
                 }),
+                fg_wake: (Mutex::new(false), Condvar::new()),
             }),
+            fg_watcher: Mutex::new(None),
         })
+    }
+
+    fn ensure_foreground_watcher(&self) {
+        let mut guard = self.fg_watcher.lock().unwrap();
+        if guard.is_some() || self.inner.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let inner_weak = Arc::downgrade(&self.inner);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("pty-fg-watcher".to_owned())
+            .spawn(move || foreground_watcher_loop(inner_weak))
+        {
+            *guard = Some(handle);
+        }
     }
 
     pub fn core_id(&self) -> &str {
@@ -563,6 +632,7 @@ impl LocalPtyBackend {
                 cols,
                 rows,
                 labels,
+                foreground: None,
                 exit_code: None,
                 signal: None,
                 reason: None,
@@ -590,6 +660,8 @@ impl LocalPtyBackend {
 
         self.inner
             .emit_event("created", &addr, json!({ "record": record }));
+        self.ensure_foreground_watcher();
+        self.inner.wake_foreground_watcher();
 
         let mut resp = record;
         resp["terminal"] = json!(addr);
@@ -629,6 +701,10 @@ impl LocalPtyBackend {
 impl Drop for LocalPtyBackend {
     fn drop(&mut self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.wake_foreground_watcher();
+        if let Some(handle) = self.fg_watcher.lock().unwrap().take() {
+            let _ = handle.join();
+        }
         let sessions: Vec<Arc<PtySession>> = {
             let mut st = self.inner.state.lock().unwrap();
             st.subscribers.clear();
@@ -699,6 +775,7 @@ impl PtyBackend for LocalPtyBackend {
                     }
                 }
                 session.write_bytes(text.as_bytes())?;
+                self.inner.wake_foreground_watcher();
                 Ok(json!({ "sent": true }))
             }
             "terminal.interrupt" => {
@@ -759,6 +836,7 @@ impl PtyBackend for LocalPtyBackend {
                 }
                 if !bytes.is_empty() {
                     session.write_bytes(&bytes)?;
+                    self.inner.wake_foreground_watcher();
                 }
                 let m = session.meta.lock().unwrap();
                 Ok(json!({ "status": { "state": m.status_state }, "turn": m.turn }))
@@ -846,7 +924,10 @@ impl PtyBackend for LocalPtyBackend {
             m.viewers.retain(|v| v.id != viewer_id);
         });
 
-        let sink: Arc<dyn LocalPtyInput> = Arc::new(LocalSessionInput { session });
+        let sink: Arc<dyn LocalPtyInput> = Arc::new(LocalSessionInput {
+            session,
+            inner: Arc::downgrade(&self.inner),
+        });
         Ok(Attachment::from_local(
             sink,
             rx,
@@ -870,6 +951,8 @@ fn spawn_reader_thread(
             let mut buf = [0u8; 8192];
             let mut last_output_at = Instant::now();
             let mut last_reap_check = Instant::now();
+            let mut last_fg_wake =
+                Instant::now() - Duration::from_millis(FOREGROUND_OUTPUT_WAKE_MIN_MS);
 
             loop {
                 let Some(inner) = inner_weak.upgrade() else {
@@ -966,6 +1049,12 @@ fn spawn_reader_thread(
                                     &session.address,
                                     json!({ "status": { "state": "working" } }),
                                 );
+                            }
+                            if last_fg_wake.elapsed()
+                                >= Duration::from_millis(FOREGROUND_OUTPUT_WAKE_MIN_MS)
+                            {
+                                last_fg_wake = Instant::now();
+                                inner.wake_foreground_watcher();
                             }
                             if last_reap_check.elapsed() >= Duration::from_millis(250) {
                                 last_reap_check = Instant::now();
@@ -1077,4 +1166,387 @@ fn encode_key_name(name: &str, out: &mut Vec<u8>) {
         "ctrl+z" | "c-z" => out.push(0x1a),
         _ => out.extend_from_slice(name.as_bytes()),
     }
+}
+
+fn foreground_watcher_loop(inner_weak: Weak<BackendInner>) {
+    loop {
+        let Some(inner) = inner_weak.upgrade() else {
+            break;
+        };
+        if inner.shutting_down.load(Ordering::SeqCst) {
+            break;
+        }
+        let live_sessions: Vec<Arc<PtySession>> = {
+            let st = inner.state.lock().unwrap();
+            st.terminals
+                .values()
+                .filter(|s| s.meta.lock().unwrap().state == "live")
+                .cloned()
+                .collect()
+        };
+        for session in &live_sessions {
+            if inner.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            session.poll_foreground(&inner);
+        }
+        let has_live = !live_sessions.is_empty();
+        let (lock, cvar) = &inner.fg_wake;
+        let mut woken = lock.lock().unwrap();
+        if !*woken && !inner.shutting_down.load(Ordering::SeqCst) {
+            if has_live {
+                let (guard, _) = cvar
+                    .wait_timeout(woken, Duration::from_millis(FOREGROUND_POLL_INTERVAL_MS))
+                    .unwrap();
+                woken = guard;
+            } else {
+                woken = cvar.wait(woken).unwrap();
+            }
+        }
+        *woken = false;
+    }
+}
+
+struct ForegroundInfo {
+    pid: u32,
+    name: String,
+    argv: Vec<String>,
+    cwd: String,
+}
+
+impl ForegroundInfo {
+    fn to_json(&self) -> Value {
+        json!({
+            "pid": self.pid,
+            "name": self.name,
+            "argv": self.argv,
+            "cwd": self.cwd,
+        })
+    }
+}
+
+fn foreground_pgrp(master_fd: libc::c_int) -> Option<libc::pid_t> {
+    // SAFETY: `master_fd` is a valid open PTY master file descriptor.
+    let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
+    if pgrp > 0 { Some(pgrp) } else { None }
+}
+
+fn observe_foreground(
+    fg_pgrp: libc::pid_t,
+    session_pid: u32,
+    session_pgid: libc::pid_t,
+) -> Option<ForegroundInfo> {
+    let root_pid = session_pid as libc::pid_t;
+    if fg_pgrp != session_pgid {
+        if let Some(info) = inspect_pid(fg_pgrp) {
+            return Some(info);
+        }
+        for pid in list_pgrp_pids(fg_pgrp).into_iter().rev() {
+            if let Some(info) = inspect_pid(pid) {
+                return Some(info);
+            }
+        }
+        return inspect_pid(root_pid);
+    }
+    if let Some(child_pid) = find_same_pgrp_child(root_pid, fg_pgrp)
+        && let Some(info) = inspect_pid(child_pid)
+    {
+        return Some(info);
+    }
+    inspect_pid(root_pid)
+}
+
+#[cfg(target_os = "macos")]
+fn find_same_pgrp_child(root_pid: libc::pid_t, fg_pgrp: libc::pid_t) -> Option<libc::pid_t> {
+    list_pgrp_pids(fg_pgrp)
+        .into_iter()
+        .filter(|&p| p != root_pid)
+        .max()
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PGRP_ONLY: u32 = 2;
+
+#[cfg(target_os = "macos")]
+fn list_pgrp_pids(pgrp: libc::pid_t) -> Vec<libc::pid_t> {
+    if pgrp <= 0 {
+        return Vec::new();
+    }
+    // SAFETY: Querying required byte size for `proc_listpids(PROC_PGRP_ONLY, ...)`.
+    let bytes_needed =
+        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgrp as u32, std::ptr::null_mut(), 0) };
+    if bytes_needed <= 0 {
+        return Vec::new();
+    }
+    let count = (bytes_needed as usize / std::mem::size_of::<libc::pid_t>()) + 8;
+    let mut pids = vec![0 as libc::pid_t; count];
+    let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    // SAFETY: `pids` is a validly allocated mutable buffer of `buf_bytes` bytes.
+    let bytes_filled = unsafe {
+        libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            pgrp as u32,
+            pids.as_mut_ptr().cast(),
+            buf_bytes,
+        )
+    };
+    if bytes_filled <= 0 {
+        return Vec::new();
+    }
+    let filled = (bytes_filled as usize / std::mem::size_of::<libc::pid_t>()).min(pids.len());
+    pids.truncate(filled);
+    pids.retain(|&p| p > 0);
+    pids
+}
+
+#[cfg(target_os = "macos")]
+fn read_proc_cwd(pid: libc::pid_t) -> Option<String> {
+    let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `vpi` is a zeroed `proc_vnodepathinfo` with exact byte size `expected`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vpi as *mut libc::proc_vnodepathinfo).cast(),
+            expected,
+        )
+    };
+    if rc != expected {
+        return None;
+    }
+    // SAFETY: `vip_path` is a contiguous `[c_char; MAXPATHLEN]` (represented as `[[c_char; 32]; 32]`
+    // in `libc`) initialized by `proc_pidinfo`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(&vpi.pvi_cdir.vip_path),
+        )
+    };
+    let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes[..nul_pos]).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn read_proc_path(pid: libc::pid_t) -> Option<String> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` has size `PROC_PIDPATHINFO_MAXSIZE` as required by `proc_pidpath`.
+    let rc = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if rc <= 0 {
+        return None;
+    }
+    let len = (rc as usize).min(buf.len());
+    Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn read_proc_argv(pid: libc::pid_t) -> Vec<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: Querying required buffer size for `KERN_PROCARGS2` with a valid 3-element MIB.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < std::mem::size_of::<libc::c_int>() {
+        return Vec::new();
+    }
+    let cap = size.min(1024 * 1024);
+    let mut buf = vec![0u8; cap];
+    let mut out_len = cap;
+    // SAFETY: Reading `KERN_PROCARGS2` into a validly sized mutable buffer.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut out_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || out_len < std::mem::size_of::<libc::c_int>() {
+        return Vec::new();
+    }
+    parse_kern_procargs2(&buf[..out_len])
+}
+
+#[cfg(target_os = "macos")]
+fn parse_kern_procargs2(buf: &[u8]) -> Vec<String> {
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 {
+        return Vec::new();
+    }
+    let mut pos = 4;
+    // Skip `exec_path` up to its terminating NUL.
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    // Skip one or more NUL padding bytes before `argv[0]`.
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    let mut argv = Vec::with_capacity((argc as usize).min(64));
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            break;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        argv.push(String::from_utf8_lossy(&buf[start..pos]).into_owned());
+        if pos < buf.len() {
+            pos += 1;
+        }
+    }
+    argv
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_pid(pid: libc::pid_t) -> Option<ForegroundInfo> {
+    if pid <= 0 {
+        return None;
+    }
+    let path = read_proc_path(pid);
+    let cwd = read_proc_cwd(pid);
+    let argv = read_proc_argv(pid);
+    if path.is_none() && cwd.is_none() && argv.is_empty() {
+        return None;
+    }
+    let name = path
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| {
+            argv.first().and_then(|a| {
+                Path::new(a)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+        })
+        .unwrap_or_default();
+    Some(ForegroundInfo {
+        pid: pid as u32,
+        name,
+        argv,
+        cwd: cwd.unwrap_or_default(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_pgrp(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 2..)?;
+    rest.split_whitespace().nth(2)?.parse::<libc::pid_t>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn find_same_pgrp_child(root_pid: libc::pid_t, fg_pgrp: libc::pid_t) -> Option<libc::pid_t> {
+    let children =
+        std::fs::read_to_string(format!("/proc/{root_pid}/task/{root_pid}/children")).ok()?;
+    children
+        .split_whitespace()
+        .filter_map(|tok| tok.parse::<libc::pid_t>().ok())
+        .filter(|&pid| pid != root_pid && read_proc_pgrp(pid) == Some(fg_pgrp))
+        .max()
+}
+
+#[cfg(target_os = "linux")]
+fn list_pgrp_pids(pgrp: libc::pid_t) -> Vec<libc::pid_t> {
+    if pgrp <= 0 {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if read_proc_pgrp(pid) == Some(pgrp) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_pid(pid: libc::pid_t) -> Option<ForegroundInfo> {
+    if pid <= 0 {
+        return None;
+    }
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .map(|raw| {
+            let trimmed = raw.strip_suffix(&[0]).unwrap_or(&raw);
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                trimmed
+                    .split(|&b| b == 0)
+                    .map(|part| String::from_utf8_lossy(part).into_owned())
+                    .collect()
+            }
+        })
+        .unwrap_or_default();
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if cwd.is_none() && argv.is_empty() && comm.is_none() {
+        return None;
+    }
+    let name = comm
+        .or_else(|| {
+            argv.first().and_then(|a| {
+                Path::new(a)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+        })
+        .unwrap_or_default();
+    Some(ForegroundInfo {
+        pid: pid as u32,
+        name,
+        argv,
+        cwd: cwd.unwrap_or_default(),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn find_same_pgrp_child(_root_pid: libc::pid_t, _fg_pgrp: libc::pid_t) -> Option<libc::pid_t> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn list_pgrp_pids(_pgrp: libc::pid_t) -> Vec<libc::pid_t> {
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn inspect_pid(_pid: libc::pid_t) -> Option<ForegroundInfo> {
+    None
 }
