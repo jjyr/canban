@@ -569,15 +569,19 @@ fn register_watch_targets(watcher: &Mutex<Option<RecommendedWatcher>>, targets: 
     }
     let mut guard = watcher.lock().unwrap();
     if let Some(w) = guard.as_mut() {
-        for target in targets {
+        let mut paths = w.paths_mut();
+        for target in &targets {
             let mode = if target.recursive {
                 RecursiveMode::Recursive
             } else {
                 RecursiveMode::NonRecursive
             };
-            if let Err(e) = w.watch(&target.path, mode) {
+            if let Err(e) = paths.add(&target.path, mode) {
                 eprintln!("Canban context watcher {}: {e}", target.path.display());
             }
+        }
+        if let Err(e) = paths.commit() {
+            eprintln!("Canban context watcher commit: {e}");
         }
     }
 }
@@ -650,6 +654,7 @@ async fn context_worker_loop(
             let mut q = server.contexts.lock().unwrap();
             q.running = false;
             let mut changed = false;
+            let mut to_upsert = Vec::new();
             let mut resolved_watches = Vec::new();
             if job.generation == q.generation
                 && let Ok(resolved) = result
@@ -696,7 +701,7 @@ async fn context_worker_loop(
                     context.terminal_id = target.context.terminal_id;
                     context.core_id = target.context.core_id;
                     context.terminal = target.context.terminal;
-                    server.upsert_terminal_context(context);
+                    to_upsert.push(context);
                 }
                 let watch_targets = cache.lock().unwrap().watch_targets();
                 for target in watch_targets {
@@ -713,6 +718,9 @@ async fn context_worker_loop(
                 .map(|due| Duration::from_millis(due.saturating_sub(now_ms)));
             drop(q);
             register_watch_targets(&server.context_watcher, resolved_watches);
+            for context in to_upsert {
+                server.upsert_terminal_context(context);
+            }
             if wake_runtime {
                 server.wake_runtime();
             }
