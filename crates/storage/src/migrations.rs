@@ -4715,6 +4715,7 @@ mod tests {
             project_id: "abcd1234".into(),
             profile_id: "merger".into(),
             provider_session_id: None,
+            thread_id: None,
             target_branch: "main".into(),
             target_head: "deadbeef".into(),
             strategy: canban_types::MergeStrategy::Rebase,

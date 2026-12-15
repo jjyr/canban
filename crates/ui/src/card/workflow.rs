@@ -318,7 +318,12 @@ pub fn render(ui: Ui) -> impl IntoElement {
             } else {
                 "Ready to merge"
             };
-            let mut actions = view().flex_row().flex_wrap().items_center().gap_2();
+            let mut actions = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0();
             actions = actions.child(
                 compact_action(
                     if held {
@@ -376,7 +381,9 @@ pub fn render(ui: Ui) -> impl IntoElement {
                         .gap_2()
                         .child(
                             label(format!("{wf_name} · {state_label}"))
-                                .font_weight(FontWeight::MEDIUM),
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex_1()
+                                .min_w(px(0.)),
                         )
                         .child(actions),
                 )
@@ -548,7 +555,12 @@ pub fn render(ui: Ui) -> impl IntoElement {
                             || ui.is_method_pending("card.hold_auto_merge")
                     };
 
-                    let mut actions = view().flex_row().flex_wrap().items_center().gap_2();
+                    let mut actions = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0();
                     if run.active() {
                         if has_deliver {
                             let held = card_hold_auto_merge;
@@ -714,11 +726,30 @@ pub fn render(ui: Ui) -> impl IntoElement {
                         if let Some((ref batch, _, _)) = active_batch
                             && matches!(batch.state.as_str(), "queued" | "running")
                         {
-                            let batch_id = batch.id.clone();
+                            let thread_id = batch.thread_id.clone().or_else(|| {
+                                run.inputs["batch_thread_id"].as_str().map(str::to_owned)
+                            });
+                            let fallback_cid = card_id.clone();
                             actions = actions.child(compact_action(
-                                format!("Open @{} terminal", batch.profile_id),
+                                "Conversation ↗",
                                 Variant::Secondary,
-                                move |_| ui.open_terminal(batch_id.clone()),
+                                move |_| {
+                                    if let Some(ref tid) = thread_id {
+                                        crate::chats::open_thread(ui, tid.clone());
+                                    } else {
+                                        super::open_conversation(ui, &fallback_cid);
+                                    }
+                                },
+                            ));
+                        } else if is_deliver_step
+                            && matches!(run.state.as_str(), "waiting_agent" | "running")
+                            && run.inputs["conflict_attempts"].as_u64().unwrap_or(0) > 0
+                        {
+                            let fallback_cid = card_id.clone();
+                            actions = actions.child(compact_action(
+                                "Conversation ↗",
+                                Variant::Secondary,
+                                move |_| super::open_conversation(ui, &fallback_cid),
                             ));
                         }
                     }
@@ -876,7 +907,9 @@ pub fn render(ui: Ui) -> impl IntoElement {
                     } else {
                         label(wf_title_prefix)
                     }
-                    .font_weight(FontWeight::MEDIUM);
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex_1()
+                    .min_w(px(0.));
                     let mut body = view()
                         .p_2()
                         .gap_2()
@@ -885,6 +918,8 @@ pub fn render(ui: Ui) -> impl IntoElement {
                         .bg(INSET)
                         .child(
                             view()
+                                .w_full()
+                                .min_w(px(0.))
                                 .flex_row()
                                 .flex_wrap()
                                 .items_center()

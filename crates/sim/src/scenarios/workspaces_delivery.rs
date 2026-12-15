@@ -542,6 +542,10 @@ pub fn run(seed: u64) -> Result<u64> {
         // (b) Card 1 commits work -> `deliver` (`merge_batch`) -> `test_command` fails -> `@merger`
         //     -> `bounce_server` mid-delivery -> `batch.report(completed)` -> passing tests -> merged!
         // ---------------------------------------------------------------------
+        world
+            .acp("remote-a")
+            .unwrap()
+            .set_hold_merge_queue_turns(true);
         let c1_commit = exec.commit_in_worktree(&wt1_path, "feat: implement card 1")?;
         ensure!(c1_commit != initial_main_head);
         release_bot_turn(
@@ -592,6 +596,34 @@ pub fn run(seed: u64) -> Result<u64> {
                     .is_some_and(|t| t.contains("test_delivery_gate FAILED")),
                 "Expected failing batch test output captured on MergeBatch, got {:?}",
                 b.test_output
+            );
+            let expected_tid = format!("thread:merge_batch:{}", b.id);
+            ensure!(
+                b.thread_id.as_deref() == Some(expected_tid.as_str()),
+                "Expected MergeBatch.thread_id == {expected_tid}, got {:?}",
+                b.thread_id
+            );
+            ensure!(
+                snap.chat_threads.iter().any(|t| {
+                    t.id == expected_tid
+                        && matches!(
+                            &t.owner,
+                            canban_types::ThreadOwner::Resource(r)
+                                if r.kind == "merge_batch" && r.id == b.id
+                        )
+                }),
+                "Expected merge_batch ChatThread {expected_tid} in snapshot"
+            );
+            ensure!(
+                snap.acp_sessions
+                    .iter()
+                    .any(|s| s.thread_id == expected_tid && s.state.is_active()),
+                "Expected active ACP session for merge_batch thread {expected_tid}"
+            );
+            ensure!(
+                !snap.terminals.iter().any(|t| t.id == b.id),
+                "ACP merge_batch must NOT create a legacy TerminalEntry for {}",
+                b.id
             );
             (b.id.clone(), b.worktree.clone())
         };
@@ -920,19 +952,35 @@ pub fn run(seed: u64) -> Result<u64> {
                 item4.integrated_commit.is_none(),
                 "Conflicting Card 4 must NOT have an integrated_commit"
             );
-            // Verify `@merger` terminal was genuinely launched in SimHerdr for this conflict batch.
-            let merger_entry = snap
-                .terminals
-                .iter()
-                .find(|t| t.id == b.id)
-                .expect("@merger TerminalEntry must exist for conflict batch");
+            // Verify `@merger` ACP conversation & session were genuinely launched via SimAcpTransport
+            // (and no legacy TerminalEntry was created for this conflict batch).
+            let expected_tid = format!("thread:merge_batch:{}", b.id);
             ensure!(
-                merger_entry
-                    .runtime
-                    .as_ref()
-                    .and_then(|r| r.terminal.as_deref())
-                    .is_some(),
-                "@merger runtime terminal must be bound in SimHerdr"
+                b.thread_id.as_deref() == Some(expected_tid.as_str()),
+                "Expected conflict MergeBatch.thread_id == {expected_tid}, got {:?}",
+                b.thread_id
+            );
+            ensure!(
+                snap.chat_threads.iter().any(|t| {
+                    t.id == expected_tid
+                        && matches!(
+                            &t.owner,
+                            canban_types::ThreadOwner::Resource(r)
+                                if r.kind == "merge_batch" && r.id == b.id
+                        )
+                }),
+                "Expected merge_batch ChatThread {expected_tid} for conflict batch"
+            );
+            ensure!(
+                snap.acp_sessions
+                    .iter()
+                    .any(|s| s.thread_id == expected_tid && s.state.is_active()),
+                "Expected active ACP session for conflict merge_batch thread {expected_tid}"
+            );
+            ensure!(
+                !snap.terminals.iter().any(|t| t.id == b.id),
+                "Conflict merge_batch must NOT create a legacy TerminalEntry for {}",
+                b.id
             );
             (b.id.clone(), b.worktree.clone(), sha3)
         };

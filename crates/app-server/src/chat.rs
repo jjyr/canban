@@ -243,6 +243,7 @@ impl AppServer {
             orchestrator
         };
         let now_ms = self.now_ms();
+        let archived_requested = p.get("archived").and_then(Value::as_bool);
         let thread = self.store.lock().unwrap().write_topic("chat", |db| {
             let project_id = match raw_project_id.as_deref() {
                 None => GLOBAL_PROJECT_ID.to_owned(),
@@ -270,6 +271,14 @@ impl AppServer {
             db.save_chat_thread(&thread)?;
             Ok(thread)
         })?;
+        if archived_requested == Some(true)
+            && (matches!(
+                &thread.owner,
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+            ) || thread.id.starts_with("thread:merge_batch:"))
+        {
+            let _ = self.cancel_batch_from_thread_close(&thread.id);
+        }
         self.emit("chat", None);
         Ok(json!({ "thread": thread }))
     }
@@ -278,6 +287,7 @@ impl AppServer {
         let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?).to_owned();
         let cfg = self.config();
         let now_ms = self.now_ms();
+        let archived_requested = p.get("archived").and_then(Value::as_bool);
         let thread = self.store.lock().unwrap().write_topic("chat", |db| {
             let mut thread = match db.get_chat_thread(&thread_id)? {
                 Some(th) => th,
@@ -334,6 +344,14 @@ impl AppServer {
             db.save_chat_thread(&thread)?;
             Ok(thread)
         })?;
+        if archived_requested == Some(true)
+            && (matches!(
+                &thread.owner,
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+            ) || thread.id.starts_with("thread:merge_batch:"))
+        {
+            let _ = self.cancel_batch_from_thread_close(&thread.id);
+        }
         self.emit("chat", None);
         Ok(json!({ "thread": thread }))
     }
@@ -353,10 +371,17 @@ impl AppServer {
             store.db().get_chat_thread(&thread_id)?
         };
         if let Some(thread) = existing {
+            let is_merge_batch = matches!(
+                &thread.owner,
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+            ) || thread.id.starts_with("thread:merge_batch:");
             ensure!(
-                thread.owner.is_conversation(),
+                thread.owner.is_conversation() || is_merge_batch,
                 "Only conversation threads can be deleted"
             );
+            if is_merge_batch {
+                let _ = self.cancel_batch_from_thread_close(&thread_id);
+            }
         } else {
             return Ok(json!({
                 "deleted": false,
@@ -368,8 +393,12 @@ impl AppServer {
             let Some(thread) = db.get_chat_thread(&thread_id)? else {
                 return Ok(false);
             };
+            let is_merge_batch = matches!(
+                &thread.owner,
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+            ) || thread.id.starts_with("thread:merge_batch:");
             ensure!(
-                thread.owner.is_conversation(),
+                thread.owner.is_conversation() || is_merge_batch,
                 "Only conversation threads can be deleted"
             );
             db.delete_chat_thread(&thread_id)
@@ -712,6 +741,7 @@ impl AppServer {
                     workflow_step_key: None,
                     workflow_visit: None,
                     card_id: None,
+                    merge_batch_id: None,
                     trigger_message_id: Some(saved_msg.id.clone()),
                 })?;
             }

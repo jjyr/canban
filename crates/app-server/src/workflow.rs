@@ -1103,6 +1103,7 @@ impl AppServer {
                     workflow_step_key: Some(item.step_key.clone()),
                     workflow_visit: Some(item.visit),
                     card_id: item.card_id.clone(),
+                    merge_batch_id: None,
                     trigger_message_id: Some(item.saved_msg.id.clone()),
                 })
             };

@@ -1034,6 +1034,13 @@ impl Snapshot {
                     .or_insert_with(|| qualify_host_id(&host_id, &t.id));
             }
         }
+        for t in &remote.chat_threads {
+            if existing_chat_threads.contains(&t.id) {
+                chat_thread_map
+                    .entry(t.id.clone())
+                    .or_insert_with(|| qualify_host_id(&host_id, &t.id));
+            }
+        }
 
         // Fixup Card schedule_source and human_gate refs now that maps are populated.
         for mut c_fix in std::mem::take(&mut self.cards) {
@@ -1139,6 +1146,7 @@ impl Snapshot {
 
         for mut mb in remote.merge_batches {
             remap_string(&mut mb.project_id, &project_map);
+            remap_opt(&mut mb.thread_id, &chat_thread_map);
             for item in &mut mb.items {
                 remap_string(&mut item.card_id, &card_map);
                 remap_string(&mut item.workflow_run_id, &workflow_run_map);
@@ -1379,11 +1387,7 @@ impl Snapshot {
                 ThreadOwner::Bot { bot_id } => remap_string(bot_id, &bot_map),
                 ThreadOwner::Resource(r) => remap_resource_ref(r),
             }
-            if existing_chat_threads.contains(&t.id) {
-                let q = qualify_host_id(&host_id, &t.id);
-                chat_thread_map.insert(t.id, q.clone());
-                t.id = q;
-            }
+            remap_string(&mut t.id, &chat_thread_map);
             self.entity_hosts
                 .entry(t.id.clone())
                 .or_insert_with(|| host_id.clone());

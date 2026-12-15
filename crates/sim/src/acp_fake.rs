@@ -181,6 +181,7 @@ impl SimAcpPayloadSummary {
 pub struct SimAcpState {
     pub sessions: BTreeMap<String, SimAcpSessionRecord>,
     pub scripted_turns: VecDeque<SimAcpScriptedTurn>,
+    pub hold_merge_queue_turns: bool,
     pub connections: usize,
     pub launched_configs: Vec<AcpLaunchConfig>,
     pub received_requests: Vec<(String, Value)>,
@@ -244,6 +245,13 @@ impl SimAcpTransport {
     /// Enqueues a scripted turn that will be consumed by the next `session/prompt` request.
     pub fn enqueue_turn(&self, turn: SimAcpScriptedTurn) {
         self.state.lock().unwrap().scripted_turns.push_back(turn);
+    }
+
+    /// When `true`, any ACP turn whose session `cwd` ends with `_merge_queue` automatically
+    /// pauses on a permission request (unless a scripted turn already specifies one) until
+    /// `session/cancel` or permission resolution.
+    pub fn set_hold_merge_queue_turns(&self, hold: bool) {
+        self.state.lock().unwrap().hold_merge_queue_turns = hold;
     }
 
     /// Returns a snapshot of a known session record by `session_id`.
@@ -806,7 +814,18 @@ async fn run_sim_acp_agent(
                         rec.cancelled = false;
                         rec.last_active_ms = clock.now_ms();
                     }
-                    st.scripted_turns.pop_front().unwrap_or_default()
+                    let is_merge_queue = st
+                        .sessions
+                        .get(&session_id)
+                        .is_some_and(|r| r.cwd.ends_with("_merge_queue"));
+                    if st.hold_merge_queue_turns && is_merge_queue {
+                        SimAcpScriptedTurn {
+                            permission_request: Some(SimAcpPermissionSpec::default()),
+                            ..SimAcpScriptedTurn::default()
+                        }
+                    } else {
+                        st.scripted_turns.pop_front().unwrap_or_default()
+                    }
                 };
 
                 let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);
@@ -1376,7 +1395,18 @@ async fn run_sim_codex_app_server_agent(
                         rec.cancelled = false;
                         rec.last_active_ms = clock.now_ms();
                     }
-                    st.scripted_turns.pop_front().unwrap_or_default()
+                    let is_merge_queue = st
+                        .sessions
+                        .get(&thread_id)
+                        .is_some_and(|r| r.cwd.ends_with("_merge_queue"));
+                    if st.hold_merge_queue_turns && is_merge_queue {
+                        SimAcpScriptedTurn {
+                            permission_request: Some(SimAcpPermissionSpec::default()),
+                            ..SimAcpScriptedTurn::default()
+                        }
+                    } else {
+                        st.scripted_turns.pop_front().unwrap_or_default()
+                    }
                 };
 
                 let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);

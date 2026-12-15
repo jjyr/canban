@@ -150,14 +150,6 @@ fn same_batch_config(a: &DeliverConfig, b: &DeliverConfig) -> bool {
         && a.conflict_profile == b.conflict_profile
 }
 
-fn profile_agent_engine(prof: &canban_types::RuntimeConfig) -> String {
-    let cmd = prof.command_name();
-    match cmd.as_str() {
-        "codex" | "claude" => cmd,
-        _ => prof.preset.clone().unwrap_or(cmd),
-    }
-}
-
 fn delete_batch_row(db: Db<'_>, batch_id: &str) -> Result<()> {
     db.conn
         .execute("DELETE FROM merge_batches WHERE id=?1", params![batch_id])?;
@@ -167,8 +159,28 @@ fn delete_batch_row(db: Db<'_>, batch_id: &str) -> Result<()> {
 fn clear_batch_inputs(run: &mut WorkflowRun) {
     if let Some(obj) = run.inputs.as_object_mut() {
         obj.remove("batch_id");
+        obj.remove("batch_thread_id");
         obj.remove("queued_at");
         obj.remove("queue_pause_reason");
+    }
+}
+
+fn merge_batch_thread_id(batch_id: &str) -> String {
+    format!("thread:merge_batch:{batch_id}")
+}
+
+fn merge_batch_thread_title(batch: &MergeBatch) -> String {
+    let nums = batch
+        .items
+        .iter()
+        .filter(|i| !i.evicted)
+        .map(|i| format!("#{}", i.card_number))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if nums.is_empty() {
+        format!("Merge batch ({})", batch.short_id())
+    } else {
+        format!("Merge batch ({nums})")
     }
 }
 
@@ -508,6 +520,7 @@ impl AppServer {
             project_id: project_id.to_owned(),
             profile_id: cfg.conflict_profile.clone(),
             provider_session_id: None,
+            thread_id: None,
             target_branch: resolved_branch.clone(),
             target_head: target_head.clone(),
             strategy: cfg.strategy,
@@ -802,29 +815,37 @@ impl AppServer {
 
         let offending_num = offending.0.number;
         let step_key_fallback = "deliver".to_owned();
-        let entry_name = if batch.profile_id == "merger" {
-            "@merger".to_owned()
-        } else {
-            format!("Merger · @{}", batch.profile_id)
-        };
-        let agent_engine = profile_res.as_ref().ok().map(profile_agent_engine);
+        let thread_id = merge_batch_thread_id(&batch.id);
+        let thread_title = merge_batch_thread_title(batch);
+        batch.thread_id = Some(thread_id.clone());
         let failure_kind = batch.failure_kind.clone().unwrap_or_default();
         self.store.lock().unwrap().write(|db| {
             let now_ms = self.now_ms();
             db.save(batch)?;
-            let number = db.counter("terminal-number")?;
-            let entry = TerminalEntry {
-                id: batch.id.clone(),
-                conversation_id: None,
-                number,
-                name: Some(entry_name.clone()),
-                origin_card_id: None,
-                agent_engine: agent_engine.clone(),
-                runtime: None,
-                agent: None,
-                created_at: now_ms,
-            };
-            db.save(&entry)?;
+            if db.get_chat_thread(&thread_id)?.is_none() {
+                let thread = canban_bots::ChatThread {
+                    id: thread_id.clone(),
+                    owner: canban_bots::ThreadOwner::Resource(canban_bots::ResourceRef::new(
+                        "merge_batch",
+                        batch.id.clone(),
+                        Some(project.id.clone()),
+                    )),
+                    scope_id: Some(project.id.clone()),
+                    bot_id: None,
+                    title: thread_title.clone(),
+                    acp_agent: None,
+                    acp_model: None,
+                    reasoning_effort: None,
+                    orchestrator: None,
+                    pinned: false,
+                    last_message_at: now_ms,
+                    last_sequence: 0,
+                    archived: false,
+                    external_channel: None,
+                    created_at: now_ms,
+                };
+                db.save_chat_thread(&thread)?;
+            }
             for (card, _) in candidates {
                 let current_card: Card = db.get(&card.id)?;
                 let mut current_run: WorkflowRun = db.get(
@@ -845,8 +866,9 @@ impl AppServer {
                     current_run.inputs["conflict_attempts"] = json!(prev + 1);
                 }
                 current_run.state = "waiting_batch".into();
-                current_run.terminal_id = Some(batch.id.clone());
+                current_run.terminal_id = None;
                 current_run.inputs["batch_id"] = json!(batch.id);
+                current_run.inputs["batch_thread_id"] = json!(thread_id);
                 current_run.updated_at = now_ms;
                 let step_key = current_run
                     .step
@@ -858,6 +880,7 @@ impl AppServer {
                     "decision": if is_conflict { "merge_conflict" } else { "batch_test_failure" },
                     "profile_id": batch.profile_id,
                     "batch_id": batch.id,
+                    "thread_id": thread_id,
                     "at": now_ms,
                 }));
                 db.save(&current_run)?;
@@ -882,9 +905,10 @@ impl AppServer {
                     },
                     "system",
                     &msg,
-                    Some(batch.id.clone()),
+                    None,
                     json!({
                         "batch_id": batch.id,
+                        "thread_id": thread_id,
                         "failure_kind": failure_kind,
                         "conflict_card_number": batch.conflict_card_number,
                         "conflict_files": batch.conflict_files,
@@ -894,7 +918,7 @@ impl AppServer {
             }
             Ok(())
         })?;
-        self.emit("terminals", None);
+        self.emit("chat", None);
         self.emit("review", None);
         let _ = self.pump_merge_batches();
         self.wake_runtime();
@@ -1047,9 +1071,15 @@ impl AppServer {
         Ok(())
     }
 
-    /// Launches the oldest queued `MergeBatch` into `<home>/worktrees/<ns>/_merge_queue` when a
-    /// global scheduler slot is available, pre-creating and trusting all participating paths for `agy`.
+    /// Launches the oldest queued `MergeBatch` as an ACP conversation turn in
+    /// `<home>/worktrees/<ns>/_merge_queue` when a global scheduler slot is available.
     pub(super) fn pump_merge_batches(&self) -> Result<()> {
+        let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(());
+        };
+        if self.runtime_handle.lock().unwrap().is_none() {
+            return Ok(());
+        }
         let config = self.config();
         let snap = self.snapshot()?;
         if canban_scheduler::active_count_at(&snap, self.now_ms()) >= config.scheduler.max_agents {
@@ -1064,198 +1094,190 @@ impl AppServer {
                 .filter(|b| b.state == "queued")
                 .collect();
             queued.sort_by_key(|b| b.created_at);
-            let mut chosen = None;
-            for b in queued {
-                let entry_ok = db
-                    .get::<TerminalEntry>(&b.id)
-                    .ok()
-                    .is_some_and(|e| e.runtime.as_ref().is_none_or(|r| r.state == "finished"));
-                if entry_ok {
-                    chosen = Some(b);
-                    break;
-                }
-            }
-            chosen
+            queued.into_iter().find(|b| {
+                let tid = b
+                    .thread_id
+                    .clone()
+                    .unwrap_or_else(|| merge_batch_thread_id(&b.id));
+                !self.acp_runtime.has_active_turn(&tid)
+            })
         };
-        let Some(mut batch) = next else {
+        let Some(candidate) = next else {
             return Ok(());
         };
-        let (project, entry_opt) = {
-            let store = self.store.lock().unwrap();
-            let db = store.db();
-            (
-                db.get::<Project>(&batch.project_id)?,
-                db.get::<TerminalEntry>(&batch.id).ok(),
-            )
-        };
-        let Some(mut entry) = entry_opt else {
-            return Ok(());
-        };
-        let client = self.herdr_client();
-        // Leave the batch queued if Herdr Core is not reachable yet (e.g. startup or non-runtime tests).
-        let Ok(core) = self.fresh_core_id() else {
-            return Ok(());
-        };
-        let profile =
-            canban_scheduler::select_in_project(&config, Some(&project), Some(&batch.profile_id))?;
 
-        let batch_run_dir = self.home.join("terminals").join(&batch.id);
         std::fs::create_dir_all(&self.home)?;
-        std::fs::create_dir_all(&batch.worktree)?;
-        std::fs::create_dir_all(&batch_run_dir)?;
+        std::fs::create_dir_all(&candidate.worktree)?;
 
-        let mut extra_paths = vec![
-            batch.worktree.clone(),
-            project.directory.clone(),
-            batch_run_dir.to_string_lossy().into_owned(),
-        ];
-        for item in &batch.items {
-            if !item.worktree.is_empty() && Path::new(&item.worktree).exists() {
-                extra_paths.push(item.worktree.clone());
+        let started_ms = self.now_ms();
+        let prepared = self.store.lock().unwrap().write_topic("chat", |db| {
+            let Ok(mut batch) = db.get::<MergeBatch>(&candidate.id) else {
+                return Ok(None);
+            };
+            if batch.state != "queued" {
+                return Ok(None);
             }
-        }
-        let extra_dirs = extra_paths.join("\0");
+            let project: Project = db.get(&batch.project_id)?;
+            let thread_id = batch
+                .thread_id
+                .clone()
+                .unwrap_or_else(|| merge_batch_thread_id(&batch.id));
+            batch.thread_id = Some(thread_id.clone());
+            if self.acp_runtime.has_active_turn(&thread_id) {
+                return Ok(None);
+            }
+            if db.get_chat_thread(&thread_id)?.is_none() {
+                let thread = canban_bots::ChatThread {
+                    id: thread_id.clone(),
+                    owner: canban_bots::ThreadOwner::Resource(canban_bots::ResourceRef::new(
+                        "merge_batch",
+                        batch.id.clone(),
+                        Some(project.id.clone()),
+                    )),
+                    scope_id: Some(project.id.clone()),
+                    bot_id: None,
+                    title: merge_batch_thread_title(&batch),
+                    acp_agent: None,
+                    acp_model: None,
+                    reasoning_effort: None,
+                    orchestrator: None,
+                    pinned: false,
+                    last_message_at: started_ms,
+                    last_sequence: 0,
+                    archived: false,
+                    external_channel: None,
+                    created_at: started_ms,
+                };
+                db.save_chat_thread(&thread)?;
+            }
 
-        let session_id = profile
-            .command()
-            .iter()
-            .any(|s| s.contains("{session_id}"))
-            .then(|| self.next_uuid());
-        let mut argv = canban_runtimes::command(
-            &profile,
-            session_id.as_deref(),
-            true,
-            &[
-                ("home", &self.home.to_string_lossy()),
-                ("cwd", &batch.worktree),
-                ("project_dir", &project.directory),
-                ("extra_dirs", &extra_dirs),
-                ("cli", &self.cli.to_string_lossy()),
-                ("prompt", &batch.prompt),
-            ],
-        )?;
-        let is_herdr_template = profile
-            .preset
-            .as_deref()
-            .is_some_and(|s| s.starts_with("herdr:"));
-        if !argv.is_empty() && !is_herdr_template {
-            argv[0] = canban_runtimes::executable_with_runner(
-                &argv[0],
-                &client.config.hc_env,
-                self.exec_runner.as_ref(),
-            );
-        }
+            let raw_target = batch.profile_id.trim().trim_start_matches('@');
+            let matched_bot = (!raw_target.is_empty())
+                .then(|| {
+                    crate::sessions::find_bot_by_target(db, raw_target)
+                        .ok()
+                        .flatten()
+                })
+                .flatten();
+            if let Some(ref bot) = matched_bot {
+                ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+            } else {
+                let _ = canban_scheduler::select_in_project(
+                    &config,
+                    Some(&project),
+                    Some(&batch.profile_id),
+                )?;
+            }
+            let bot_id_opt = matched_bot.as_ref().map(|b| b.id.clone());
+            let profile_id_opt = if bot_id_opt.is_some() {
+                None
+            } else {
+                (!raw_target.is_empty()).then(|| raw_target.to_owned())
+            };
 
-        let mut env = std::collections::BTreeMap::from([
-            (
-                "CANBAN_HOME".into(),
-                self.home.to_string_lossy().into_owned(),
-            ),
-            (
-                "CANBAN_ENDPOINT".into(),
-                self.endpoint().to_string_lossy().into_owned(),
-            ),
-            ("CANBAN_CLI".into(), self.cli.to_string_lossy().into_owned()),
-            ("CANBAN_PROJECT".into(), batch.project_id.clone()),
-            ("CANBAN_BATCH_ID".into(), batch.id.clone()),
-            ("CANBAN_PROFILE_ID".into(), profile.id.clone()),
-            (
-                "CANBAN_RUN_DIR".into(),
-                batch_run_dir.to_string_lossy().into_owned(),
-            ),
-        ]);
-        if let Some(sid) = &session_id {
-            env.insert("CANBAN_SESSION_ID".into(), sid.clone());
-        }
-        let labels = std::collections::BTreeMap::from([
-            ("canban.terminal".into(), batch.id.clone()),
-            ("canban.project".into(), batch.project_id.clone()),
-            ("canban.merge_batch".into(), batch.short_id().to_owned()),
-            ("canban.profile".into(), profile.id.clone()),
-        ]);
+            let msg = canban_bots::ChatMessage {
+                id: format!("msg-{}", self.id_gen.next_id()),
+                thread_id: thread_id.clone(),
+                sequence: 0,
+                client_request_key: Some(format!("merge_batch:{}", batch.id)),
+                sender_kind: canban_bots::ChatSenderKind::System,
+                sender_id: format!("merge_batch:{}", batch.id),
+                profile_id: profile_id_opt.clone(),
+                external_sender: None,
+                parts: vec![canban_bots::ChatContentPart::Text {
+                    text: batch.prompt.clone(),
+                }],
+                status: canban_bots::ChatMessageStatus::Completed,
+                created_at: started_ms,
+                updated_at: started_ms,
+            };
+            let (saved_msg, saved_created) = db.append_chat_message(&msg)?;
+            db.save(&batch)?;
+            Ok(Some((
+                batch,
+                thread_id,
+                bot_id_opt,
+                profile_id_opt,
+                saved_msg,
+                saved_created,
+            )))
+        })?;
 
-        let mut runtime = TerminalRuntime {
-            core_id: Some(core.clone()),
-            terminal: None,
-            state: "starting".into(),
-            connection: "connecting".into(),
-            error: None,
-            agent_status: None,
-            agent_turn: None,
-            observed_agent: None,
-            waiting: None,
-            command: None,
+        let Some((mut batch, thread_id, bot_id_opt, profile_id_opt, saved_msg, saved_created)) =
+            prepared
+        else {
+            return Ok(());
         };
-        let launch_res = self.launch_herdr_with_env(crate::env::HerdrLaunchRequest {
-            profile: Some(&profile),
-            project: Some(&project),
-            protected_context: &env,
-            workflow_env: None,
-            source_trust: Some("local"),
-            argv,
-            cwd: batch.worktree.clone(),
-            labels,
-            size: None,
+        if saved_created {
+            self.emit_chat_delta(&thread_id, &saved_msg);
+        }
+
+        let spawn_res = server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+            thread_id: thread_id.clone(),
+            prompt_text: batch.prompt.clone(),
+            prompt_blocks: Vec::new(),
+            bot_id: bot_id_opt,
+            profile_id: profile_id_opt,
+            cwd: Some(batch.worktree.clone()),
+            source_trust: canban_bots::SourceTrust::TrustedOwner,
+            force_new_context: false,
+            extra_system_prompt: None,
+            workflow_run_id: None,
+            workflow_step_key: None,
+            workflow_visit: None,
+            card_id: None,
+            merge_batch_id: Some(batch.id.clone()),
+            trigger_message_id: Some(saved_msg.id.clone()),
         });
-        match launch_res.map(|o| o.receipt) {
-            Ok(receipt) => {
-                let core = self.resolve_launched_core_id(core, &receipt);
-                let address = strp(&receipt, "address")?.to_owned();
-                let started_ms = self.now_ms();
-                runtime.core_id = Some(core.clone());
-                runtime.terminal = Some(address.clone());
-                runtime.state = "running".into();
-                runtime.connection = "connected".into();
-                batch.state = "running".into();
-                batch.started_at = Some(started_ms);
-                batch.error = None;
-                batch.updated_at = started_ms;
-                {
-                    let mut inv = self.inventory.lock().unwrap();
-                    if inv.core == core {
-                        inv.records.entry(address.clone()).or_insert_with(|| {
-                            let mut seeded = receipt.clone();
-                            seeded["address"] = json!(address);
-                            if seeded["state"].is_null() {
-                                seeded["state"] = json!("live");
-                            }
-                            if seeded["cwd"].is_null() {
-                                seeded["cwd"] = json!(batch.worktree);
-                            }
-                            seeded
-                        });
+        match spawn_res {
+            Ok(_) => {
+                let _ = self.store.lock().unwrap().write(|db| {
+                    if let Ok(mut cur) = db.get::<MergeBatch>(&batch.id)
+                        && cur.state == "queued"
+                    {
+                        cur.state = "running".into();
+                        cur.started_at = Some(started_ms);
+                        cur.error = None;
+                        cur.updated_at = started_ms;
+                        db.save(&cur)?;
                     }
-                }
+                    Ok(())
+                });
+                self.emit("chat", None);
+                self.emit("review", None);
             }
             Err(err) => {
-                let msg = format!("{err:#}; launch was not replayed");
-                runtime.state = "unknown".into();
-                runtime.connection = "unavailable".into();
-                runtime.error = Some(msg.clone());
-                batch.error = Some(msg);
-                batch.updated_at = self.now_ms();
+                let err_msg = err.to_string();
+                let is_busy = err_msg.contains("already has an active ACP turn")
+                    || err_msg.contains("Agent concurrency budget reached");
+                if !is_busy {
+                    let fail_now = self.now_ms();
+                    let ops = self.ops();
+                    if let Ok(project) = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .get::<Project>(&batch.project_id)
+                    {
+                        ops.cleanup_batch_refs(&project, batch.short_id());
+                    }
+                    batch.state = "failed".into();
+                    batch.error = Some(err_msg.clone());
+                    batch.updated_at = fail_now;
+                    let _ =
+                        self.fail_batch_runs(&mut batch, "system", "execution.failed", &err_msg);
+                    self.request_deliveries();
+                    self.emit("review", None);
+                }
             }
         }
-        entry
-            .agent_engine
-            .get_or_insert_with(|| profile_agent_engine(&profile));
-        entry.runtime = Some(runtime);
-        self.store.lock().unwrap().write(|db| {
-            db.save(&entry)?;
-            db.save(&batch)
-        })?;
-        if let Ok(value) = self.terminal_context(json!({"terminal_id": entry.id}))
-            && let Ok(context) = serde_json::from_value::<TerminalContext>(value)
-        {
-            self.upsert_terminal_context(context);
-        }
-        self.emit("terminals", None);
-        self.emit("review", None);
         Ok(())
     }
 
-    /// Marks any `running` merge batch whose `@merger` terminal exited without calling
-    /// `batch.report` as `failed` and moves waiting Cards to human approval with retry available.
+    /// Marks any legacy PTY-backed `running` merge batch whose `@merger` terminal exited without
+    /// calling `batch.report` as `failed`. ACP-backed batches (`thread_id.is_some()`) are handled
+    /// directly by `MergeBatchTurnHook`.
     pub(super) fn reconcile_merge_batches(&self) -> Result<()> {
         let exited: Vec<(MergeBatch, TerminalEntry)> = {
             let store = self.store.lock().unwrap();
@@ -1263,6 +1285,7 @@ impl AppServer {
             let mut out = Vec::new();
             for b in db.list::<MergeBatch>()? {
                 if b.state == "running"
+                    && b.thread_id.is_none()
                     && let Ok(t) = db.get::<TerminalEntry>(&b.id)
                     && t.runtime.as_ref().is_some_and(|r| r.state == "finished")
                 {
@@ -1299,6 +1322,60 @@ impl AppServer {
         Ok(())
     }
 
+    /// Fails an active `MergeBatch` if its `@merger` ACP turn completes or fails while
+    /// `batch.state == "running"` without having called `batch.report`.
+    pub(crate) fn apply_merge_batch_turn_outcome(
+        &self,
+        hook: &crate::acp_runtime::MergeBatchTurnHook,
+        msg_status: canban_bots::ChatMessageStatus,
+        error: Option<String>,
+    ) {
+        let batch_opt = {
+            let store = self.store.lock().unwrap();
+            store.db().get::<MergeBatch>(&hook.batch_id).ok()
+        };
+        let Some(mut batch) = batch_opt else {
+            return;
+        };
+        if batch.state != "running" {
+            return;
+        }
+        let ops = self.ops();
+        if let Ok(project) = self
+            .store
+            .lock()
+            .unwrap()
+            .db()
+            .get::<Project>(&batch.project_id)
+        {
+            ops.cleanup_batch_refs(&project, batch.short_id());
+        }
+        let reason = error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if msg_status == canban_bots::ChatMessageStatus::Interrupted {
+                    format!(
+                        "Batch merger @{} turn interrupted without calling `canban batch report`",
+                        batch.profile_id
+                    )
+                } else {
+                    format!(
+                        "Batch merger @{} finished without calling `canban batch report`",
+                        batch.profile_id
+                    )
+                }
+            });
+        batch.state = "failed".into();
+        batch.error = Some(reason.clone());
+        batch.updated_at = self.now_ms();
+        let _ = self.fail_batch_runs(&mut batch, "system", "execution.failed", &reason);
+        self.request_deliveries();
+        self.emit("review", None);
+    }
+
     fn fail_batch_runs(
         &self,
         batch: &mut MergeBatch,
@@ -1327,7 +1404,7 @@ impl AppServer {
                     card.attention = Some(reason.to_owned());
                     card.human_gate = Some(HumanGate {
                         reason: reason.to_owned(),
-                        terminal_id: Some(batch.id.clone()),
+                        terminal_id: batch.thread_id.is_none().then(|| batch.id.clone()),
                         next_stage: None,
                     });
                     card.revision += 1;
@@ -1420,6 +1497,14 @@ impl AppServer {
         }
         ensure!(retried > 0, "No retryable Cards found in merge batch");
         Ok(serde_json::to_value(entry)?)
+    }
+
+    fn close_batch_session(&self, batch: &MergeBatch) {
+        if let Some(ref thread_id) = batch.thread_id {
+            let _ = self.cancel_acp_turn(thread_id);
+        } else {
+            self.close_batch_terminal(&batch.id);
+        }
     }
 
     fn close_batch_terminal(&self, batch_id: &str) {
@@ -1703,7 +1788,7 @@ impl AppServer {
                     key,
                     fingerprint,
                 )?;
-                self.close_batch_terminal(&updated_batch.id);
+                self.close_batch_session(&updated_batch);
                 self.request_deliveries();
                 self.emit("review", None);
                 return Ok(json!({
@@ -1799,7 +1884,7 @@ impl AppServer {
                 key,
                 fingerprint,
             )?;
-            self.close_batch_terminal(&updated_batch.id);
+            self.close_batch_session(&updated_batch);
             self.request_deliveries();
             return Ok(json!({
                 "accepted": true,
@@ -1834,7 +1919,7 @@ impl AppServer {
             key,
             fingerprint,
         )?;
-        self.close_batch_terminal(&updated_batch.id);
+        self.close_batch_session(&updated_batch);
         self.request_deliveries();
         self.emit("review", None);
         Ok(json!({
@@ -1913,6 +1998,71 @@ impl AppServer {
                 created_at: self.now_ms(),
             })
         })
+    }
+
+    /// Cancels an active `MergeBatch` when its ACP conversation thread is archived or deleted.
+    pub(super) fn cancel_batch_from_thread_close(&self, thread_id: &str) -> Result<bool> {
+        let now_ms = self.now_ms();
+        let cancelled = self.store.lock().unwrap().write(|db| {
+            let mut batch_opt = thread_id
+                .strip_prefix("thread:merge_batch:")
+                .and_then(|bid| db.get::<MergeBatch>(bid).ok());
+            if batch_opt.is_none() {
+                batch_opt = db
+                    .list::<MergeBatch>()?
+                    .into_iter()
+                    .find(|b| b.thread_id.as_deref() == Some(thread_id));
+            }
+            let Some(mut batch) = batch_opt else {
+                return Ok(false);
+            };
+            if !batch.active() {
+                return Ok(false);
+            }
+            batch.state = "cancelled".into();
+            batch.error = Some("Merge batch conversation closed by user".into());
+            batch.updated_at = now_ms;
+            db.save(&batch)?;
+            if let Ok(project) = db.get::<Project>(&batch.project_id) {
+                let ops = self.ops();
+                let _ = ops.ensure_merge_queue_worktree(&self.home, &project, &batch.target_head);
+                ops.cleanup_batch_refs(&project, batch.short_id());
+            }
+            for batch_item in batch.items.iter().filter(|i| !i.evicted) {
+                let Ok(mut card) = db.get::<Card>(&batch_item.card_id) else {
+                    continue;
+                };
+                let Ok(mut run) = db.get::<WorkflowRun>(&batch_item.workflow_run_id) else {
+                    continue;
+                };
+                if run.state == "waiting_batch" {
+                    canban_workflow_engine::runtime::hold_delivery_at(
+                        db,
+                        &mut card,
+                        &mut run,
+                        "Merge batch conversation closed by user; resume or retry to queue again",
+                        now_ms,
+                    )?;
+                    log(
+                        db,
+                        &card,
+                        "execution.close_requested",
+                        "user",
+                        "Merge batch conversation closed by user",
+                        None,
+                        json!({"batch_id":batch.id,"thread_id":thread_id,"workflow_run_id":run.id}),
+                        now_ms,
+                    )?;
+                }
+            }
+            Ok(true)
+        })?;
+        if cancelled {
+            let _ = self.cancel_acp_turn(thread_id);
+            self.request_deliveries();
+            self.emit("review", None);
+        }
+        Ok(cancelled)
     }
 
     /// Cancels an active `MergeBatch` when its `merge-queue:` terminal is manually closed.

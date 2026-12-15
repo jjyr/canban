@@ -918,6 +918,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_shortcuts_and_new_task_modal(now_ms, &mut trace) {
         setup_errors.push(format!("Shortcuts & New Task modal: {error:#}"));
     }
+    if let Err(error) = verify_merge_batch_conv_and_activity_202(now_ms, &mut trace) {
+        setup_errors.push(format!("Merge batch conv & Activity #202: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -5128,5 +5131,292 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
         .to_string(),
     );
     record_coverage_hit(SHORTCUTS_AND_NEW_TASK_MODAL_COVERAGE);
+    Ok(())
+}
+
+const MERGE_BATCH_CONV_AND_ACTIVITY_202_COVERAGE: &str =
+    "desktop_ui.merge_batch_conv_and_activity_202_verified";
+
+#[derive(Clone, PartialEq, Props)]
+struct MergeBatch202ProbeProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn MergeBatch202Probe(props: MergeBatch202ProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    ui.runtime_clock.set(now_ms);
+    ui.utility_clock.set(now_ms / 1_000 - 55);
+    ui.project.set(PROJECT.into());
+    ui.page.set("card".into());
+    ui.card.set("card-200".into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+
+    let mut snap = Snapshot::default();
+    let base_snap = snapshot(now_ms);
+    snap.projects = base_snap.projects;
+    snap.bots = base_snap.bots;
+    snap.cards.push(fixture!({
+        "id": "card-198",
+        "project_id": PROJECT,
+        "number": 198,
+        "title": "First card in merge batch",
+        "body": "",
+        "stage": "review",
+        "worktree": "/sim/wt-198",
+        "branch": "card/198",
+        "revision": 1,
+        "created_at": 1
+    }));
+    snap.cards.push(fixture!({
+        "id": "card-200",
+        "project_id": PROJECT,
+        "number": 200,
+        "title": "Long merge conflict activity layout test",
+        "body": "Body",
+        "stage": "review",
+        "worktree": "/sim/wt-200",
+        "branch": "card/200",
+        "revision": 1,
+        "created_at": 2
+    }));
+    let batch_id = "merge-queue:desktop:b202";
+    let thread_id = format!("thread:merge_batch:{batch_id}");
+    snap.merge_batches.push(fixture!({
+        "id": batch_id,
+        "project_id": PROJECT,
+        "profile_id": "merger",
+        "thread_id": thread_id,
+        "target_branch": "main",
+        "target_head": "abc1234",
+        "worktree": "/sim/_merge_queue",
+        "state": "running",
+        "failure_kind": "conflict",
+        "conflict_card_number": 200,
+        "conflict_files": ["crates/ui/src/card/workflow.rs"],
+        "items": [
+            {
+                "card_id": "card-198",
+                "card_number": 198,
+                "workflow_run_id": "run-198",
+                "branch": "card/198",
+                "worktree": "/sim/wt-198",
+                "base_head": "abc1234",
+                "evicted": false
+            },
+            {
+                "card_id": "card-200",
+                "card_number": 200,
+                "workflow_run_id": "run-200",
+                "branch": "card/200",
+                "worktree": "/sim/wt-200",
+                "base_head": "abc1234",
+                "evicted": false
+            }
+        ],
+        "prompt": "Resolve merge conflict",
+        "created_at": now_ms - 5_000,
+        "updated_at": now_ms - 1_000
+    }));
+    snap.workflow_runs.push(fixture!({
+        "id": "run-200",
+        "project_id": PROJECT,
+        "card_id": "card-200",
+        "workflow_id": "delivery-pipeline",
+        "definition_revision": 1,
+        "definition": {
+            "id": "delivery-pipeline",
+            "name": "Delivery & Automated Merge Conflict Resolution Pipeline",
+            "entries": { "review": "ship" },
+            "steps": {
+                "ship": {
+                    "type": "deliver",
+                    "target_branch": "main",
+                    "strategy": "rebase",
+                    "sync_upstream": false,
+                    "batch_size": 2
+                }
+            }
+        },
+        "state": "waiting_batch",
+        "step": "ship",
+        "visit": 1,
+        "input_digest": "d202",
+        "inputs": {
+            "batch_id": batch_id,
+            "batch_thread_id": thread_id,
+            "conflict_attempts": 1
+        },
+        "outputs": {},
+        "history": [],
+        "error": null,
+        "created_at": now_ms - 6_000,
+        "updated_at": now_ms - 1_000
+    }));
+    snap.chat_threads.push(ChatThreadSummary {
+        id: thread_id.clone(),
+        owner: ThreadOwner::Resource(ResourceRef::new(
+            "merge_batch",
+            batch_id,
+            Some(PROJECT.into()),
+        )),
+        scope_id: Some(PROJECT.into()),
+        bot_id: None,
+        title: "Merge batch (#198, #200)".into(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        archived: false,
+        last_message_at: now_ms - 1_000,
+        last_sequence: 1,
+        last_read_sequence: 1,
+        created_at: now_ms - 5_000,
+        last_preview: Some("Resolve merge conflict".into()),
+        unread_count: 0,
+        active_acp_state: Some(canban_types::AcpSessionState::Running),
+        external_channel: None,
+    });
+    snap.bots = snapshot(now_ms).bots;
+    ui.snapshot.set(snap);
+
+    view()
+        .size_full()
+        .flex_row()
+        .overflow_hidden()
+        .child(canban_ui::sidebar(ui))
+        .child(
+            view()
+                .w(px(520.))
+                .h_full()
+                .overflow_hidden()
+                .child(card::at(ui, "card-200".into())),
+        )
+}
+
+fn verify_merge_batch_conv_and_activity_202(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    let _clock_guard = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(800.), px(720.)));
+    core.set_environment(nsh_core::element::Environment {
+        os: nsh_core::platform::Os::MacOs,
+        idiom: nsh_core::platform::Idiom::Desktop,
+        ..Default::default()
+    });
+    core.set_components(nsh_base::registry());
+    let mut mounted = Mounted::default();
+    core.mount_root(&Root::new::<MergeBatch202Probe>(move || {
+        MergeBatch202ProbeProps {
+            now_ms: Prop::new(now_ms),
+        }
+    }));
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("initial MergeBatch202Probe mount")?;
+
+    // 1. Left sidebar renders `Merge batch (#198, #200)` with `Icon::GitMerge` and zero overflow.
+    let sidebar_w = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
+    let mb_title_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.text == "Merge batch (#198, #200)"
+                && mounted.abs_rect(id).is_some_and(|r| r.0 < sidebar_w))
+            .then_some(id)
+        })
+        .context("missing 'Merge batch (#198, #200)' row in left sidebar")?;
+    let mb_title_rect = mounted
+        .abs_rect(mb_title_id)
+        .context("missing layout rect for merge batch sidebar label")?;
+    ensure!(
+        mb_title_rect.0 >= 0.0 && mb_title_rect.0 + mb_title_rect.2 <= sidebar_w + 0.5,
+        "Merge batch sidebar label overflowed {sidebar_w}px rail: {mb_title_rect:?}"
+    );
+    let mb_icon_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some("Merge batch icon")
+                && mounted.abs_rect(id).is_some_and(|r| r.0 < sidebar_w))
+            .then_some(id)
+        })
+        .context("missing Icon::GitMerge ('Merge batch icon') in left sidebar")?;
+    let mb_icon_rect = mounted
+        .abs_rect(mb_icon_id)
+        .context("missing layout rect for Merge batch Icon::GitMerge")?;
+    ensure!(
+        mb_icon_rect.2 >= 10.0
+            && mb_icon_rect.3 >= 10.0
+            && mb_icon_rect.0 + mb_icon_rect.2 <= mb_title_rect.0 + 1.0,
+        "Merge batch Icon::GitMerge rect {mb_icon_rect:?} misaligned with title {mb_title_rect:?}"
+    );
+
+    // 2. Card Activity renders `Conversation ↗` (NO `Open @merger terminal` or `Terminals ↗`)
+    //    and long merge conflict header text NEVER overlaps `Conversation ↗`.
+    ensure!(
+        !mounted.nodes.values().any(|n| {
+            n.text.contains("Open @merger terminal") || n.text.contains("Terminals ↗")
+        }),
+        "Card Activity must not render legacy 'Open @merger terminal' or 'Terminals ↗' buttons"
+    );
+    let conv_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.text == "Conversation ↗"
+                && mounted.abs_rect(id).is_some_and(|r| r.0 >= sidebar_w - 0.5))
+            .then_some(id)
+        })
+        .context("missing 'Conversation ↗' button in Card Activity")?;
+    let conv_rect = mounted
+        .abs_rect(conv_btn_id)
+        .context("missing layout rect for 'Conversation ↗' button")?;
+    let header_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node
+                .text
+                .contains("Delivery & Automated Merge Conflict Resolution Pipeline")
+                && mounted.abs_rect(id).is_some_and(|r| r.0 >= sidebar_w - 0.5))
+            .then_some(id)
+        })
+        .context("missing workflow header label in Card Activity")?;
+    let header_rect = mounted
+        .abs_rect(header_id)
+        .context("missing layout rect for workflow header label")?;
+    let horiz_overlap = header_rect.0 < conv_rect.0 + conv_rect.2 - 0.5
+        && conv_rect.0 < header_rect.0 + header_rect.2 - 0.5;
+    let vert_overlap = header_rect.1 < conv_rect.1 + conv_rect.3 - 0.5
+        && conv_rect.1 < header_rect.1 + header_rect.3 - 0.5;
+    ensure!(
+        !(horiz_overlap && vert_overlap),
+        "Card Activity long merge conflict header {header_rect:?} overlapped 'Conversation ↗' button {conv_rect:?}"
+    );
+    ensure!(
+        conv_rect.0 + conv_rect.2 <= sidebar_w + 520.0 + 0.5,
+        "'Conversation ↗' button overflowed Card panel: {conv_rect:?}"
+    );
+
+    trace.record_actor(
+        105,
+        now_ms,
+        "DesktopUI",
+        "merge_batch_conv_and_activity_202_verified",
+        json!({
+            "mb_title_rect": mb_title_rect,
+            "mb_icon_rect": mb_icon_rect,
+            "header_rect": header_rect,
+            "conv_rect": conv_rect,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(MERGE_BATCH_CONV_AND_ACTIVITY_202_COVERAGE);
     Ok(())
 }

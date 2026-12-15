@@ -191,7 +191,12 @@ pub fn active_count_at(snapshot: &canban_types::Snapshot, at: u64) -> usize {
                 matches!(
                     b.state.as_str(),
                     "starting" | "unknown" | "running" | "working"
-                )
+                ) && !b.thread_id.as_deref().is_some_and(|tid| {
+                    snapshot
+                        .acp_sessions
+                        .iter()
+                        .any(|s| s.thread_id == tid && s.state.is_active())
+                })
             })
             .count()
         + snapshot

@@ -58,6 +58,7 @@ struct ConversationRow {
     title: String,
     card_id: Option<String>,
     card_number: Option<u64>,
+    is_merge_batch: bool,
     attention_tooltip: Option<String>,
     unread_count: usize,
     streaming: bool,
@@ -313,9 +314,92 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                         title,
                         card_id: None,
                         card_number: None,
+                        is_merge_batch: false,
                         attention_tooltip: None,
                         unread_count: t.unread_count as usize,
                         streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
+                        created_at: t.created_at,
+                    });
+                continue;
+            }
+
+            let is_merge_batch = matches!(
+                &t.owner,
+                canban_types::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+            ) || state::strip_host_prefix(&t.id)
+                .starts_with("thread:merge_batch:");
+            if is_merge_batch {
+                let batch_opt = match &t.owner {
+                    canban_types::ThreadOwner::Resource(r) if r.kind == "merge_batch" => snap
+                        .merge_batches
+                        .iter()
+                        .find(|b| b.id == r.id || b.thread_id.as_deref() == Some(t.id.as_str())),
+                    _ => snap
+                        .merge_batches
+                        .iter()
+                        .find(|b| b.thread_id.as_deref() == Some(t.id.as_str())),
+                };
+                let pid = batch_opt
+                    .map(|b| b.project_id.clone())
+                    .or_else(|| match &t.owner {
+                        canban_types::ThreadOwner::Resource(r) => r.scope_id.clone(),
+                        _ => None,
+                    })
+                    .or_else(|| t.scope_id.clone())
+                    .filter(|s| !s.trim().is_empty() && !state::is_global_project(s))
+                    .unwrap_or_else(|| GLOBAL_PROJECT_ID.to_owned());
+                let streaming = t.active_acp_state.is_some_and(AcpSessionState::is_active)
+                    || snap
+                        .acp_sessions
+                        .iter()
+                        .any(|s| s.thread_id == t.id && s.state.is_active())
+                    || batch_opt.is_some_and(|b| matches!(b.state.as_str(), "queued" | "running"));
+                let attention_tooltip = batch_opt.and_then(|b| {
+                    if matches!(b.state.as_str(), "failed" | "blocked") {
+                        b.error
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| Some(format!("Merge batch {}", b.state)))
+                    } else if b.active() && b.failure_kind.is_some() {
+                        match b.failure_kind.as_deref() {
+                            Some("conflict") => Some("Merge conflict in batch".to_owned()),
+                            Some("test_failure") => Some("Batch tests failed".to_owned()),
+                            _ => b.error.clone(),
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let title = if !t.title.trim().is_empty() {
+                    t.title.clone()
+                } else if let Some(b) = batch_opt {
+                    let nums = b
+                        .items
+                        .iter()
+                        .filter(|i| !i.evicted)
+                        .map(|i| format!("#{}", i.card_number))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if nums.is_empty() {
+                        format!("Merge batch ({})", b.short_id())
+                    } else {
+                        format!("Merge batch ({nums})")
+                    }
+                } else {
+                    "Merge batch".to_owned()
+                };
+                convs_by_project
+                    .entry(pid)
+                    .or_default()
+                    .push(ConversationRow {
+                        thread_id: t.id.clone(),
+                        title,
+                        card_id: None,
+                        card_number: None,
+                        is_merge_batch: true,
+                        attention_tooltip,
+                        unread_count: t.unread_count as usize,
+                        streaming,
                         created_at: t.created_at,
                     });
                 continue;
@@ -364,6 +448,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     title,
                     card_id: Some(card.id.clone()),
                     card_number: Some(card.number),
+                    is_merge_batch: false,
                     attention_tooltip: crate::components::activity::task_needs_attention(
                         snap, card,
                     ),
@@ -708,6 +793,24 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         move || state::open_thread(ui.focused_pane(), tid.clone()),
                         move || archive_task_conversation(ui, &cid_archive),
                     ));
+                } else if conv.is_merge_batch {
+                    let tid_archive = conv.thread_id.clone();
+                    col = col.child(merge_batch_conversation_item(
+                        ui,
+                        conv,
+                        selected,
+                        move || state::open_thread(ui.focused_pane(), tid.clone()),
+                        move || {
+                            state::update_conversation(
+                                ui.focused_pane(),
+                                tid_archive.clone(),
+                                None,
+                                Some(true),
+                                None,
+                                None,
+                            );
+                        },
+                    ));
                 } else {
                     let tid_rename = conv.thread_id.clone();
                     let title_rename = conv.title.clone();
@@ -824,6 +927,25 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                                 conv.streaming,
                                 move || state::open_thread(ui.focused_pane(), tid.clone()),
                                 move || archive_task_conversation(ui, &cid_archive),
+                            )
+                            .into_element()
+                        } else if conv.is_merge_batch {
+                            let tid_archive = conv.thread_id.clone();
+                            merge_batch_conversation_item(
+                                ui,
+                                conv,
+                                selected,
+                                move || state::open_thread(ui.focused_pane(), tid.clone()),
+                                move || {
+                                    state::update_conversation(
+                                        ui.focused_pane(),
+                                        tid_archive.clone(),
+                                        None,
+                                        Some(true),
+                                        None,
+                                        None,
+                                    );
+                                },
                             )
                             .into_element()
                         } else {
@@ -1592,6 +1714,148 @@ fn conversation_item(
                 .child(mini_icon_btn(
                     Icon::Archive,
                     "Archive conversation",
+                    false,
+                    on_archive,
+                )),
+        )
+}
+
+fn merge_batch_conversation_item(
+    ui: Ui,
+    conv: ConversationRow,
+    selected: bool,
+    on_click: impl Fn() + 'static,
+    on_archive: impl Fn() + 'static,
+) -> impl IntoElement {
+    let ConversationRow {
+        thread_id,
+        title,
+        attention_tooltip,
+        unread_count,
+        streaming,
+        ..
+    } = conv;
+    let hovered = signal(false);
+    let pending = computed(move || ui.is_entity_pending(&thread_id));
+    let mut main_row = press_target()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .min_h(px(26.))
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .tooltip(hint_tooltip(title.clone()).placement(Placement::Right))
+        .disabled(move || pending.get())
+        .on_press(on_click)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    view().flex_shrink_0().label("Merge batch icon").child(
+                        icon_tinted(Icon::GitMerge, if selected { ACCENT } else { MUTED })
+                            .w(px(12.))
+                            .h(px(12.)),
+                    ),
+                )
+                .child(
+                    label(title)
+                        .text_size(px(12.))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                ),
+        );
+    if let Some(tip) = attention_tooltip {
+        main_row = main_row.child(
+            crate::components::activity::task_attention_icon_with_placement(
+                tip,
+                12.5,
+                Placement::Right,
+            )
+            .key("merge-batch-attention"),
+        );
+    }
+    if streaming {
+        main_row = main_row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
+    } else {
+        main_row = main_row.child(when(
+            move || pending.get(),
+            || view().flex_shrink_0().child(live_dot(MUTED)),
+        ));
+    }
+    if unread_count > 0 {
+        main_row = main_row.child(
+            view()
+                .flex_shrink_0()
+                .child(status(unread_count.to_string(), Tone::Info)),
+        );
+    }
+
+    view()
+        .relative()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .min_h(px(26.))
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
+        .bg(move || {
+            if selected || hovered.get() {
+                INSET
+            } else {
+                CLEAR
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(main_row)
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .pr_1()
+                .pl_2()
+                .rounded_r(px(6.))
+                .bg(INSET)
+                .flex_row()
+                .items_center()
+                .opacity(move || {
+                    if !pending.get() && hovered.get() {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .pointer_events(move || {
+                    if !pending.get() && hovered.get() {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .child(mini_icon_btn(
+                    Icon::Archive,
+                    "Archive merge batch",
                     false,
                     on_archive,
                 )),

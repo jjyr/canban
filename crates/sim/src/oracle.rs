@@ -4462,14 +4462,18 @@ fn assert_host_converged(
         ensure!(
             mb.state == sb.state
                 && mb.failure_kind == sb.failure_kind
-                && mb.items.len() == sb.items.len(),
-            "[{host_id}] MergeBatch {raw_id} diverged: server=({},{:?},{}) client=({},{:?},{})",
+                && mb.items.len() == sb.items.len()
+                && mb.thread_id.as_deref().map(strip_host_prefix)
+                    == sb.thread_id.as_deref().map(str::to_owned),
+            "[{host_id}] MergeBatch {raw_id} diverged: server=({},{:?},{},{:?}) client=({},{:?},{},{:?})",
             sb.state,
             sb.failure_kind,
             sb.items.len(),
+            sb.thread_id,
             mb.state,
             mb.failure_kind,
-            mb.items.len()
+            mb.items.len(),
+            mb.thread_id
         );
     }
 

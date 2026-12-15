@@ -318,13 +318,11 @@ pub(crate) fn confirm_dialog(ui: Ui) -> impl IntoElement {
                 .disabled(move || busy(ui)),
             );
             if has_active_agent {
-                actions = actions.child(action("Terminals ↗", Variant::Secondary, move |_| {
-                    dismiss(ui);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    crate::terminals::open_card(ui, &terminals_cid);
-                    #[cfg(target_arch = "wasm32")]
-                    let _ = &terminals_cid;
-                }));
+                actions =
+                    actions.child(action("Conversation ↗", Variant::Secondary, move |_| {
+                        dismiss(ui);
+                        crate::card::open_conversation(ui, &terminals_cid);
+                    }));
             }
             actions =
                 actions

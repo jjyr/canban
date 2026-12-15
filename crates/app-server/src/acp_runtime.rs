@@ -72,6 +72,7 @@ pub struct AcpTurnRequest {
     pub workflow_step_key: Option<String>,
     pub workflow_visit: Option<u32>,
     pub card_id: Option<String>,
+    pub merge_batch_id: Option<String>,
     pub trigger_message_id: Option<String>,
 }
 
@@ -333,6 +334,13 @@ pub(crate) struct WorkflowTurnHook {
     pub thread_id: String,
 }
 
+/// Callback metadata for failing an active `MergeBatch` if its `@merger` ACP turn
+/// finishes or fails while `batch.state == "running"` without calling `batch.report`.
+#[derive(Clone, Debug)]
+pub(crate) struct MergeBatchTurnHook {
+    pub batch_id: String,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveTurnContext {
     assistant_msg_id: String,
@@ -381,6 +389,21 @@ impl Drop for ActiveTurnGuard {
                 Some("Workflow bot turn terminated unexpectedly".to_owned()),
             );
         }
+        if let Some(mb_hook) = self
+            .server
+            .acp_runtime
+            .take_merge_batch_hook(&self.assistant_msg_id)
+            && !self
+                .server
+                .sim_abrupt_crash
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.server.apply_merge_batch_turn_outcome(
+                &mb_hook,
+                ChatMessageStatus::Failed,
+                Some("Merge batch turn terminated unexpectedly".to_owned()),
+            );
+        }
     }
 }
 
@@ -398,6 +421,7 @@ pub struct AcpRuntime {
     capabilities_cache_loaded: std::sync::atomic::AtomicBool,
     delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
     workflow_hooks: Mutex<BTreeMap<String, WorkflowTurnHook>>,
+    merge_batch_hooks: Mutex<BTreeMap<String, MergeBatchTurnHook>>,
     active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
 }
 
@@ -416,6 +440,7 @@ impl AcpRuntime {
             capabilities_cache_loaded: std::sync::atomic::AtomicBool::new(false),
             delegation_writebacks: Mutex::new(BTreeMap::new()),
             workflow_hooks: Mutex::new(BTreeMap::new()),
+            merge_batch_hooks: Mutex::new(BTreeMap::new()),
             active_turns: Mutex::new(BTreeMap::new()),
         }
     }
@@ -578,6 +603,27 @@ impl AcpRuntime {
 
     pub(crate) fn take_workflow_hook(&self, assistant_msg_id: &str) -> Option<WorkflowTurnHook> {
         self.workflow_hooks.lock().unwrap().remove(assistant_msg_id)
+    }
+
+    pub(crate) fn register_merge_batch_hook(
+        &self,
+        assistant_msg_id: String,
+        hook: MergeBatchTurnHook,
+    ) {
+        self.merge_batch_hooks
+            .lock()
+            .unwrap()
+            .insert(assistant_msg_id, hook);
+    }
+
+    pub(crate) fn take_merge_batch_hook(
+        &self,
+        assistant_msg_id: &str,
+    ) -> Option<MergeBatchTurnHook> {
+        self.merge_batch_hooks
+            .lock()
+            .unwrap()
+            .remove(assistant_msg_id)
     }
 
     pub fn cached_capabilities(&self, backend: &str) -> Option<AcpAgentCapabilities> {
@@ -1978,6 +2024,26 @@ impl AppServer {
         if let Some(cwd) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return cwd.to_owned();
         }
+        let merge_batch_id = match &thread.owner {
+            canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch" => Some(r.id.as_str()),
+            _ => thread
+                .id
+                .strip_prefix("thread:merge_batch:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        if let Some(batch_id) = merge_batch_id
+            && let Ok(batch) = db.get::<canban_types::MergeBatch>(batch_id)
+        {
+            if !batch.worktree.trim().is_empty() {
+                return batch.worktree;
+            }
+            if let Ok(project) = db.get::<Project>(&batch.project_id)
+                && !project.directory.trim().is_empty()
+            {
+                return project.directory;
+            }
+        }
         let card_id = thread
             .id
             .strip_prefix("thread:card:")
@@ -2132,6 +2198,12 @@ impl AppServer {
                 },
             );
         }
+        if let Some(batch_id) = req.merge_batch_id.clone() {
+            self.acp_runtime.register_merge_batch_hook(
+                assistant_msg_id.clone(),
+                MergeBatchTurnHook { batch_id },
+            );
+        }
         if let Some(target) = outbound_target {
             self.channel_runtime
                 .lock()
@@ -2222,6 +2294,12 @@ impl AppServer {
                         .or_else(|| req.bot_id.clone()),
                     thread_id: thread.id.clone(),
                 },
+            );
+        }
+        if let Some(batch_id) = req.merge_batch_id.clone() {
+            self.acp_runtime.register_merge_batch_hook(
+                assistant_msg_id.clone(),
+                MergeBatchTurnHook { batch_id },
             );
         }
         let _turn_guard = ActiveTurnGuard {
@@ -3592,6 +3670,13 @@ impl AppServer {
                     Some("Workflow bot turn cancelled".to_owned()),
                 );
             }
+            if let Some(mb_hook) = self.acp_runtime.take_merge_batch_hook(&msg.id) {
+                self.apply_merge_batch_turn_outcome(
+                    &mb_hook,
+                    ChatMessageStatus::Interrupted,
+                    Some("Merge batch turn cancelled".to_owned()),
+                );
+            }
         }
         self.emit("chat", None);
         Ok(cancelled)
@@ -3755,8 +3840,11 @@ impl AppServer {
                 &wf_hook,
                 msg_status,
                 final_msg.as_ref().and_then(|m| m.preview_text(2000)),
-                last_error_for_hook,
+                last_error_for_hook.clone(),
             );
+        }
+        if let Some(mb_hook) = self.acp_runtime.take_merge_batch_hook(msg_id) {
+            self.apply_merge_batch_turn_outcome(&mb_hook, msg_status, last_error_for_hook);
         }
         self.emit("chat", None);
     }
@@ -3811,6 +3899,13 @@ impl AppServer {
                 &wf_hook,
                 ChatMessageStatus::Failed,
                 None,
+                Some(err_text.to_owned()),
+            );
+        }
+        if let Some(mb_hook) = self.acp_runtime.take_merge_batch_hook(msg_id) {
+            self.apply_merge_batch_turn_outcome(
+                &mb_hook,
+                ChatMessageStatus::Failed,
                 Some(err_text.to_owned()),
             );
         }

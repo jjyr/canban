@@ -1524,6 +1524,9 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                     let exec = world.exec_runner(&wf_host).unwrap();
                     exec.register_git_repo(&dir, SimGitRepo::default());
                     if profile.enable_worktree_delivery {
+                        if let Some(acp) = world.acp(&wf_host) {
+                            acp.set_hold_merge_queue_turns(true);
+                        }
                         exec.set_script_default(
                             "chaos_precheck",
                             SimShellOutcome::ok("chaos precheck passed\n")

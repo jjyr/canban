@@ -2400,6 +2400,7 @@ impl AppServer {
                 workflow_step_key: None,
                 workflow_visit: None,
                 card_id: None,
+                merge_batch_id: None,
                 trigger_message_id: Some(saved_msg.id.clone()),
             };
             match server_arc.spawn_acp_turn_with_delegation(

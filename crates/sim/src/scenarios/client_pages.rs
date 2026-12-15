@@ -3252,6 +3252,7 @@ steps:
                 project_id: "p-shared".into(),
                 profile_id: "claude".into(),
                 provider_session_id: None,
+                thread_id: Some("thread:merge_batch:merge-queue:p-shared:b1".into()),
                 target_branch: "main".into(),
                 target_head: "abc".into(),
                 strategy: Default::default(),
@@ -3271,6 +3272,33 @@ steps:
                 created_at: 1,
                 updated_at: 1,
             });
+            local_snap
+                .chat_threads
+                .push(canban_types::ChatThreadSummary {
+                    id: "thread:merge_batch:merge-queue:p-shared:b1".into(),
+                    owner: canban_types::ThreadOwner::Resource(canban_types::ResourceRef::new(
+                        "merge_batch",
+                        "merge-queue:p-shared:b1",
+                        Some("p-shared".into()),
+                    )),
+                    scope_id: Some("p-shared".into()),
+                    bot_id: None,
+                    title: "Merge batch (#1)".into(),
+                    acp_agent: None,
+                    acp_model: None,
+                    reasoning_effort: None,
+                    orchestrator: None,
+                    pinned: false,
+                    archived: false,
+                    last_message_at: 1,
+                    last_sequence: 1,
+                    last_read_sequence: 1,
+                    created_at: 1,
+                    last_preview: None,
+                    unread_count: 0,
+                    active_acp_state: None,
+                    external_channel: None,
+                });
             let base_src = wf_snap
                 .workflow_sources
                 .iter()
@@ -3364,6 +3392,7 @@ steps:
                 project_id: "p-shared".into(),
                 profile_id: "claude".into(),
                 provider_session_id: None,
+                thread_id: Some("thread:merge_batch:merge-queue:p-shared:b1".into()),
                 target_branch: "main".into(),
                 target_head: "def".into(),
                 strategy: Default::default(),
@@ -3383,6 +3412,33 @@ steps:
                 created_at: 2,
                 updated_at: 2,
             });
+            remote_snap
+                .chat_threads
+                .push(canban_types::ChatThreadSummary {
+                    id: "thread:merge_batch:merge-queue:p-shared:b1".into(),
+                    owner: canban_types::ThreadOwner::Resource(canban_types::ResourceRef::new(
+                        "merge_batch",
+                        "merge-queue:p-shared:b1",
+                        Some("p-shared".into()),
+                    )),
+                    scope_id: Some("p-shared".into()),
+                    bot_id: None,
+                    title: "Merge batch (#2)".into(),
+                    acp_agent: None,
+                    acp_model: None,
+                    reasoning_effort: None,
+                    orchestrator: None,
+                    pinned: false,
+                    archived: false,
+                    last_message_at: 2,
+                    last_sequence: 1,
+                    last_read_sequence: 1,
+                    created_at: 2,
+                    last_preview: None,
+                    unread_count: 0,
+                    active_acp_state: Some(canban_types::AcpSessionState::Running),
+                    external_channel: None,
+                });
             remote_snap.terminals.push(serde_json::from_value(json!({
                 "id": "merge-queue:p-shared:b1",
                 "conversation_id": null,
@@ -3481,10 +3537,22 @@ steps:
                     && local_snap.terminals.iter().any(|t| t.id == q_cfg),
                 "remote configuration session and its terminal must stay ID-aligned"
             );
+            let q_mb_tid = "host::remote-a::thread:merge_batch:merge-queue:p-shared:b1";
             ensure!(
-                local_snap.merge_batches.iter().any(|b| b.id == q_mb)
+                local_snap
+                    .merge_batches
+                    .iter()
+                    .any(|b| b.id == q_mb && b.thread_id.as_deref() == Some(q_mb_tid))
+                    && local_snap.chat_threads.iter().any(|t| {
+                        t.id == q_mb_tid
+                            && matches!(
+                                &t.owner,
+                                canban_types::ThreadOwner::Resource(r)
+                                    if r.kind == "merge_batch" && r.id == q_mb
+                            )
+                    })
                     && local_snap.terminals.iter().any(|t| t.id == q_mb),
-                "remote merge batch and its terminal must stay ID-aligned"
+                "remote merge batch, its thread_id, and its terminal must stay ID-aligned"
             );
             ensure!(
                 local_snap.scheduled_runs.iter().any(|r| r.id == q_sched)
