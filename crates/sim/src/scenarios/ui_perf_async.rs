@@ -3582,12 +3582,12 @@ fn desktop_workbench_tasks_ux_regressions(
         "unexpected legacy 'Open Task Bot' label inside Right Workbench"
     );
 
-    // Verify long 140-char task title, long branch, badge, and buttons stay strictly within panel_right.
+    // Verify long 140-char task title, long branch, and buttons stay strictly within panel_right
+    // (status is now rendered as a compact icon + tooltip per #200).
     let panel_right = viewport_w;
     for (desc, needle) in [
         ("long task title", "Implement deterministic right workbench"),
         ("long branch", "feature/extremely-long-workbench-branch"),
-        ("stage badge", "In Progress"),
         ("Diff action", "Diff"),
         ("Task action", "Task ↗"),
     ] {
