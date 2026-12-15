@@ -1196,22 +1196,31 @@ pub fn new_card_modal(ui: Ui) -> impl IntoElement {
         let Some(_draft_key) = open.get() else {
             return view().into_element();
         };
+        let dismiss = move || {
+            if ui.page.get_untracked() == "new-card" && !ui.has_blocking_overlay() {
+                ui.navigate("board");
+            }
+        };
         nsh_base::dialog()
             .animation(canban_ui_kit::motion::modal)
             .close_on_escape(true)
             .close_on_backdrop_press(true)
-            .on_cancel(move || {
-                if ui.page.get_untracked() == "new-card" && !ui.has_blocking_overlay() {
-                    ui.navigate("board");
-                }
-            })
+            .on_cancel(dismiss)
             .child(
                 view()
+                    .relative()
                     .flex_1()
                     .items_center()
                     .justify_center()
                     .p_6()
                     .bg(rgba(0x00000055))
+                    .child(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .label("Dismiss New Task")
+                            .on_press(move |_: &()| dismiss()),
+                    )
                     .child(
                         view()
                             .w(px(640.))

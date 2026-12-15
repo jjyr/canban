@@ -5088,6 +5088,30 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
                 "modal button '{name}' rect {r:?} clipped outside modal rect {modal_rect:?}"
             );
         }
+
+        // Pressing the dimmed backdrop dismisses New Task while keeping Right Workbench open.
+        let backdrop_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| {
+                (node.label.as_deref() == Some("Dismiss New Task")).then_some(id)
+            })
+            .context("missing 'Dismiss New Task' backdrop press target")?;
+        ensure!(
+            core.component_event(backdrop_id, EventKind::Press, &EventPayload::None),
+            "'Dismiss New Task' backdrop did not handle Press"
+        );
+        mounted
+            .pump_with_layout(&mut core, &clock)
+            .context("pump after dismissing New Task modal via backdrop")?;
+        ensure!(
+            mounted.has_text("__wb_state__:open=true:page=board"),
+            "backdrop press must close New Task modal and keep Right Workbench open"
+        );
+        ensure!(
+            !mounted.has_text("New Task"),
+            "New Task modal must unmount after backdrop dismiss"
+        );
         (modal_rect, create_rect, discard_rect)
     };
 
