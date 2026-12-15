@@ -16,18 +16,18 @@
     "llms_full": "llms-full.txt",
     "install_updated": "2026-12-15",
     "install_title": "Install Canban",
-    "install_desc": "Install or update Canban on macOS and Linux, set up a headless Linux canband server, pair the self-hosted Mobile Web App (PWA), and find answers to common questions.",
+    "install_desc": "Install or update Canban on macOS and Linux, set up a headless Linux server, pair the self-hosted Mobile Web App (PWA), and find answers to common questions.",
     "install_intro": "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines — local-first, zero data collection, direct end-to-end encrypted.",
     "install_screenshot": {
       "src": "/screenshots/daily-briefing.webp",
-      "alt": "Canban Bot Chats showing the collapsible Machine to Project sidebar, inline #N Task conversation, structured Outcome Report, and Unified Right Workbench.",
-      "caption": "Canban Bot Chats & Unified Right Workbench: converse with bots, track Task Outcome Reports, and review worktree diffs across all machines.",
+      "alt": "Canban Bot Chats showing the Machine to Project sidebar, task conversation, structured Outcome Report, and Right Workbench.",
+      "caption": "Canban Bot Chats & Right Workbench: converse with bots, track Task Outcome Reports, and review worktree diffs across all machines.",
       "width": 2880,
       "height": 1800,
       "lazy": false
     },
     "requirements": "Before you begin",
-    "requirements_text": "Install Git and your chosen ACP coding agent (agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode, or a custom ACP runtime), and complete its authentication. Canban embeds canban-pty (libghostty-vt) for manual Workbench shells, so no external PTY daemon is required.",
+    "requirements_text": "Install Git and your chosen coding agent (agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, or a custom engine), and sign in to it. Canban includes a built-in native terminal for task worktrees with no extra daemon setup required.",
     "desktop": "Desktop",
     "desktop_text": "Run this command to install or update the desktop app.",
     "macos": "macOS 13.0+ · Apple Silicon",
@@ -36,12 +36,12 @@
     "linux_text": "Installs to ~/.local/opt/canban and adds an application launcher. GTK4 and GStreamer runtime libraries are required.",
     "linux_deps": "Linux runtime dependencies",
     "headless": "Headless Linux server",
-    "headless_text": "Install the CLI and canband daemon without GTK4 or a desktop session. Connect directly from desktop with mandatory Noise_XX end-to-end encryption and no relay servers — optionally over Tailscale or SSH — or serve the Mobile Web App (PWA) directly from port 7421. Install Git, your ACP agent runtimes, and project dependencies on the server.",
+    "headless_text": "Install the CLI and background daemon without GTK4 or a desktop session. Connect directly from desktop over end-to-end encrypted links (works seamlessly with Tailscale or SSH), or serve the Mobile Web App (PWA) on port 7421. Install Git, your coding agents, and project dependencies on the server.",
     "mobile": "Mobile Web App (PWA)",
-    "pwa_title": "iOS Safari & Android Chrome · Self-Hosted WASM PWA (Port 7421)",
-    "pwa_text": "No app store or APK sideloading needed. canband serves a Brotli-compressed WASM Progressive Web App on default port 7421. Start the Web App gateway and print a one-time QR pairing code (or connect over Tailscale Serve HTTPS), open it in iOS Safari or Android Chrome, and tap Add to Home Screen — with async optimism for offline and 3s–30s WAN links.",
+    "pwa_title": "iOS Safari & Android Chrome · Self-Hosted Web App (PWA, Port 7421)",
+    "pwa_text": "No app store or APK sideloading needed. Canban serves a self-hosted Progressive Web App (PWA) directly from your machine on default port 7421. Start the web gateway, then pair in a second terminal (or connect over Tailscale Serve HTTPS), open it in iOS Safari or Android Chrome, and tap Add to Home Screen.",
     "updates": "Updates",
-    "updates_text": "Run the same installation command again to update an existing installation. The desktop app also provides an update action when a new version is available, and the Mobile Web App (PWA) updates automatically whenever your canband host updates.",
+    "updates_text": "Run the same installation command again to update an existing installation. The desktop app also notifies you when a new version is available, and the Mobile Web App (PWA) updates automatically whenever your host updates.",
     "releases_link": "Read the Changelog",
     "source": "Build from source",
     "source_text": "For platform build dependencies and source installation instructions (mise run install-app, mise run dev, mise run sim), see the GitHub README.",
@@ -49,27 +49,27 @@
     "faq_items": [
       [
         "What is Canban?",
-        "Canban is a lightweight, native Rust app (zero Electron) where you chat with role-free bots, turn work into Kanban Tasks with isolated Git worktrees, and review diffs and manual shells in one Unified Right Workbench."
+        "Canban is a fast, native Rust app (zero Electron) where you chat with bots, turn work into Kanban tasks with isolated Git worktrees, and review diffs and built-in shells in one Right Workbench."
       ],
       [
         "Which agents can I use?",
-        "Canban runs 100% ACP coding agents including agy (with dual-model Orchestrator), codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode, and custom ACP runtimes configured via crates/runtimes/src/catalog.rs — with separated Model, per-model Effort, and unified Execution Mode."
+        "Canban supports agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, and custom coding agent runtimes — with independent model, reasoning effort, and execution mode settings."
       ],
       [
         "Which operating systems and mobile platforms are supported?",
-        "Canban runs natively on macOS 13.0+ (Apple Silicon) and Linux (x86_64 and arm64), plus headless Linux servers. On mobile, canband serves a self-hosted Brotli-compressed WASM Mobile Web App (PWA) on port 7421 that works on both iOS Safari and Android Chrome."
+        "Canban runs natively on macOS 13.0+ (Apple Silicon) and Linux (x86_64 and arm64), plus headless Linux servers. On mobile, Canban serves a self-hosted Mobile Web App (PWA) on port 7421 for both iOS Safari and Android Chrome."
       ],
       [
         "How do Bot Channels work without public webhooks?",
-        "Canban's bot-connector uses outbound-only connections for Telegram (long polling), Discord (Gateway WebSocket with Message Content Intent), Slack (Socket Mode xapp- + xoxb-), and Feishu (Long Connection on open.feishu.cn). Tokens are encrypted in the local Vault, unknown DMs pair with a 6-character XXXX-XX code via canban pairing approve, and replies are sent on turn completion."
+        "Canban connects outbound-only to Telegram, Discord, Slack, and Feishu, so you never have to expose a public server or webhook URL. Channel tokens are encrypted locally, unknown DMs pair with a 6-character code, and replies are sent when a turn completes."
       ],
       [
         "Can I run agents on a remote server?",
-        "Yes. Install Canban in headless mode on a Linux server, then connect directly from the desktop app over mandatory Noise_XX end-to-end encryption (optionally paired with Tailscale or SSH), or pair the self-hosted Mobile Web App (PWA) on port 7421."
+        "Yes. Install Canban in headless mode on a Linux server, then connect directly from the desktop app over end-to-end encryption (works seamlessly with Tailscale or SSH), or pair the self-hosted Mobile Web App (PWA) on port 7421."
       ],
       [
         "Does Canban collect data or relay my traffic?",
-        "No. Canban collects zero telemetry, analytics, or user data, requires no cloud account, and runs no relay servers. All boards, tasks, workflows, and Vault-encrypted secrets stay on your own machines in local SQLite WAL, and all host connections are direct and end-to-end encrypted."
+        "No. Canban collects zero telemetry, analytics, or user data, requires no cloud account, and runs no relay servers. All boards, tasks, workflows, and encrypted secrets stay on your own machines, and every host connection is direct and end-to-end encrypted."
       ],
       [
         "Is Canban free?",
@@ -87,21 +87,21 @@
     "mobile_screenshots": [
       {
         "src": "/screenshots/mobile-inbox.webp",
-        "alt": "Canban Mobile Web App (PWA) showing Bot Chats, inline #N Task threads, and active ACP agents.",
+        "alt": "Canban Mobile Web App showing Bot Chats, task threads, and active coding agents.",
         "label": "Mobile Chats",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-board.webp",
-        "alt": "Canban Mobile Web App (PWA) Kanban board showing active Tasks and isolated Git worktree branches.",
+        "alt": "Canban Mobile Web App Kanban board showing active tasks and isolated Git worktree branches.",
         "label": "Mobile Board",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-terminal.webp",
-        "alt": "Canban Mobile Web App (PWA) workbench Shell and Diff view running over self-hosted canband.",
+        "alt": "Canban Mobile Web App Shell and Diff view.",
         "label": "Shell & Diff",
         "width": 780,
         "height": 1688
@@ -125,18 +125,18 @@
     "llms_full": "llms-full.txt",
     "install_updated": "2026-12-15",
     "install_title": "安装 Canban",
-    "install_desc": "在 macOS 和 Linux 上安装或更新 Canban，配置无桌面的远程 canband 服务器，配对自托管移动端 Web App（PWA），并查看常见问题解答。",
+    "install_desc": "在 macOS 和 Linux 上安装或更新 Canban，配置无桌面的远程 Linux 服务器，配对自托管移动端 Web App（PWA），并查看常见问题解答。",
     "install_intro": "与机器人对话，将工作转化为看板任务，在多台机器的隔离 Worktree 中高效交付代码——本地优先、零资料收集、无中转全程端到端加密。",
     "install_screenshot": {
       "src": "/screenshots/daily-briefing.webp",
-      "alt": "Canban 机器人对话界面：可折叠 Machine 到 Project 侧边栏、行内 #N 任务线程、结构化 Outcome Report 与统一右侧工作台。",
-      "caption": "Canban 机器人对话与统一右侧工作台：跨机器与机器人协作、查阅任务结果报告并审查 Worktree Diff。",
+      "alt": "Canban 机器人对话界面：项目侧边栏、任务对话、结构化结果报告与右侧工作台。",
+      "caption": "Canban 机器人对话与右侧工作台：跨机器与机器人协作、查阅任务结果报告并审查 Worktree Diff。",
       "width": 2880,
       "height": 1800,
       "lazy": false
     },
     "requirements": "开始之前",
-    "requirements_text": "安装 Git 和你选择的 ACP 编程 Agent（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode 或自定义 ACP 运行时），并完成其登录或 API 配置。Canban 内嵌 canban-pty（libghostty-vt）提供工作台手动 Shell，无需安装任何外部 PTY 守护进程。",
+    "requirements_text": "安装 Git 和你常用的编程 Agent（agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 或自定义引擎），并完成登录或 API 配置。Canban 内置原生终端，无需额外部署终端守护进程。",
     "desktop": "桌面版",
     "desktop_text": "运行以下命令，安装或更新桌面应用。",
     "macos": "macOS 13.0+ · Apple Silicon",
@@ -145,12 +145,12 @@
     "linux_text": "安装到 ~/.local/opt/canban 并添加应用启动器。需要 GTK4 和 GStreamer 运行库。",
     "linux_deps": "Linux 运行库依赖",
     "headless": "Headless Linux 服务器",
-    "headless_text": "安装 CLI 和 canband 守护进程，无需 GTK4 或桌面环境。通过桌面端强制 Noise_XX 端到端加密直连（可选配合 Tailscale 或 SSH），或直接通过端口 7421 访问自托管移动端 Web App（PWA）。请在服务器上安装 Git、ACP Agent 运行时和项目开发依赖。",
+    "headless_text": "安装 CLI 和后台守护进程，无需 GTK4 或桌面环境。从桌面端通过端到端加密直连（与 Tailscale 或 SSH 无缝配合），或直接通过端口 7421 提供移动端 Web App（PWA）。请在服务器上安装 Git、编程 Agent 和项目开发依赖。",
     "mobile": "移动端 Web App（PWA）",
-    "pwa_title": "iOS Safari 与 Android Chrome · 自托管 WASM PWA（端口 7421）",
-    "pwa_text": "无需应用商店，也无需侧载 APK。canband 在默认端口 7421 直接提供 Brotli 压缩的 WASM Progressive Web App。启动 Web App 网关并生成一次性配对二维码（或通过 Tailscale Serve HTTPS 访问），在 iOS Safari 或 Android Chrome 打开并添加到主屏幕，内置面向离线和 3s–30s 弱网环境的异步乐观更新。",
+    "pwa_title": "iOS Safari 与 Android Chrome · 自托管 Web App（PWA，端口 7421）",
+    "pwa_text": "无需应用商店，也无需侧载 APK。Canban 在本机默认端口 7421 直接提供自托管 Progressive Web App（PWA）。先启动 Web 网关，再在另一个终端执行配对命令生成二维码（或通过 Tailscale Serve HTTPS 访问），在 iOS Safari 或 Android Chrome 打开并添加到主屏幕即可。",
     "updates": "更新",
-    "updates_text": "再次运行相同的安装命令即可更新已有安装。桌面应用在检测到新版本时也会提供更新入口，移动端 Web App（PWA）会在 canband 主机更新时自动同步最新版本。",
+    "updates_text": "再次运行相同的安装命令即可更新已有安装。桌面应用检测到新版本时也会提供更新提示，移动端 Web App（PWA）会在主机更新时自动同步最新版本。",
     "releases_link": "查看版本更新",
     "source": "从源码构建",
     "source_text": "各平台构建依赖与开发命令（mise run install-app、mise run dev、mise run sim），请参阅 GitHub README。",
@@ -158,27 +158,27 @@
     "faq_items": [
       [
         "Canban 是什么？",
-        "Canban 是一款轻量级原生 Rust 应用（零 Electron），让你与无角色限制的机器人对话，将工作转化为带隔离 Git Worktree 的看板任务（Task），并在统一右侧工作台中完成 Diff 审查与手动 Shell 操作。"
+        "Canban 是一款轻量级原生 Rust 应用（零 Electron），让你与机器人对话，将工作转化为带隔离 Git Worktree 的看板任务，并在右侧工作台中完成 Diff 审查与内置终端操作。"
       ],
       [
         "支持哪些 Agent？",
-        "Canban 采用 100% ACP 协议执行编程 Agent，内置 agy（支持双模型 Orchestrator）、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode 以及 crates/runtimes/src/catalog.rs 中的自定义 ACP 运行时，并支持分离模型选择、按模型推理强度与统一执行模式。"
+        "Canban 支持 agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 以及自定义编程 Agent 运行时，并支持独立配置模型、推理强度与执行模式。"
       ],
       [
         "支持哪些操作系统与移动平台？",
-        "Canban 原生支持 macOS 13.0+（Apple Silicon）、Linux（x86_64 / arm64）以及无桌面 Linux 服务器。移动端通过 canband 在端口 7421 自托管的 Brotli 压缩 WASM PWA 同时支持 iOS Safari 与 Android Chrome。"
+        "Canban 原生支持 macOS 13.0+（Apple Silicon）、Linux（x86_64 / arm64）以及无桌面 Linux 服务器。移动端通过端口 7421 自托管的 Web App（PWA）同时支持 iOS Safari 与 Android Chrome。"
       ],
       [
         "机器人频道如何在没有公网 Webhook 的情况下工作？",
-        "Canban 的 bot-connector 采用纯出站连接，支持 Telegram（长轮询）、Discord（Gateway WebSocket + Message Content Intent）、Slack（Socket Mode xapp- + xoxb-）与飞书（open.feishu.cn 长连接）。令牌由本地 Vault 加密存储，陌生私信通过 6 位 XXXX-XX 配对码经 canban pairing approve 放行，回复在回合完成后发送。"
+        "Canban 以纯出站方式连接 Telegram、Discord、Slack 与飞书，无需暴露任何公网地址或 Webhook。频道令牌在本地加密存储，陌生私信需通过 6 位配对码审批，回复在回合完成后自动送达。"
       ],
       [
         "可以在远程服务器上运行 Agent 吗？",
-        "可以。在 Linux 服务器上安装 Headless 版本，从桌面端以强制 Noise_XX 端到端加密直连（可选配合 Tailscale 或 SSH），或在手机上通过端口 7421 配对自托管移动端 Web App（PWA）。"
+        "可以。在 Linux 服务器上安装 Headless 版本，从桌面端以端到端加密直连（可与 Tailscale 或 SSH 无缝配合），或在手机上通过端口 7421 配对自托管移动端 Web App（PWA）。"
       ],
       [
         "Canban 会收集资料或中转我的流量吗？",
-        "不会。Canban 零资料收集、无遥测、无埋点统计、无需云账号，也没有任何中转服务器。所有看板、任务、工作流与 Vault 加密密钥均保留在你自己的本地 SQLite WAL 中，所有主机连接均点对点直连并强制端到端加密。"
+        "不会。Canban 零资料收集、无遥测、无埋点统计、无需云账号，也没有任何中转服务器。所有看板、任务、工作流与加密密钥均保留在你自己的机器上，所有主机连接均点对点直连并端到端加密。"
       ],
       [
         "Canban 免费吗？",
@@ -196,21 +196,21 @@
     "mobile_screenshots": [
       {
         "src": "/screenshots/mobile-inbox.webp",
-        "alt": "Canban 移动端 Web App (PWA) 展示机器人对话、行内 #N 任务线程与活跃 ACP Agent。",
+        "alt": "Canban 移动端 Web App 展示机器人对话、任务线程与活跃编程 Agent。",
         "label": "移动端对话",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-board.webp",
-        "alt": "Canban 移动端 Web App (PWA) 看板：按列浏览活跃任务与独立 Git Worktree 分支。",
+        "alt": "Canban 移动端 Web App 看板：按列浏览活跃任务与独立 Git Worktree 分支。",
         "label": "移动端看板",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-terminal.webp",
-        "alt": "Canban 移动端 Web App (PWA) 工作台 Shell 与 Diff 视图。",
+        "alt": "Canban 移动端 Web App Shell 与 Diff 视图。",
         "label": "Shell 与 Diff",
         "width": 780,
         "height": 1688
@@ -234,18 +234,18 @@
     "llms_full": "llms-full.txt",
     "install_updated": "2026-12-15",
     "install_title": "安裝 Canban",
-    "install_desc": "在 macOS 與 Linux 上安裝或更新 Canban，設定無桌面的遠端 canband 伺服器，配對自託管行動端 Web App（PWA），並檢視常見問題解答。",
+    "install_desc": "在 macOS 與 Linux 上安裝或更新 Canban，設定無桌面的遠端 Linux 伺服器，配對自託管行動端 Web App（PWA），並檢視常見問題解答。",
     "install_intro": "與機器人對話，將工作轉化為看板任務，在多台機器的隔離 Worktree 中高效交付程式碼——本地優先、零資料收集、無中轉全程端對端加密。",
     "install_screenshot": {
       "src": "/screenshots/daily-briefing.webp",
-      "alt": "Canban 機器人對話介面：可折疊 Machine 到 Project 側邊欄、行內 #N 任務討論串、結構化 Outcome Report 與統一右側工作台。",
-      "caption": "Canban 機器人對話與統一右側工作台：跨機器與機器人協作、查閱任務結果報告並審查 Worktree Diff。",
+      "alt": "Canban 機器人對話介面：專案側邊欄、任務對話、結構化結果報告與右側工作台。",
+      "caption": "Canban 機器人對話與右側工作台：跨機器與機器人協作、查閱任務結果報告並審查 Worktree Diff。",
       "width": 2880,
       "height": 1800,
       "lazy": false
     },
     "requirements": "開始之前",
-    "requirements_text": "安裝 Git 與你選擇的 ACP 程式設計 Agent（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode 或自訂 ACP 執行環境），並完成登入或 API 設定。Canban 內嵌 canban-pty（libghostty-vt）提供工作台手動 Shell，無需安裝任何外部 PTY 背景服務。",
+    "requirements_text": "安裝 Git 與你常用的程式設計 Agent（agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 或自訂引擎），並完成登入或 API 設定。Canban 內建原生終端機，無需額外設定終端機背景服務。",
     "desktop": "桌面版",
     "desktop_text": "執行以下命令，安裝或更新桌面應用。",
     "macos": "macOS 13.0+ · Apple Silicon",
@@ -254,12 +254,12 @@
     "linux_text": "安裝到 ~/.local/opt/canban 並加入應用程式啟動器。需要 GTK4 與 GStreamer 執行庫。",
     "linux_deps": "Linux 執行庫相依套件",
     "headless": "Headless Linux 伺服器",
-    "headless_text": "安裝 CLI 與 canband 背景服務，無需 GTK4 或桌面環境。透過桌面端強制 Noise_XX 端對端加密直連（可選配合 Tailscale 或 SSH），或直接透過連接埠 7421 存取自託管行動端 Web App（PWA）。請在伺服器上安裝 Git、ACP Agent 執行環境與專案相依套件。",
+    "headless_text": "安裝 CLI 與背景服務，無需 GTK4 或桌面環境。從桌面端透過端對端加密直連（與 Tailscale 或 SSH 無縫搭配），或直接透過連接埠 7421 提供行動端 Web App（PWA）。請在伺服器上安裝 Git、程式設計 Agent 與專案相依套件。",
     "mobile": "行動端 Web App（PWA）",
-    "pwa_title": "iOS Safari 與 Android Chrome · 自託管 WASM PWA（連接埠 7421）",
-    "pwa_text": "無需應用商店或側載 APK。canband 於預設連接埠 7421 直接提供 Brotli 壓縮的 WASM Progressive Web App。啟動 Web App 閘道並產生一次性 QR 配對碼（或透過 Tailscale Serve HTTPS 連線），於 iOS Safari 或 Android Chrome 開啟並加入主畫面，內建面向離線與 3s–30s 弱網的非同步樂觀更新。",
+    "pwa_title": "iOS Safari 與 Android Chrome · 自託管 Web App（PWA，連接埠 7421）",
+    "pwa_text": "無需應用商店或側載 APK。Canban 於本機預設連接埠 7421 直接提供自託管 Progressive Web App（PWA）。先啟動 Web 閘道，再於另一個終端機執行配對命令產生 QR Code（或透過 Tailscale Serve HTTPS 連線），於 iOS Safari 或 Android Chrome 開啟並加入主畫面即可。",
     "updates": "更新",
-    "updates_text": "再次執行相同的安裝命令即可更新現有安裝。桌面應用在偵測到新版本時也會提供更新按鈕，行動端 Web App（PWA）則會隨 canband 主機更新自動同步。",
+    "updates_text": "再次執行相同的安裝命令即可更新現有安裝。桌面應用在偵測到新版本時也會提供更新按鈕，行動端 Web App（PWA）則會隨主機更新自動同步。",
     "releases_link": "檢視版本更新",
     "source": "從原始碼建置",
     "source_text": "各平台建置相依套件與開發命令（mise run install-app、mise run dev、mise run sim），請參閱 GitHub README。",
@@ -267,27 +267,27 @@
     "faq_items": [
       [
         "Canban 是什麼？",
-        "Canban 是一款輕量級原生 Rust 應用（零 Electron），讓你與無角色限制的機器人對話，將工作轉化為帶隔離 Git Worktree 的看板任務（Task），並在統一右側工作台中完成 Diff 審查與手動 Shell 操作。"
+        "Canban 是一款輕量級原生 Rust 應用（零 Electron），讓你與機器人對話，將工作轉化為帶隔離 Git Worktree 的看板任務，並在右側工作台中完成 Diff 審查與內建終端機操作。"
       ],
       [
         "支援哪些 Agent？",
-        "Canban 採用 100% ACP 協定執行程式設計 Agent，支援 agy（含雙模型 Orchestrator）、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode 以及 crates/runtimes/src/catalog.rs 中的自訂 ACP 執行環境。"
+        "Canban 支援 agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 以及自訂程式設計 Agent 執行環境，並支援獨立設定模型、推理強度與執行模式。"
       ],
       [
         "支援哪些作業系統與行動平台？",
-        "Canban 原生支援 macOS 13.0+（Apple Silicon）、Linux（x86_64 / arm64）與無桌面 Linux 伺服器。行動端透過 canband 於連接埠 7421 自託管的 Brotli 壓縮 WASM PWA 同時支援 iOS Safari 與 Android Chrome。"
+        "Canban 原生支援 macOS 13.0+（Apple Silicon）、Linux（x86_64 / arm64）與無桌面 Linux 伺服器。行動端透過連接埠 7421 自託管的 Web App（PWA）同時支援 iOS Safari 與 Android Chrome。"
       ],
       [
         "機器人頻道如何在沒有公網 Webhook 的情況下運作？",
-        "Canban 的 bot-connector 採用純出站連線，支援 Telegram（長輪詢）、Discord（Gateway WebSocket + Message Content Intent）、Slack（Socket Mode xapp- + xoxb-）與飛書（open.feishu.cn 長連線）。權杖由本地 Vault 加密儲存，陌生私訊透過 6 碼 XXXX-XX 配對碼經 canban pairing approve 放行，回覆於回合完成後發送。"
+        "Canban 以純出站方式連線 Telegram、Discord、Slack 與飛書，無需暴露任何公網位址或 Webhook。頻道權杖於本地加密儲存，陌生私訊需透過 6 碼配對碼審批，回覆於回合完成後自動送達。"
       ],
       [
         "可以在遠端伺服器上執行 Agent 嗎？",
-        "可以。在 Linux 伺服器上安裝 Headless 版本，從桌面端以強制 Noise_XX 端對端加密直連（可選配合 Tailscale 或 SSH），或在手機上透過連接埠 7421 配對自託管行動端 Web App（PWA）。"
+        "可以。在 Linux 伺服器上安裝 Headless 版本，從桌面端以端對端加密直連（可與 Tailscale 或 SSH 無縫搭配），或在手機上透過連接埠 7421 配對自託管行動端 Web App（PWA）。"
       ],
       [
         "Canban 會收集資料或中轉我的流量嗎？",
-        "不會。Canban 零資料收集、無遙測、無雲帳號，也沒有任何中轉伺服器。所有看板、任務、工作流與 Vault 加密金鑰均保留在你自己的本地 SQLite WAL 中，所有主機連線皆點對點直連並強制端對端加密。"
+        "不會。Canban 零資料收集、無遙測、無雲帳號，也沒有任何中轉伺服器。所有看板、任務、工作流與加密金鑰均保留在你自己的機器上，所有主機連線皆點對點直連並端對端加密。"
       ],
       [
         "Canban 免費嗎？",
@@ -305,21 +305,21 @@
     "mobile_screenshots": [
       {
         "src": "/screenshots/mobile-inbox.webp",
-        "alt": "Canban 行動端 Web App (PWA) 展示機器人對話、行內 #N 任務討論串與活躍 ACP Agent。",
+        "alt": "Canban 行動端 Web App 展示機器人對話、任務討論串與活躍程式設計 Agent。",
         "label": "行動端對話",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-board.webp",
-        "alt": "Canban 行動端 Web App (PWA) 看板：按欄瀏覽活躍任務與獨立 Git Worktree 分支。",
+        "alt": "Canban 行動端 Web App 看板：依欄瀏覽活躍任務與獨立 Git Worktree 分支。",
         "label": "行動端看板",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-terminal.webp",
-        "alt": "Canban 行動端 Web App (PWA) 工作台 Shell 與 Diff 檢視。",
+        "alt": "Canban 行動端 Web App Shell 與 Diff 檢視。",
         "label": "Shell 與 Diff",
         "width": 780,
         "height": 1688
@@ -343,18 +343,18 @@
     "llms_full": "llms-full.txt",
     "install_updated": "2026-12-15",
     "install_title": "Canban をインストール",
-    "install_desc": "macOS・Linux への Canban のインストールと更新、ヘッドレス Linux canband サーバーの設定、セルフホスト型モバイル Web App（PWA）のペアリング方法と FAQ。",
+    "install_desc": "macOS・Linux への Canban のインストールと更新、ヘッドレス Linux サーバーの設定、セルフホスト型モバイル Web App（PWA）のペアリング方法と FAQ。",
     "install_intro": "ボットとチャットし、作業をカンバンタスクに変え、複数マシンの隔離ワークツリーからコードを届ける — ローカル優先・データ収集ゼロ・直接 E2E 暗号化。",
     "install_screenshot": {
       "src": "/screenshots/daily-briefing.webp",
-      "alt": "Canban ボットチャット画面：折りたたみ可能な Machine から Project サイドバー、インライン #N タスクスレッド、構造化 Outcome Report、統合ライトワークベンチ。",
-      "caption": "Canban ボットチャット＆統合ライトワークベンチ：全マシンのボット会話、タスク結果レポート、ワークツリー差分を一画面で管理。",
+      "alt": "Canban ボットチャット画面：プロジェクトサイドバー、タスク会話、構造化結果レポート、ライトワークベンチ。",
+      "caption": "Canban ボットチャット＆ライトワークベンチ：全マシンのボット会話、タスク結果レポート、ワークツリー差分を一画面で管理。",
       "width": 2880,
       "height": 1800,
       "lazy": false
     },
     "requirements": "はじめる前に",
-    "requirements_text": "Git と使用する ACP コーディングエージェント（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode、またはカスタム ACP ランタイム）をインストールして認証を完了してください。Canban は組み込み canban-pty（libghostty-vt）を内蔵しているため、外部 PTY デーモンは不要です。",
+    "requirements_text": "Git と使用するコーディングエージェント（agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode、またはカスタムエンジン）をインストールして認証を完了してください。Canban はネイティブターミナルを内蔵しているため、追加のデーモン設定は不要です。",
     "desktop": "デスクトップ",
     "desktop_text": "以下のコマンドでデスクトップアプリをインストールまたは更新します。",
     "macos": "macOS 13.0+ · Apple Silicon",
@@ -363,12 +363,12 @@
     "linux_text": "~/.local/opt/canban にインストールし、アプリランチャーを追加します。GTK4 および GStreamer ランタイムが必要です。",
     "linux_deps": "Linux ランタイム依存関係",
     "headless": "ヘッドレス Linux サーバー",
-    "headless_text": "GTK4 やデスクトップ環境なしで CLI と canband デーモンをインストールします。デスクトップから強制 Noise_XX E2E 暗号化で直接接続（任意で Tailscale や SSH 併用）でき、ポート 7421 からモバイル Web App（PWA）も提供できます。",
+    "headless_text": "GTK4 やデスクトップ環境なしで CLI とバックグラウンドデーモンをインストールします。デスクトップから直接 E2E 暗号化で接続（Tailscale や SSH とシームレスに連携）でき、ポート 7421 からモバイル Web App（PWA）も配信できます。",
     "mobile": "モバイル Web App（PWA）",
-    "pwa_title": "iOS Safari & Android Chrome · セルフホスト WASM PWA（ポート 7421）",
-    "pwa_text": "アプリストアも APK サイドロードも不要です。canband はデフォルトポート 7421 で Brotli 圧縮 WASM Progressive Web App を配信します。Web App ゲートウェイを起動してワンタイム QR ペアリングコードを発行（または Tailscale Serve HTTPS で接続）し、iOS Safari / Android Chrome でホーム画面に追加してください。オフラインおよび 3s–30s WAN 遅延向けの非同期楽観的更新を備えています。",
+    "pwa_title": "iOS Safari & Android Chrome · セルフホスト Web App（PWA・ポート 7421）",
+    "pwa_text": "アプリストアも APK サイドロードも不要です。Canban はデフォルトポート 7421 でセルフホスト Progressive Web App（PWA）を配信します。Web ゲートウェイを起動し、別ターミナルでペアリングコマンドを実行して QR コードを表示（または Tailscale Serve HTTPS で接続）し、iOS Safari / Android Chrome でホーム画面に追加してください。",
     "updates": "アップデート",
-    "updates_text": "同じインストールコマンドを再実行するだけで更新できます。デスクトップアプリにも更新アクションがあり、モバイル Web App（PWA）は canband ホストの更新と同時に自動更新されます。",
+    "updates_text": "同じインストールコマンドを再実行するだけで更新できます。デスクトップアプリにも更新通知があり、モバイル Web App（PWA）はホストの更新と同時に自動更新されます。",
     "releases_link": "変更履歴を読む",
     "source": "ソースからビルド",
     "source_text": "ビルド依存関係や開発コマンド（mise run install-app、mise run dev、mise run sim）は GitHub README を参照してください。",
@@ -376,27 +376,27 @@
     "faq_items": [
       [
         "Canban とは何ですか？",
-        "Canban は Electron 不使用の軽量ネイティブ Rust アプリです。ロール不要のボットとチャットし、作業を隔離 Git Worktree 付きのカンバンタスクに変換し、単一の統合ライトワークベンチで Diff レビューと手動シェル操作を行えます。"
+        "Canban は Electron 不使用の高速ネイティブ Rust アプリです。ボットとチャットし、作業を隔離 Git Worktree 付きのカンバンタスクに変換し、単一のライトワークベンチで Diff レビューと内蔵シェル操作を行えます。"
       ],
       [
         "どのエージェントが使えますか？",
-        "Canban は 100% ACP コーディングエージェント（デュアルモデル Orchestrator 対応の agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode、および crates/runtimes/src/catalog.rs のカスタム ACP ランタイム）を Model・Effort・Execution Mode 分離設定で実行できます。"
+        "Canban は agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode、およびカスタムコーディングエージェントに対応しており、モデル・推論強度・実行モードを個別に設定できます。"
       ],
       [
         "対応している OS とモバイル環境は？",
-        "macOS 13.0+（Apple Silicon）、Linux（x86_64 / arm64）、ヘッドレス Linux サーバーに対応しています。モバイルでは canband がポート 7421 で配信するセルフホスト Brotli WASM PWA により iOS Safari と Android Chrome の両方で利用できます。"
+        "macOS 13.0+（Apple Silicon）、Linux（x86_64 / arm64）、ヘッドレス Linux サーバーに対応しています。モバイルではポート 7421 で配信されるセルフホスト Web App（PWA）により iOS Safari と Android Chrome の両方で利用できます。"
       ],
       [
         "ボットチャネルは公開 Webhook なしでどう動きますか？",
-        "Canban の bot-connector はアウトバウンド専用接続（Telegram ロングポーリング、Discord Gateway WebSocket + Message Content Intent、Slack Socket Mode xapp- + xoxb-、Feishu open.feishu.cn 長接続）を使用します。トークンはローカル Vault に暗号化保存され、未知の DM は 6 文字コード XXXX-XX を canban pairing approve で承認し、返信はターン完了時に送信されます。"
+        "Canban は Telegram・Discord・Slack・Feishu へアウトバウンド専用で接続するため、公開サーバーや Webhook URL を用意する必要がありません。トークンはローカルで暗号化保存され、未知の DM は 6 文字コードで承認し、返信はターン完了時に送信されます。"
       ],
       [
         "リモートサーバー上でエージェントを実行できますか？",
-        "はい。Linux サーバーにヘッドレス版をインストールし、デスクトップから強制 Noise_XX E2E 暗号化（任意で Tailscale / SSH 併用）で直接接続するか、ポート 7421 のモバイル Web App（PWA）とペアリングできます。"
+        "はい。Linux サーバーにヘッドレス版をインストールし、デスクトップから直接 E2E 暗号化（Tailscale / SSH とシームレスに連携）で接続するか、ポート 7421 のモバイル Web App（PWA）とペアリングできます。"
       ],
       [
         "Canban はデータを収集したりトラフィックをリレーしますか？",
-        "いいえ。テレメトリやデータ収集はゼロ、クラウドアカウント不要、リレーサーバーも一切ありません。すべてのボード・タスク・ワークフロー・Vault 暗号化シークレットはローカル SQLite WAL に留まり、ホスト間通信はすべて直接 E2E 暗号化されます。"
+        "いいえ。テレメトリやデータ収集はゼロ、クラウドアカウント不要、リレーサーバーも一切ありません。すべてのボード・タスク・ワークフロー・暗号化シークレットは自分のマシンに留まり、ホスト間通信はすべて直接 E2E 暗号化されます。"
       ],
       [
         "Canban は無料ですか？",
@@ -414,21 +414,21 @@
     "mobile_screenshots": [
       {
         "src": "/screenshots/mobile-inbox.webp",
-        "alt": "Canban モバイル Web App (PWA) のボットチャット・インライン #N タスクスレッド・稼働中 ACP エージェント。",
+        "alt": "Canban モバイル Web App のボットチャット・タスクスレッド・稼働中コーディングエージェント。",
         "label": "モバイルチャット",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-board.webp",
-        "alt": "Canban モバイル Web App (PWA) のカンバンボード：アクティブタスクと隔離 Git Worktree ブランチ。",
+        "alt": "Canban モバイル Web App のカンバンボード：アクティブタスクと隔離 Git Worktree ブランチ。",
         "label": "モバイルボード",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-terminal.webp",
-        "alt": "Canban モバイル Web App (PWA) のワークベンチシェルと Diff ビュー。",
+        "alt": "Canban モバイル Web App のシェルと Diff ビュー。",
         "label": "シェル＆Diff",
         "width": 780,
         "height": 1688
@@ -452,18 +452,18 @@
     "llms_full": "llms-full.txt",
     "install_updated": "2026-12-15",
     "install_title": "Canban 설치",
-    "install_desc": "macOS와 Linux에 Canban을 설치하거나 업데이트하고, 헤드리스 Linux canband 서버를 구성하며, 자체 호스팅 모바일 웹 앱(PWA)을 페어링하는 방법과 FAQ를 확인하세요.",
+    "install_desc": "macOS와 Linux에 Canban을 설치하거나 업데이트하고, 헤드리스 Linux 서버를 구성하며, 자체 호스팅 모바일 웹 앱(PWA)을 페어링하는 방법과 FAQ를 확인하세요.",
     "install_intro": "봇과 대화하고, 작업을 칸반 태스크로 전환하며, 여러 머신의 격리된 워크트리에서 코드를 배포하세요 — 로컬 우선, 데이터 수집 제로, 직접 E2E 암호화.",
     "install_screenshot": {
       "src": "/screenshots/daily-briefing.webp",
-      "alt": "Canban 봇 채팅 화면: 접이식 Machine -> Project 사이드바, 인라인 #N 태스크 스레드, 구조화된 Outcome Report 및 통합 우측 워크벤치.",
-      "caption": "Canban 봇 채팅 및 통합 우측 워크벤치: 모든 머신의 봇 대화, 태스크 결과 리포트, 워크트리 Diff를 한곳에서 관리합니다.",
+      "alt": "Canban 봇 채팅 화면: 프로젝트 사이드바, 태스크 대화, 구조화된 결과 리포트 및 우측 워크벤치.",
+      "caption": "Canban 봇 채팅 및 우측 워크벤치: 모든 머신의 봇 대화, 태스크 결과 리포트, 워크트리 Diff를 한곳에서 관리합니다.",
       "width": 2880,
       "height": 1800,
       "lazy": false
     },
     "requirements": "시작하기 전에",
-    "requirements_text": "Git과 사용할 ACP 코딩 에이전트(agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode 또는 커스텀 ACP 런타임)를 설치하고 인증을 완료하세요. Canban은 워크벤치 수동 셸을 위해 canban-pty(libghostty-vt)를 내장하므로 외부 PTY 데몬이 필요하지 않습니다.",
+    "requirements_text": "Git과 사용할 코딩 에이전트(agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode 또는 커스텀 엔진)를 설치하고 인증을 완료하세요. Canban은 태스크 워크트리용 네이티브 터미널을 내장하므로 별도의 데몬 설정이 필요하지 않습니다.",
     "desktop": "데스크톱",
     "desktop_text": "아래 명령어로 데스크톱 앱을 설치하거나 업데이트합니다.",
     "macos": "macOS 13.0+ · Apple Silicon",
@@ -472,12 +472,12 @@
     "linux_text": "~/.local/opt/canban에 설치하고 앱 런처를 등록합니다. GTK4 및 GStreamer 런타임 라이브러리가 필요합니다.",
     "linux_deps": "Linux 런타임 의존성",
     "headless": "헤드리스 Linux 서버",
-    "headless_text": "GTK4나 데스크톱 세션 없이 CLI와 canband 데몬을 설치합니다. 데스크톱에서 필수 Noise_XX E2E 암호화로 직접 연결(선택적으로 Tailscale 또는 SSH 사용)하거나, 포트 7421에서 자체 호스팅 모바일 웹 앱(PWA)을 바로 제공할 수 있습니다.",
+    "headless_text": "GTK4나 데스크톱 세션 없이 CLI와 백그라운드 데몬을 설치합니다. 데스크톱에서 직접 E2E 암호화로 연결(Tailscale 또는 SSH와 자연스럽게 연동)하거나, 포트 7421에서 자체 호스팅 모바일 웹 앱(PWA)을 바로 제공할 수 있습니다.",
     "mobile": "모바일 웹 앱(PWA)",
-    "pwa_title": "iOS Safari 및 Android Chrome · 자체 호스팅 WASM PWA(포트 7421)",
-    "pwa_text": "앱 스토어나 APK 사이드로딩이 필요 없습니다. canband가 기본 포트 7421에서 Brotli 압축 WASM Progressive Web App을 직접 제공합니다. 웹 앱 게이트웨이를 실행하고 일회용 QR 페어링 코드를 출력(또는 Tailscale Serve HTTPS 연결)한 뒤 iOS Safari나 Android Chrome에서 홈 화면에 추가하세요. 오프라인 및 3s–30s WAN 지연을 위한 비동기 낙관적 업데이트를 지원합니다.",
+    "pwa_title": "iOS Safari 및 Android Chrome · 자체 호스팅 웹 앱(PWA, 포트 7421)",
+    "pwa_text": "앱 스토어나 APK 사이드로딩이 필요 없습니다. Canban이 기본 포트 7421에서 자체 호스팅 Progressive Web App(PWA)을 직접 제공합니다. 웹 게이트웨이를 시작한 뒤 새 터미널에서 페어링 명령어로 QR 코드를 생성(또는 Tailscale Serve HTTPS 연결)하고 iOS Safari나 Android Chrome에서 홈 화면에 추가하세요.",
     "updates": "업데이트",
-    "updates_text": "동일한 설치 명령어를 다시 실행해 업데이트할 수 있습니다. 데스크톱 앱에서도 새 버전 업데이트 액션을 제공하며, 모바일 웹 앱(PWA)은 canband 호스트 업데이트 시 자동으로 최신 버전을 반영합니다.",
+    "updates_text": "동일한 설치 명령어를 다시 실행해 업데이트할 수 있습니다. 데스크톱 앱에서도 새 버전 알림을 제공하며, 모바일 웹 앱(PWA)은 호스트 업데이트 시 자동으로 최신 버전을 반영합니다.",
     "releases_link": "변경 이력 보기",
     "source": "소스에서 빌드",
     "source_text": "플랫폼별 빌드 의존성과 개발 명령어(mise run install-app, mise run dev, mise run sim)는 GitHub README를 참고하세요.",
@@ -485,27 +485,27 @@
     "faq_items": [
       [
         "Canban은 무엇인가요?",
-        "Canban은 Electron 없는 경량 네이티브 Rust 앱으로, 역할 없는 봇과 대화하고 작업을 격리된 Git 워크트리가 포함된 칸반 태스크로 전환하며, 통합 우측 워크벤치에서 Diff 리뷰와 수동 셸을 함께 다룹니다."
+        "Canban은 Electron 없는 빠른 네이티브 Rust 앱으로, 봇과 대화하고 작업을 격리된 Git 워크트리가 포함된 칸반 태스크로 전환하며, 우측 워크벤치에서 Diff 리뷰와 내장 셸을 함께 다룹니다."
       ],
       [
         "어떤 에이전트를 사용할 수 있나요?",
-        "Canban은 100% ACP 코딩 에이전트(듀얼 모델 Orchestrator 지원 agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode 및 crates/runtimes/src/catalog.rs 커스텀 ACP 런타임)를 분리된 Model, Effort, Execution Mode 설정으로 실행합니다."
+        "Canban은 agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode 및 커스텀 코딩 에이전트 런타임을 지원하며, 모델·추론 강도·실행 모드를 개별적으로 설정할 수 있습니다."
       ],
       [
         "어떤 운영체제와 모바일 플랫폼을 지원하나요?",
-        "macOS 13.0+(Apple Silicon), Linux(x86_64 및 arm64), 헤드리스 Linux 서버를 지원합니다. 모바일에서는 canband가 포트 7421에서 호스팅하는 Brotli 압축 WASM PWA로 iOS Safari와 Android Chrome 모두에서 동작합니다."
+        "macOS 13.0+(Apple Silicon), Linux(x86_64 및 arm64), 헤드리스 Linux 서버를 지원합니다. 모바일에서는 포트 7421에서 제공되는 자체 호스팅 모바일 웹 앱(PWA)으로 iOS Safari와 Android Chrome 모두에서 동작합니다."
       ],
       [
         "봇 채널은 공개 웹훅 없이 어떻게 동작하나요?",
-        "Canban의 bot-connector는 아웃바운드 전용 연결(Telegram 롱 폴링, Discord Gateway WebSocket + Message Content Intent, Slack Socket Mode xapp- + xoxb-, Feishu open.feishu.cn 장연결)을 사용합니다. 토큰은 로컬 Vault에 암호화 저장되며, 알 수 없는 DM은 6자리 XXXX-XX 코드를 canban pairing approve로 승인하고, 답장은 턴 완료 시 전송됩니다."
+        "Canban은 Telegram, Discord, Slack, Feishu에 아웃바운드 전용으로 연결하므로 공개 서버나 웹훅 URL을 열 필요가 없습니다. 채널 토큰은 로컬에 암호화 저장되며, 알 수 없는 DM은 6자리 코드로 승인하고 답장은 턴 완료 시 전송됩니다."
       ],
       [
         "원격 서버에서 에이전트를 실행할 수 있나요?",
-        "예. Linux 서버에 헤드리스 모드로 설치한 뒤 데스크톱에서 필수 Noise_XX E2E 암호화로 직접 연결(Tailscale 또는 SSH 선택 가능)하거나 포트 7421의 모바일 웹 앱(PWA)을 페어링하세요."
+        "예. Linux 서버에 헤드리스 모드로 설치한 뒤 데스크톱에서 직접 E2E 암호화로 연결(Tailscale 또는 SSH와 자연스럽게 연동)하거나 포트 7421의 모바일 웹 앱(PWA)을 페어링하세요."
       ],
       [
         "Canban은 데이터를 수집하거나 트래픽을 릴레이하나요?",
-        "아니요. 텔레메트리나 데이터 수집이 전혀 없고 클라우드 계정이나 릴레이 서버도 없습니다. 모든 보드, 태스크, 워크플로우, Vault 암호화 시크릿은 로컬 SQLite WAL에 유지되며 모든 호스트 연결은 직접 E2E 암호화됩니다."
+        "아니요. 텔레메트리나 데이터 수집이 전혀 없고 클라우드 계정이나 릴레이 서버도 없습니다. 모든 보드, 태스크, 워크플로우, 암호화된 시크릿은 내 머신에 유지되며 모든 호스트 연결은 직접 E2E 암호화됩니다."
       ],
       [
         "Canban은 무료인가요?",
@@ -523,21 +523,21 @@
     "mobile_screenshots": [
       {
         "src": "/screenshots/mobile-inbox.webp",
-        "alt": "Canban 모바일 웹 앱(PWA)의 봇 채팅, 인라인 #N 태스크 스레드 및 활성 ACP 에이전트.",
+        "alt": "Canban 모바일 웹 앱의 봇 채팅, 태스크 스레드 및 실행 중인 코딩 에이전트.",
         "label": "모바일 채팅",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-board.webp",
-        "alt": "Canban 모바일 웹 앱(PWA) 칸반 보드: 진행 중인 태스크와 격리된 Git 워크트리 브랜치.",
+        "alt": "Canban 모바일 웹 앱 칸반 보드: 진행 중인 태스크와 격리된 Git 워크트리 브랜치.",
         "label": "모바일 보드",
         "width": 780,
         "height": 1688
       },
       {
         "src": "/screenshots/mobile-terminal.webp",
-        "alt": "Canban 모바일 웹 앱(PWA) 워크벤치 셸 및 Diff 뷰.",
+        "alt": "Canban 모바일 웹 앱 셸 및 Diff 뷰.",
         "label": "셸 및 Diff",
         "width": 780,
         "height": 1688

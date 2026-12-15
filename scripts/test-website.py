@@ -140,6 +140,14 @@ class WebsiteTest(unittest.TestCase):
                     self.assertNotIn("enc:v1:", text)
                     self.assertNotIn("remove-legacy-token", text)
                     self.assertNotIn("host.probe", text.lower())
+                    self.assertNotIn("canban webui", text.lower())
+                    self.assertNotIn("canban card adopt", text.lower())
+                    self.assertNotIn("canban reply", text.lower())
+                    self.assertNotIn("terminals sidebar", text.lower())
+                    self.assertNotIn("terminals 侧边栏", text.lower())
+                    self.assertNotIn("terminals 側邊欄", text.lower())
+                    if section in ("", "install"):
+                        self.assertNotIn("crates/runtimes/src/catalog.rs", text)
 
                     lang_links = [
                         attrs for tag, attrs in page.elements
@@ -350,7 +358,7 @@ class WebsiteTest(unittest.TestCase):
         agents_md = (self.output / "docs/agents.md").read_text()
         for cli_id in BUILTIN_24_CLI_IDS:
             self.assertIn(f"`{cli_id}`", agents_md)
-        self.assertIn("canban card adopt", agents_md)
+        self.assertNotIn("canban card adopt", agents_md)
         self.assertIn("libghostty-vt", agents_md)
         for term in ("viewer.presence", "Reclaiming soon", "Orchestrator"):
             self.assertIn(term, agents_md)
@@ -389,10 +397,10 @@ class WebsiteTest(unittest.TestCase):
 
         cli_doc_md = (self.output / "docs/cli.md").read_text()
         for term in (
-            "snapshot", "status", "call", "card show", "card adopt", "resolve", "reopen", "report",
-            "reply", "bind-session", "review draft", "publish", "workflow sources", "schedule",
+            "snapshot", "status", "call", "card show", "resolve", "reopen", "report",
+            "bind-session", "review draft", "publish", "workflow sources", "schedule",
             "worktree gc", "batch report", "serve", "pair", "service", "device", "skill",
-            "canban pairing list", "canban webui",
+            "canban pairing list", "canban web start", "canban web pair",
             "build-info", "--fields", "--full", "--client-pubkey", "authorize", "Noise_XX", "request_key", "CANBAN_CLI",
             "CANBAN_RUN_DIR", "canban skill",
             "npx skills add ~/.canban/skills --skill canban -g",
@@ -401,6 +409,9 @@ class WebsiteTest(unittest.TestCase):
             "canban --human call project.list '{}'",
         ):
             self.assertIn(term, cli_doc_md)
+        self.assertNotIn("canban webui", cli_doc_md)
+        self.assertNotIn("card adopt", cli_doc_md)
+        self.assertNotIn("canban reply", cli_doc_md)
         for lang in ("zh", "zh-tw", "ja", "ko"):
             localized_cli_md = (self.output / website.md_route(lang, "docs/cli").lstrip("/")).read_text()
             for term in (
@@ -427,8 +438,9 @@ class WebsiteTest(unittest.TestCase):
                 self.assertIn(term, localized_remote_md, (lang, term))
 
         parallel_md = (self.output / "guides/parallel-coding-agents.md").read_text()
-        for term in ("Attention Inbox", "FIFO Queue Merge", "canban card adopt", "Antigravity", "Pi", "Insights"):
+        for term in ("Attention Inbox", "FIFO Queue Merge", "Antigravity", "Pi", "Insights"):
             self.assertIn(term, parallel_md)
+        self.assertNotIn("canban card adopt", parallel_md)
 
         native_md = (self.output / "guides/native-terminal-and-multi-machine.md").read_text()
         for term in ("libghostty-vt", "canban-pty", "tmux", "Noise_XX", "Tailscale", "canband", "yamux/1", "canban-sync"):
@@ -460,7 +472,9 @@ class WebsiteTest(unittest.TestCase):
 
         llms_txt = (self.output / "llms.txt").read_text()
         self.assertIn("https://canban.dev/llms-full.txt", llms_txt)
-        self.assertIn("canban webui", llms_txt)
+        self.assertIn("canban web start\ncanban web pair", llms_txt)
+        self.assertNotIn("canban webui", llms_txt)
+        self.assertNotIn("crates/runtimes/src/catalog.rs", llms_txt)
         self.assertIn("7421", llms_txt)
         self.assertIn("Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.", llms_txt)
         self.assertNotIn("Obtainium", llms_txt)
@@ -486,14 +500,15 @@ class WebsiteTest(unittest.TestCase):
 
         llms_full = (self.output / "llms-full.txt").read_text()
         self.assertIn("Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.", llms_full)
-        self.assertIn("canban webui", llms_full)
+        self.assertIn("canban web start", llms_full)
+        self.assertIn("canban web pair", llms_full)
+        self.assertNotIn("canban webui", llms_full)
         self.assertIn("canban pairing approve", llms_full)
         self.assertIn("im.message.receive_v1", llms_full)
         self.assertIn("Message Content Intent", llms_full)
         self.assertIn("schema: 14", llms_full)
         self.assertNotIn("Obtainium", llms_full)
         self.assertIn("canban --human snapshot", llms_full)
-        self.assertIn("canban card adopt", llms_full)
         self.assertIn("batch report", llms_full)
         self.assertIn("review draft", llms_full)
         self.assertIn("worktree gc", llms_full)

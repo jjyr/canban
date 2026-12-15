@@ -20,7 +20,7 @@ ORIGIN = "https://canban.dev"
 REPOSITORY = "https://github.com/jjyr/canban"
 DESKTOP = "curl -fsSL https://canban.dev/install.sh | bash"
 HEADLESS = "curl -fsSL https://canban.dev/install.sh | bash -s -- --headless"
-WEBUI_PAIR = "canban webui && canban webui pair"
+WEBUI_PAIR = "canban web start\ncanban web pair"
 ALLOWED_RELEASE_IMAGE_PREFIXES = (
     ORIGIN + "/",
     "https://raw.githubusercontent.com/jjyr/canban/",
@@ -1160,7 +1160,7 @@ def render_home_markdown(lang, strings):
         HEADLESS,
         "```",
         "",
-        f"- **{strings['tab_mobile']} ({strings['mobile_meta']})**: `{WEBUI_PAIR}` · [{strings['mobile_setup_short']}]({ORIGIN + route(lang, 'install') + '#mobile'}) · [{strings['mobile_channels_short']}]({ORIGIN + route(lang, 'docs/bots-and-channels')})",
+        f"- **{strings['tab_mobile']} ({strings['mobile_meta']})**: `canban web start` / `canban web pair` · [{strings['mobile_setup_short']}]({ORIGIN + route(lang, 'install') + '#mobile'}) · [{strings['mobile_channels_short']}]({ORIGIN + route(lang, 'docs/bots-and-channels')})",
         "",
         "## Navigation",
         "",

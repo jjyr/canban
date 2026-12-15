@@ -39,9 +39,9 @@
         "https://canban.dev/screenshots/mobile-terminal.webp"
       ],
       "applicationCategory": "DeveloperApplication",
-      "applicationSubCategory": "Local-First Bot Workbench, Kanban & ACP Agent App",
+      "applicationSubCategory": "Local-First Bot Workbench, Kanban & AI Coding Agent App",
       "operatingSystem": "macOS 13.0+, Linux (x86_64, arm64), Mobile Web App (PWA on iOS Safari & Android Chrome)",
-      "softwareRequirements": "git, GTK4 runtime on Linux desktop, and any ACP coding agent runtime (agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode, or custom ACP runtimes)",
+      "softwareRequirements": "git, GTK4 runtime on Linux desktop, and any supported AI coding agent (agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, or custom engines)",
       "license": "https://www.apache.org/licenses/LICENSE-2.0",
       "isAccessibleForFree": true,
       "offers": {
@@ -54,87 +54,87 @@
         "name": "JJy",
         "url": "https://github.com/jjyr"
       },
-      "description": "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines. Canban is a local-first, zero-telemetry, direct end-to-end encrypted native macOS and Linux Rust app (zero Electron) plus self-hosted Mobile Web App (PWA) for 100% ACP coding agents, outbound-only Bot Channels, a Unified Right Workbench, and schema 14 workflows.",
+      "description": "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines. Canban is a fast, local-first desktop and mobile web workspace for AI coding agents — built in Rust with zero Electron, zero cloud accounts, and direct end-to-end encryption.",
       "featureList": [
-        "Role-free @bot / @engine chats and inline #N Task conversations in a single collapsible 240px Machine -> Project sidebar (⌘\\) with outbound-only Telegram, Discord, Slack, and Feishu Bot Channels",
-        "Flexible Kanban Tasks with Markdown specs, collapsible Task Start Summary, structured Outcome Report, isolated per-task Git worktrees, and GitHub Issue/PR sync",
-        "Unified Right Workbench ([Tasks | Diff | Files | >_], ⌘J) with inline diff review and embedded canban-pty (libghostty-vt) manual shell — zero external PTY daemon",
-        "100% ACP agent execution (agy with dual-model Orchestrator, codex, pi, and custom ACP runtimes) with separated Model, per-model Effort, and unified Execution Mode, plus schema 14 YAML workflows and FIFO Queue Merge",
-        "Zero data collection, XChaCha20-Poly1305 Vault-encrypted secrets & channel tokens, direct Noise_XX E2EE multi-host Linux canband connections, self-hosted Brotli WASM Mobile Web App (PWA, port 7421), and Deterministic Simulation Testing (canban-sim)"
+        "Chat with bots across all your machines and projects from one sidebar, or message them from Telegram, Discord, Slack, and Feishu without exposing public webhooks",
+        "Organize Backlog, Develop, and Review Kanban tasks with isolated per-task Git worktrees, structured Outcome Reports, and GitHub Issue/PR sync",
+        "Unified Right Workbench with built-in Git diff review, file editor, and native terminal right beside your conversation",
+        "Run agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, and custom engines with local YAML workflows, cron schedules, and an automated merge queue",
+        "Local-first with zero telemetry, locally encrypted secrets and channel tokens, direct end-to-end encrypted remote Linux hosts, and a self-hosted Mobile Web App (PWA)"
       ],
-      "keywords": "Canban, Kanban, canban.dev, AI coding bots, ACP agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack Socket Mode, Feishu Long Connection, Git worktree, Unified Right Workbench, libghostty-vt, Mobile Web App PWA, Noise_XX, E2EE, Tailscale, SSH, Deterministic Simulation Testing, macOS Rust app, Linux GTK4 Rust app"
+      "keywords": "Canban, Kanban, canban.dev, AI coding bots, AI coding agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack bot, Feishu bot, Git worktree, Right Workbench, Mobile Web App PWA, end-to-end encryption, Tailscale, SSH, macOS Rust app, Linux GTK4 Rust app"
     }
   ],
   "localized": {
     "en": {
       "website_desc": "Official website for Canban — Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.",
-      "software_desc": "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines. Canban is a local-first, zero-telemetry, direct end-to-end encrypted native macOS and Linux Rust app (zero Electron) plus self-hosted Mobile Web App (PWA) for 100% ACP coding agents, outbound-only Bot Channels, a Unified Right Workbench, and schema 14 workflows.",
-      "application_sub_category": "Local-First Bot Workbench, Kanban & ACP Agent App",
-      "software_requirements": "git, GTK4 runtime on Linux desktop, and any ACP coding agent runtime (agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode, or custom ACP runtimes)",
+      "software_desc": "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines. Canban is a fast, local-first desktop and mobile web workspace for AI coding agents — built in Rust with zero Electron, zero cloud accounts, and direct end-to-end encryption.",
+      "application_sub_category": "Local-First Bot Workbench, Kanban & AI Coding Agent App",
+      "software_requirements": "git, GTK4 runtime on Linux desktop, and any supported AI coding agent (agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, or custom engines)",
       "feature_list": [
-        "Role-free @bot / @engine chats and inline #N Task conversations in a single collapsible 240px Machine -> Project sidebar (⌘\\) with outbound-only Telegram, Discord, Slack, and Feishu Bot Channels",
-        "Flexible Kanban Tasks with Markdown specs, collapsible Task Start Summary, structured Outcome Report, isolated per-task Git worktrees, and GitHub Issue/PR sync",
-        "Unified Right Workbench ([Tasks | Diff | Files | >_], ⌘J) with inline diff review and embedded canban-pty (libghostty-vt) manual shell — zero external PTY daemon",
-        "100% ACP agent execution (agy with dual-model Orchestrator, codex, pi, and custom ACP runtimes) with separated Model, per-model Effort, and unified Execution Mode, plus schema 14 YAML workflows and FIFO Queue Merge",
-        "Zero data collection, XChaCha20-Poly1305 Vault-encrypted secrets & channel tokens, direct Noise_XX E2EE multi-host Linux canband connections, self-hosted Brotli WASM Mobile Web App (PWA, port 7421), and Deterministic Simulation Testing (canban-sim)"
+        "Chat with bots across all your machines and projects from one sidebar, or message them from Telegram, Discord, Slack, and Feishu without exposing public webhooks",
+        "Organize Backlog, Develop, and Review Kanban tasks with isolated per-task Git worktrees, structured Outcome Reports, and GitHub Issue/PR sync",
+        "Unified Right Workbench with built-in Git diff review, file editor, and native terminal right beside your conversation",
+        "Run agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, and custom engines with local YAML workflows, cron schedules, and an automated merge queue",
+        "Local-first with zero telemetry, locally encrypted secrets and channel tokens, direct end-to-end encrypted remote Linux hosts, and a self-hosted Mobile Web App (PWA)"
       ],
-      "keywords": "Canban, Kanban, canban.dev, AI coding bots, ACP agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack Socket Mode, Feishu Long Connection, Git worktree, Unified Right Workbench, libghostty-vt, Mobile Web App PWA, Noise_XX, E2EE, Tailscale, SSH, Deterministic Simulation Testing, macOS Rust app, Linux GTK4 Rust app"
+      "keywords": "Canban, Kanban, canban.dev, AI coding bots, AI coding agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack bot, Feishu bot, Git worktree, Right Workbench, Mobile Web App PWA, end-to-end encryption, Tailscale, SSH, macOS Rust app, Linux GTK4 Rust app"
     },
     "zh": {
       "website_desc": "Canban（canban.dev）官方网站 — 与机器人对话，将工作转化为看板任务，在多台机器的隔离 Worktree 中高效交付代码。",
-      "software_desc": "与机器人对话，将工作转化为看板任务，在多台机器的隔离 Worktree 中高效交付代码。Canban 是本地优先、零资料收集、无中转端到端加密的开源原生 macOS 和 Linux Rust 应用（零 Electron），提供 100% ACP 编程 Agent、纯出站多平台机器人频道、统一右侧工作台、schema 14 工作流与自托管移动端 Web App（PWA）。",
-      "application_sub_category": "本地优先机器人工作台、看板与 ACP Agent 应用",
-      "software_requirements": "git、Linux 桌面需 GTK4 运行库，以及任意 ACP 编程 Agent 运行时（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode 等）",
+      "software_desc": "与机器人对话，将工作转化为看板任务，在多台机器的隔离 Worktree 中高效交付代码。Canban 是使用 Rust 构建的本地优先桌面与移动 Web 工作区，面向 AI 编程 Agent，零 Electron、无需云账号、全程端到端直连加密。",
+      "application_sub_category": "本地优先机器人工作台、看板与 AI 编程 Agent 应用",
+      "software_requirements": "git、Linux 桌面需 GTK4 运行库，以及任意支持的 AI 编程 Agent（agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 等）",
       "feature_list": [
-        "单一可折叠 240px Machine -> Project 侧边栏（⌘\\）中的无角色 @bot / @engine 对话与行内 #N 任务线程，支持纯出站 Telegram、Discord、Slack 与飞书机器人频道",
-        "灵活的看板任务（Task）：集成 Markdown 规格、可折叠 Task Start Summary、结构化 Outcome Report、按任务隔离的 Git Worktree 与 GitHub Issue/PR 同步",
-        "统一右侧工作台（[Tasks | Diff | Files | >_]，⌘J）：内置行级 Diff 审查与内嵌 canban-pty（libghostty-vt）手动 Shell，无需外部 PTY 守护进程",
-        "100% ACP 执行（支持 agy 双模型 Orchestrator、codex、pi 及自定义 ACP 运行时）搭配分离模型/推理强度配置、schema 14 YAML 工作流与串行 FIFO Queue Merge",
-        "零资料收集、XChaCha20-Poly1305 Vault 加密密钥与频道令牌、强制 Noise_XX E2EE 多主机 canband 直连、自托管 Brotli WASM 移动端 Web App（PWA，默认端口 7421）以及 canban-sim 确定性仿真测试"
+        "在统一侧边栏跨机器与项目和机器人对话，或直接通过 Telegram、Discord、Slack 与飞书发消息，无需暴露公网 Webhook",
+        "在 Backlog、Develop、Review 看板中管理任务，配备按任务隔离的 Git Worktree、结构化结果报告与 GitHub Issue/PR 同步",
+        "统一右侧工作台：在对话旁集成 Git Diff 审查、文件编辑与内置原生终端",
+        "支持 agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 与自定义引擎，搭配本地 YAML 工作流、定时任务与自动合并队列",
+        "本地优先且零遥测、本地加密存储密钥与频道令牌、远程 Linux 主机端到端直连加密与自托管移动端 Web App（PWA）"
       ],
-      "keywords": "Canban, Kanban, 看板, AI 编程机器人, ACP Agent, agy, codex, pi, Claude Code, Telegram 机器人, Discord 机器人, Slack Socket Mode, 飞书长连接, Git worktree, 统一右侧工作台, libghostty-vt, 移动端 Web App PWA, Noise_XX, E2EE, Tailscale, SSH, 确定性仿真测试, Rust 桌面应用"
+      "keywords": "Canban, Kanban, 看板, AI 编程机器人, AI 编程 Agent, agy, codex, pi, Claude Code, Telegram 机器人, Discord 机器人, Slack 机器人, 飞书机器人, Git worktree, 右侧工作台, 移动端 Web App PWA, 端到端加密, Tailscale, SSH, Rust 桌面应用"
     },
     "zh-tw": {
       "website_desc": "Canban（canban.dev）官方網站 — 與機器人對話，將工作轉化為看板任務，在多台機器的隔離 Worktree 中高效交付程式碼。",
-      "software_desc": "與機器人對話，將工作轉化為看板任務，在多台機器的隔離 Worktree 中高效交付程式碼。Canban 是本地優先、零資料收集、無中轉端對端加密的開源原生 macOS 與 Linux Rust 應用（零 Electron），提供 100% ACP 程式設計 Agent、純出站多平台機器人頻道、統一右側工作台、schema 14 工作流與自託管行動端 Web App（PWA）。",
-      "application_sub_category": "本地優先機器人工作台、看板與 ACP Agent 應用",
-      "software_requirements": "git、Linux 桌面需 GTK4 執行庫，以及任意 ACP 程式設計 Agent 執行環境（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode 等）",
+      "software_desc": "與機器人對話，將工作轉化為看板任務，在多台機器的隔離 Worktree 中高效交付程式碼。Canban 是使用 Rust 打造的本地優先桌面與行動 Web 工作區，面向 AI 程式設計 Agent，零 Electron、無需雲帳號、全程端對端直連加密。",
+      "application_sub_category": "本地優先機器人工作台、看板與 AI 程式設計 Agent 應用",
+      "software_requirements": "git、Linux 桌面需 GTK4 執行庫，以及任意支援的 AI 程式設計 Agent（agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 等）",
       "feature_list": [
-        "單一可折疊 240px Machine -> Project 側邊欄（⌘\\）中的無角色 @bot / @engine 對話與行內 #N 任務討論串，支援純出站 Telegram、Discord、Slack 與飛書機器人頻道",
-        "靈活的看板任務（Task）：整合 Markdown 規格、可折疊 Task Start Summary、結構化 Outcome Report、按任務隔離的 Git Worktree 與 GitHub Issue/PR 同步",
-        "統一右側工作台（[Tasks | Diff | Files | >_]，⌘J）：內建行級 Diff 審查與內嵌 canban-pty（libghostty-vt）手動 Shell，無需外部 PTY 背景服務",
-        "100% ACP 執行（支援 agy 雙模型 Orchestrator、codex、pi 及自訂 ACP 執行環境）搭配分離模型/推理強度設定、schema 14 YAML 工作流與序列 FIFO Queue Merge",
-        "零資料收集、XChaCha20-Poly1305 Vault 加密金鑰與頻道權杖、強制 Noise_XX E2EE 多主機 canband 直連、自託管 Brotli WASM 行動端 Web App（PWA，預設連接埠 7421）以及 canban-sim 確定性模擬測試"
+        "在統一側邊欄跨機器與專案和機器人對話，或直接透過 Telegram、Discord、Slack 與飛書傳訊，無需暴露公網 Webhook",
+        "在 Backlog、Develop、Review 看板中管理任務，配備按任務隔離的 Git Worktree、結構化結果報告與 GitHub Issue/PR 同步",
+        "統一右側工作台：在對話旁整合 Git Diff 審查、檔案編輯與內建原生終端機",
+        "支援 agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 與自訂引擎，搭配本地 YAML 工作流、排程任務與自動合併佇列",
+        "本地優先且零遙測、本地加密儲存金鑰與頻道權杖、遠端 Linux 主機端對端直連加密與自託管行動端 Web App（PWA）"
       ],
-      "keywords": "Canban, Kanban, 看板, AI 程式設計機器人, ACP Agent, agy, codex, pi, Claude Code, Telegram, Discord, Slack Socket Mode, 飛書長連線, Git worktree, 統一右側工作台, libghostty-vt, 行動端 Web App PWA, Noise_XX, E2EE, Tailscale, SSH, Rust 桌面應用"
+      "keywords": "Canban, Kanban, 看板, AI 程式設計機器人, AI 程式設計 Agent, agy, codex, pi, Claude Code, Telegram, Discord, Slack, 飛書, Git worktree, 右側工作台, 行動端 Web App PWA, 端對端加密, Tailscale, SSH, Rust 桌面應用"
     },
     "ja": {
       "website_desc": "Canban（canban.dev）公式サイト — ボットとチャットし、作業をカンバンタスクに変え、複数マシンの隔離ワークツリーからコードを届ける。",
-      "software_desc": "ボットとチャットし、作業をカンバンタスクに変え、複数マシンの隔離ワークツリーからコードを届ける。Canban はローカル優先・データ収集ゼロ・リレーなしの E2E 暗号化を備えた Electron 不使用の Rust 製 macOS・Linux アプリ兼セルフホスト型モバイル Web App（PWA）です。100% ACP エージェント、アウトバウンド専用ボットチャネル、統合ライトワークベンチ、schema 14 ワークフローを統合します。",
-      "application_sub_category": "ローカル優先ボットワークベンチ・カンバン＆ACP エージェントアプリ",
-      "software_requirements": "git、Linux デスクトップでは GTK4 ランタイム、および任意の ACP コーディングエージェント（agy、codex、pi、Claude Code、Cursor CLI、Gemini CLI、OpenCode など）",
+      "software_desc": "ボットとチャットし、作業をカンバンタスクに変え、複数マシンの隔離ワークツリーからコードを届ける。Canban は Rust 製の高速・ローカル優先な AI コーディングエージェント向けデスクトップ＆モバイル Web ワークスペースで、Electron 不使用・クラウドアカウント不要・直接 E2E 暗号化を備えています。",
+      "application_sub_category": "ローカル優先ボットワークベンチ・カンバン＆AI コーディングエージェントアプリ",
+      "software_requirements": "git、Linux デスクトップでは GTK4 ランタイム、および対応 AI コーディングエージェント（agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode など）",
       "feature_list": [
-        "折りたたみ可能な単一 240px Machine -> Project サイドバー（⌘\\）でのロール不要 @bot / @engine チャットとインライン #N タスクスレッド、およびアウトバウンド専用 Telegram・Discord・Slack・Feishu チャネル",
-        "柔軟なカンバンタスク：Markdown 仕様、折りたたみ式 Task Start Summary、構造化 Outcome Report、タスク単位の隔離 Git Worktree、GitHub Issue/PR 同期",
-        "統合ライトワークベンチ（[Tasks | Diff | Files | >_]、⌘J）：インライン Diff レビューと組み込み canban-pty（libghostty-vt）手動シェルを外部 PTY デーモンなしで提供",
-        "100% ACP 実行（agy デュアルモデル Orchestrator、codex、pi、カスタム ACP ランタイム）、モデル/Effort 分離設定、schema 14 YAML ワークフロー、直列 FIFO Queue Merge",
-        "データ収集ゼロ、XChaCha20-Poly1305 Vault 暗号化シークレット＆チャネルトークン、強制 Noise_XX E2EE リモート Linux canband 接続、セルフホスト Brotli WASM モバイル Web App（PWA、ポート 7421）、決定論的シミュレーションテスト（canban-sim）"
+        "単一サイドバーから複数マシン・プロジェクトのボットとチャットし、公開 Webhook なしで Telegram・Discord・Slack・Feishu とも連携",
+        "Backlog・Develop・Review のカンバンタスクをタスク単位の隔離 Git Worktree、構造化結果レポート、GitHub Issue/PR 同期とともに管理",
+        "会話の隣に Git Diff レビュー・ファイル編集・内蔵ネイティブターミナルを備えた統合ライトワークベンチ",
+        "agy・codex・pi・Claude Code・Cursor Agent・Gemini CLI・OpenCode やカスタムエンジンをローカル YAML ワークフロー・定期実行・自動マージキューと連携",
+        "ローカル優先・テレメトリゼロ・シークレットとトークンのローカル暗号化・リモート Linux ホストへの直接 E2E 暗号化・セルフホスト型モバイル Web App（PWA）"
       ],
-      "keywords": "Canban, Kanban, カンバン, AI コーディングボット, ACP エージェント, agy, codex, pi, Claude Code, Telegram, Discord, Slack Socket Mode, Feishu, Git worktree, 統合ライトワークベンチ, libghostty-vt, モバイル Web App PWA, Noise_XX, E2EE, Tailscale, SSH, Rust デスクトップアプリ"
+      "keywords": "Canban, Kanban, カンバン, AI コーディングボット, AI コーディングエージェント, agy, codex, pi, Claude Code, Telegram, Discord, Slack, Feishu, Git worktree, ライトワークベンチ, モバイル Web App PWA, E2E 暗号化, Tailscale, SSH, Rust デスクトップアプリ"
     },
     "ko": {
       "website_desc": "Canban(canban.dev) 공식 웹사이트 — 봇과 대화하고, 작업을 칸반 태스크로 전환하며, 여러 머신의 격리된 워크트리에서 코드를 배포하세요.",
-      "software_desc": "봇과 대화하고, 작업을 칸반 태스크로 전환하며, 여러 머신의 격리된 워크트리에서 코드를 배포하세요. Canban은 로컬 우선·데이터 수집 제로·릴레이 없는 직접 E2E 암호화를 지원하는 오픈소스 네이티브 macOS·Linux Rust 앱(Electron 없음) 및 자체 호스팅 모바일 웹 앱(PWA)입니다. 100% ACP 에이전트, 아웃바운드 전용 봇 채널, 통합 우측 워크벤치, schema 14 워크플로우를 하나로 제공합니다.",
-      "application_sub_category": "로컬 우선 봇 워크벤치, 칸반 및 ACP 에이전트 앱",
-      "software_requirements": "git, Linux 데스크톱용 GTK4 런타임 및 ACP 코딩 에이전트 런타임(agy, codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode 등)",
+      "software_desc": "봇과 대화하고, 작업을 칸반 태스크로 전환하며, 여러 머신의 격리된 워크트리에서 코드를 배포하세요. Canban은 Electron 없이 Rust로 만든 빠르고 로컬 우선적인 AI 코딩 에이전트 데스크톱 및 모바일 웹 워크스페이스로, 클라우드 계정 없이 직접 E2E 암호화를 지원합니다.",
+      "application_sub_category": "로컬 우선 봇 워크벤치, 칸반 및 AI 코딩 에이전트 앱",
+      "software_requirements": "git, Linux 데스크톱용 GTK4 런타임 및 지원하는 AI 코딩 에이전트(agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode 등)",
       "feature_list": [
-        "접이식 단일 240px Machine -> Project 사이드바(⌘\\)의 역할 없는 @bot / @engine 채팅과 인라인 #N 태스크 스레드, 그리고 아웃바운드 전용 Telegram·Discord·Slack·Feishu 봇 채널",
-        "유연한 칸반 태스크(Task): Markdown 명세, 접이식 Task Start Summary, 구조화된 Outcome Report, 태스크별 격리 Git Worktree 및 GitHub Issue/PR 동기화",
-        "통합 우측 워크벤치([Tasks | Diff | Files | >_], ⌘J): 인라인 Diff 리뷰와 외부 PTY 데몬 없는 내장 canban-pty(libghostty-vt) 수동 셸",
-        "100% ACP 실행(agy 듀얼 모델 Orchestrator, codex, pi, 커스텀 ACP 런타임), 분리된 모델/Effort 설정, schema 14 YAML 워크플로우 및 직렬 FIFO Queue Merge",
-        "데이터 수집 제로, XChaCha20-Poly1305 Vault 암호화 시크릿 및 채널 토큰, 필수 Noise_XX E2EE 원격 Linux canband 연결, 자체 호스팅 Brotli WASM 모바일 웹 앱(PWA, 포트 7421) 및 결정론적 시뮬레이션 테스트(canban-sim)"
+        "단일 사이드바에서 여러 머신과 프로젝트의 봇과 대화하고, 공개 웹훅 없이 Telegram·Discord·Slack·Feishu와 연동",
+        "Backlog·Develop·Review 칸반 태스크를 태스크별 격리 Git 워크트리, 구조화된 결과 리포트, GitHub Issue/PR 동기화와 함께 관리",
+        "대화 바로 옆에서 Git Diff 리뷰, 파일 편집, 내장 네이티브 터미널을 제공하는 통합 우측 워크벤치",
+        "agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode 및 커스텀 엔진을 로컬 YAML 워크플로우, Cron 스케줄, 자동 머지 큐와 결합",
+        "로컬 우선 및 텔레메트리 제로, 시크릿 및 채널 토큰 로컬 암호화, 원격 Linux 호스트 직접 E2E 암호화 및 자체 호스팅 모바일 웹 앱(PWA)"
       ],
-      "keywords": "Canban, Kanban, 칸반, AI 코딩 봇, ACP 에이전트, agy, codex, pi, Claude Code, Telegram, Discord, Slack Socket Mode, Feishu, Git worktree, 통합 우측 워크벤치, libghostty-vt, 모바일 웹 앱 PWA, Noise_XX, E2EE, Tailscale, SSH, Rust 데스크톱 앱"
+      "keywords": "Canban, Kanban, 칸반, AI 코딩 봇, AI 코딩 에이전트, agy, codex, pi, Claude Code, Telegram, Discord, Slack, Feishu, Git worktree, 우측 워크벤치, 모바일 웹 앱 PWA, E2E 암호화, Tailscale, SSH, Rust 데스크톱 앱"
     }
   }
 }

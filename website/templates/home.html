@@ -45,7 +45,7 @@
       <h1 class="hero-title" data-i18n="hero_title">Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines.</h1>
 
       <p class="hero-description" data-i18n="hero_description">
-        Local-first, zero data collection, direct end-to-end encrypted — a lightweight Rust + NSH + libghostty-vt app (zero Electron) for 100% ACP coding agents, outbound-only Bot Channels, a Unified Right Workbench (⌘J), isolated Git worktrees, and a self-hosted Mobile Web App (PWA).
+        A fast, local-first desktop and mobile web workspace for AI coding agents — built in Rust with zero Electron, zero cloud accounts, and direct end-to-end encryption.
       </p>
 
       <div class="install-widget" id="hero-install">
@@ -161,29 +161,29 @@
       </div>
 
       <p class="showcase-caption" id="showcase-caption" data-i18n="tab_briefing_desc">
-        Chat with bots, inspect collapsible Task Start Summaries and structured Outcome Reports, and work in one Unified Right Workbench.
+        Chat with bots across your machines and projects, read structured Task Outcome Reports, and inspect diffs or shells right beside your conversation.
       </p>
 
       <div class="showcase-stage">
         <figure class="showcase-panel" id="panel-daily-briefing" role="tabpanel" aria-labelledby="tab-daily-briefing" data-showcase-panel="daily-briefing">
           <img src="/screenshots/daily-briefing.webp" alt="{{alt_daily_briefing}}" width="2880" height="1800" decoding="async" fetchpriority="high">
-          <figcaption data-i18n="tab_briefing_desc">Chat with bots, inspect collapsible Task Start Summaries and structured Outcome Reports, and work in one Unified Right Workbench.</figcaption>
+          <figcaption data-i18n="tab_briefing_desc">Chat with bots across your machines and projects, read structured Task Outcome Reports, and inspect diffs or shells right beside your conversation.</figcaption>
         </figure>
         <figure class="showcase-panel" id="panel-board" role="tabpanel" aria-labelledby="tab-board" data-showcase-panel="board" hidden>
           <img src="/screenshots/board.webp" alt="{{alt_board}}" width="2880" height="1800" decoding="async" loading="lazy">
-          <figcaption data-i18n="tab_board_desc">Backlog, Develop, and Review Tasks with isolated per-task Git worktrees, live ACP agents, and PR badges.</figcaption>
+          <figcaption data-i18n="tab_board_desc">Organize Backlog, Develop, and Review tasks with isolated per-task Git worktrees, live coding agents, and PR badges.</figcaption>
         </figure>
         <figure class="showcase-panel" id="panel-terminals" role="tabpanel" aria-labelledby="tab-terminals" data-showcase-panel="terminals" hidden>
           <img src="/screenshots/terminals.webp" alt="{{alt_terminals}}" width="2880" height="1800" decoding="async" loading="lazy">
-          <figcaption data-i18n="tab_terminals_desc">Embedded canban-pty (libghostty-vt) manual Shell inside the Unified Right Workbench — zero external PTY daemon.</figcaption>
+          <figcaption data-i18n="tab_terminals_desc">Open a built-in native shell inside any task's worktree right beside your chat — no app switching required.</figcaption>
         </figure>
         <figure class="showcase-panel" id="panel-git-review" role="tabpanel" aria-labelledby="tab-git-review" data-showcase-panel="git-review" hidden>
           <img src="/screenshots/git-review.webp" alt="{{alt_git_review}}" width="2880" height="1800" decoding="async" loading="lazy">
-          <figcaption data-i18n="tab_review_desc">Inspect isolated worktree commits, browse files, and send inline diff comments back to @bot.</figcaption>
+          <figcaption data-i18n="tab_review_desc">Inspect worktree commits, browse files, and send inline diff comments straight back to your agent.</figcaption>
         </figure>
         <figure class="showcase-panel" id="panel-workflows" role="tabpanel" aria-labelledby="tab-workflows" data-showcase-panel="workflows" hidden>
           <img src="/screenshots/workflows.webp" alt="{{alt_workflows}}" width="2880" height="1800" decoding="async" loading="lazy">
-          <figcaption data-i18n="tab_workflows_desc">Declarative schema 14 YAML workflows with shell scripts, ACP agent steps, cron schedules, and FIFO Queue Merge.</figcaption>
+          <figcaption data-i18n="tab_workflows_desc">Automate repeatable delivery with local YAML workflows combining coding agents, shell checks, schedules, and an automated merge queue.</figcaption>
         </figure>
       </div>
     </section>
@@ -194,20 +194,20 @@
         <div class="mobile-copy">
           <p class="band-eyebrow" data-i18n="mob_eyebrow">Mobile Web App (PWA)</p>
           <h2 class="band-title" data-i18n="mob_title">Chat with bots and ship Tasks from iOS or Android.</h2>
-          <p class="band-sub" data-i18n="mob_sub">Self-hosted Brotli-compressed WASM PWA served directly by canband (default port 7421) — zero app stores, zero cloud relays.</p>
+          <p class="band-sub" data-i18n="mob_sub">Self-hosted web app served directly from your machine (default port 7421) — no app store, no cloud relay.</p>
 
           <ul class="mobile-points">
             <li>
               <strong data-i18n="mob_p1_title">Bot Chats &amp; Task Outcomes</strong>
-              <span data-i18n="mob_p1_desc">Follow inline #N Task threads, read structured Outcome Reports, and unblock agents on the go.</span>
+              <span data-i18n="mob_p1_desc">Follow task threads, read structured Outcome Reports, and unblock agents on the go.</span>
             </li>
             <li>
-              <strong data-i18n="mob_p2_title">Board, Diff &amp; Manual Shell</strong>
-              <span data-i18n="mob_p2_desc">Move Kanban Tasks, review isolated worktree diffs, and open embedded libghostty-vt shells.</span>
+              <strong data-i18n="mob_p2_title">Board, Diff &amp; Built-in Shell</strong>
+              <span data-i18n="mob_p2_desc">Move Kanban tasks, review worktree diffs, and open a live shell from your phone.</span>
             </li>
             <li>
-              <strong data-i18n="mob_p3_title">QR / Tailscale pairing + 3s–30s WAN optimism</strong>
-              <span data-i18n="mob_p3_desc">Pair via canban webui pair or Tailscale Serve HTTPS on iOS Safari and Android Chrome with offline optimism.</span>
+              <strong data-i18n="mob_p3_title">QR &amp; Tailscale pairing, resilient offline</strong>
+              <span data-i18n="mob_p3_desc">Pair via canban web pair or Tailscale Serve HTTPS on iOS Safari and Android Chrome — stays responsive on slow or spotty mobile networks.</span>
             </li>
           </ul>
 
@@ -254,57 +254,57 @@
             <h3 data-i18n="cap_1_title">Multi-Platform Bot Channels</h3>
             <span class="cap-tag">IM</span>
           </div>
-          <p data-i18n="cap_1_desc">Connect outbound-only Telegram, Discord, Slack Socket Mode, and Feishu Long Connection with Vault-encrypted tokens and DM pairing.</p>
+          <p data-i18n="cap_1_desc">Message your bots from Telegram, Discord, Slack, and Feishu without exposing public webhooks — with locally encrypted tokens and DM pairing.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
             <h3 data-i18n="cap_2_title">Kanban Tasks &amp; Worktrees</h3>
             <span class="cap-tag">git</span>
           </div>
-          <p data-i18n="cap_2_desc">Turn bot chats into Backlog → Develop → Review Tasks with isolated per-task Git worktrees and structured Outcome Reports.</p>
+          <p data-i18n="cap_2_desc">Turn any chat or issue into a Backlog → Develop → Review task with its own isolated Git worktree and structured Outcome Report.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
             <h3 data-i18n="cap_3_title">Unified Right Workbench</h3>
             <span class="cap-tag">⌘J</span>
           </div>
-          <p data-i18n="cap_3_desc">One clean [Tasks | Diff | Files | &gt;_] workbench alongside the collapsible 240px sidebar (⌘\) — zero stacked drawers.</p>
+          <p data-i18n="cap_3_desc">Switch cleanly between Tasks, Diff, Files, and Shell (&gt;_) right beside your chat and collapsible sidebar (⌘\).</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
             <h3 data-i18n="cap_4_title">Inline Git Review</h3>
             <span class="cap-tag">diff</span>
           </div>
-          <p data-i18n="cap_4_desc">Review worktree diffs, browse files, stage and commit changes, and route line-level feedback directly back to @bot.</p>
+          <p data-i18n="cap_4_desc">Review branch diffs, browse and edit files, stage and commit changes, and send line-level feedback straight back to your agent.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
-            <h3 data-i18n="cap_5_title">Workflows (schema: 14) &amp; Schedules</h3>
+            <h3 data-i18n="cap_5_title">Workflows &amp; Schedules</h3>
             <span class="cap-tag">YAML</span>
           </div>
-          <p data-i18n="cap_5_desc">Combine shell scripts, ACP agent steps, cron schedules, Vault secrets, and serialized FIFO Queue Merge visually or in YAML.</p>
+          <p data-i18n="cap_5_desc">Automate delivery visually or in local YAML, combining coding agents, shell checks, cron schedules, encrypted secrets, and an automated merge queue.</p>
         </article>
         <article class="cap-item">
           <div class="cap-head">
-            <h3 data-i18n="cap_6_title">Deterministic Simulation (DST)</h3>
+            <h3 data-i18n="cap_6_title">Simulation-Tested Reliability</h3>
             <span class="cap-tag">sim</span>
           </div>
-          <p data-i18n="cap_6_desc">Backend, Noise_XX multi-host sync, bot channels, desktop UI, and Mobile Web App verified under fault injection by canban-sim.</p>
+          <p data-i18n="cap_6_desc">Sync, workflows, bot channels, desktop UI, and mobile web state are continuously verified under fault injection with deterministic simulation testing.</p>
         </article>
       </div>
     </section>
 
-    <!-- 100% ACP Agent Ecosystem -->
+    <!-- Coding Agent Ecosystem -->
     <section class="band" id="agents">
       <div class="band-head">
-        <p class="band-eyebrow" data-i18n="eco_eyebrow">100% ACP runtime ecosystem</p>
-        <h2 class="band-title" data-i18n="ch3_title">Role-free bots over 100% ACP, with separated Model &amp; Effort.</h2>
-        <p class="band-sub" data-i18n="ch3_sub">Run agy (with dual-model Orchestrator), codex, pi, Claude Code, Cursor CLI, Gemini CLI, OpenCode, and custom ACP runtimes via crates/runtimes/src/catalog.rs — paired with embedded canban-pty manual shells and direct E2E remote Linux hosts.</p>
+        <p class="band-eyebrow" data-i18n="eco_eyebrow">Coding agent ecosystem</p>
+        <h2 class="band-title" data-i18n="ch3_title">Run your favorite coding agents side by side.</h2>
+        <p class="band-sub" data-i18n="ch3_sub">Use agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, or custom engines with independent model and reasoning-effort settings — paired with a built-in shell and direct remote Linux hosts.</p>
       </div>
 
-      <div class="cli-strip" aria-label="Supported ACP agent runtimes">
+      <div class="cli-strip" aria-label="Supported coding agent runtimes">
         {{cli_ecosystem_items}}
-        <a class="cli-chip cli-chip-more" href="{{agents_url}}" data-i18n="hero_agents_more">Custom ACP runtimes &amp; docs →</a>
+        <a class="cli-chip cli-chip-more" href="{{agents_url}}" data-i18n="hero_agents_more">Custom agents &amp; docs →</a>
       </div>
     </section>
 
@@ -317,20 +317,20 @@
 
       <div class="arch-grid">
         <div class="arch-item">
-          <span class="arch-label">Rust + NSH</span>
-          <p class="arch-desc" data-i18n="arch_1">Zero Electron. Native macOS Metal and Linux GTK4 UI backed by local SQLite WAL storage.</p>
+          <span class="arch-label">Native Rust</span>
+          <p class="arch-desc" data-i18n="arch_1">Zero Electron. Native macOS and Linux desktop UI backed by fast local storage.</p>
         </div>
         <div class="arch-item">
-          <span class="arch-label">100% ACP + canban-pty</span>
-          <p class="arch-desc" data-i18n="arch_2">Structured ACP agent execution paired with embedded libghostty-vt manual shells — no external PTY daemon.</p>
+          <span class="arch-label">Agents &amp; Built-in Shell</span>
+          <p class="arch-desc" data-i18n="arch_2">Structured coding agent execution paired with a built-in native terminal inside every task worktree.</p>
         </div>
         <div class="arch-item">
-          <span class="arch-label">Noise_XX E2EE + PWA</span>
-          <p class="arch-desc" data-i18n="arch_3">Mandatory peer-to-peer encryption to headless Linux canband hosts plus a self-hosted Brotli WASM Web App — zero relay servers.</p>
+          <span class="arch-label">Direct Encryption &amp; Mobile</span>
+          <p class="arch-desc" data-i18n="arch_3">Direct end-to-end encrypted connections to remote Linux hosts plus a self-hosted Mobile Web App — zero relay servers.</p>
         </div>
         <div class="arch-item">
           <span class="arch-label" data-i18n="arch_4_label">Zero Data Collection</span>
-          <p class="arch-desc" data-i18n="arch_4">No cloud account, no telemetry, XChaCha20-Poly1305 Vault-encrypted secrets &amp; channel tokens, and canban-sim DST.</p>
+          <p class="arch-desc" data-i18n="arch_4">No cloud account, no telemetry, locally encrypted secrets and channel tokens, and simulation-tested reliability.</p>
         </div>
       </div>
     </section>
@@ -401,7 +401,7 @@
       </nav>
 
       <p class="closing-seo-note" data-i18n="closing_seo_note">
-        Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines — local-first Rust + NSH + 100% ACP + embedded canban-pty + Mobile Web App (PWA).
+        Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines — a fast, local-first desktop and mobile web workspace built in Rust.
       </p>
     </section>
   </main>
