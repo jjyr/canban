@@ -3,9 +3,9 @@ use crate::trace::{EventTrace, record_coverage_hit};
 use anyhow::{Context, Result, ensure};
 use canban_types::{
     Bot, BotScope, Card, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState, HostSummary,
-    MAIN_BOT_ID, MAIN_THREAD_ID, PermissionPolicy, Project, ResourceRef, ReviewPreview, Snapshot,
-    ThreadOwner,
+    ChatSenderKind, ChatThreadSummary, DiffFileStat, GLOBAL_PROJECT_ID, HostConnectionState,
+    HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PermissionPolicy, Project, ResourceRef,
+    ReviewPreview, Snapshot, ThreadOwner,
 };
 use canban_ui::{
     board, card, chats, frame, hosts, overview, presenter::Ui, review, schedules, utilities,
@@ -903,6 +903,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     }
     if let Err(error) = verify_rail_stable_order_and_task_archive(now_ms, &mut trace) {
         setup_errors.push(format!("Rail stable order & task archive: {error:#}"));
+    }
+    if let Err(error) = verify_branch_diff_summary_geometry(now_ms, &mut trace) {
+        setup_errors.push(format!("Branch diff summary geometry: {error:#}"));
     }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
@@ -3701,5 +3704,336 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
         .to_string(),
     );
     record_coverage_hit(RAIL_STABLE_ORDER_AND_TASK_ARCHIVE_COVERAGE);
+    Ok(())
+}
+
+const BRANCH_DIFF_SUMMARY_COVERAGE: &str = "desktop_ui.branch_diff_summary_verified";
+
+#[derive(Clone, PartialEq, Props)]
+struct BranchDiffSummaryProps {
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn BranchDiffSummaryProbe(props: BranchDiffSummaryProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+    ui.snapshot.set(snapshot(now_ms));
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+
+    let diff_files = vec![
+        DiffFileStat {
+            path: "crates/very/deeply/nested/workspace/architecture/components/handlers/new_transport_handler.rs".into(),
+            insertions: 48,
+            deletions: 0,
+        },
+        DiffFileStat {
+            path: "crates/ui/src/chats/view.rs".into(),
+            insertions: 35,
+            deletions: 12,
+        },
+        DiffFileStat {
+            path: "crates/ui/src/legacy/old_diff_strip.rs".into(),
+            insertions: 0,
+            deletions: 18,
+        },
+        DiffFileStat {
+            path: "crates/ui/src/mobile/chats.rs".into(),
+            insertions: 24,
+            deletions: 4,
+        },
+        DiffFileStat {
+            path: "crates/ui/src/files/sidebar.rs".into(),
+            insertions: 15,
+            deletions: 2,
+        },
+        DiffFileStat {
+            path: "crates/ui/src/chats/diff_summary.rs".into(),
+            insertions: 12,
+            deletions: 0,
+        },
+        DiffFileStat {
+            path: "crates/sim/src/scenarios/ui_hover_stability.rs".into(),
+            insertions: 8,
+            deletions: 2,
+        },
+    ];
+
+    ui.chats.threads.update(|map| {
+        map.insert(
+            MAIN_THREAD_ID.into(),
+            chats::state::ThreadMessagesState {
+                messages: vec![ChatMessage {
+                    id: "diff-summary-msg-1".into(),
+                    thread_id: MAIN_THREAD_ID.into(),
+                    sequence: 1,
+                    client_request_key: None,
+                    sender_kind: ChatSenderKind::Agent,
+                    sender_id: MAIN_BOT_ID.into(),
+                    profile_id: None,
+                    external_sender: None,
+                    parts: vec![ChatContentPart::DiffSummary {
+                        summary: "feat/branch-diff-ui-compact-strip-and-semantic-file-ledger-with-very-long-summary-title-for-truncation-check".into(),
+                        files_changed: 7,
+                        insertions: 142,
+                        deletions: 38,
+                        files: diff_files,
+                    }],
+                    status: ChatMessageStatus::Completed,
+                    created_at: now_ms - 1_000,
+                    updated_at: now_ms - 1_000,
+                }],
+                loading: false,
+                initialized: true,
+                highwater_sequence: 1,
+                error: String::new(),
+            },
+        );
+    });
+
+    view().w(px(640.)).h(px(900.)).child(chats::screen(ui))
+}
+
+fn find_pressable_ancestor(mounted: &Mounted, start: NodeId) -> Option<NodeId> {
+    let mut cur = Some(start);
+    while let Some(id) = cur {
+        let node = mounted.nodes.get(&id)?;
+        if node.events.contains(EventKind::Press) {
+            return Some(id);
+        }
+        cur = node.parent;
+    }
+    None
+}
+
+fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let chat_width = 640.0_f32;
+    let chat_left = 0.0_f32;
+    let chat_right = chat_width;
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(chat_width), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<BranchDiffSummaryProbe>(move || {
+        BranchDiffSummaryProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of BranchDiffSummaryProbe")?;
+
+    let check_bounded = |mounted: &Mounted,
+                         id: NodeId,
+                         what: &str|
+     -> Result<(f32, f32, f32, f32)> {
+        let rect = mounted
+            .abs_rect(id)
+            .with_context(|| format!("missing frame for {what} ({id})"))?;
+        ensure!(
+            rect.2 > 0.0,
+            "{what} ({id}) has non-positive width {}",
+            rect.2
+        );
+        ensure!(
+            rect.0 >= chat_left && rect.0 + rect.2 <= chat_right + 1.0,
+            "{what} ({id}) rect x={}..{} escaped bounded chat column [{chat_left}, {chat_right}]",
+            rect.0,
+            rect.0 + rect.2
+        );
+        Ok(rect)
+    };
+
+    // 1. Default collapsed state: compact strip visible, file rows hidden, zero horizontal overflow.
+    let toggle_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "7 files ▸").then_some(id))
+        .context("missing collapsed '7 files ▸' toggle on DiffSummary strip")?;
+    let toggle_rect = check_bounded(&mounted, toggle_text_id, "collapsed files toggle")?;
+
+    let open_diff_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Open Diff").then_some(id))
+        .context("missing 'Open Diff' button on DiffSummary strip")?;
+    let open_diff_rect = check_bounded(&mounted, open_diff_id, "Open Diff button")?;
+
+    let ins_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "+142").then_some(id))
+        .context("missing '+142' stat on DiffSummary strip")?;
+    let _ = check_bounded(&mounted, ins_id, "header +142 stat")?;
+
+    let del_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "-38").then_some(id))
+        .context("missing '-38' stat on DiffSummary strip")?;
+    let _ = check_bounded(&mounted, del_id, "header -38 stat")?;
+
+    // Compact strip height must stay single-row compact when collapsed.
+    let toggle_press_id = find_pressable_ancestor(&mounted, toggle_text_id)
+        .context("missing pressable ancestor for '7 files ▸'")?;
+    let collapsed_strip_h = toggle_rect.3.max(open_diff_rect.3);
+    ensure!(
+        collapsed_strip_h <= 44.0,
+        "collapsed DiffSummary strip control height {collapsed_strip_h} exceeded compact bound"
+    );
+    for hidden_file in [
+        "new_transport_handler.rs",
+        "view.rs",
+        "old_diff_strip.rs",
+        "diff_summary.rs",
+        "Show 2 more files ▸",
+    ] {
+        ensure!(
+            !mounted.nodes.values().any(|node| node.text == hidden_file),
+            "DiffSummary must hide '{hidden_file}' by default when collapsed"
+        );
+    }
+
+    // 2. Click toggle -> expands Semantic File Ledger (first 5 files + Show 2 more files ▸).
+    ensure!(
+        core.component_event(toggle_press_id, EventKind::Press, &EventPayload::None),
+        "DiffSummary expand toggle did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after expanding DiffSummary")?;
+
+    let expanded_toggle_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "7 files ▾").then_some(id))
+        .context("missing expanded '7 files ▾' toggle after click")?;
+    let _ = check_bounded(&mounted, expanded_toggle_id, "expanded files toggle")?;
+
+    for (file_name, ins_text, del_text) in [
+        ("new_transport_handler.rs", "+48", "-0"),
+        ("view.rs", "+35", "-12"),
+        ("old_diff_strip.rs", "+0", "-18"),
+        ("chats.rs", "+24", "-4"),
+        ("sidebar.rs", "+15", "-2"),
+    ] {
+        let name_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.text == file_name).then_some(id))
+            .with_context(|| format!("missing expanded file row '{file_name}'"))?;
+        let _ = check_bounded(&mounted, name_id, file_name)?;
+
+        let ins_node = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.text == ins_text).then_some(id))
+            .with_context(|| format!("missing '{ins_text}' for '{file_name}'"))?;
+        let _ = check_bounded(&mounted, ins_node, ins_text)?;
+
+        let del_node = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.text == del_text).then_some(id))
+            .with_context(|| format!("missing '{del_text}' for '{file_name}'"))?;
+        let _ = check_bounded(&mounted, del_node, del_text)?;
+    }
+
+    for hidden_extra in ["diff_summary.rs", "ui_hover_stability.rs"] {
+        ensure!(
+            !mounted.nodes.values().any(|node| node.text == hidden_extra),
+            "file '{hidden_extra}' must stay hidden before clicking 'Show 2 more files ▸'"
+        );
+    }
+
+    let show_more_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Show 2 more files ▸").then_some(id))
+        .context("missing 'Show 2 more files ▸' row in expanded DiffSummary")?;
+    let _ = check_bounded(&mounted, show_more_text_id, "Show 2 more files row")?;
+    let show_more_press_id = find_pressable_ancestor(&mounted, show_more_text_id)
+        .context("missing pressable ancestor for 'Show 2 more files ▸'")?;
+
+    // 3. Click 'Show 2 more files ▸' -> reveals remaining 2 files.
+    ensure!(
+        core.component_event(show_more_press_id, EventKind::Press, &EventPayload::None),
+        "'Show 2 more files ▸' row did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after clicking Show 2 more files")?;
+
+    for extra_file in ["diff_summary.rs", "ui_hover_stability.rs"] {
+        let id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.text == extra_file).then_some(id))
+            .with_context(|| format!("missing revealed file '{extra_file}' after Show more"))?;
+        let _ = check_bounded(&mounted, id, extra_file)?;
+    }
+    ensure!(
+        !mounted
+            .nodes
+            .values()
+            .any(|node| node.text == "Show 2 more files ▸"),
+        "'Show 2 more files ▸' row must disappear once all files are shown"
+    );
+
+    // 4. Click toggle again -> collapses cleanly.
+    let collapse_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "7 files ▾").then_some(id))
+        .context("missing '7 files ▾' toggle before collapse")?;
+    let collapse_press_id = find_pressable_ancestor(&mounted, collapse_text_id)
+        .context("missing pressable ancestor for '7 files ▾'")?;
+    ensure!(
+        core.component_event(collapse_press_id, EventKind::Press, &EventPayload::None),
+        "DiffSummary collapse toggle did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after collapsing DiffSummary")?;
+
+    ensure!(
+        mounted.nodes.values().any(|node| node.text == "7 files ▸"),
+        "DiffSummary toggle must return to '7 files ▸' after collapse"
+    );
+    for hidden_file in [
+        "new_transport_handler.rs",
+        "view.rs",
+        "diff_summary.rs",
+        "ui_hover_stability.rs",
+    ] {
+        ensure!(
+            !mounted.nodes.values().any(|node| node.text == hidden_file),
+            "file '{hidden_file}' must be hidden again after collapsing DiffSummary"
+        );
+    }
+
+    trace.record_actor(
+        103,
+        now_ms,
+        "Chats",
+        "branch_diff_summary_verified",
+        json!({
+            "chat_right": chat_right,
+            "toggle_right": toggle_rect.0 + toggle_rect.2,
+            "open_diff_right": open_diff_rect.0 + open_diff_rect.2,
+            "collapsed_strip_h": collapsed_strip_h,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(BRANCH_DIFF_SUMMARY_COVERAGE);
     Ok(())
 }

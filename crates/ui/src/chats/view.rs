@@ -4099,6 +4099,263 @@ pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &st
         .child(muted(caption).text_size(px(11.)))
 }
 
+fn render_diff_summary(
+    ui: Ui,
+    part_key: &str,
+    summary: &str,
+    files_changed: u32,
+    insertions: u32,
+    deletions: u32,
+    files: &[canban_types::DiffFileStat],
+) -> AnyElement {
+    use super::diff_summary::{
+        INITIAL_VISIBLE_FILES, StatSegment, file_status, files_toggle_label, show_more_label,
+        split_path, stat_bar_segments, title,
+    };
+
+    let files_len = files.len();
+    let has_files = !files.is_empty();
+    let expand_key = format!("{part_key}:diff");
+    let show_all_key = format!("{part_key}:diff:all");
+    let toggle_key = expand_key.clone();
+    let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&expand_key)));
+    let show_all = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&show_all_key)));
+
+    let mut stat_bar = view().flex_row().items_center().gap(px(2.)).flex_shrink_0();
+    for seg in stat_bar_segments(insertions, deletions) {
+        let color = match seg {
+            StatSegment::Added => SUCCESS,
+            StatSegment::Deleted => DANGER,
+            StatSegment::Neutral => BORDER,
+        };
+        stat_bar = stat_bar.child(view().w(px(6.)).h(px(6.)).rounded(px(1.5)).bg(color));
+    }
+
+    let mut right_actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+    if has_files {
+        right_actions = right_actions.child(
+            press_target()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(4.))
+                .hover(|s| s.bg(CARD_HOVER))
+                .flex_shrink_0()
+                .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
+                .child(
+                    muted(move || files_toggle_label(files_changed, files_len, expanded.get()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM),
+                ),
+        );
+    }
+    right_actions = right_actions.child(compact_action("Open Diff", Variant::Quiet, move |_| {
+        crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
+    }));
+
+    let header_strip = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    icon_tinted(Icon::Branch, MUTED)
+                        .w(px(13.))
+                        .h(px(13.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    label(title(summary, files_changed, files_len))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12.5))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            text(format!("+{insertions}"))
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5))
+                                .text_color(SUCCESS)
+                                .tabular_nums(),
+                        )
+                        .child(
+                            text(format!("-{deletions}"))
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5))
+                                .text_color(DANGER)
+                                .tabular_nums(),
+                        ),
+                )
+                .child(stat_bar),
+        )
+        .child(right_actions);
+
+    let files_owned = files.to_vec();
+    let show_all_toggle_key = format!("{part_key}:diff:all");
+
+    let mut container = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .bg(SURFACE)
+        .rounded(px(6.))
+        .child(header_strip);
+
+    if has_files {
+        container = container.child(dynamic(move || {
+            if !expanded.get() {
+                return view().into_element();
+            }
+            let showing_all = show_all.get() || files_owned.len() <= INITIAL_VISIBLE_FILES;
+            let visible_count = if showing_all {
+                files_owned.len()
+            } else {
+                INITIAL_VISIBLE_FILES
+            };
+            let mut ledger = view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(view().w_full().h(px(1.)).bg(BORDER));
+
+            let mut list = view().w_full().min_w(px(0.)).py_1();
+            for file in files_owned.iter().take(visible_count) {
+                let (badge, badge_color) = file_status(file.insertions, file.deletions);
+                let (dir, name) = split_path(&file.path);
+                let click_path = file.path.clone();
+
+                let mut path_row = view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .flex_row()
+                    .items_center();
+                if dir.is_empty() {
+                    path_row = path_row.child(
+                        label(name.to_owned())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .min_w(px(0.))
+                            .truncate(),
+                    );
+                } else {
+                    path_row = path_row
+                        .child(
+                            muted(dir.to_owned())
+                                .text_size(px(11.5))
+                                .min_w(px(0.))
+                                .truncate(),
+                        )
+                        .child(
+                            label(name.to_owned())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex_shrink_0(),
+                        );
+                }
+
+                list = list.child(
+                    press_target()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1()
+                        .hover(|s| s.bg(CARD_HOVER))
+                        .on_press(move || {
+                            crate::files::sidebar::open_diff_file(ui, click_path.clone());
+                        })
+                        .child(
+                            text(badge)
+                                .font_family(MONO_FONT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(11.))
+                                .text_color(badge_color)
+                                .w(px(12.))
+                                .flex_shrink_0(),
+                        )
+                        .child(path_row)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(
+                                    text(format!("+{}", file.insertions))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.))
+                                        .text_color(SUCCESS)
+                                        .tabular_nums(),
+                                )
+                                .child(
+                                    text(format!("-{}", file.deletions))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.))
+                                        .text_color(DANGER)
+                                        .tabular_nums(),
+                                ),
+                        ),
+                );
+            }
+
+            if !showing_all {
+                let remaining = files_owned.len().saturating_sub(INITIAL_VISIBLE_FILES);
+                let more_key = show_all_toggle_key.clone();
+                list = list.child(
+                    press_target()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .px_2p5()
+                        .py_1()
+                        .hover(|s| s.bg(CARD_HOVER))
+                        .on_press(move || state::toggle_tool_expanded(ui, more_key.clone()))
+                        .child(
+                            muted(show_more_label(remaining))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM),
+                        ),
+                );
+            }
+
+            ledger = ledger.child(list);
+            ledger.into_element()
+        }));
+    }
+
+    container.into_element()
+}
+
 fn render_part(
     ui: Ui,
     part_key: &str,
@@ -4213,58 +4470,15 @@ fn render_part(
             insertions,
             deletions,
             files,
-        } => {
-            let mut col = view()
-                .pl_2p5()
-                .py_1p5()
-                .border_l(px(2.))
-                .border_color(ACCENT)
-                .gap_1()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    label(if summary.is_empty() {
-                                        format!("{files_changed} files changed")
-                                    } else {
-                                        summary.clone()
-                                    })
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(px(12.5)),
-                                )
-                                .child(
-                                    muted(format!("+{insertions} / -{deletions}"))
-                                        .text_size(px(12.)),
-                                ),
-                        )
-                        .child(compact_action("Open Diff", Variant::Quiet, move |_| {
-                            crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
-                        })),
-                );
-            for file in files.iter().take(8) {
-                col = col.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(muted(file.path.clone()).text_size(px(11.5)).truncate())
-                        .child(
-                            muted(format!("+{} -{}", file.insertions, file.deletions))
-                                .text_size(px(11.5)),
-                        ),
-                );
-            }
-            col.into_element()
-        }
+        } => render_diff_summary(
+            ui,
+            part_key,
+            summary,
+            *files_changed,
+            *insertions,
+            *deletions,
+            files,
+        ),
         ChatContentPart::RichEmbed(embed) => {
             if embed.kind.eq_ignore_ascii_case("task_outcome") {
                 let data = outcome_data_from_embed(embed, task_card_id);
