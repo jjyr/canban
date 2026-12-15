@@ -829,10 +829,12 @@ const UI_HOVER_REQUIRED_COVERAGE: &[&str] = &[
     "sim.scenario.started",
     "sim.scenario.passed",
     canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
+    canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
 ];
 
 const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
+    canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
     "oracle.post_bounce_recovery_checked",
     "oracle.outbox_file_scanned",
     "oracle.committed_durability_checked",
@@ -937,6 +939,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.mobile_terminal_keyboard_enter",
     "client_pages.mobile_chat_embed_and_refresh_checked",
     "mobile_ui.rapid_nav_dom_bounded",
+    canban_sim::scenarios::MOBILE_COMPOSER_QUEUE_BAR_COVERAGE,
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
     "review_events.git_client_rpcs",
@@ -964,7 +967,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "github.ratelimit.backoff",
     "github.notification.targeted_pr_refresh",
     // Card #191 Option C: Bots, Chat, Pure ACP, Built-in MCP & Multi-Host Chief
-    "oracle.bots_invariants_checked",
+    // (`oracle.bots_invariants_checked` is included via MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE.)
     "oracle.bots_action_card_sync_checked",
     "oracle.bots_card_embed_checked",
     "oracle.acp_payload_invariants_checked",
@@ -1292,7 +1295,10 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
         Scenario::TransportAuth => TRANSPORT_AUTH_REQUIRED_COVERAGE,
-        Scenario::UiHoverStability => &[canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE],
+        Scenario::UiHoverStability => &[
+            canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
+            canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
+        ],
         Scenario::UiPerfAsync => UI_PERF_ASYNC_REQUIRED_COVERAGE,
         Scenario::AcpLifecycleRecovery => ACP_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::McpPermissionAndSecurity => MCP_SECURITY_REQUIRED_COVERAGE,
@@ -2835,8 +2841,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            226,
-            "full suite coverage gate must require 226 properties"
+            262,
+            "full suite coverage gate must require 262 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2890,8 +2896,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            62,
-            "chaos random coverage gate must require 62 properties"
+            84,
+            "chaos random coverage gate must require 84 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -2907,8 +2913,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            68,
-            "chaos 24-seed coverage gate must require 68 properties"
+            90,
+            "chaos 24-seed coverage gate must require 90 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

@@ -3,6 +3,7 @@ pub mod activity;
 pub(crate) mod agent_popover;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod assignee_picker;
+pub mod composer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod env_table;
 pub mod git_workspace;

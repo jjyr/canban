@@ -1,23 +1,24 @@
+use crate::trace::record_coverage_hit;
 use crate::world::{PRIMARY_CLIENT, SimWorld};
 use anyhow::{Context, Result, ensure};
 use canban_terminal::{AccessoryKey, MobileTerminalSink, mobile_bar::encode_accessory_key};
 use canban_types::{
-    ActionCard, ActionCardOption, AppEvent, ChatContentPart, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState, HostSummary,
-    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus, Project, ResourceRef,
-    RichEmbed, Snapshot, SourceTrust, ThreadOwner, qualify_host_id,
+    AcpSessionState, ActionCard, ActionCardOption, AppEvent, ChatContentPart, ChatMessage,
+    ChatMessageStatus, ChatSenderKind, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState,
+    HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus, Project,
+    ResourceRef, RichEmbed, Snapshot, SourceTrust, ThreadOwner, qualify_host_id,
 };
 use canban_ui::{
-    chats::state::ThreadMessagesState,
+    chats::state::{AcpRuntimesState, ThreadMessagesState},
     mobile::{self, MobileState},
     presenter::Ui,
 };
 use nsh_base::TerminalModes;
 use nsh_core::{
-    ApproxTextEngine, Command, Core, EventKind, EventMask, EventPayload, InputConfig, MountItem,
-    NodeId, SubmitBehavior, ViewKind,
+    ApproxTextEngine, Command, Core, EllipsizeMode, EventKind, EventMask, EventPayload,
+    InputConfig, MountItem, NodeId, SubmitBehavior, ViewKind,
     element::{Environment, Root},
-    geometry::{point, size},
+    geometry::{Bounds, Points, point, size},
     prelude::*,
     time::Clock,
 };
@@ -27,6 +28,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+pub const MOBILE_COMPOSER_QUEUE_BAR_COVERAGE: &str =
+    "mobile_ui.composer_queue_bar_non_overlap_verified";
 const APPLY: &str = "Apply simulated snapshot";
 const OPEN: &str = "Open standalone terminal";
 const OPEN_CARD_SHELL: &str = "Open card shell";
@@ -153,6 +156,9 @@ fn MobileChatProbe(props: MobileChatProbeProps) -> impl IntoElement {
             });
         });
     };
+    let mut runtimes = AcpRuntimesState::fallback_preview();
+    runtimes.loaded = true;
+    ui.chats.acp_runtimes.set(runtimes);
     apply(0);
     state.push_chat(props.thread_id.get_untracked());
 
@@ -172,6 +178,10 @@ pub(super) struct Mounted {
     labels: HashMap<NodeId, String>,
     texts: HashMap<NodeId, String>,
     kinds: HashMap<NodeId, ViewKind>,
+    parent: HashMap<NodeId, NodeId>,
+    frames: HashMap<NodeId, Bounds<Points>>,
+    overflow_hidden: HashMap<NodeId, bool>,
+    text_lines: HashMap<NodeId, (Option<usize>, EllipsizeMode)>,
     pub(super) input_configs: HashMap<NodeId, InputConfig>,
     events: HashMap<NodeId, EventMask>,
     input_values: HashMap<NodeId, String>,
@@ -203,16 +213,39 @@ impl Mounted {
                     MountItem::Create { id, kind } => {
                         self.kinds.insert(id, kind);
                     }
+                    MountItem::Insert { child, parent, .. } => {
+                        self.parent.insert(child, parent);
+                    }
+                    MountItem::Remove { id } => {
+                        self.parent.remove(&id);
+                    }
                     MountItem::Delete { id } => {
                         self.labels.remove(&id);
                         self.texts.remove(&id);
                         self.kinds.remove(&id);
+                        self.parent.remove(&id);
+                        self.frames.remove(&id);
+                        self.overflow_hidden.remove(&id);
+                        self.text_lines.remove(&id);
                         self.input_configs.remove(&id);
                         self.events.remove(&id);
                         self.input_values.remove(&id);
                     }
+                    MountItem::Frame { id, frame } => {
+                        self.frames.insert(id, frame);
+                    }
+                    MountItem::ViewStyle { id, style } => {
+                        self.overflow_hidden.insert(id, style.overflow_hidden);
+                    }
                     MountItem::Text { id, text, .. } => {
                         self.texts.insert(id, text.text.clone());
+                        self.text_lines.insert(
+                            id,
+                            (
+                                (text.max_lines > 0).then_some(text.max_lines as usize),
+                                text.ellipsize,
+                            ),
+                        );
                     }
                     MountItem::Input { id, config } => {
                         self.input_configs.insert(id, *config);
@@ -269,6 +302,31 @@ impl Mounted {
 
     fn contains_text(&self, needle: &str) -> bool {
         self.texts.values().any(|t| t.contains(needle))
+    }
+
+    fn has_text(&self, expected: &str) -> bool {
+        self.texts.values().any(|t| t == expected)
+    }
+
+    fn text_node(&self, expected: &str) -> Option<NodeId> {
+        self.texts
+            .iter()
+            .find_map(|(&id, text)| (text == expected).then_some(id))
+    }
+
+    fn abs_rect(&self, id: NodeId) -> Option<(f32, f32, f32, f32)> {
+        let frame = *self.frames.get(&id)?;
+        let mut x = frame.origin.x.0;
+        let mut y = frame.origin.y.0;
+        let mut cur = self.parent.get(&id).copied();
+        while let Some(pid) = cur {
+            if let Some(pframe) = self.frames.get(&pid) {
+                x += pframe.origin.x.0;
+                y += pframe.origin.y.0;
+            }
+            cur = self.parent.get(&pid).copied();
+        }
+        Some((x, y, frame.size.width.0, frame.size.height.0))
     }
 
     pub(super) fn focus_changes(&self) -> (usize, usize) {
@@ -367,6 +425,7 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     world.hit("client_pages.comment_draft_survives_sync");
     verify_standalone(now_ms, &terminal_id, &frames)?;
     verify_mobile_chat_refresh_and_embeds(now_ms, card_id, project_id, &frames[0])?;
+    verify_mobile_composer_queue_bar(now_ms, &frames[0])?;
     let stress_thread_id = frames[0]
         .chat_threads
         .iter()
@@ -478,6 +537,20 @@ pub(super) fn verify_comment(
     );
     let (mut core, mut mounted, clock) = mount(now_ms, "", frames, card_id, true);
     let _clock = clock.enter();
+    let send_id = mounted
+        .node("Send")
+        .context("missing Mobile Card Send button")?;
+    let send_rect = mounted
+        .abs_rect(send_id)
+        .context("missing Mobile Card Send rect")?;
+    ensure!(
+        (send_rect.2 - 44.0).abs() < 0.5 && (send_rect.3 - 44.0).abs() < 0.5,
+        "Mobile Card Send button must be 44x44 touch target, got {send_rect:?}"
+    );
+    ensure!(
+        send_rect.0 >= -0.5 && send_rect.0 + send_rect.2 <= 412.0 + 0.5,
+        "Mobile Card Send button escaped 412px mobile viewport: {send_rect:?}"
+    );
     let input = mounted
         .input_configs
         .iter()
@@ -485,6 +558,12 @@ pub(super) fn verify_comment(
             (cfg.placeholder == "Message #Task, #file, or /command…").then_some(id)
         })
         .context("missing Card conversation composer input")?;
+    if let Some(input_rect) = mounted.abs_rect(input) {
+        ensure!(
+            input_rect.0 + input_rect.2 <= send_rect.0 + 0.5,
+            "Mobile Card composer input overlapped Send button: input={input_rect:?} send={send_rect:?}"
+        );
+    }
     let focus = mounted.focus_changes();
     let mut draft = String::new();
     for (index, piece) in typing.iter().enumerate() {
@@ -832,6 +911,232 @@ fn verify_mobile_chat_refresh_and_embeds(
         "mobile chat live RichEmbed(kind='card') did not update to 'Done' stage on snapshot transition"
     );
 
+    Ok(())
+}
+
+fn verify_mobile_composer_queue_bar(now_ms: u64, base_snapshot: &Snapshot) -> Result<()> {
+    const LONG_MOBILE_QUEUED: &str = "这是一条移动端超长中英文混合排队消息用于验证QueueBar尾部单行截断不遮挡闪电按钮_UnbrokenMobileEnglishSuffix0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let ascii_suffix_len = LONG_MOBILE_QUEUED
+        .rsplit('_')
+        .next()
+        .map(str::len)
+        .unwrap_or(0);
+    ensure!(
+        ascii_suffix_len >= 100,
+        "LONG_MOBILE_QUEUED unbroken ASCII suffix must be >= 100 chars, got {ascii_suffix_len}"
+    );
+    let normalized_preview =
+        canban_ui::components::composer::normalize_queue_preview(LONG_MOBILE_QUEUED);
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = Some(AcpSessionState::Running);
+        t.last_sequence = t.last_sequence.max(1);
+    } else {
+        snap.chat_threads.push(ChatThreadSummary {
+            id: thread_id.clone(),
+            owner: ThreadOwner::Bot {
+                bot_id: MAIN_BOT_ID.to_owned(),
+            },
+            scope_id: None,
+            bot_id: Some(MAIN_BOT_ID.to_owned()),
+            title: "Chief".to_owned(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms,
+            last_sequence: 1,
+            last_read_sequence: 0,
+            unread_count: 1,
+            last_preview: Some("Streaming reply".to_owned()),
+            active_acp_state: Some(AcpSessionState::Running),
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        });
+    }
+
+    let streaming_msg = ChatMessage {
+        id: "mob-stream-msg-1".to_owned(),
+        thread_id: thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.to_owned(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: "Streaming mobile bot response".to_owned(),
+        }],
+        status: ChatMessageStatus::Streaming,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+
+    for viewport_w in [375.0_f32, 320.0_f32] {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(812.)));
+        core.set_components(nsh_base::registry());
+        let frames_val = json!([snap.clone()]);
+        let msg_frames_val = json!([[streaming_msg.clone()]]);
+        let tid_prop = thread_id.clone();
+        core.mount_root(&Root::new::<MobileChatProbe>(move || {
+            MobileChatProbeProps {
+                frames: frames_val.clone().into(),
+                message_frames: msg_frames_val.clone().into(),
+                now_ms: now_ms.into(),
+                thread_id: tid_prop.clone().into(),
+            }
+        }));
+        let mut mounted = Mounted::default();
+        mounted.pump(&mut core, &clock);
+
+        let input_id = mounted
+            .input_configs
+            .iter()
+            .find_map(|(&id, cfg)| {
+                (cfg.placeholder == "Message #Task, #file, or /command…").then_some(id)
+            })
+            .with_context(|| format!("[mobile width={viewport_w}] missing chat composer input"))?;
+        mounted
+            .input_values
+            .insert(input_id, LONG_MOBILE_QUEUED.to_owned());
+        ensure!(
+            core.component_event(
+                input_id,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: LONG_MOBILE_QUEUED.to_owned(),
+                    count: 1,
+                },
+            ),
+            "[mobile width={viewport_w}] chat composer input rejected ChangeText"
+        );
+        mounted.pump(&mut core, &clock);
+
+        for forbidden in ["Queue", "Steer"] {
+            ensure!(
+                !mounted.has_text(forbidden),
+                "[mobile width={viewport_w}] residual text button {forbidden:?} rendered before queueing"
+            );
+        }
+
+        let assert_mobile_btn = |mounted: &Mounted,
+                                 label: &str,
+                                 side: f32|
+         -> Result<(f32, f32, f32, f32)> {
+            let id = mounted
+                .node(label)
+                .with_context(|| format!("[mobile width={viewport_w}] missing button {label:?}"))?;
+            let rect = mounted.abs_rect(id).with_context(|| {
+                format!("[mobile width={viewport_w}] missing rect for {label:?}")
+            })?;
+            ensure!(
+                (rect.2 - side).abs() < 0.5 && (rect.3 - side).abs() < 0.5,
+                "[mobile width={viewport_w}] button {label:?} must be {side}x{side}, got {rect:?}"
+            );
+            ensure!(
+                rect.0 >= -0.5 && rect.0 + rect.2 <= viewport_w + 0.5,
+                "[mobile width={viewport_w}] button {label:?} escaped viewport [0, {viewport_w}]: {rect:?}"
+            );
+            Ok(rect)
+        };
+
+        let queue_rect = assert_mobile_btn(&mounted, "Queue", 44.0)?;
+        let stop_rect = assert_mobile_btn(
+            &mounted,
+            canban_ui::components::composer::STOP_TOOLTIP,
+            44.0,
+        )?;
+        ensure!(
+            queue_rect.0 + queue_rect.2 <= stop_rect.0 + 0.5,
+            "[mobile width={viewport_w}] Queue and Stop buttons overlapped: queue={queue_rect:?} stop={stop_rect:?}"
+        );
+
+        mounted.press(&mut core, &clock, "Queue")?;
+
+        for forbidden in ["Queue", "Steer"] {
+            ensure!(
+                !mounted.has_text(forbidden),
+                "[mobile width={viewport_w}] residual text button {forbidden:?} rendered after queueing"
+            );
+        }
+
+        let pill_text_id = mounted
+            .text_node("Queued (1)")
+            .with_context(|| format!("[mobile width={viewport_w}] missing Queued (1) pill text"))?;
+        let preview_id = mounted.text_node(&normalized_preview).with_context(|| {
+            format!("[mobile width={viewport_w}] missing mobile Queue Bar preview")
+        })?;
+
+        ensure!(
+            mounted.text_lines.get(&preview_id) == Some(&(Some(1), EllipsizeMode::Tail)),
+            "[mobile width={viewport_w}] mobile Queue Bar preview must have max_lines=Some(1) and ellipsize=Tail, got {:?}",
+            mounted.text_lines.get(&preview_id)
+        );
+        let left_container_id = *mounted.parent.get(&preview_id).with_context(|| {
+            format!("[mobile width={viewport_w}] preview missing left container parent")
+        })?;
+        ensure!(
+            mounted.overflow_hidden.get(&left_container_id) == Some(&true),
+            "[mobile width={viewport_w}] mobile Queue Bar left container must have overflow_hidden=true"
+        );
+        let outer_bar_id = *mounted.parent.get(&left_container_id).with_context(|| {
+            format!("[mobile width={viewport_w}] left container missing outer Queue Bar parent")
+        })?;
+        ensure!(
+            mounted.overflow_hidden.get(&outer_bar_id) == Some(&true),
+            "[mobile width={viewport_w}] mobile outer Queue Bar must have overflow_hidden=true"
+        );
+
+        let pill_rect = mounted
+            .abs_rect(pill_text_id)
+            .with_context(|| format!("[mobile width={viewport_w}] missing Queued (1) pill rect"))?;
+        let preview_rect = mounted
+            .abs_rect(preview_id)
+            .with_context(|| format!("[mobile width={viewport_w}] missing preview rect"))?;
+        let steer_rect = assert_mobile_btn(&mounted, "Steer now", 36.0)?;
+        let remove_rect = assert_mobile_btn(
+            &mounted,
+            canban_ui::components::composer::REMOVE_QUEUE_A11Y,
+            36.0,
+        )?;
+        assert_mobile_btn(
+            &mounted,
+            canban_ui::components::composer::STOP_TOOLTIP,
+            44.0,
+        )?;
+
+        ensure!(
+            preview_rect.2 > 0.0 && preview_rect.3 > 0.0 && preview_rect.3 <= 24.0,
+            "[mobile width={viewport_w}] mobile Queue Bar preview must be single-line (0 < h <= 24.0) with positive width: {preview_rect:?}"
+        );
+        ensure!(
+            pill_rect.0 + pill_rect.2 <= preview_rect.0 + 0.5,
+            "[mobile width={viewport_w}] mobile Queue Bar pill overlapped preview: pill={pill_rect:?} preview={preview_rect:?}"
+        );
+        ensure!(
+            preview_rect.0 + preview_rect.2 <= steer_rect.0 + 0.5,
+            "[mobile width={viewport_w}] mobile Queue Bar preview overlapped Steer now button: preview={preview_rect:?} steer={steer_rect:?}"
+        );
+        ensure!(
+            steer_rect.0 + steer_rect.2 <= remove_rect.0 + 0.5
+                && remove_rect.0 + remove_rect.2 <= viewport_w + 0.5,
+            "[mobile width={viewport_w}] mobile Queue Bar action buttons overlapped or overflowed: steer={steer_rect:?} remove={remove_rect:?}"
+        );
+    }
+
+    record_coverage_hit(MOBILE_COMPOSER_QUEUE_BAR_COVERAGE);
     Ok(())
 }
 

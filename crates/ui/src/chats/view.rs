@@ -5214,96 +5214,42 @@ fn composer(ui: Ui) -> impl IntoElement {
         .on_file_drop(move |e: &nsh_core::element::FileDropEvent| {
             state::attach_pasted_and_paths(ui, Vec::new(), parse_file_uris(&e.uris));
         })
-        .on_press_down(move || {
-            if ui.files.sidebar_focused.get_untracked() {
+        .on_touch(move |e: &nsh_core::TouchEvent| {
+            if e.phase == nsh_core::TouchPhase::Start && ui.files.sidebar_focused.get_untracked() {
                 ui.files.sidebar_focused.set(false);
             }
         })
         .child(
-            view()
-                .w_full()
+            crate::components::composer::desktop_composer_card(editor)
                 .max_w(px(FEED_MAX_WIDTH))
-                .rounded(px(10.))
-                .bg(SURFACE)
-                .border_1()
-                .border_color(move || if editor.focused.get() { ACCENT } else { BORDER })
-                .overflow_hidden()
-                .px_3()
-                .py_2()
-                .gap_1p5()
-                .on_press_down(move || {
-                    if !editor.focused.get_untracked() && !editor.held.get_untracked() {
-                        editor.focus();
-                    }
-                })
                 .child(when(
                     move || queued_for_thread.with(|(_, items)| !items.is_empty()),
                     move || {
                         dynamic(move || {
                             let (tid, items) = queued_for_thread.get();
                             let count = items.len();
-                            let preview = items.first().map(|i| i.preview(72)).unwrap_or_default();
+                            let full_preview = items
+                                .first()
+                                .map(|i| i.preview(usize::MAX))
+                                .unwrap_or_default();
                             let tid_steer = tid.clone();
                             let tid_edit = tid.clone();
                             let tid_rm = tid;
-                            view()
-                                .w_full()
-                                .px_2p5()
-                                .py_1p5()
-                                .bg(INSET)
-                                .border_l(px(2.))
-                                .border_color(ACCENT)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .min_w(px(0.))
-                                        .flex_1()
-                                        .child(
-                                            label(format!("Queued ({count}):"))
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(ACCENT)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            muted(format!("\"{preview}\""))
-                                                .text_size(px(12.))
-                                                .truncate()
-                                                .min_w(px(0.)),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .flex_shrink_0()
-                                        .child(compact_action(
-                                            "Steer",
-                                            Variant::Primary,
-                                            move |_| {
-                                                state::steer_queue(ui, tid_steer.clone());
-                                            },
-                                        ))
-                                        .child(compact_action("Edit", Variant::Quiet, move |_| {
-                                            state::edit_queued_head(ui, tid_edit.clone());
-                                        }))
-                                        .child(
-                                            compact_action("×", Variant::Quiet, move |_| {
-                                                state::remove_queued_head(ui, tid_rm.clone());
-                                            })
-                                            .accessibility_label(|| {
-                                                Some("Remove queued message".into())
-                                            }),
-                                        ),
-                                )
-                                .into_element()
+                            crate::components::composer::desktop_queue_bar(
+                                count,
+                                full_preview,
+                                move || ui.is_method_pending("chat.steer"),
+                                move |_| {
+                                    state::steer_queue(ui, tid_steer.clone());
+                                },
+                                move |_| {
+                                    state::edit_queued_head(ui, tid_edit.clone());
+                                },
+                                move |_| {
+                                    state::remove_queued_head(ui, tid_rm.clone());
+                                },
+                            )
+                            .into_element()
                         })
                     },
                 ))
@@ -5386,7 +5332,6 @@ fn composer(ui: Ui) -> impl IntoElement {
                         ))
                         .child(dynamic(move || {
                             let fm = footer_model.get();
-                            let non_empty = composer_non_empty.get();
                             let mut right = view()
                                 .min_h(px(30.))
                                 .flex_row()
@@ -5411,67 +5356,36 @@ fn composer(ui: Ui) -> impl IntoElement {
                                 ));
                             } else if fm.streaming {
                                 let tid_cancel = fm.thread_id.clone();
-                                if non_empty {
-                                    right = right.child(compact_action(
-                                        "Queue",
-                                        Variant::Secondary,
+                                right = right
+                                    .child(when(
+                                        move || composer_non_empty.get(),
+                                        move || {
+                                            crate::components::composer::desktop_queue_button(
+                                                || false,
+                                                move |_| {
+                                                    state::enqueue_current(ui);
+                                                },
+                                            )
+                                        },
+                                    ))
+                                    .child(crate::components::composer::desktop_stop_button(
+                                        move || ui.is_method_pending("chat.cancel"),
                                         move |_| {
-                                            state::enqueue_current(ui);
+                                            state::cancel_streaming(ui, tid_cancel.clone());
                                         },
                                     ));
-                                }
-                                right = right.child(
-                                    view().tooltip(hint_tooltip("Stop")).child(
-                                        press_target()
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .rounded(px(6.))
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(DANGER)
-                                            .hover(|s| s.opacity(0.9))
-                                            .active(|s| s.opacity(0.6))
-                                            .focus(|s| s.border_1().border_color(ACCENT))
-                                            .accessibility_label("Stop")
-                                            .on_press(move |_: &()| {
-                                                state::cancel_streaming(ui, tid_cancel.clone());
-                                            })
-                                            .child(
-                                                icon_tinted(Icon::Stop, ON_ACCENT)
-                                                    .w(px(13.))
-                                                    .h(px(13.)),
-                                            ),
-                                    ),
-                                );
                             } else {
-                                right = right.child(
-                                    view().tooltip(hint_tooltip("Send")).child(
-                                        press_target()
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .rounded(px(6.))
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(ACCENT_FILL)
-                                            .hover(|s| s.opacity(0.9))
-                                            .active(|s| s.opacity(0.6))
-                                            .disabled_style(|s| s.opacity(0.4))
-                                            .focus(|s| s.border_1().border_color(ACCENT))
-                                            .accessibility_label("Send")
-                                            .disabled(move || {
-                                                !composer_non_empty.get()
-                                                    || ui.is_method_pending("chat.send")
-                                            })
-                                            .on_press(move |_: &()| {
-                                                state::send_message(ui);
-                                            })
-                                            .child(
-                                                icon_tinted(Icon::ArrowUp, ON_ACCENT)
-                                                    .w(px(15.))
-                                                    .h(px(15.)),
-                                            ),
-                                    ),
-                                );
+                                right =
+                                    right.child(crate::components::composer::desktop_send_button(
+                                        false,
+                                        move || {
+                                            !composer_non_empty.get()
+                                                || ui.is_method_pending("chat.send")
+                                        },
+                                        move |_| {
+                                            state::send_message(ui);
+                                        },
+                                    ));
                             }
 
                             right.into_element()

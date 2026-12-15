@@ -651,6 +651,10 @@ fn review_preview() -> ReviewPreview {
 struct Node {
     label: Option<String>,
     text: String,
+    max_lines: u32,
+    ellipsize: Option<nsh_core::EllipsizeMode>,
+    overflow_hidden: bool,
+    hidden: bool,
     events: EventMask,
     states: u16,
     parent: Option<NodeId>,
@@ -732,12 +736,16 @@ impl Mounted {
                         self.nodes.entry(id).or_default().label =
                             label.as_ref().map(ToString::to_string);
                     }
+                    MountItem::ViewStyle { id, style } => {
+                        let node = self.nodes.entry(id).or_default();
+                        node.overflow_hidden = style.overflow_hidden;
+                        node.hidden = style.hidden;
+                    }
                     MountItem::Text { id, text, .. } => {
-                        self.nodes
-                            .entry(id)
-                            .or_default()
-                            .text
-                            .clone_from(&text.text);
+                        let node = self.nodes.entry(id).or_default();
+                        node.text.clone_from(&text.text);
+                        node.max_lines = text.max_lines;
+                        node.ellipsize = Some(text.ellipsize);
                     }
                     MountItem::Frame { id, frame } => {
                         self.nodes.entry(id).or_default().frame = Some(frame);
@@ -879,6 +887,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     }
     if let Err(error) = verify_chat_composer_height_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Chat composer height geometry: {error:#}"));
+    }
+    if let Err(error) = verify_composer_queue_bar_geometry(now_ms, &mut trace) {
+        setup_errors.push(format!("Composer Queue Bar geometry: {error:#}"));
     }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
@@ -2245,13 +2256,15 @@ fn verify_chat_composer_height_geometry(now_ms: u64, trace: &mut EventTrace) -> 
             card_frame.size.height.0
         );
 
+        let send_label = canban_ui::components::composer::send_tooltip(false);
         let action_btn_frame = mounted
             .nodes
             .values()
             .find_map(|n| {
-                matches!(n.label.as_deref(), Some("Send") | Some("Stop"))
-                    .then_some(n.frame)
-                    .flatten()
+                (n.label.as_deref() == Some(send_label.as_str())
+                    || n.label.as_deref() == Some(canban_ui::components::composer::STOP_TOOLTIP))
+                .then_some(n.frame)
+                .flatten()
             })
             .context("missing Send/Stop action button in Chats composer")?;
         ensure!(
@@ -2278,5 +2291,399 @@ fn verify_chat_composer_height_geometry(now_ms: u64, trace: &mut EventTrace) -> 
         json!({ "steps": step_metrics }).to_string(),
     );
     record_coverage_hit(CHAT_COMPOSER_HEIGHT_COVERAGE);
+    Ok(())
+}
+
+pub const COMPOSER_QUEUE_BAR_COVERAGE: &str = "desktop_ui.composer_queue_bar_non_overlap_verified";
+
+// Unbroken ASCII suffix >= 120 chars so ApproxTextEngine min_content_width > 780px
+// and removing `.min_w(0)` fails even at 1440px viewports.
+const LONG_QUEUED_MESSAGE: &str = "这是一条超长中英文混合排队消息用于验证QueueBar尾部省略号严格截断在右侧闪电图标之前绝不遮挡_UnbrokenEnglishOverflowGuardSuffix0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+#[derive(Clone, PartialEq, Props)]
+struct ComposerQueueProbeProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    task_thread: Prop<bool>,
+    #[prop(default)]
+    streaming: Prop<bool>,
+}
+
+#[component]
+fn ComposerQueueProbe(props: ComposerQueueProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let task_thread = props.task_thread.get_untracked();
+    let is_streaming = props.streaming.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+
+    let mut snap = snapshot(now_ms);
+    let target_thread_id = if task_thread {
+        let tid = canban_types::resource_thread_id("card", CARD);
+        snap.chat_threads.push(ChatThreadSummary {
+            id: tid.clone(),
+            owner: ThreadOwner::Resource(canban_types::ResourceRef::new(
+                "card",
+                CARD,
+                Some(PROJECT.into()),
+            )),
+            scope_id: Some(PROJECT.into()),
+            bot_id: Some(MAIN_BOT_ID.into()),
+            title: "Review worker changes".into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms - 2_000,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: Some("Streaming task reply".into()),
+            active_acp_state: is_streaming.then_some(canban_types::AcpSessionState::Running),
+            archived: false,
+            external_channel: None,
+            created_at: now_ms - 60_000,
+        });
+        tid
+    } else {
+        if !is_streaming
+            && let Some(t) = snap
+                .chat_threads
+                .iter_mut()
+                .find(|t| t.id == MAIN_THREAD_ID)
+        {
+            t.active_acp_state = None;
+        }
+        MAIN_THREAD_ID.to_owned()
+    };
+    ui.snapshot.set(snap);
+
+    let mut runtimes = chats::state::AcpRuntimesState::fallback_preview();
+    runtimes.loaded = true;
+    ui.chats.acp_runtimes.set(runtimes);
+    ui.chats.selected_thread.set(target_thread_id.clone());
+    ui.chats.draft.set(LONG_QUEUED_MESSAGE.into());
+    ui.chats.threads.update(|map| {
+        map.insert(
+            target_thread_id.clone(),
+            chats::state::ThreadMessagesState {
+                messages: vec![ChatMessage {
+                    id: STREAM_MSG_ID.into(),
+                    thread_id: target_thread_id.clone(),
+                    sequence: 2,
+                    client_request_key: None,
+                    sender_kind: ChatSenderKind::Bot,
+                    sender_id: MAIN_BOT_ID.into(),
+                    profile_id: None,
+                    external_sender: None,
+                    parts: vec![ChatContentPart::Text {
+                        text: if is_streaming {
+                            "Streaming reply".into()
+                        } else {
+                            "Completed reply".into()
+                        },
+                    }],
+                    status: if is_streaming {
+                        ChatMessageStatus::Streaming
+                    } else {
+                        ChatMessageStatus::Completed
+                    },
+                    created_at: now_ms - 5_000,
+                    updated_at: now_ms - 1_000,
+                }],
+                loading: false,
+                initialized: true,
+                highwater_sequence: 2,
+                error: String::new(),
+            },
+        );
+    });
+    if is_streaming && !task_thread {
+        ui.chats.queued_messages.update(|map| {
+            map.insert(
+                target_thread_id,
+                vec![chats::QueuedChatMessage {
+                    id: "q-long-1".into(),
+                    text: LONG_QUEUED_MESSAGE.into(),
+                    images: Vec::new(),
+                }],
+            );
+        });
+    }
+
+    view().size_full().child(chats::screen(ui))
+}
+
+fn assert_desktop_queue_bar_layers(
+    mounted: &Mounted,
+    surface_tag: &str,
+    viewport_w: f32,
+    quoted_preview: &str,
+) -> Result<()> {
+    let steer_label = canban_ui::components::composer::steer_tooltip();
+    let prefix_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.text == "Queued (1):").then_some(id))
+        .with_context(|| {
+            format!("[{surface_tag} width={viewport_w}] missing Queued (1): prefix")
+        })?;
+    let preview_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.text == quoted_preview).then_some(id))
+        .with_context(|| format!("[{surface_tag} width={viewport_w}] missing Queue Bar preview"))?;
+
+    let preview_node = &mounted.nodes[&preview_id];
+    ensure!(
+        preview_node.max_lines == 1
+            && preview_node.ellipsize == Some(nsh_core::EllipsizeMode::Tail),
+        "[{surface_tag} width={viewport_w}] Queue Bar preview must enforce single-line Tail truncation, got max_lines={:?} ellipsize={:?}",
+        preview_node.max_lines,
+        preview_node.ellipsize
+    );
+    let left_container_id = preview_node.parent.with_context(|| {
+        format!("[{surface_tag} width={viewport_w}] preview missing left container parent")
+    })?;
+    let left_container = &mounted.nodes[&left_container_id];
+    ensure!(
+        left_container.overflow_hidden && !left_container.hidden,
+        "[{surface_tag} width={viewport_w}] Queue Bar left container must have overflow_hidden=true and hidden=false"
+    );
+    let outer_bar_id = left_container.parent.with_context(|| {
+        format!("[{surface_tag} width={viewport_w}] left container missing outer Queue Bar parent")
+    })?;
+    let outer_bar = &mounted.nodes[&outer_bar_id];
+    ensure!(
+        outer_bar.overflow_hidden && !outer_bar.hidden,
+        "[{surface_tag} width={viewport_w}] outer Queue Bar must have overflow_hidden=true and hidden=false"
+    );
+
+    let find_icon_btn = |lbl: &str, side: f32| -> Result<(f32, f32, f32, f32)> {
+        let id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| (n.label.as_deref() == Some(lbl)).then_some(id))
+            .with_context(|| {
+                format!("[{surface_tag} width={viewport_w}] missing button {lbl:?}")
+            })?;
+        let rect = mounted.abs_rect(id).with_context(|| {
+            format!("[{surface_tag} width={viewport_w}] missing rect for {lbl:?}")
+        })?;
+        ensure!(
+            (rect.2 - side).abs() < 0.5 && (rect.3 - side).abs() < 0.5,
+            "[{surface_tag} width={viewport_w}] button {lbl:?} must be {side}x{side}, got {rect:?}"
+        );
+        Ok(rect)
+    };
+
+    let prefix_rect = mounted
+        .abs_rect(prefix_id)
+        .context("missing Queue Bar prefix rect")?;
+    let preview_rect = mounted
+        .abs_rect(preview_id)
+        .context("missing Queue Bar preview rect")?;
+    let steer_rect = find_icon_btn(&steer_label, 24.0)?;
+    let edit_rect = find_icon_btn(canban_ui::components::composer::EDIT_QUEUE_TOOLTIP, 24.0)?;
+    let remove_rect = find_icon_btn(canban_ui::components::composer::REMOVE_QUEUE_A11Y, 24.0)?;
+
+    ensure!(
+        preview_rect.2 > 0.0 && preview_rect.3 > 0.0 && preview_rect.3 <= 24.0,
+        "[{surface_tag} width={viewport_w}] Queue Bar preview must stay single-line (0 < h <= 24.0) with positive width: {preview_rect:?}"
+    );
+    ensure!(
+        prefix_rect.0 + prefix_rect.2 <= preview_rect.0 + 0.5,
+        "[{surface_tag} width={viewport_w}] Queue Bar prefix overlapped preview: prefix={prefix_rect:?} preview={preview_rect:?}"
+    );
+    ensure!(
+        preview_rect.0 + preview_rect.2 <= steer_rect.0 + 0.5,
+        "[{surface_tag} width={viewport_w}] Queue Bar preview overlapped Steer icon: preview={preview_rect:?} steer={steer_rect:?}"
+    );
+    ensure!(
+        steer_rect.0 + steer_rect.2 <= edit_rect.0 + 0.5
+            && edit_rect.0 + edit_rect.2 <= remove_rect.0 + 0.5
+            && remove_rect.0 + remove_rect.2 <= viewport_w + 0.5,
+        "[{surface_tag} width={viewport_w}] Queue Bar icons overlapped or overflowed: steer={steer_rect:?} edit={edit_rect:?} remove={remove_rect:?}"
+    );
+    Ok(())
+}
+
+fn verify_composer_queue_bar_geometry(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let quoted_preview = format!(
+        "\"{}\"",
+        canban_ui::components::composer::normalize_queue_preview(LONG_QUEUED_MESSAGE)
+    );
+    let queue_label = canban_ui::components::composer::queue_tooltip();
+    let send_label = canban_ui::components::composer::send_tooltip(false);
+
+    // 1. Desktop Bot/Conversation streaming composer + Queue Bar across regular & narrow viewports.
+    for viewport_w in [1440.0_f32, 480.0_f32] {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(900.)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+        core.mount_root(&Root::new::<ComposerQueueProbe>(move || {
+            ComposerQueueProbeProps {
+                now_ms: now_ms.into(),
+                task_thread: false.into(),
+                streaming: true.into(),
+            }
+        }));
+        let mut mounted = Mounted::default();
+        mounted
+            .pump(&mut core, &clock)
+            .with_context(|| format!("mount Chats composer at width={viewport_w}"))?;
+
+        for forbidden in ["Steer", "Queue"] {
+            ensure!(
+                !mounted.has_text(forbidden),
+                "[chats width={viewport_w}] residual text button {forbidden:?} rendered in Chats composer"
+            );
+        }
+
+        assert_desktop_queue_bar_layers(&mounted, "chats", viewport_w, &quoted_preview)?;
+        for lbl in [
+            queue_label.as_str(),
+            canban_ui::components::composer::STOP_TOOLTIP,
+        ] {
+            let id = mounted
+                .nodes
+                .iter()
+                .find_map(|(&id, n)| (n.label.as_deref() == Some(lbl)).then_some(id))
+                .with_context(|| format!("[chats width={viewport_w}] missing {lbl:?} button"))?;
+            let rect = mounted
+                .abs_rect(id)
+                .context("missing streaming action rect")?;
+            ensure!(
+                (rect.2 - 28.0).abs() < 0.5 && (rect.3 - 28.0).abs() < 0.5,
+                "[chats width={viewport_w}] {lbl:?} must be 28x28, got {rect:?}"
+            );
+        }
+    }
+
+    // 2. Desktop Task Conversation thread (unified into chats::screen): idle Send + streaming Queue -> Queue Bar.
+    {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(1200.), px(900.)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+        core.mount_root(&Root::new::<ComposerQueueProbe>(move || {
+            ComposerQueueProbeProps {
+                now_ms: now_ms.into(),
+                task_thread: true.into(),
+                streaming: false.into(),
+            }
+        }));
+        let mut mounted = Mounted::default();
+        mounted
+            .pump(&mut core, &clock)
+            .context("mount idle Task Conversation composer")?;
+
+        let send_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| (n.label.as_deref() == Some(send_label.as_str())).then_some(id))
+            .with_context(|| {
+                format!("Task Conversation missing Send icon button {send_label:?}")
+            })?;
+        let send_rect = mounted
+            .abs_rect(send_id)
+            .context("missing Task Conversation Send rect")?;
+        ensure!(
+            (send_rect.2 - 28.0).abs() < 0.5 && (send_rect.3 - 28.0).abs() < 0.5,
+            "Task Conversation Send button must be 28x28, got {send_rect:?}"
+        );
+    }
+
+    for viewport_w in [1200.0_f32, 480.0_f32] {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(900.)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+        core.mount_root(&Root::new::<ComposerQueueProbe>(move || {
+            ComposerQueueProbeProps {
+                now_ms: now_ms.into(),
+                task_thread: true.into(),
+                streaming: true.into(),
+            }
+        }));
+        let mut mounted = Mounted::default();
+        mounted
+            .pump(&mut core, &clock)
+            .with_context(|| format!("mount streaming Task Conversation at width={viewport_w}"))?;
+
+        for forbidden in ["Steer", "Queue"] {
+            ensure!(
+                !mounted.has_text(forbidden),
+                "[task-streaming width={viewport_w}] residual text button {forbidden:?} rendered"
+            );
+        }
+
+        let queue_btn_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| (n.label.as_deref() == Some(queue_label.as_str())).then_some(id))
+            .with_context(|| {
+                format!(
+                    "[task-streaming width={viewport_w}] missing Queue icon button {queue_label:?}"
+                )
+            })?;
+        let queue_rect = mounted
+            .abs_rect(queue_btn_id)
+            .context("missing Task Queue rect")?;
+        ensure!(
+            (queue_rect.2 - 28.0).abs() < 0.5 && (queue_rect.3 - 28.0).abs() < 0.5,
+            "[task-streaming width={viewport_w}] Queue button must be 28x28, got {queue_rect:?}"
+        );
+        let stop_btn_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| {
+                (n.label.as_deref() == Some(canban_ui::components::composer::STOP_TOOLTIP))
+                    .then_some(id)
+            })
+            .with_context(|| format!("[task-streaming width={viewport_w}] missing Stop button"))?;
+        let stop_rect = mounted
+            .abs_rect(stop_btn_id)
+            .context("missing Task Stop rect")?;
+        ensure!(
+            (stop_rect.2 - 28.0).abs() < 0.5 && (stop_rect.3 - 28.0).abs() < 0.5,
+            "[task-streaming width={viewport_w}] Stop button must be 28x28, got {stop_rect:?}"
+        );
+
+        // Press Queue icon button to populate the Queue Bar with the 200+ char draft.
+        ensure!(
+            core.component_event(queue_btn_id, EventKind::Press, &EventPayload::None),
+            "[task-streaming width={viewport_w}] pressing Queue button was not handled"
+        );
+        mounted.pump(&mut core, &clock).with_context(|| {
+            format!("pump after enqueueing in Task Conversation at width={viewport_w}")
+        })?;
+        assert_desktop_queue_bar_layers(&mounted, "task-streaming", viewport_w, &quoted_preview)?;
+    }
+
+    trace.record_actor(
+        100,
+        now_ms,
+        "Composer",
+        "queue bar and icon action geometry",
+        json!({
+            "chat_viewports": [1440, 480],
+            "task_viewports": [1200, 480],
+            "send_label": send_label,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(COMPOSER_QUEUE_BAR_COVERAGE);
     Ok(())
 }

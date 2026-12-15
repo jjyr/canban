@@ -4122,55 +4122,19 @@ fn thread_view_inner(
                     .unwrap_or_default();
                 let first_id = items.first().map(|q| q.id).unwrap_or(0);
                 let steer_btn = steer_bar.clone();
-                view()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .bg(SURFACE)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(status_pill(format!("Queued ({count})"), Tone::Info))
-                            .child(mobile_footnote(preview).text_color(TEXT).truncate()),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_shrink_0()
-                            .child(mobile_inline_button("Steer", Variant::Primary, move |_| {
-                                steer_btn();
-                            }))
-                            .child(
-                                press_target()
-                                    .w(px(44.))
-                                    .h(px(44.))
-                                    .rounded(px(8.))
-                                    .items_center()
-                                    .justify_center()
-                                    .active(|s| s.bg(INSET).opacity(0.72))
-                                    .accessibility_label(Some(SharedString::from(
-                                        "Remove queued message",
-                                    )))
-                                    .child(icon_tinted(Icon::Close, MUTED).w(px(16.)).h(px(16.)))
-                                    .on_press(move |_: &()| {
-                                        trigger_haptic(Haptic::Selection);
-                                        queued.update(|list| list.retain(|q| q.id != first_id));
-                                    }),
-                            ),
-                    )
-                    .into_element()
+                crate::components::composer::mobile_queue_bar(
+                    status_pill(format!("Queued ({count})"), Tone::Info),
+                    preview,
+                    move || sending.get(),
+                    move |_| {
+                        steer_btn();
+                    },
+                    move |_| {
+                        trigger_haptic(Haptic::Selection);
+                        queued.update(|list| list.retain(|q| q.id != first_id));
+                    },
+                )
+                .into_element()
             }
         }))
         .child(dynamic(move || {
@@ -4447,51 +4411,41 @@ fn thread_view_inner(
                     .gap_2()
                     .children(attach_btn)
                     .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .min_h(px(44.))
-                            .justify_center()
-                            .rounded(px(12.))
-                            .bg(INSET)
-                            .border_1()
-                            .border_color(BORDER)
-                            .px_3p5()
-                            .child(
-                                nsh_base::input()
-                                    .app_class("canban-composer-ta")
-                                    .value(move || draft.get())
-                                    .on_change(move |v: &str| draft.set(v.to_owned()))
-                                    .multiline(true)
-                                    .placeholder(move || {
-                                        let m = model.get();
-                                        if let Some(ext) = m.external_channel {
-                                            let handle = ext
-                                                .account_handle
-                                                .as_deref()
-                                                .map(|h| h.trim().trim_start_matches('@'))
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or("bot");
-                                            let chat = ext
-                                                .chat_title
-                                                .as_deref()
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or(&m.title);
-                                            format!("Reply as @{handle} to {chat}…")
-                                        } else {
-                                            "Message #Task, #file, or /command…".to_owned()
-                                        }
-                                    })
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .min_h(px(44.))
-                                    .max_h(px(110.))
-                                    .py_0()
-                                    .text_size(px(MOBILE_BODY))
-                                    .line_height(px(21.))
-                                    .text_color(TEXT),
-                            ),
+                        crate::components::composer::mobile_composer_card().child(
+                            nsh_base::input()
+                                .app_class("canban-composer-ta")
+                                .value(move || draft.get())
+                                .on_change(move |v: &str| draft.set(v.to_owned()))
+                                .multiline(true)
+                                .placeholder(move || {
+                                    let m = model.get();
+                                    if let Some(ext) = m.external_channel {
+                                        let handle = ext
+                                            .account_handle
+                                            .as_deref()
+                                            .map(|h| h.trim().trim_start_matches('@'))
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("bot");
+                                        let chat = ext
+                                            .chat_title
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(&m.title);
+                                        format!("Reply as @{handle} to {chat}…")
+                                    } else {
+                                        "Message #Task, #file, or /command…".to_owned()
+                                    }
+                                })
+                                .w_full()
+                                .min_w(px(0.))
+                                .min_h(px(42.))
+                                .max_h(px(110.))
+                                .py_0()
+                                .text_size(px(MOBILE_BODY))
+                                .line_height(px(21.))
+                                .text_color(TEXT),
+                        ),
                     )
                     .child(dynamic(move || {
                         let send_cb = send_btn.clone();
@@ -4509,53 +4463,19 @@ fn thread_view_inner(
                                     },
                                     move || {
                                         let send_q = send_cb.clone();
-                                        press_target()
-                                            .h(px(44.))
-                                            .min_w(px(44.))
-                                            .px_3p5()
-                                            .rounded_full()
-                                            .bg(SURFACE)
-                                            .items_center()
-                                            .justify_center()
-                                            .active(|s| s.opacity(0.72))
-                                            .disabled(move || sending.get())
-                                            .disabled_style(|s| s.opacity(0.4))
-                                            .child(
-                                                text("Queue")
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(TEXT),
-                                            )
-                                            .on_press(move |_: &()| send_q())
+                                        crate::components::composer::mobile_queue_button(
+                                            move || sending.get(),
+                                            move |_| send_q(),
+                                        )
                                     },
                                 ))
-                                .child(
-                                    press_target()
-                                        .w(px(44.))
-                                        .h(px(44.))
-                                        .rounded_full()
-                                        .bg(DANGER)
-                                        .items_center()
-                                        .justify_center()
-                                        .active(|s| s.opacity(0.72))
-                                        .accessibility_label(Some(SharedString::from("Stop")))
-                                        .child(
-                                            icon_tinted(Icon::Stop, ON_ACCENT)
-                                                .w(px(16.))
-                                                .h(px(16.)),
-                                        )
-                                        .on_press(move |_: &()| {
-                                            trigger_haptic(Haptic::Selection);
-                                            ui.chats.cancelled_threads.update(|s| {
-                                                s.insert(tid_stop.clone());
-                                            });
-                                            dispatch(
-                                                ui,
-                                                "chat.cancel",
-                                                json!({ "thread_id": tid_stop }),
-                                            );
-                                        }),
-                                )
+                                .child(crate::components::composer::mobile_stop_button(move |_| {
+                                    trigger_haptic(Haptic::Selection);
+                                    ui.chats.cancelled_threads.update(|s| {
+                                        s.insert(tid_stop.clone());
+                                    });
+                                    dispatch(ui, "chat.cancel", json!({ "thread_id": tid_stop }));
+                                }))
                                 .into_element()
                         } else {
                             let can_send = move || {
@@ -4563,35 +4483,12 @@ fn thread_view_inner(
                                     && (!draft.with(|d| d.trim().is_empty())
                                         || !attached_images.with(Vec::is_empty))
                             };
-                            press_target()
-                                .w(px(44.))
-                                .h(px(44.))
-                                .rounded_full()
-                                .bg(move || {
-                                    if can_send() {
-                                        ACCENT_FILL.resolve()
-                                    } else {
-                                        BORDER.resolve()
-                                    }
-                                })
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .active(|s| s.opacity(0.72))
-                                .disabled(move || !can_send())
-                                .accessibility_label(Some(SharedString::from("Send")))
-                                .child(
-                                    icon_tinted(Icon::ArrowUp, ON_ACCENT)
-                                        .w(px(18.))
-                                        .h(px(18.))
-                                        .opacity(
-                                            move || {
-                                                if can_send() { 1.0_f32 } else { 0.45_f32 }
-                                            },
-                                        ),
-                                )
-                                .on_press(move |_: &()| send_cb())
-                                .into_element()
+                            crate::components::composer::mobile_send_button(
+                                "Send",
+                                can_send,
+                                move |_| send_cb(),
+                            )
+                            .into_element()
                         }
                     }))
                     .into_element()

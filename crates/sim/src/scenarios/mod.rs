@@ -37,6 +37,8 @@ pub mod workflow_bot_acp_execution;
 pub mod workflow_faults;
 pub mod workspaces_delivery;
 
+pub use mobile_ui::MOBILE_COMPOSER_QUEUE_BAR_COVERAGE;
+pub use ui_hover_stability::COMPOSER_QUEUE_BAR_COVERAGE;
 pub use ui_hover_stability::COVERAGE as UI_HOVER_STABILITY_COVERAGE;
 
 use crate::world::SimWorld;

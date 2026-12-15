@@ -32,6 +32,7 @@ macro_rules! platform_str {
 pub mod shortcuts {
     pub const SUBMIT_KEY: &str = platform_str!("mod+enter", "ctrl+enter");
     pub const SUBMIT_DISPLAY: &str = platform_str!("⌘Enter", "Ctrl+Enter");
+    pub const STEER_DISPLAY: &str = platform_str!("⇧⌘Enter", "Ctrl+Shift+Enter");
 
     pub const SAVE_WORKFLOW_KEY: &str = platform_str!("mod+s", "ctrl+s");
     pub const SAVE_WORKFLOW_DISPLAY: &str = platform_str!("⌘S", "Ctrl+S");
