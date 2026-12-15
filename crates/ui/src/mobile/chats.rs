@@ -7393,7 +7393,7 @@ fn render_mobile_outcome_report(
                         state.push_card(cid_diff.clone(), CardSegment::Diff);
                     }))
                     .child(mobile_inline_button(
-                        "Open Task ↗",
+                        "Task ↗",
                         Variant::Quiet,
                         move |_| {
                             trigger_haptic(Haptic::Selection);

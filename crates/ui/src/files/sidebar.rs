@@ -420,91 +420,10 @@ fn workbench_panel(ui: Ui) -> impl IntoElement {
             return;
         }
         let Some(target) = checkout else {
-            git_status.set(None);
+            let _ = git_status.try_set(None);
             return;
         };
-        if target.cwd.trim().is_empty() {
-            git_status.set(None);
-            return;
-        }
-        let key = target.checkout_key();
-        let offline = target.host_offline;
-        let seeded = ui
-            .snapshot
-            .with_untracked(|s| seed_git_status_from_terminals(s, &target.host_id, &target.cwd));
-        if !ui.has_rpc_dispatcher() {
-            let preview = seeded.or_else(|| {
-                let fallback_branch = if target.using_card_worktree {
-                    target
-                        .card_worktree
-                        .as_ref()
-                        .map(|c| c.branch.clone())
-                        .filter(|b| !b.is_empty())
-                } else {
-                    ui.snapshot.with_untracked(|s| {
-                        s.projects
-                            .iter()
-                            .find(|p| p.id == target.project_id)
-                            .and_then(|p| p.target_branch.clone())
-                            .filter(|b| !b.is_empty())
-                    })
-                };
-                fallback_branch.map(|branch| WorkbenchGitStatus {
-                    is_git: true,
-                    branch,
-                    detached: false,
-                    has_commits: true,
-                    has_remote: true,
-                    dirty: false,
-                    dirty_count: 0,
-                    ahead: 0,
-                    behind: 0,
-                })
-            });
-            git_status.set(preview.map(|st| (key, st)));
-            return;
-        }
-        if let Some(seed) = seeded
-            && git_status.with_untracked(|cur| cur.as_ref().is_none_or(|(k, _)| k != &key))
-        {
-            git_status.set(Some((key.clone(), seed)));
-        }
-        if offline {
-            return;
-        }
-        let mut params = json!({
-            "host_id": target.host_id,
-            "project_id": target.project_id,
-            "cwd": target.cwd,
-        });
-        if target.using_card_worktree
-            && let Some(ref card_opt) = target.card_worktree
-        {
-            params["card_id"] = json!(card_opt.card_id);
-        }
-        let project_id = target.project_id.clone();
-        let host_id_check = target.host_id.clone();
-        ui.spawn(async move {
-            let res = ui.call_in_window("git.refs", params, project_id).await;
-            if git_fetch_ticket.try_get() != Some(ticket) {
-                return;
-            }
-            match res {
-                Ok(val) => {
-                    let _ = git_status.try_set(Some((key, parse_git_refs_status(&val))));
-                }
-                Err(_) => {
-                    let is_now_offline = ui
-                        .snapshot
-                        .with_untracked(|s| s.is_host_offline(&host_id_check));
-                    let has_same_key = git_status
-                        .with_untracked(|cur| cur.as_ref().is_some_and(|(k, _)| k == &key));
-                    if !(is_now_offline && has_same_key) {
-                        let _ = git_status.try_set(Some((key, WorkbenchGitStatus::default())));
-                    }
-                }
-            }
-        });
+        fetch_checkout_git_status(ui, target, git_status, git_fetch_ticket, ticket);
     });
 
     let tabs = dynamic(move || {
@@ -1121,7 +1040,7 @@ fn workbench_bot_cards(ui: Ui, on_select_task: std::rc::Rc<dyn Fn(String)>) -> i
                         }
                         let on_select_btn = on_select_task.clone();
                         actions =
-                            actions.child(compact_action("Open Task", Variant::Quiet, move |_| {
+                            actions.child(compact_action("Task ↗", Variant::Quiet, move |_| {
                                 on_select_btn(cid_btn.clone());
                             }));
 
@@ -1401,12 +1320,12 @@ fn normalize_dir_for_cmp(path: &str) -> &str {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CardWorktreeOption {
-    card_id: String,
-    card_number: u64,
-    project_id: String,
-    worktree_path: String,
-    branch: String,
+pub(crate) struct CardWorktreeOption {
+    pub(crate) card_id: String,
+    pub(crate) card_number: u64,
+    pub(crate) project_id: String,
+    pub(crate) worktree_path: String,
+    pub(crate) branch: String,
 }
 
 fn card_worktree_option_in_snapshot(
@@ -1535,21 +1454,170 @@ pub(super) fn active_worktree_for_project_untracked(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct WorkbenchCheckoutTarget {
-    host_id: String,
-    host_offline: bool,
-    project_id: String,
-    project_name: String,
-    is_override: bool,
-    cwd: String,
-    card_worktree: Option<CardWorktreeOption>,
-    using_card_worktree: bool,
+pub(crate) struct WorkbenchCheckoutTarget {
+    pub(crate) host_id: String,
+    pub(crate) host_offline: bool,
+    pub(crate) project_id: String,
+    pub(crate) project_name: String,
+    pub(crate) is_override: bool,
+    pub(crate) cwd: String,
+    pub(crate) card_worktree: Option<CardWorktreeOption>,
+    pub(crate) using_card_worktree: bool,
 }
 
 impl WorkbenchCheckoutTarget {
-    fn checkout_key(&self) -> String {
+    pub(crate) fn checkout_key(&self) -> String {
         format!("{}:{}", self.host_id, self.cwd)
     }
+}
+
+/// Resolve the git checkout target for the currently selected chat thread when it is a
+/// Task Conversation (`#N`) or a Project Conversation. Returns `None` for General
+/// conversations, Bot main chats, and External chats without an associated project/worktree.
+pub(crate) fn resolve_chat_checkout_target(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
+    let tid = ui.chats.selected_thread.get();
+    ui.snapshot.with(|s| {
+        if let Some(card) = crate::chats::state::card_for_thread(s, &tid) {
+            let project = s.projects.iter().find(|p| p.id == card.project_id)?;
+            let host_id = s.project_host(&project.id).to_owned();
+            let host_offline = s.is_host_offline(&host_id);
+            let card_worktree = card_worktree_option_in_snapshot(s, &project.id, &card.id);
+            let (cwd, using_card_worktree) = match &card_worktree {
+                Some(opt) if !opt.worktree_path.trim().is_empty() => {
+                    (opt.worktree_path.clone(), true)
+                }
+                _ => (project.directory.clone(), false),
+            };
+            if cwd.trim().is_empty() {
+                return None;
+            }
+            return Some(WorkbenchCheckoutTarget {
+                host_id,
+                host_offline,
+                project_id: project.id.clone(),
+                project_name: s.project_display_name(&project.id),
+                is_override: false,
+                cwd,
+                card_worktree,
+                using_card_worktree,
+            });
+        }
+        let thread = s.chat_threads.iter().find(|t| t.id == tid)?;
+        if thread.external_channel.is_some() || !thread.owner.is_conversation() {
+            return None;
+        }
+        let pid = crate::chats::state::conversation_project_id(thread)?;
+        if crate::chats::state::is_global_project(&pid) {
+            return None;
+        }
+        let project = s.projects.iter().find(|p| p.id == pid)?;
+        if project.directory.trim().is_empty() {
+            return None;
+        }
+        let host_id = s.project_host(&project.id).to_owned();
+        let host_offline = s.is_host_offline(&host_id);
+        Some(WorkbenchCheckoutTarget {
+            host_id,
+            host_offline,
+            project_id: project.id.clone(),
+            project_name: s.project_display_name(&project.id),
+            is_override: false,
+            cwd: project.directory.clone(),
+            card_worktree: None,
+            using_card_worktree: false,
+        })
+    })
+}
+
+pub(crate) fn fetch_checkout_git_status(
+    ui: Ui,
+    target: WorkbenchCheckoutTarget,
+    git_status: Signal<Option<(String, WorkbenchGitStatus)>>,
+    git_fetch_ticket: Signal<u64>,
+    ticket: u64,
+) {
+    if target.cwd.trim().is_empty() {
+        let _ = git_status.try_set(None);
+        return;
+    }
+    let key = target.checkout_key();
+    let offline = target.host_offline;
+    let seeded = ui
+        .snapshot
+        .with_untracked(|s| seed_git_status_from_terminals(s, &target.host_id, &target.cwd));
+    if !ui.has_rpc_dispatcher() {
+        let preview = seeded.or_else(|| {
+            let fallback_branch = if target.using_card_worktree {
+                target
+                    .card_worktree
+                    .as_ref()
+                    .map(|c| c.branch.clone())
+                    .filter(|b| !b.is_empty())
+            } else {
+                ui.snapshot.with_untracked(|s| {
+                    s.projects
+                        .iter()
+                        .find(|p| p.id == target.project_id)
+                        .and_then(|p| p.target_branch.clone())
+                        .filter(|b| !b.is_empty())
+                })
+            };
+            fallback_branch.map(|branch| WorkbenchGitStatus {
+                is_git: true,
+                branch,
+                detached: false,
+                has_commits: true,
+                has_remote: true,
+                dirty: false,
+                dirty_count: 0,
+                ahead: 0,
+                behind: 0,
+            })
+        });
+        let _ = git_status.try_set(preview.map(|st| (key, st)));
+        return;
+    }
+    if let Some(seed) = seeded
+        && git_status.with_untracked(|cur| cur.as_ref().is_none_or(|(k, _)| k != &key))
+    {
+        let _ = git_status.try_set(Some((key.clone(), seed)));
+    }
+    if offline {
+        return;
+    }
+    let mut params = json!({
+        "host_id": target.host_id,
+        "project_id": target.project_id,
+        "cwd": target.cwd,
+    });
+    if target.using_card_worktree
+        && let Some(ref card_opt) = target.card_worktree
+    {
+        params["card_id"] = json!(card_opt.card_id);
+    }
+    let project_id = target.project_id.clone();
+    let host_id_check = target.host_id.clone();
+    ui.spawn(async move {
+        let res = ui.call_in_window("git.refs", params, project_id).await;
+        if git_fetch_ticket.try_get() != Some(ticket) {
+            return;
+        }
+        match res {
+            Ok(val) => {
+                let _ = git_status.try_set(Some((key, parse_git_refs_status(&val))));
+            }
+            Err(_) => {
+                let is_now_offline = ui
+                    .snapshot
+                    .with_untracked(|s| s.is_host_offline(&host_id_check));
+                let has_same_key =
+                    git_status.with_untracked(|cur| cur.as_ref().is_some_and(|(k, _)| k == &key));
+                if !(is_now_offline && has_same_key) {
+                    let _ = git_status.try_set(Some((key, WorkbenchGitStatus::default())));
+                }
+            }
+        }
+    });
 }
 
 fn resolve_workbench_checkout(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
@@ -1592,20 +1660,20 @@ fn resolve_workbench_checkout(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct WorkbenchGitStatus {
-    is_git: bool,
-    branch: String,
-    detached: bool,
-    has_commits: bool,
-    has_remote: bool,
-    dirty: bool,
-    dirty_count: u64,
-    ahead: u64,
-    behind: u64,
+pub(crate) struct WorkbenchGitStatus {
+    pub(crate) is_git: bool,
+    pub(crate) branch: String,
+    pub(crate) detached: bool,
+    pub(crate) has_commits: bool,
+    pub(crate) has_remote: bool,
+    pub(crate) dirty: bool,
+    pub(crate) dirty_count: u64,
+    pub(crate) ahead: u64,
+    pub(crate) behind: u64,
 }
 
 impl WorkbenchGitStatus {
-    fn unavailable_reason(&self) -> Option<&'static str> {
+    pub(crate) fn unavailable_reason(&self) -> Option<&'static str> {
         if self.detached {
             Some("Git sync unavailable: detached HEAD")
         } else if !self.has_commits {
@@ -1618,7 +1686,7 @@ impl WorkbenchGitStatus {
     }
 }
 
-fn parse_git_refs_status(v: &Value) -> WorkbenchGitStatus {
+pub(crate) fn parse_git_refs_status(v: &Value) -> WorkbenchGitStatus {
     let current_branch = v["current_branch"].as_str().unwrap_or("").trim();
     let head_sha = v["head_sha"].as_str().unwrap_or("").trim();
     let is_git = !current_branch.is_empty() || !head_sha.is_empty();
@@ -1650,7 +1718,7 @@ fn parse_git_refs_status(v: &Value) -> WorkbenchGitStatus {
     }
 }
 
-fn seed_git_status_from_terminals(
+pub(crate) fn seed_git_status_from_terminals(
     s: &canban_types::Snapshot,
     host_id: &str,
     cwd: &str,
@@ -1697,7 +1765,11 @@ fn seed_git_status_from_terminals(
     None
 }
 
-fn sync_workbench_git(ui: Ui, target: WorkbenchCheckoutTarget, status: WorkbenchGitStatus) {
+pub(crate) fn sync_workbench_git(
+    ui: Ui,
+    target: WorkbenchCheckoutTarget,
+    status: WorkbenchGitStatus,
+) {
     if let Some(reason) = status.unavailable_reason() {
         ui.notify(reason);
         return;

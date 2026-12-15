@@ -3589,7 +3589,7 @@ fn desktop_workbench_tasks_ux_regressions(
         ("long branch", "feature/extremely-long-workbench-branch"),
         ("stage badge", "In Progress"),
         ("Diff action", "Diff"),
-        ("Open Task action", "Open Task"),
+        ("Task action", "Task ↗"),
     ] {
         let node = s
             .mounted

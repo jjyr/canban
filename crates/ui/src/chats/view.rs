@@ -320,7 +320,6 @@ fn streaming_pulse_dots() -> impl IntoElement {
 fn streaming_indicator_footer(
     ui: Ui,
     streaming_state: Memo<Option<(String, u64)>>,
-    cursor_on: Signal<bool>,
 ) -> impl IntoElement {
     let initial_started =
         streaming_state.with_untracked(|s| s.as_ref().map(|(_, t)| *t).unwrap_or(0));
@@ -340,19 +339,6 @@ fn streaming_indicator_footer(
         let _ = elapsed_text.try_set(next);
     });
     cleanup(move || drop(elapsed_timer));
-
-    if !canban_ui_kit::motion::reduced() {
-        let _ = cursor_on.try_set(true);
-        let cursor_timer = set_interval(Duration::from_millis(520), move || {
-            if let Some(v) = cursor_on.try_get() {
-                let _ = cursor_on.try_set(!v);
-            }
-        });
-        cleanup(move || {
-            drop(cursor_timer);
-            let _ = cursor_on.try_set(true);
-        });
-    }
 
     view()
         .self_start()
@@ -397,22 +383,6 @@ fn streaming_indicator_footer(
                 .opacity(0.75)
                 .flex_shrink_0(),
         )
-}
-
-fn streaming_cursor(cursor_on: Signal<bool>) -> impl IntoElement {
-    let reduced = canban_ui_kit::motion::reduced();
-    let bar = view()
-        .w(px(2.))
-        .h(px(14.))
-        .rounded(px(1.))
-        .bg(ACCENT)
-        .flex_shrink_0()
-        .pointer_events(PointerEvents::None);
-    if reduced {
-        bar.opacity(0.9)
-    } else {
-        bar.opacity(move || if cursor_on.get() { 1.0_f32 } else { 0.15_f32 })
-    }
 }
 
 fn acp_runtime_dropdown_pill(
@@ -1097,8 +1067,145 @@ fn chrome_title_label(title: String) -> View {
         )
 }
 
+fn chrome_quick_git_sync_button(
+    ui: Ui,
+    checkout: Memo<Option<crate::files::sidebar::WorkbenchCheckoutTarget>>,
+    git_status: Signal<Option<(String, crate::files::sidebar::WorkbenchGitStatus)>>,
+    syncing_memo: Memo<bool>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let Some(target) = checkout.get() else {
+            return view().into_element();
+        };
+        let expected_key = target.checkout_key();
+        let current_git = git_status.with(|entry| {
+            entry
+                .as_ref()
+                .filter(|(k, st)| k == &expected_key && st.is_git)
+                .map(|(_, st)| st.clone())
+        });
+        let Some(st) = current_git else {
+            return view().into_element();
+        };
+
+        let offline = target.host_offline;
+        let syncing = syncing_memo.get();
+        let unavailable = st.unavailable_reason();
+        let sync_disabled = syncing || offline || unavailable.is_some();
+        let has_diff = st.ahead > 0 || st.behind > 0;
+
+        let sync_hint = if let Some(reason) = unavailable {
+            reason.to_owned()
+        } else if syncing || offline || has_diff {
+            crate::terminals::worktrees::sync_git_button_hint(
+                &st.branch,
+                u32::try_from(st.ahead).unwrap_or(u32::MAX),
+                u32::try_from(st.behind).unwrap_or(u32::MAX),
+                syncing,
+                offline,
+            )
+        } else {
+            format!("Sync {} (up to date)", st.branch)
+        };
+        let a11y_label = sync_hint.clone();
+        let target_sync = target.clone();
+        let st_sync = st.clone();
+
+        let icon_color = if !sync_disabled && has_diff {
+            ACCENT
+        } else {
+            MUTED
+        };
+
+        let mut btn = press_target()
+            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+            .min_h(px(26.0))
+            .px_2()
+            .rounded(px(5.0))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .flex_shrink_0()
+            .bg(CLEAR)
+            .border_1()
+            .border_color(CLEAR)
+            .hover(|s| s.bg(INSET))
+            .active(|s| s.opacity(0.6))
+            .focus(|s| s.border_color(ACCENT))
+            .disabled_style(|s| s.opacity(0.4))
+            .disabled(move || sync_disabled)
+            .accessibility_label(move || Some(a11y_label.clone().into()))
+            .tooltip(hint_tooltip(sync_hint).placement(Placement::Bottom))
+            .on_press(move |_: &()| {
+                crate::files::sidebar::sync_workbench_git(ui, target_sync.clone(), st_sync.clone());
+            })
+            .child(
+                icon_tinted(Icon::Refresh, icon_color)
+                    .w(px(12.5))
+                    .h(px(12.5))
+                    .flex_shrink_0(),
+            );
+
+        if syncing {
+            btn = btn.child(
+                text("Syncing…")
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(MUTED)
+                    .flex_shrink_0(),
+            );
+        } else if has_diff {
+            let mut counts = String::new();
+            if st.ahead > 0 {
+                counts.push_str(&format!("↑{}", st.ahead));
+            }
+            if st.behind > 0 {
+                if !counts.is_empty() {
+                    counts.push(' ');
+                }
+                counts.push_str(&format!("↓{}", st.behind));
+            }
+            btn = btn.child(
+                text(counts)
+                    .font_family(MONO_FONT)
+                    .tabular_nums()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if sync_disabled { MUTED } else { TEXT })
+                    .flex_shrink_0(),
+            );
+        }
+
+        btn.into_element()
+    })
+}
+
 pub fn chrome_bar(ui: Ui) -> impl IntoElement {
     let header = computed(move || build_header_model(ui));
+    let checkout = computed(move || crate::files::sidebar::resolve_chat_checkout_target(ui));
+    let git_status = signal(None::<(String, crate::files::sidebar::WorkbenchGitStatus)>);
+    let git_fetch_ticket = signal(0_u64);
+    let syncing_memo = computed(move || ui.is_method_pending("git.sync"));
+
+    effect(move || {
+        let _rev = ui.files.workbench_git_revision.get();
+        let _summary_rev = ui.review_state.summary_revision.get();
+        let target = checkout.get();
+        let ticket = git_fetch_ticket.get_untracked().wrapping_add(1);
+        git_fetch_ticket.set(ticket);
+        let Some(target) = target else {
+            let _ = git_status.try_set(None);
+            return;
+        };
+        crate::files::sidebar::fetch_checkout_git_status(
+            ui,
+            target,
+            git_status,
+            git_fetch_ticket,
+            ticket,
+        );
+    });
     let latest_worktree = computed(move || {
         let thread_id = ui.chats.selected_thread.get();
         ui.chats.threads.with(|threads| {
@@ -1237,49 +1344,60 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 .into_element()
         })))
         .child(view().flex_1().min_w(px(0.)).h_full().window_drag(true))
-        .child(view().flex_shrink_0().child(dynamic(move || {
-            let h = header.get();
-            if let Some(task) = h.task_context {
-                let cid = task.card_id;
-                return view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .window_drag(false)
-                    .child(compact_action("Open Task ↗", Variant::Quiet, move |_| {
-                        ui.focused_pane().open_card(cid.clone());
-                    }))
-                    .into_element();
-            }
-            if h.is_conversation {
-                return view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .window_drag(false)
-                    .child(conversation_menu_button(ui, h.thread_id, h.conv_title))
-                    .into_element();
-            }
-            if !h.has_bot {
-                return view().into_element();
-            }
+        .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_1()
                 .flex_shrink_0()
                 .window_drag(false)
-                .child(chrome_button(Icon::Settings, "Bot Settings", move |_| {
-                    if h.drawer_open {
-                        ui.chats.drawer_open.set(false);
-                    } else {
-                        state::open_drawer(ui, DrawerTab::General);
+                .child(chrome_quick_git_sync_button(
+                    ui,
+                    checkout,
+                    git_status,
+                    syncing_memo,
+                ))
+                .child(dynamic(move || {
+                    let h = header.get();
+                    if let Some(task) = h.task_context {
+                        let cid = task.card_id;
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(compact_action("Task ↗", Variant::Quiet, move |_| {
+                                ui.focused_pane().open_card(cid.clone());
+                            }))
+                            .into_element();
                     }
-                }))
-                .into_element()
-        })))
+                    if h.is_conversation {
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(conversation_menu_button(ui, h.thread_id, h.conv_title))
+                            .into_element();
+                    }
+                    if !h.has_bot {
+                        return view().into_element();
+                    }
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(chrome_button(Icon::Settings, "Bot Settings", move |_| {
+                            if h.drawer_open {
+                                ui.chats.drawer_open.set(false);
+                            } else {
+                                state::open_drawer(ui, DrawerTab::General);
+                            }
+                        }))
+                        .into_element()
+                })),
+        )
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
@@ -1588,7 +1706,6 @@ fn message_feed(ui: Ui) -> impl IntoElement {
     let scroll_ref = element_ref();
     let follow = signal(true);
     let show_latest = signal(false);
-    let cursor_on = signal(true);
     let last_layout_height = stored(0.0_f32);
 
     let last_thread = stored(String::new());
@@ -1847,7 +1964,6 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         &f.bot_names,
                                         &f.main_name,
                                         &f.pending_actions,
-                                        cursor_on,
                                         retry_prompt,
                                         now_ms,
                                         msg_idx == 0,
@@ -1868,11 +1984,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         .px_5()
                                         .pb_4()
                                         .min_w(px(0.))
-                                        .child(streaming_indicator_footer(
-                                            ui,
-                                            streaming_state,
-                                            cursor_on,
-                                        )),
+                                        .child(streaming_indicator_footer(ui, streaming_state)),
                                 )
                             },
                         )),
@@ -2079,14 +2191,12 @@ fn render_message(
     bot_names: &BTreeMap<String, String>,
     main_name: &str,
     pending_actions: &[PendingAction],
-    cursor_on: Signal<bool>,
     retry_prompt: Option<String>,
     now_ms: u64,
     is_first: bool,
     grouped: bool,
 ) -> impl IntoElement {
     let is_user = msg.sender_kind == ChatSenderKind::User;
-    let is_streaming_msg = msg.status == ChatMessageStatus::Streaming;
     let sender_label = match msg.sender_kind {
         ChatSenderKind::User => "You".to_owned(),
         ChatSenderKind::Bot => {
@@ -2159,10 +2269,6 @@ fn render_message(
         ));
     }
 
-    let last_text_idx = msg
-        .parts
-        .iter()
-        .rposition(|p| matches!(p, ChatContentPart::Text { text } if !text.trim().is_empty()));
     let mut body_parts = view().gap_2().min_w(px(0.));
     let mut has_body_children = false;
     let mut idx = 0usize;
@@ -2193,8 +2299,6 @@ fn render_message(
                         pending_actions,
                         task_card_id,
                         &timestamp,
-                        false,
-                        cursor_on,
                     ));
                     has_body_children = true;
                 }
@@ -2216,7 +2320,6 @@ fn render_message(
             has_body_children = true;
         } else {
             let part_key = format!("{}:{idx}", msg.id);
-            let is_streaming_tail = is_streaming_msg && last_text_idx == Some(idx);
             body_parts = body_parts.child(render_part(
                 ui,
                 &part_key,
@@ -2224,8 +2327,6 @@ fn render_message(
                 pending_actions,
                 task_card_id,
                 &timestamp,
-                is_streaming_tail,
-                cursor_on,
             ));
             has_body_children = true;
             idx += 1;
@@ -3003,7 +3104,7 @@ fn render_outcome_report(ui: Ui, data: OutcomeReportData, timestamp: &str) -> Vi
                     .child(compact_action("Diff", Variant::Quiet, move |_| {
                         crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
                     }))
-                    .child(compact_action("Open Task ↗", Variant::Quiet, move |_| {
+                    .child(compact_action("Task ↗", Variant::Quiet, move |_| {
                         ui.focused_pane().open_card(cid_open.clone());
                     })),
             );
@@ -3998,7 +4099,6 @@ pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &st
         .child(muted(caption).text_size(px(11.)))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_part(
     ui: Ui,
     part_key: &str,
@@ -4006,28 +4106,15 @@ fn render_part(
     pending_actions: &[PendingAction],
     task_card_id: Option<&str>,
     timestamp: &str,
-    is_streaming_tail: bool,
-    cursor_on: Signal<bool>,
 ) -> AnyElement {
     match part {
-        ChatContentPart::Text { text } => {
-            let mut block =
-                view()
-                    .min_w(px(0.))
-                    .gap_1()
-                    .child(canban_ui_kit::markdown::rich_reader(text, move || {
-                        ui.notify("Copied");
-                    }));
-            if is_streaming_tail {
-                block = block.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .child(streaming_cursor(cursor_on)),
-                );
-            }
-            block.into_element()
-        }
+        ChatContentPart::Text { text } => view()
+            .min_w(px(0.))
+            .gap_1()
+            .child(canban_ui_kit::markdown::rich_reader(text, move || {
+                ui.notify("Copied");
+            }))
+            .into_element(),
         ChatContentPart::Image {
             name,
             mime_type,
@@ -4807,7 +4894,7 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
                     .children(host_offline.then(|| status("Offline", Tone::Neutral))),
             )
             .children(res_open.map(|res| {
-                compact_action("Open Task", Variant::Quiet, move |_| {
+                compact_action("Task ↗", Variant::Quiet, move |_| {
                     state::open_resource_ref(ui, &res);
                 })
             }));

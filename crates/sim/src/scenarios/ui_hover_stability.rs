@@ -11,14 +11,20 @@ use canban_ui::{
     workflows,
 };
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventMask, EventPayload, MountItem, NodeId, element::Root,
-    geometry::size, prelude::*, tailwind::state, time::Clock,
+    ApproxTextEngine, Core, EventKind, EventMask, EventPayload, MountItem, NodeId,
+    element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
+    geometry::size,
+    prelude::*,
+    tailwind::state,
+    time::Clock,
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
+use tokio::sync::oneshot;
 
 pub const COVERAGE: &str = "ui_hover_stability.desktop_background_updates";
 const APPLY: &str = "Apply simulated background update";
@@ -882,6 +888,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_chrome_bar_long_title_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Chrome bar long-title geometry: {error:#}"));
     }
+    if let Err(error) = verify_chrome_bar_git_sync_and_task_btn(seed, now_ms, &mut trace) {
+        setup_errors.push(format!("Chrome bar git sync & Task button: {error:#}"));
+    }
     if let Err(error) = verify_task_brief_and_outcome_report(now_ms, &mut trace) {
         setup_errors.push(format!("Task brief & outcome report: {error:#}"));
     }
@@ -1599,7 +1608,7 @@ fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) ->
         .nodes
         .iter()
         .find_map(|(&id, node)| {
-            if node.text == "Open Task ↗"
+            if node.text == "Task ↗"
                 && let Some((_, y, _, _)) = mounted.abs_rect(id)
                 && y < 42.0
             {
@@ -1608,7 +1617,7 @@ fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) ->
                 None
             }
         })
-        .context("missing 'Open Task ↗' text node in chrome bar")?;
+        .context("missing 'Task ↗' text node in chrome bar")?;
 
     let mut cur = mounted.nodes[&open_task_text_id].parent;
     let mut open_task_btn_id = None;
@@ -1624,7 +1633,7 @@ fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) ->
         }
     }
     let open_task_btn_id =
-        open_task_btn_id.context("missing interactive button ancestor for 'Open Task ↗'")?;
+        open_task_btn_id.context("missing interactive button ancestor for 'Task ↗'")?;
 
     let workbench_btn_id = mounted
         .nodes
@@ -1649,7 +1658,7 @@ fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) ->
         .context("missing frame for chrome bar Task title")?;
     let open_task_rect = mounted
         .abs_rect(open_task_btn_id)
-        .context("missing frame for 'Open Task ↗' button")?;
+        .context("missing frame for 'Task ↗' button")?;
     let workbench_rect = mounted
         .abs_rect(workbench_btn_id)
         .context("missing frame for Workbench toggle button")?;
@@ -1667,7 +1676,7 @@ fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) ->
     );
     ensure!(
         open_task_rect.2 > 0.0,
-        "'Open Task ↗' button collapsed to non-positive width {}",
+        "'Task ↗' button collapsed to non-positive width {}",
         open_task_rect.2
     );
     ensure!(
@@ -1677,11 +1686,11 @@ fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) ->
     );
     ensure!(
         title_right <= open_task_left + 1.0,
-        "chrome bar Task title overflowed into 'Open Task ↗': title_right={title_right}, open_task_left={open_task_left}"
+        "chrome bar Task title overflowed into 'Task ↗': title_right={title_right}, open_task_left={open_task_left}"
     );
     ensure!(
         open_task_right <= workbench_btn_left + 1.0,
-        "'Open Task ↗' overflowed into Workbench toggle button: open_task_right={open_task_right}, workbench_btn_left={workbench_btn_left}"
+        "'Task ↗' overflowed into Workbench toggle button: open_task_right={open_task_right}, workbench_btn_left={workbench_btn_left}"
     );
     ensure!(
         workbench_btn_right <= viewport_w + 1.0,
@@ -1939,9 +1948,9 @@ fn verify_task_brief_and_outcome_report(now_ms: u64, trace: &mut EventTrace) -> 
     let open_task_btn_id = mounted
         .nodes
         .iter()
-        .find_map(|(&id, node)| (node.text == "Open Task ↗").then_some(id))
-        .context("missing 'Open Task ↗' action in Outcome Report footer")?;
-    let open_task_btn_rect = check_bounded(open_task_btn_id, "outcome report Open Task button")?;
+        .find_map(|(&id, node)| (node.text == "Task ↗").then_some(id))
+        .context("missing 'Task ↗' action in Outcome Report footer")?;
+    let open_task_btn_rect = check_bounded(open_task_btn_id, "outcome report Task button")?;
 
     trace.record_actor(
         102,
@@ -2685,5 +2694,500 @@ fn verify_composer_queue_bar_geometry(now_ms: u64, trace: &mut EventTrace) -> Re
         .to_string(),
     );
     record_coverage_hit(COMPOSER_QUEUE_BAR_COVERAGE);
+    Ok(())
+}
+
+const CHROME_BAR_GIT_SYNC_TASK_BTN_COVERAGE: &str =
+    "desktop_ui.chrome_bar_git_sync_and_task_btn_verified";
+const SWITCH_TO_GENERAL_CONV: &str = "__sim_switch_to_general_conv";
+
+struct ChromeSyncRpcRequest {
+    method: &'static str,
+    response: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Clone, Default)]
+struct ChromeSyncRpcHarness(Arc<Mutex<VecDeque<ChromeSyncRpcRequest>>>);
+
+impl PartialEq for ChromeSyncRpcHarness {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Local for ChromeSyncRpcHarness {}
+
+impl JsValue for ChromeSyncRpcHarness {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "never".into()
+    }
+    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+        Err(PropError("Rust-only simulation harness".into()))
+    }
+    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+        Err(PropError("Rust-only simulation harness".into()))
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ChromeBarGitSyncProps {
+    #[prop(default)]
+    seed: Prop<u64>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    rpc: Prop<ChromeSyncRpcHarness>,
+}
+
+#[component]
+fn ChromeBarGitSyncProbe(props: ChromeBarGitSyncProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let seed = props.seed.get_untracked();
+    let now_ms = props.now_ms.get_untracked();
+    let rpc = props.rpc.get_untracked();
+    let long_title = long_title_120("QuickSyncAndTaskChromeBarVerificationWithLongTitle-", 'S');
+    let task_card_id = "sync-task-card";
+    let task_thread_id = "thread:card:sync-task-card";
+    let general_thread_id = "thread:conv-general-sync-check";
+
+    let ui = Ui::with_clock(move || now_ms);
+    let dispatcher = rpc.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(seed ^ 0x51a0),
+        move |method, _params, _project| {
+            let (response, receive) = oneshot::channel();
+            dispatcher
+                .0
+                .lock()
+                .unwrap()
+                .push_back(ChromeSyncRpcRequest { method, response });
+            async move { receive.await? }
+        },
+    );
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+
+    let mut snap = snapshot(now_ms);
+    let mut sync_card = fixture_card(
+        task_card_id,
+        PROJECT,
+        77,
+        &long_title,
+        "develop",
+        now_ms - 10_000,
+    );
+    sync_card.worktree = Some("/sim/desktop-sync-wt".into());
+    sync_card.branch = Some("feat/quick-sync".into());
+    snap.cards.push(sync_card);
+    snap.chat_threads.push(ChatThreadSummary {
+        id: task_thread_id.into(),
+        owner: ThreadOwner::Resource(ResourceRef::new("card", task_card_id, Some(PROJECT.into()))),
+        scope_id: Some(PROJECT.into()),
+        bot_id: None,
+        title: long_title,
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms - 4_000,
+        last_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        last_preview: Some("Sync check".into()),
+        active_acp_state: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms - 10_000,
+    });
+    snap.chat_threads.push(ChatThreadSummary {
+        id: general_thread_id.into(),
+        owner: ThreadOwner::conversation("general-sync-check", canban_types::GLOBAL_PROJECT_ID),
+        scope_id: Some(canban_types::GLOBAL_PROJECT_ID.into()),
+        bot_id: None,
+        title: "General brainstorming".into(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms - 3_000,
+        last_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        last_preview: Some("General chat".into()),
+        active_acp_state: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms - 9_000,
+    });
+    ui.snapshot.set(snap);
+    ui.chats.selected_thread.set(task_thread_id.into());
+    ui.chats.threads.update(|map| {
+        for tid in [task_thread_id, general_thread_id] {
+            map.insert(
+                tid.into(),
+                chats::state::ThreadMessagesState {
+                    messages: vec![ChatMessage {
+                        id: format!("msg-{tid}"),
+                        thread_id: tid.into(),
+                        sequence: 1,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::User,
+                        sender_id: "user".into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: "Verify quick git sync".into(),
+                        }],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms - 3_000,
+                        updated_at: now_ms - 3_000,
+                    }],
+                    loading: false,
+                    initialized: true,
+                    highwater_sequence: 1,
+                    error: String::new(),
+                },
+            );
+        }
+    });
+
+    view()
+        .w(px(1024.))
+        .h(px(768.))
+        .child(
+            view()
+                .absolute()
+                .label(SWITCH_TO_GENERAL_CONV)
+                .on_press(move |_: &()| {
+                    ui.chats.selected_thread.set(general_thread_id.into());
+                }),
+        )
+        .child(frame::screen(ui))
+}
+
+fn verify_chrome_bar_git_sync_and_task_btn(
+    seed: u64,
+    now_ms: u64,
+    trace: &mut EventTrace,
+) -> Result<()> {
+    let long_title = long_title_120("QuickSyncAndTaskChromeBarVerificationWithLongTitle-", 'S');
+    ensure!(long_title.len() == 120);
+    let viewport_w = 1024.0_f32;
+    let viewport_h = 768.0_f32;
+    let rpc = ChromeSyncRpcHarness::default();
+    let rpc_prop = rpc.clone();
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(viewport_h)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<ChromeBarGitSyncProbe>(move || {
+        ChromeBarGitSyncProps {
+            seed: seed.into(),
+            now_ms: now_ms.into(),
+            rpc: rpc_prop.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("initial mount of ChromeBarGitSyncProbe")?;
+
+    // Drain initial RPC requests; answer `git.refs` with ahead=2, behind=1.
+    let mut saw_git_refs = false;
+    while let Some(req) = rpc.0.lock().unwrap().pop_front() {
+        if req.method == "git.refs" {
+            saw_git_refs = true;
+            let _ = req.response.send(Ok(json!({
+                "current_branch": "feat/quick-sync",
+                "head_sha": "abcdef123456",
+                "has_sync_remote": true,
+                "ahead": 2,
+                "behind": 1,
+                "dirty": false,
+                "dirty_count": 0,
+            })));
+        } else {
+            let _ = req.response.send(Ok(json!({})));
+        }
+    }
+    ensure!(
+        saw_git_refs,
+        "expected chrome_bar to request git.refs for Task conversation with git worktree"
+    );
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after git.refs response")?;
+
+    // Must show concise `Task ↗` and never legacy `"Open Task"`.
+    ensure!(
+        !mounted
+            .nodes
+            .values()
+            .any(|node| node.text.contains("Open Task")),
+        "unexpected legacy 'Open Task' copy in chrome bar"
+    );
+
+    let find_interactive_ancestor = |mounted: &Mounted, child_id: NodeId| -> Option<NodeId> {
+        let mut cur = mounted.nodes.get(&child_id)?.parent;
+        while let Some(pid) = cur {
+            let pnode = mounted.nodes.get(&pid)?;
+            if pnode.interactive() {
+                return Some(pid);
+            }
+            cur = pnode.parent;
+        }
+        None
+    };
+
+    let title_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            if node.text == long_title
+                && let Some((_, y, _, _)) = mounted.abs_rect(id)
+                && y < 42.0
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .context("missing 120-char task title in chrome bar")?;
+
+    let sync_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            if node.text == "↑2 ↓1"
+                && let Some((_, y, _, _)) = mounted.abs_rect(id)
+                && y < 42.0
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .context("missing quick git sync '↑2 ↓1' text in chrome bar")?;
+    let sync_btn_id = find_interactive_ancestor(&mounted, sync_text_id)
+        .context("missing interactive button ancestor for quick git sync '↑2 ↓1'")?;
+
+    let task_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            if node.text == "Task ↗"
+                && let Some((_, y, _, _)) = mounted.abs_rect(id)
+                && y < 42.0
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .context("missing 'Task ↗' text in chrome bar")?;
+    let task_btn_id = find_interactive_ancestor(&mounted, task_text_id)
+        .context("missing interactive button ancestor for 'Task ↗'")?;
+
+    let workbench_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            if node
+                .label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("Toggle Workbench"))
+                && let Some((_, y, _, _)) = mounted.abs_rect(id)
+                && y < 42.0
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .context("missing Workbench toggle button in chrome bar")?;
+
+    let title_rect = mounted.abs_rect(title_id).context("missing title frame")?;
+    let sync_rect = mounted
+        .abs_rect(sync_btn_id)
+        .context("missing sync button frame")?;
+    let task_rect = mounted
+        .abs_rect(task_btn_id)
+        .context("missing Task button frame")?;
+    let workbench_rect = mounted
+        .abs_rect(workbench_btn_id)
+        .context("missing Workbench button frame")?;
+
+    ensure!(
+        title_rect.2 > 0.0 && sync_rect.2 > 0.0 && task_rect.2 > 0.0 && workbench_rect.2 > 0.0,
+        "chrome bar controls must have positive width: title={title_rect:?} sync={sync_rect:?} task={task_rect:?} workbench={workbench_rect:?}"
+    );
+    ensure!(
+        title_rect.0 + title_rect.2 <= sync_rect.0 + 1.0,
+        "120-char task title overflowed into quick git sync button: title_right={} sync_left={}",
+        title_rect.0 + title_rect.2,
+        sync_rect.0
+    );
+    ensure!(
+        sync_rect.0 + sync_rect.2 <= task_rect.0 + 1.0,
+        "quick git sync button overflowed into 'Task ↗' button: sync_right={} task_left={}",
+        sync_rect.0 + sync_rect.2,
+        task_rect.0
+    );
+    ensure!(
+        task_rect.0 + task_rect.2 <= workbench_rect.0 + 1.0,
+        "'Task ↗' button overflowed into Workbench toggle: task_right={} workbench_left={}",
+        task_rect.0 + task_rect.2,
+        workbench_rect.0
+    );
+    ensure!(
+        workbench_rect.0 + workbench_rect.2 <= viewport_w + 1.0,
+        "chrome bar controls escaped viewport width {viewport_w}: workbench_right={}",
+        workbench_rect.0 + workbench_rect.2
+    );
+
+    // Click quick git sync -> must emit `git.sync` and show `Syncing…` without freezing unrelated controls.
+    ensure!(
+        core.component_event(sync_btn_id, EventKind::Press, &EventPayload::None),
+        "quick git sync button did not handle press"
+    );
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after pressing quick git sync")?;
+
+    let mut sync_req = None;
+    while let Some(req) = rpc.0.lock().unwrap().pop_front() {
+        if req.method == "git.sync" {
+            sync_req = Some(req);
+        } else {
+            let _ = req.response.send(Ok(json!({})));
+        }
+    }
+    let sync_req = sync_req.context("pressing quick git sync did not dispatch git.sync RPC")?;
+
+    ensure!(
+        mounted.nodes.iter().any(|(&id, node)| {
+            node.text == "Syncing…" && mounted.abs_rect(id).is_some_and(|(_, y, _, _)| y < 42.0)
+        }),
+        "expected 'Syncing…' label in chrome bar while git.sync is in flight"
+    );
+
+    // Verify unrelated controls remain live (not frozen) while git.sync is in flight.
+    ensure!(
+        mounted.nodes.contains_key(&task_btn_id) && mounted.nodes[&task_btn_id].interactive(),
+        "'Task ↗' button must remain interactive while git.sync is in flight"
+    );
+    ensure!(
+        core.component_event(workbench_btn_id, EventKind::Press, &EventPayload::None),
+        "Workbench toggle must remain responsive while git.sync is in flight"
+    );
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after toggling Workbench while syncing")?;
+    // Toggle Workbench back closed so chrome bar layout stays clean.
+    let _ = core.component_event(workbench_btn_id, EventKind::Press, &EventPayload::None);
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after closing Workbench while syncing")?;
+
+    // Complete `git.sync` and answer the refreshed `git.refs` as up-to-date.
+    let _ = sync_req.response.send(Ok(json!({
+        "branch": "feat/quick-sync",
+        "fast_forwarded": true,
+        "pulled_commits": 1,
+        "pushed": true,
+        "pushed_commits": 2,
+    })));
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after git.sync completion")?;
+
+    while let Some(req) = rpc.0.lock().unwrap().pop_front() {
+        if req.method == "git.refs" {
+            let _ = req.response.send(Ok(json!({
+                "current_branch": "feat/quick-sync",
+                "head_sha": "fedcba654321",
+                "has_sync_remote": true,
+                "ahead": 0,
+                "behind": 0,
+                "dirty": false,
+                "dirty_count": 0,
+            })));
+        } else {
+            let _ = req.response.send(Ok(json!({})));
+        }
+    }
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after refreshed git.refs")?;
+
+    ensure!(
+        !mounted.has_text("Syncing…"),
+        "'Syncing…' must clear once git.sync finishes"
+    );
+    ensure!(
+        mounted.nodes.iter().any(|(&id, node)| {
+            node.label
+                .as_deref()
+                .is_some_and(|l| l == "Sync feat/quick-sync (up to date)")
+                && mounted.abs_rect(id).is_some_and(|(_, y, _, _)| y < 42.0)
+        }),
+        "expected up-to-date quick git sync button with tooltip/label 'Sync feat/quick-sync (up to date)'"
+    );
+
+    // Switch to a General conversation (no associated project/branch) -> sync button must be omitted.
+    let switch_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some(SWITCH_TO_GENERAL_CONV)).then_some(id)
+        })
+        .context("missing switch-to-general-conv trigger")?;
+    ensure!(
+        core.component_event(switch_id, EventKind::Press, &EventPayload::None),
+        "switch-to-general-conv trigger did not handle press"
+    );
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after switching to General conversation")?;
+
+    let has_sync_in_general = mounted.nodes.iter().any(|(&id, node)| {
+        let in_chrome = mounted.abs_rect(id).is_some_and(|(_, y, _, _)| y < 42.0);
+        in_chrome
+            && (node.text == "↑2 ↓1"
+                || node.text == "Syncing…"
+                || node.label.as_deref().is_some_and(|l| {
+                    l.starts_with("Sync ") || l.starts_with("Git sync unavailable")
+                }))
+    });
+    ensure!(
+        !has_sync_in_general,
+        "General conversation without project/branch must omit the quick git sync button"
+    );
+
+    trace.record_actor(
+        103,
+        now_ms,
+        "Chrome",
+        "git-sync-and-task-btn",
+        json!({
+            "viewport_w": viewport_w,
+            "title_right": title_rect.0 + title_rect.2,
+            "sync_left": sync_rect.0,
+            "sync_right": sync_rect.0 + sync_rect.2,
+            "task_left": task_rect.0,
+            "task_right": task_rect.0 + task_rect.2,
+            "workbench_left": workbench_rect.0,
+            "workbench_right": workbench_rect.0 + workbench_rect.2,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(CHROME_BAR_GIT_SYNC_TASK_BTN_COVERAGE);
     Ok(())
 }
