@@ -11,16 +11,6 @@ pub enum Action {
     Remove,
     Restore,
 }
-/// Board lifecycle actions preserve the Project workspace, including its detail pane.
-pub(crate) fn after_archive(ui: Ui) {
-    let page = ui.page.get_untracked();
-    if page == "board" || (page == "card" && !ui.card_standalone.get_untracked()) {
-        ui.card.set(String::new());
-        ui.page.set("board".into());
-    } else {
-        ui.page.set("archive".into());
-    }
-}
 
 pub fn apply(ui: Ui, card: Card, action: Action) {
     let card = ui
@@ -28,12 +18,13 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
         .with_untracked(|s| s.cards.iter().find(|c| c.id == card.id).cloned())
         .unwrap_or(card);
     let id = card.id.clone();
-    if !crate::backend::is_connected() {
+    let now_ms = ui.now_ms();
+    if !ui.has_rpc_dispatcher() {
         ui.snapshot.update(|s| {
             if let Some(c) = s.cards.iter_mut().find(|c| c.id == id) {
                 match action {
-                    Action::Archive => c.archived_at = Some(canban_types::now()),
-                    Action::Remove => c.removed_at = Some(canban_types::now()),
+                    Action::Archive => c.archived_at = Some(now_ms),
+                    Action::Remove => c.removed_at = Some(now_ms),
                     Action::Restore => {
                         c.archived_at = None;
                         c.removed_at = None;
@@ -42,13 +33,9 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
                 c.revision += 1;
             }
         });
-        match action {
-            Action::Archive => after_archive(ui),
-            Action::Remove => {
-                ui.card.set(String::new());
-                ui.page.set("board".into());
-            }
-            Action::Restore => {}
+        if matches!(action, Action::Remove) {
+            ui.card.set(String::new());
+            ui.page.set("board".into());
         }
         return;
     }
@@ -60,7 +47,6 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
     if ui.is_entity_pending_untracked(&id) || ui.is_method_pending(method) {
         return;
     }
-    let now_ms = ui.now_ms();
     let kind = match action {
         Action::Archive => InFlightMutationKind::CardArchive {
             archived_at: now_ms,
@@ -71,17 +57,11 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
     let prev_card = ui.card.get_untracked();
     let prev_page = ui.page.get_untracked();
     let prev_standalone = ui.card_standalone.get_untracked();
-    let closed_view = prev_card == id && matches!(action, Action::Archive | Action::Remove);
+    let closed_view = prev_card == id && matches!(action, Action::Remove);
     let op_id = ui.begin_in_flight(id.clone(), kind);
     if closed_view {
-        match action {
-            Action::Archive => after_archive(ui),
-            Action::Remove => {
-                ui.card.set(String::new());
-                ui.page.set("board".into());
-            }
-            Action::Restore => {}
-        }
+        ui.card.set(String::new());
+        ui.page.set("board".into());
     }
     let verb = match action {
         Action::Archive => "archive",

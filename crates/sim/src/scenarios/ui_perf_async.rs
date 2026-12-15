@@ -20,6 +20,7 @@ use canban_types::{
     TerminalGitWorktree, ThreadOwner, Workflow,
 };
 use canban_ui::{
+    card_actions,
     chats::{DrawerTab, state as chats_state},
     files::sidebar::{self as files_sidebar, WorkbenchTab},
     frame, navigation,
@@ -3529,6 +3530,144 @@ fn desktop_workbench_tasks_ux_regressions(
     );
 
     world.hit("desktop_ui.unified_workbench_task_verified");
+
+    // (c) Archiving a Task from Chats (Right Workbench) and then clicking another conversation
+    //     while `card.archive` is in flight MUST stay on Chats with the newly clicked conversation
+    //     (never jump to the Archive / Archived Conversations page).
+    let target_card = s
+        .read(|ui| {
+            ui.snapshot.with_untracked(|snap| {
+                snap.cards
+                    .iter()
+                    .find(|c| c.id == "card-workbench-overflow")
+                    .cloned()
+            })
+        })?
+        .context("missing card-workbench-overflow before archive regression check")?;
+    let archive_card_arg = target_card.clone();
+    s.act(move |ui| {
+        card_actions::apply(ui, archive_card_arg, card_actions::Action::Archive);
+    })?;
+    let mut pending_archive_req = None;
+    for req in s.requests() {
+        if req.method == "card.archive" {
+            pending_archive_req = Some(req);
+        } else {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+    }
+    let archive_req = pending_archive_req
+        .context("card_actions::apply(Archive) did not dispatch card.archive")?;
+    let (page_mid, archived_mid) = s.read(|ui| {
+        (
+            ui.page.get_untracked(),
+            ui.snapshot.with_untracked(|snap| {
+                snap.cards
+                    .iter()
+                    .find(|c| c.id == "card-workbench-overflow")
+                    .is_some_and(|c| c.archived_at.is_some())
+            }),
+        )
+    })?;
+    ensure!(
+        page_mid == "chats" && archived_mid,
+        "archiving task in Chats must stay on chats optimistically: page={page_mid:?} archived={archived_mid}"
+    );
+
+    // Click another conversation before `card.archive` completes.
+    s.act(|ui| {
+        chats_state::open_thread(ui, "thread:bot:main".into());
+    })?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "chat.messages.list" => json!({ "messages": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+
+    // Complete the in-flight `card.archive` RPC.
+    let mut archived_receipt = target_card.clone();
+    archived_receipt.archived_at = Some(now_ms + 50);
+    archived_receipt.revision += 1;
+    s.respond(archive_req, Ok(json!(archived_receipt)))?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "chat.messages.list" => json!({ "messages": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    let (page_after_chats_archive, thread_after_chats_archive, archived_after) = s.read(|ui| {
+        (
+            ui.page.get_untracked(),
+            ui.chats.selected_thread.get_untracked(),
+            ui.snapshot.with_untracked(|snap| {
+                snap.cards
+                    .iter()
+                    .find(|c| c.id == "card-workbench-overflow")
+                    .is_some_and(|c| c.archived_at.is_some())
+            }),
+        )
+    })?;
+    ensure!(
+        page_after_chats_archive == "chats"
+            && thread_after_chats_archive == "thread:bot:main"
+            && archived_after,
+        "completing card.archive after switching conversation must stay on Chats/target thread instead of jumping to Archive: page={page_after_chats_archive:?} thread={thread_after_chats_archive:?} archived={archived_after}"
+    );
+
+    // Also verify archiving from a standalone Card page stays on the current page without jumping.
+    let restore_card_arg = archived_receipt.clone();
+    s.act(move |ui| {
+        card_actions::apply(ui, restore_card_arg, card_actions::Action::Restore);
+    })?;
+    let mut restored_receipt = archived_receipt.clone();
+    restored_receipt.archived_at = None;
+    restored_receipt.revision += 1;
+    for req in s.requests() {
+        let reply = if req.method == "card.restore" {
+            json!(restored_receipt)
+        } else {
+            json!({ "ok": true })
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    s.act(|ui| {
+        ui.card.set("card-workbench-overflow".into());
+        ui.card_standalone.set(true);
+        ui.page.set("card".into());
+    })?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "card.timeline" => json!({ "events": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    let standalone_archive_card = restored_receipt.clone();
+    s.act(move |ui| {
+        card_actions::apply(ui, standalone_archive_card, card_actions::Action::Archive);
+    })?;
+    let mut standalone_archived_receipt = restored_receipt;
+    standalone_archived_receipt.archived_at = Some(now_ms + 100);
+    standalone_archived_receipt.revision += 1;
+    for req in s.requests() {
+        let reply = if req.method == "card.archive" {
+            json!(standalone_archived_receipt)
+        } else {
+            json!({ "ok": true })
+        };
+        s.respond(req, Ok(reply))?;
+    }
+    let (standalone_page_after, standalone_card_after) =
+        s.read(|ui| (ui.page.get_untracked(), ui.card.get_untracked()))?;
+    ensure!(
+        standalone_page_after == "card" && standalone_card_after == "card-workbench-overflow",
+        "archiving a standalone Card must stay on the current Card page: page={standalone_page_after:?} card={standalone_card_after:?}"
+    );
+
+    world.hit("desktop_ui.card_archive_stays_on_current_page");
     Ok(())
 }
 

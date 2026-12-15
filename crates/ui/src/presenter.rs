@@ -2751,8 +2751,6 @@ pub fn dispatch_complete(
                             }
                         }
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    "card.archive" if active => crate::card_actions::after_archive(ui),
                     "review.merge"
                     | "github.pr.merge"
                     | "github.pr.refresh"
