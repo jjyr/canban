@@ -3,8 +3,9 @@ use crate::trace::{EventTrace, record_coverage_hit};
 use anyhow::{Context, Result, ensure};
 use canban_types::{
     Bot, BotScope, Card, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThreadSummary, HostConnectionState, HostSummary, MAIN_BOT_ID,
-    MAIN_THREAD_ID, PermissionPolicy, Project, ResourceRef, ReviewPreview, Snapshot, ThreadOwner,
+    ChatSenderKind, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState, HostSummary,
+    MAIN_BOT_ID, MAIN_THREAD_ID, PermissionPolicy, Project, ResourceRef, ReviewPreview, Snapshot,
+    ThreadOwner,
 };
 use canban_ui::{
     board, card, chats, frame, hosts, overview, presenter::Ui, review, schedules, utilities,
@@ -899,6 +900,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     }
     if let Err(error) = verify_composer_queue_bar_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Composer Queue Bar geometry: {error:#}"));
+    }
+    if let Err(error) = verify_rail_stable_order_and_task_archive(now_ms, &mut trace) {
+        setup_errors.push(format!("Rail stable order & task archive: {error:#}"));
     }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
@@ -3189,5 +3193,373 @@ fn verify_chrome_bar_git_sync_and_task_btn(
         .to_string(),
     );
     record_coverage_hit(CHROME_BAR_GIT_SYNC_TASK_BTN_COVERAGE);
+    Ok(())
+}
+
+const RAIL_STABLE_ORDER_AND_TASK_ARCHIVE_COVERAGE: &str =
+    "desktop_ui.rail_stable_order_and_task_archive_verified";
+const RAIL_BUMP_OLDER_APPLY: &str = "__sim_rail_bump_older";
+
+#[derive(Clone, PartialEq, Props)]
+struct RailOrderArchiveProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let long_task_title = long_title_120("LongTaskConversationTitleForPinnedArchiveCheck-", 'T');
+    let task_card_id = "rail-archive-task-card";
+    let task_thread_id = "thread:card:rail-archive-task-card";
+    let older_gen_id = "thread:conv:gen-older";
+    let newer_gen_id = "thread:conv:gen-newer";
+    let older_proj_id = "thread:conv:proj-older";
+    let newer_proj_id = "thread:conv:proj-newer";
+
+    let ui = Ui::with_clock(move || now_ms);
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+
+    let mut snap = snapshot(now_ms);
+    snap.cards.push(fixture_card(
+        task_card_id,
+        PROJECT,
+        77,
+        &long_task_title,
+        "develop",
+        now_ms - 80_000,
+    ));
+    snap.chat_threads.extend([
+        ChatThreadSummary {
+            id: older_gen_id.into(),
+            owner: ThreadOwner::conversation(older_gen_id, GLOBAL_PROJECT_ID),
+            scope_id: None,
+            bot_id: None,
+            title: "Older General Thread".into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms - 120_000,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: None,
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms - 120_000,
+        },
+        ChatThreadSummary {
+            id: newer_gen_id.into(),
+            owner: ThreadOwner::conversation(newer_gen_id, GLOBAL_PROJECT_ID),
+            scope_id: None,
+            bot_id: None,
+            title: "Newer General Thread".into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms - 60_000,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: None,
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms - 60_000,
+        },
+        ChatThreadSummary {
+            id: older_proj_id.into(),
+            owner: ThreadOwner::conversation(older_proj_id, PROJECT),
+            scope_id: None,
+            bot_id: None,
+            title: "Older Project Thread".into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms - 100_000,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: None,
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms - 100_000,
+        },
+        ChatThreadSummary {
+            id: task_thread_id.into(),
+            owner: ThreadOwner::Resource(ResourceRef::new(
+                "card",
+                task_card_id,
+                Some(PROJECT.into()),
+            )),
+            scope_id: Some(PROJECT.into()),
+            bot_id: None,
+            title: long_task_title,
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms - 10_000,
+            last_sequence: 2,
+            last_read_sequence: 1,
+            unread_count: 1,
+            last_preview: Some("Working on task".into()),
+            active_acp_state: Some(canban_types::AcpSessionState::Running),
+            archived: false,
+            external_channel: None,
+            created_at: now_ms - 80_000,
+        },
+        ChatThreadSummary {
+            id: newer_proj_id.into(),
+            owner: ThreadOwner::conversation(newer_proj_id, PROJECT),
+            scope_id: None,
+            bot_id: None,
+            title: "Newer Project Thread".into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms - 40_000,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: None,
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms - 40_000,
+        },
+    ]);
+    ui.snapshot.set(snap);
+    ui.chats.selected_thread.set(task_thread_id.into());
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(RAIL_BUMP_OLDER_APPLY)
+                .on_press(move |_: &()| {
+                    ui.snapshot.update(|s| {
+                        for th in &mut s.chat_threads {
+                            if th.id == older_gen_id || th.id == older_proj_id {
+                                th.last_message_at = now_ms + 5_000;
+                                th.unread_count = 3;
+                                th.active_acp_state = Some(canban_types::AcpSessionState::Running);
+                            }
+                        }
+                    });
+                }),
+        )
+        .child(view().absolute().child(canban_ui_kit::label(move || {
+            format!(
+                "__sel:{}|page:{}",
+                ui.chats.selected_thread.get(),
+                ui.page.get()
+            )
+        })))
+        .child(canban_ui::sidebar(ui))
+}
+
+fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let long_task_title = long_title_120("LongTaskConversationTitleForPinnedArchiveCheck-", 'T');
+    ensure!(long_task_title.len() == 120);
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(1800.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<RailOrderArchiveProbe>(move || {
+        RailOrderArchiveProps {
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of RailOrderArchiveProbe")?;
+
+    let sidebar_width = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
+    let sidebar_rect = mounted
+        .nodes
+        .keys()
+        .filter_map(|&id| mounted.abs_rect(id))
+        .find(|&(_, _, w, h)| (w - sidebar_width).abs() < 0.5 && h > 100.0)
+        .context("could not locate 240px workspace sidebar frame")?;
+    let sidebar_left = sidebar_rect.0;
+    let sidebar_right = sidebar_rect.0 + sidebar_rect.2;
+
+    let text_y = |mounted: &Mounted, expected: &str| -> Result<f32> {
+        let id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| (node.text == expected).then_some(id))
+            .with_context(|| format!("missing sidebar text {expected:?}"))?;
+        let rect = mounted
+            .abs_rect(id)
+            .with_context(|| format!("missing frame for sidebar text {expected:?}"))?;
+        Ok(rect.1)
+    };
+
+    let assert_stable_order = |mounted: &Mounted, phase: &str| -> Result<()> {
+        let newer_gen_y = text_y(mounted, "Newer General Thread")?;
+        let older_gen_y = text_y(mounted, "Older General Thread")?;
+        ensure!(
+            newer_gen_y < older_gen_y,
+            "[{phase}] General conversations must stay in created_at DESC order: newer_y={newer_gen_y}, older_y={older_gen_y}"
+        );
+        let newer_proj_y = text_y(mounted, "Newer Project Thread")?;
+        let task_y = text_y(mounted, &long_task_title)?;
+        let older_proj_y = text_y(mounted, "Older Project Thread")?;
+        ensure!(
+            newer_proj_y < task_y && task_y < older_proj_y,
+            "[{phase}] Project conversations must stay in created_at DESC order: newer_y={newer_proj_y}, task_y={task_y}, older_y={older_proj_y}"
+        );
+        Ok(())
+    };
+
+    assert_stable_order(&mounted, "initial")?;
+
+    // Incoming message / last_message_at bump on older threads must NOT reshuffle sidebar order.
+    let bump_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some(RAIL_BUMP_OLDER_APPLY)).then_some(id)
+        })
+        .context("missing rail bump trigger")?;
+    ensure!(
+        core.component_event(bump_id, EventKind::Press, &EventPayload::None),
+        "rail bump trigger did not handle press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after older thread last_message_at bump")?;
+    assert_stable_order(&mounted, "after-last-message-bump")?;
+
+    // Hover the #77 Task conversation row and verify pinned 'Archive task' button stays inside rail bounds with 0px shift.
+    let task_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == long_task_title).then_some(id))
+        .context("missing rendered text node for #77 task conversation")?;
+    let mut cur = mounted.nodes[&task_text_id].parent;
+    let mut hover_row_id = None;
+    while let Some(pid) = cur {
+        if let Some(pnode) = mounted.nodes.get(&pid) {
+            if pnode.events.contains(EventKind::MouseEnter) {
+                hover_row_id = Some(pid);
+                break;
+            }
+            cur = pnode.parent;
+        } else {
+            break;
+        }
+    }
+    let hover_row_id =
+        hover_row_id.context("missing MouseEnter outer row ancestor for #77 task conversation")?;
+    let row_before = mounted
+        .abs_rect(hover_row_id)
+        .context("missing frame before hover for #77 task conversation")?;
+    let text_before = mounted
+        .abs_rect(task_text_id)
+        .context("missing text frame before hover for #77 task conversation")?;
+
+    let mouse = EventPayload::Mouse(nsh_core::MouseEvent::new(
+        nsh_core::geometry::point(px(12.0), px(12.0)),
+        nsh_core::geometry::point(px(row_before.0 + 12.0), px(row_before.1 + 12.0)),
+        nsh_core::keymap::Modifiers::default(),
+        None,
+    ));
+    ensure!(
+        core.component_event(hover_row_id, EventKind::MouseEnter, &mouse),
+        "task row did not handle MouseEnter"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after task row hover")?;
+
+    let text_after = mounted
+        .abs_rect(task_text_id)
+        .context("missing text frame after hover for #77 task conversation")?;
+    ensure!(
+        (text_after.0 - text_before.0).abs() < 0.5 && (text_after.1 - text_before.1).abs() < 0.5,
+        "hovering #77 task row shifted title geometry: before={text_before:?}, after={text_after:?}"
+    );
+
+    let archive_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.label.as_deref() == Some("Archive task")).then_some(id))
+        .context("missing pinned 'Archive task' button on #77 task row")?;
+    let archive_btn_rect = mounted
+        .abs_rect(archive_btn_id)
+        .context("missing frame for 'Archive task' button")?;
+    ensure!(
+        archive_btn_rect.2 > 0.0
+            && archive_btn_rect.0 >= sidebar_left
+            && archive_btn_rect.0 + archive_btn_rect.2 <= sidebar_right + 1.0,
+        "'Archive task' button rect {archive_btn_rect:?} escaped 240px sidebar [{sidebar_left}, {sidebar_right}]"
+    );
+
+    // Click 'Archive task' -> disappears immediately from sidebar at t=0ms and falls back selection.
+    ensure!(
+        core.component_event(archive_btn_id, EventKind::Press, &EventPayload::None),
+        "'Archive task' button did not handle press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after clicking 'Archive task'")?;
+
+    ensure!(
+        !mounted.has_text("#77") && !mounted.has_text(&long_task_title),
+        "archived task #77 must disappear immediately from sidebar at t=0ms"
+    );
+    let expected_state = format!("__sel:{MAIN_THREAD_ID}|page:chats");
+    ensure!(
+        mounted.has_text(&expected_state),
+        "archiving selected task conversation must fall back to main thread on chats page (expected {expected_state:?})"
+    );
+    let newer_proj_y = text_y(&mounted, "Newer Project Thread")?;
+    let older_proj_y = text_y(&mounted, "Older Project Thread")?;
+    ensure!(
+        newer_proj_y < older_proj_y,
+        "remaining project conversations must stay in created_at DESC order after task archive"
+    );
+
+    trace.record_actor(
+        103,
+        now_ms,
+        "Rail",
+        "stable-order-and-task-archive",
+        json!({
+            "sidebar_right": sidebar_right,
+            "archive_btn_rect": [
+                archive_btn_rect.0,
+                archive_btn_rect.1,
+                archive_btn_rect.2,
+                archive_btn_rect.3,
+            ],
+            "fallback_state": expected_state,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(RAIL_STABLE_ORDER_AND_TASK_ARCHIVE_COVERAGE);
     Ok(())
 }

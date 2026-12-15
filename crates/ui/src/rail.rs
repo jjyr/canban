@@ -56,11 +56,31 @@ struct BotRow {
 struct ConversationRow {
     thread_id: String,
     title: String,
+    card_id: Option<String>,
     card_number: Option<u64>,
     unread_count: usize,
     streaming: bool,
-    last_message_at: u64,
     created_at: u64,
+}
+
+fn compare_conversation_rows(a: &ConversationRow, b: &ConversationRow) -> std::cmp::Ordering {
+    b.created_at
+        .cmp(&a.created_at)
+        .then_with(|| a.thread_id.cmp(&b.thread_id))
+}
+
+fn archive_task_conversation(ui: Ui, thread_id: &str, card_id: &str) {
+    let pane = ui.focused_pane();
+    let was_selected = pane.chats.selected_thread.try_get().as_deref() == Some(thread_id);
+    crate::card_actions::archive(pane, card_id);
+    if was_selected {
+        if pane.page.get_untracked() == "chats" {
+            state::open_main(pane);
+        } else if let Some(snap) = pane.snapshot.try_get() {
+            let main_tid = state::find_main_thread_id(&snap);
+            let _ = pane.chats.selected_thread.try_set(main_tid);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -300,10 +320,10 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     .push(ConversationRow {
                         thread_id: t.id.clone(),
                         title,
+                        card_id: None,
                         card_number: None,
                         unread_count: t.unread_count as usize,
                         streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
-                        last_message_at: t.last_message_at,
                         created_at: t.created_at,
                     });
                 continue;
@@ -350,22 +370,15 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 .push(ConversationRow {
                     thread_id: t.id.clone(),
                     title,
+                    card_id: Some(card.id.clone()),
                     card_number: Some(card.number),
                     unread_count: t.unread_count as usize,
                     streaming,
-                    last_message_at: t.last_message_at,
                     created_at: t.created_at,
                 });
         }
         for list in convs_by_project.values_mut() {
-            list.sort_by(|a, b| {
-                b.last_message_at
-                    .max(b.created_at)
-                    .cmp(&a.last_message_at.max(a.created_at))
-                    .then_with(|| b.last_message_at.cmp(&a.last_message_at))
-                    .then_with(|| b.created_at.cmp(&a.created_at))
-                    .then_with(|| a.thread_id.cmp(&b.thread_id))
-            });
+            list.sort_by(compare_conversation_rows);
         }
 
         let general_conversations = convs_by_project
@@ -379,14 +392,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 && let Some(extra) = convs_by_project.remove(bare)
             {
                 convs.extend(extra);
-                convs.sort_by(|a, b| {
-                    b.last_message_at
-                        .max(b.created_at)
-                        .cmp(&a.last_message_at.max(a.created_at))
-                        .then_with(|| b.last_message_at.cmp(&a.last_message_at))
-                        .then_with(|| b.created_at.cmp(&a.created_at))
-                        .then_with(|| a.thread_id.cmp(&b.thread_id))
-                });
+                convs.sort_by(compare_conversation_rows);
             }
             let repo_backed = !project.directory.trim().is_empty()
                 || project.github.is_some()
@@ -691,14 +697,21 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
             for conv in m.general_conversations {
                 let selected = on_chats && m.selected_thread == conv.thread_id;
                 let tid = conv.thread_id.clone();
-                if let Some(card_number) = conv.card_number {
+                if let (Some(card_id), Some(card_number)) =
+                    (conv.card_id.as_deref(), conv.card_number)
+                {
+                    let tid_archive = conv.thread_id.clone();
+                    let cid_archive = card_id.to_owned();
                     col = col.child(task_conversation_item(
+                        ui,
+                        card_id.to_owned(),
                         card_number,
                         conv.title,
                         selected,
                         conv.unread_count,
                         conv.streaming,
                         move || state::open_thread(ui.focused_pane(), tid.clone()),
+                        move || archive_task_conversation(ui, &tid_archive, &cid_archive),
                     ));
                 } else {
                     let tid_rename = conv.thread_id.clone();
@@ -801,14 +814,21 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     for conv in project.conversations {
                         let selected = on_chats && m.selected_thread == conv.thread_id;
                         let tid = conv.thread_id.clone();
-                        let row_el = if let Some(card_number) = conv.card_number {
+                        let row_el = if let (Some(card_id), Some(card_number)) =
+                            (conv.card_id.as_deref(), conv.card_number)
+                        {
+                            let tid_archive = conv.thread_id.clone();
+                            let cid_archive = card_id.to_owned();
                             task_conversation_item(
+                                ui,
+                                card_id.to_owned(),
                                 card_number,
                                 conv.title,
                                 selected,
                                 conv.unread_count,
                                 conv.streaming,
                                 move || state::open_thread(ui.focused_pane(), tid.clone()),
+                                move || archive_task_conversation(ui, &tid_archive, &cid_archive),
                             )
                             .into_element()
                         } else {
@@ -1304,16 +1324,22 @@ fn external_group_item(
     row
 }
 
+#[allow(clippy::too_many_arguments)]
 fn task_conversation_item(
+    ui: Ui,
+    card_id: String,
     card_number: u64,
     title: String,
     selected: bool,
     unread_count: usize,
     streaming: bool,
     on_click: impl Fn() + 'static,
+    on_archive: impl Fn() + 'static,
 ) -> impl IntoElement {
     let tooltip_text = format!("#{card_number} {title}");
-    let mut row = press_target()
+    let hovered = signal(false);
+    let pending = computed(move || ui.is_entity_pending(&card_id));
+    let mut main_row = press_target()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
@@ -1325,10 +1351,9 @@ fn task_conversation_item(
         .items_center()
         .justify_between()
         .gap_1p5()
-        .bg(if selected { INSET } else { CLEAR })
-        .hover(|s| s.bg(INSET))
         .focus(|s| s.border_1().border_color(ACCENT))
         .tooltip(hint_tooltip(tooltip_text).placement(Placement::Right))
+        .disabled(move || pending.get())
         .on_press(on_click)
         .child(
             view()
@@ -1359,16 +1384,74 @@ fn task_conversation_item(
                 ),
         );
     if streaming {
-        row = row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
+        main_row = main_row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
+    } else {
+        main_row = main_row.child(when(
+            move || pending.get(),
+            || view().flex_shrink_0().child(live_dot(MUTED)),
+        ));
     }
     if unread_count > 0 {
-        row = row.child(
+        main_row = main_row.child(
             view()
                 .flex_shrink_0()
                 .child(status(unread_count.to_string(), Tone::Info)),
         );
     }
-    row
+
+    view()
+        .relative()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .min_h(px(26.))
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
+        .bg(move || {
+            if selected || hovered.get() {
+                INSET
+            } else {
+                CLEAR
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(main_row)
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .pr_1()
+                .pl_2()
+                .rounded_r(px(6.))
+                .bg(INSET)
+                .flex_row()
+                .items_center()
+                .opacity(move || {
+                    if !pending.get() && hovered.get() {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .pointer_events(move || {
+                    if !pending.get() && hovered.get() {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .child(mini_icon_btn(
+                    Icon::Archive,
+                    "Archive task",
+                    false,
+                    on_archive,
+                )),
+        )
 }
 
 fn conversation_item(

@@ -12,6 +12,17 @@ pub enum Action {
     Restore,
 }
 
+/// Optimistically archive a Card by its (possibly host-prefixed) ID.
+pub fn archive(ui: Ui, card_id: &str) {
+    let Some(card) = ui
+        .snapshot
+        .with_untracked(|s| s.cards.iter().find(|c| c.id == card_id).cloned())
+    else {
+        return;
+    };
+    apply(ui, card, Action::Archive);
+}
+
 pub fn apply(ui: Ui, card: Card, action: Action) {
     let card = ui
         .snapshot
